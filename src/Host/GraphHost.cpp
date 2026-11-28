@@ -119,14 +119,14 @@ struct GraphHost::Async {
 	using Ticket = RenderGraph::PersistentTicket;
 	struct Message {
 		// Detach: the host's thread lets go of instances (their epochs' tickets abandoned, their recording requests dropped), says
-		// so (detached) and holds still until the owner thread has built them (holding). Attach: the instances, built again, are the
-		// host's thread's once more, at new build generations. Release: retired graphs whose work is done (ReleaseRetiredGraphs). The
-		// host's thread gives back their alias placements and hands them to the runtime's deleter thread.
-		enum class Kind : uint8_t { Submitted, Discard, Detach, Attach, Release, Stop } kind = Kind::Stop;
+		// so (detached) and holds still until the owner thread has built them (holding). The instances built again are the host's
+		// thread's once more as soon as the hold ends (attachAtRelease). Release: retired graphs whose work is done
+		// (ReleaseRetiredGraphs). The host's thread gives back their alias placements and hands them to the runtime's deleter thread.
+		enum class Kind : uint8_t { Submitted, Discard, Detach, Release, Stop } kind = Kind::Stop;
 		std::shared_ptr<Ticket> ticket;
 		RenderGraph::PersistentTicketSubmission submission;
 		uint32_t epochIndex = 0;
-		std::vector<std::pair<size_t, uint64_t>> instances;  // Detach, Attach: the instances (and Attach: their new build generations)
+		std::vector<std::pair<size_t, uint64_t>> instances;  // Detach: the instances
 		uint64_t hold = 0;  // Detach: the hold it starts, which lasts until released reaches it
 		bool reprepare = false;  // Discard: the epoch's replacement ticket is prepared into the same run lease
 		std::shared_ptr<void> keepAlive;          // the uploads' staging, until the run completes
@@ -284,6 +284,10 @@ struct GraphHost::Async {
 	std::atomic<uint64_t> detached{0};
 	std::atomic<uint64_t> released{0};
 	uint64_t holds = 0;  // render thread: the last hold begun
+	// The instances a hold built again, with their new build generations. The owner thread writes them while the host's thread
+	// holds still. The host's thread takes them back the moment the hold ends, before it reads anything else, so a recording
+	// request it takes after the hold sees the new generation. A request for the staged graph is never dropped by its own attach.
+	std::vector<std::pair<size_t, uint64_t>> attachAtRelease;
 	bool holding = false;  // render thread: inside a hold
 	double holdDrainMs = 0.0, holdWaitMs = 0.0;  // render thread: the last hold's drain of the submission thread and wait for this thread
 	std::atomic<bool> failed{false};
@@ -2946,10 +2950,9 @@ void GraphHost::StartAsync() {
 								seen = state->released.load(std::memory_order_acquire))
 								state->released.wait(seen, std::memory_order_acquire);
 						}
-						break;
-					}
-					case Async::Message::Kind::Attach:
-						for (const auto& [instance, generation] : message.instances)
+						// The instances the hold built again are this thread's once more, at their new generations. A failed build with no
+						// graph to keep is not among them and stays detached.
+						for (const auto& [instance, generation] : std::exchange(state->attachAtRelease, {}))
 							for (uint32_t index = 0; index < state->epochs.size(); ++index) {
 								if (state->instanceOf[index] != instance) continue;
 								// A new build's failure was cleared while this thread held still (RebuildAsyncInstances).
@@ -2958,6 +2961,7 @@ void GraphHost::StartAsync() {
 								state->inHand[index] = 0;
 							}
 						break;
+					}
 					case Async::Message::Kind::Release: {
 						// Given back here, in order with this thread's own placements: another graph may place the memory at its next
 						// preparation. Their GPU work and tasks are done.
@@ -3172,8 +3176,6 @@ void GraphHost::RebuildAsyncInstances(std::span<const size_t> indices) {
 
 void GraphHost::ReplaceAsyncInstances(std::span<const size_t> indices, const std::function<bool(size_t)>& replace) {
 	if (indices.empty()) return;
-	Async::Message attach;
-	attach.kind = Async::Message::Kind::Attach;
 	HoldAsync(indices, [&] {
 		auto& async = *m_async;
 		for (const auto index : indices) {
@@ -3186,10 +3188,9 @@ void GraphHost::ReplaceAsyncInstances(std::span<const size_t> indices, const std
 				}
 			}
 			// A failed build with no graph to keep stays detached: its epoch runs nothing until a build of it succeeds.
-			if (m_instances[index].graph) attach.instances.emplace_back(index, m_instances[index].buildGeneration);
+			if (m_instances[index].graph) async.attachAtRelease.emplace_back(index, m_instances[index].buildGeneration);
 		}
 	});
-	if (!m_async->Post(attach)) m_async->ThrowIfFailed();
 }
 
 std::shared_ptr<runtime::ResourceCleanupQueue> GraphHost::ResourceCleanup() const {
