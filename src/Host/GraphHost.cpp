@@ -835,6 +835,13 @@ bool GraphHost::IsOwnerThread() const noexcept {
 	return m_ownerThread.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
 
+void GraphHost::CheckNotHolding(const char* api) const {
+	// The hold's Detach named the instances its work may replace. Any other instance is still the host's thread's, at its old
+	// generation, so a swap here would leave that thread recording on the retired graph. No flow attaches inside a hold.
+	if (m_async && m_async->holding)
+		throw std::logic_error(std::string("GraphHost::") + api + " was called inside a hold of the host's thread (from a build or attach on the owner thread)");
+}
+
 void GraphHost::CheckOwner(const char* api) const noexcept {
 #if ORG_THREAD_CHECKS
 	const auto self = std::this_thread::get_id();
@@ -1493,6 +1500,7 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>& built) {
 	BT_ZONE_SCOPE("ORG.Host.AttachEpochGraph");
 	CheckOwner("AttachEpochGraph");
+	CheckNotHolding("AttachEpochGraph");
 	if (!built) return Refuse(AttachRefusal::NoGraph, UINT32_MAX, "no graph");
 	if (built->m_index >= m_instances.size() || m_instances[built->m_index].epoch != built->m_epoch)
 		return Refuse(AttachRefusal::UnknownEpoch, built->m_epoch, "the graph is not one of this host's epochs");
@@ -1534,7 +1542,7 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		}
 		return true;
 	};
-	if (m_async && !m_async->holding) ReplaceAsyncInstances({&index, 1}, replace);
+	if (m_async) ReplaceAsyncInstances({&index, 1}, replace);
 	else (void)replace(index);
 	if (!failure.empty()) return Refuse(AttachRefusal::SharedSetupFailed, instance.epoch, std::move(failure));
 	PlaceAttachedAliases(index);
@@ -1579,6 +1587,7 @@ void GraphHost::RetireStaged(size_t index) {
 GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& built) {
 	BT_ZONE_SCOPE("ORG.Host.StageEpochGraph");
 	CheckOwner("StageEpochGraph");
+	CheckNotHolding("StageEpochGraph");
 	StageResult result;
 	const auto refuse = [&](AttachRefusal refusal, std::string reason) {
 		auto refused = Refuse(refusal, built ? built->m_epoch : UINT32_MAX, std::move(reason));
@@ -1592,7 +1601,7 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 	const auto index = built->m_index;
 	auto& instance = m_instances[index];
 	// Nothing runs that a staging would keep: attached at once.
-	if ((m_async && m_async->holding) || !instance.graph) {
+	if (!instance.graph) {
 		const auto attached = AttachEpochGraph(built);
 		result.attached = attached.attached;
 		result.reason = attached.reason;
@@ -1695,6 +1704,7 @@ bool GraphHost::SwapStagedIn(size_t index) {
 GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint32_t> epochs) {
 	BT_ZONE_SCOPE("ORG.Host.AttachStagedEpochGraphs");
 	CheckOwner("AttachStagedEpochGraphs");
+	CheckNotHolding("AttachStagedEpochGraphs");
 	// Every epoch is checked before anything changes. A refusal leaves every staged graph staged.
 	// The set itself first: every epoch the host's, each once.
 	std::vector<size_t> indices;
@@ -1729,7 +1739,7 @@ GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint3
 			+ (instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch)) + " (build "
 			+ std::to_string(instance.stagedGeneration) + ")";
 	}
-	if (m_async && !m_async->holding) ReplaceAsyncInstances(indices, [&](size_t i) { return SwapStagedIn(i); });
+	if (m_async) ReplaceAsyncInstances(indices, [&](size_t i) { return SwapStagedIn(i); });
 	else
 		for (const auto index : indices) (void)SwapStagedIn(index);
 	// Without async epochs: the set's graphs place in the host's epoch order (instances are in that order), before any prepares.

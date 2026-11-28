@@ -1023,11 +1023,48 @@ static int Run(int argc, char** argv) {
 					for (int i = 0; i < 2; ++i)
 						if (const int error = run()) return error;
 				}
+
+				// 4. No attach inside a hold of the host's thread. A rebuild on the owner thread runs inside one, and so does its
+				// extensions' factory: an attach from there would swap a graph the host's thread still runs, so it throws.
+				{
+					const auto owner = std::this_thread::get_id();
+					auto attempts = std::make_shared<int>(0);
+					auto refused = std::make_shared<int>(0);
+					org::GraphHost* hostPointer = &host;
+					host.AddExtension("test.nested", [=]() -> std::unique_ptr<org::RenderGraph::IRenderGraphExtension> {
+						if (std::this_thread::get_id() != owner) return {};
+						++*attempts;
+						const auto refusedBy = [&](auto&& call) {
+							try {
+								call();
+							} catch (const std::logic_error&) {
+								++*refused;
+							}
+						};
+						const uint32_t one[] = {1};
+						std::unique_ptr<org::GraphHost::EpochGraph> none;
+						refusedBy([&] { (void)hostPointer->AttachStagedEpochGraphs(one); });
+						refusedBy([&] { (void)hostPointer->StageEpochGraph(none); });
+						refusedBy([&] { (void)hostPointer->AttachEpochGraph(none); });
+						return {};
+					}, {1});
+					auto* graph1 = host.Graph(1);
+					const auto builds1 = host.BuildGeneration(1);
+					REQUIRE(host.BuildIfRequested(), "the epoch is rebuilt on the owner thread");
+					REQUIRE(*attempts >= 1 && *refused == 3 * *attempts, "every attach inside the hold throws");
+					REQUIRE(host.Graph(1) != graph1 && host.BuildGeneration(1) == builds1 + 1, "the rebuild itself attaches");
+					for (int i = 0; i < 2; ++i)
+						if (const int error = run()) return error;
+					host.RemoveExtension("test.nested");
+					REQUIRE(host.BuildIfRequested(), "rebuilt without the extension");
+					for (int i = 0; i < 2; ++i)
+						if (const int error = run()) return error;
+				}
 				const auto stats = host.TakeAsyncStats();
 				std::printf("built (%s): %llu submissions, %llu waited, %llu prepared again, %llu replaced graphs\n", open ? "open" : "closed",
 					static_cast<unsigned long long>(stats.submitted), static_cast<unsigned long long>(stats.waited),
 					static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.rebuilds));
-				REQUIRE(stats.rebuilds == 2, "two graphs replaced by attaches");
+				REQUIRE(stats.rebuilds == 4, "two graphs replaced by attaches, two by rebuilds");
 
 				// 5. Staged sets (GraphHost::AttachStagedEpochGraphs) and the closure query (EpochsDeclaring).
 				{

@@ -357,12 +357,15 @@ public:
 	 *
 	 * Without async epochs the graph is staged too, so several epochs can be switched in one step (AttachStagedEpochGraphs). Nothing
 	 * records for it while it is staged, and its alias placement waits for the attach. So the attached graph keeps running as it is,
-	 * and its bindings are not frozen. For an epoch with no graph, or while the host's thread is held, the graph is attached at once
-	 * (StageResult::attached).
+	 * and its bindings are not frozen. For an epoch with no graph the graph is attached at once (StageResult::attached).
+	 *
+	 * Like AttachEpochGraph and AttachStagedEpochGraphs, it throws std::logic_error when called inside a hold of the host's thread
+	 * (from code a build or an attach runs on the owner thread): the hold did not detach the epoch, so its thread would keep the
+	 * old generation.
 	 */
 	struct StageResult {
 		bool staged = false;      // the host's thread records it for the staged generation from now on
-		bool attached = false;    // no staging was needed: it was attached (the epoch had no graph, or the host's thread was held)
+		bool attached = false;    // no staging was needed: it was attached (the epoch had no graph)
 		uint64_t generation = 0;  // the build generation it runs at once attached
 		std::string reason;       // why it was rejected (neither staged nor attached)
 		AttachRefusal refusal = AttachRefusal::None;
@@ -1197,6 +1200,8 @@ private:
 	// Owner-thread check (ORG_THREAD_CHECKS in GraphHost.cpp; otherwise it does nothing): a call from a thread that does not own the
 	// host is logged and aborts. The first call claims an unowned host.
 	void CheckOwner(const char* api) const noexcept;
+	// An attach inside a hold of the host's thread would swap a graph its thread still runs (it was not detached): it throws.
+	void CheckNotHolding(const char* api) const;
 	mutable std::atomic<std::thread::id> m_ownerThread{};  // SetOwnerThread's, or the first checked call's; none before
 	// Counts a refusal and returns it as an AttachResult.
 	AttachResult Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept;
