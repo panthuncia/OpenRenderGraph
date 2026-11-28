@@ -1,5 +1,7 @@
 #include "OpenRenderGraph/GraphHost.h"
 
+#include <rhi_interop_vulkan.h>
+
 #include <BasicTelemetry/Tracy.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -1081,14 +1083,27 @@ struct RetiredGraphTeardown {
 		if (graphs.empty()) return;
 		BT_ZONE_SCOPE("ORG.Host.RetiredGraphTeardown");
 		const auto begin = std::chrono::steady_clock::now();
+		// The driver calls made meanwhile, on every thread: what the teardown destroyed, and the resets other threads made during it.
+		const auto before = rhi::vulkan::GetDriverCallCounts();
 		const auto count = graphs.size();
 		for (auto& graph : graphs) {
 			graph->ShutdownTaskWorkers();
 			graph.reset();
 		}
+		const auto after = rhi::vulkan::GetDriverCallCounts();
+		const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 		spdlog::info("GraphHost: {} replaced graph(s) torn down in {:.3f} ms on the deleter thread (alias placements given back in {:.3f} ms on the "
 					 "host's thread)",
-			count, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), aliasMs);
+			count, ms, aliasMs);
+		if (after.commandBufferResets != before.commandBufferResets || after.memoryFreed != before.memoryFreed || after.resourcesDestroyed != before.resourcesDestroyed
+			|| after.pipelinesDestroyed != before.pipelinesDestroyed || after.commandBuffersFreed != before.commandBuffersFreed)
+			spdlog::info("GraphHost: during that teardown ({:.3f} ms): {} command buffer resets, {} command buffers freed, {} command pools, {} pipelines, "
+						 "{} query pools, {} descriptor pools, {} semaphores, {} buffers or images destroyed, {} memory frees",
+				ms, after.commandBufferResets - before.commandBufferResets, after.commandBuffersFreed - before.commandBuffersFreed,
+				after.commandPoolsDestroyed - before.commandPoolsDestroyed, after.pipelinesDestroyed - before.pipelinesDestroyed,
+				after.queryPoolsDestroyed - before.queryPoolsDestroyed, after.descriptorPoolsDestroyed - before.descriptorPoolsDestroyed,
+				after.semaphoresDestroyed - before.semaphoresDestroyed, after.resourcesDestroyed - before.resourcesDestroyed,
+				after.memoryFreed - before.memoryFreed);
 	}
 };
 } // namespace
