@@ -28,6 +28,7 @@
 #include "Render/RenderGraph/PersistentAliasArena.h"
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 #include "Render/Runtime/RuntimeDevice.h"
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "Resources/VersionedResource.h"
@@ -2867,6 +2868,7 @@ void GraphHost::StartAsync() {
 	if (auto* uploads = firstGraph->GetUploadService()) uploads->SetStagedUploadsRecordedDirectly(true);
 	auto* state = async.get();
 	state->thread = std::thread([this, state] {
+		NameCurrentThread(L"ORG async epochs");
 		const auto graphOf = [&](uint32_t epochIndex) -> RenderGraph& { return *m_instances[state->instanceOf[epochIndex]].graph; };
 		RenderGraph::CompletedTimelineValues completedValues;
 		try {
@@ -3826,6 +3828,9 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 }
 
 void GraphHost::RunSubmitThread() {
+	NameCurrentThread(L"ORG submission");
+	// Above normal: it submits and presents every frame, and mostly waits in the driver.
+	SetCurrentThreadPriority(ThreadPriority::AboveNormal);
 	auto& queue = *m_submitQueue;
 	constexpr size_t kMostGrouped = SubmitQueue::kMostGrouped;
 	{

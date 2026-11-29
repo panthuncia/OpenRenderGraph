@@ -6,6 +6,8 @@
 
 #include "Telemetry/NvPerfCapture.h"
 
+#include "OpenRenderGraph/ThreadIdentity.h"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -1021,7 +1023,10 @@ bool EnsurePass(Profiler& profiler, QueueCapture& capture)
             return false;
         }
         capture.sessionActive = true;
-        capture.service = std::thread([backend = profiler.backend, queue = capture.target.queue] { backend.ServicePending(queue, 0, 0xFFFFFFFFu); });
+        capture.service = std::thread([backend = profiler.backend, queue = capture.target.queue] {
+            org::NameCurrentThread(L"ORG NvPerf service");
+            backend.ServicePending(queue, 0, 0xFFFFFFFFu);
+        });
         spdlog::info("NVPerf: session began on queue '{}'", capture.target.name);
     }
     if (capture.passActive)

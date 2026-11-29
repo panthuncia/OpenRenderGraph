@@ -16,6 +16,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 
 namespace org::runtime {
 
@@ -958,6 +959,7 @@ void CopyQueueUploadService::NotifyIdle() {
 }
 
 void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
+	NameCurrentThread(L"ORG copy-queue submit");
 	try {
 		for (;;) {
 			// Taken before the thread looks for work: a wake after this ends the sleep below at once.
