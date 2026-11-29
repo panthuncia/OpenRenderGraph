@@ -1,5 +1,7 @@
 #include "Render/Runtime/Deleter.h"
 
+#include "OpenRenderGraph/ThreadIdentity.h"
+
 #include <BasicTelemetry/Tracy.h>
 #include <spdlog/spdlog.h>
 
@@ -8,13 +10,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace org::runtime {
 namespace {
@@ -46,11 +41,9 @@ struct Deleter::State {
 
     void Run() noexcept {
         t_onDeleter = true;
-#ifdef _WIN32
         // It only waits on driver frees; nothing on the frame's path waits for it.
-        SetThreadDescription(GetCurrentThread(), L"ORG deleter");
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+        NameCurrentThread(L"ORG deleter");
+        SetCurrentThreadPriority(ThreadPriority::BelowNormal);
         for (;;) {
             const auto observed = wake.load(std::memory_order_acquire);
             // The list comes newest first: reversed, entries go in the order they were posted.
