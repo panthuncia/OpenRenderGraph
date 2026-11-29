@@ -6,16 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include "Render/FrameArena.h"
 #include "Render/QueueRegistry.h"
 #include "Render/RenderGraph/PersistentGraph.h"
+#include "Render/Runtime/Deleter.h"
 #include "Render/Runtime/IDescriptorService.h"
 #include "Render/Runtime/IRenderGraphSettingsService.h"
 #include "Render/Runtime/IStatisticsService.h"
@@ -42,13 +40,7 @@ struct Runtime::DeviceRelay {
 	uint64_t next = 1;
 };
 
-// Drops what it is handed on its own thread, in order. A driver free can block in the kernel until the GPU is done with
-// the memory (WDDM frees GPU virtual addresses that way). On this thread such a wait holds up nothing the GPU waits for.
-// The render thread and a graph host's thread hand their frees here.
 namespace {
-// Set on the deleter's thread, for the log.
-thread_local bool t_onDeleter = false;
-
 // A free slower than this is logged: it waited for something, the GPU or the kernel's paging.
 constexpr double kSlowFreeMs = 100.0;
 
@@ -98,7 +90,7 @@ void ReportSlowFree(const DeletionManager::Retired& retired, const DeletionManag
 	spdlog::warn("ORG runtime: freeing {} '{}' ({} bytes) took {:.0f} ms on the {} thread{}. Marked at {}:{}; sealed at {}:{} {:.0f} ms "
 		"before the free, frontier [{}]; retired at {}:{}. Timelines now: [{}]{}",
 		slow.kind, label && !label->name.empty() ? label->name : std::string("unnamed"), label ? label->bytes : 0, slow.ms,
-		t_onDeleter ? "deleter" : "calling", count > 100 ? " (" + std::to_string(count) + " slow frees so far)" : std::string(),
+		runtime::Deleter::OnThread() ? "deleter" : "calling", count > 100 ? " (" + std::to_string(count) + " slow frees so far)" : std::string(),
 		FileName(label ? label->marked.file : nullptr), label ? label->marked.line : 0,
 		FileName(slow.batch ? slow.batch->sealedBy.file : nullptr), slow.batch ? slow.batch->sealedBy.line : 0, sealedAgoMs, sealed,
 		FileName(retired.retiredBy.file), retired.retiredBy.line, now,
@@ -118,82 +110,6 @@ struct TimedRetired {
 	}
 };
 } // namespace
-
-class Runtime::Deleter {
-public:
-	Deleter() { m_thread = std::thread([this] { Run(); }); }
-	~Deleter() {
-		{
-			std::scoped_lock lock(m_mutex);
-			m_stopping = true;
-		}
-		m_wake.notify_one();
-		m_thread.join();
-	}
-	Deleter(const Deleter&) = delete;
-	Deleter& operator=(const Deleter&) = delete;
-
-	void Post(std::shared_ptr<void> objects, const char* what) {
-		size_t queued = 0;
-		{
-			std::scoped_lock lock(m_mutex);
-			m_queue.push_back({std::move(objects), what});
-			queued = m_queue.size();
-		}
-		m_wake.notify_one();
-		// A free that does not return shows here, once per stuck free: the thread that would have frozen goes on.
-		const auto since = m_busySince.load(std::memory_order_acquire);
-		if (!since) return;
-		const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::duration(now - since)).count();
-		if (ms >= kStuckFreeMs && m_stuckLogged.exchange(since) != since)
-			spdlog::warn("ORG runtime: the deleter thread has been in one free for {:.0f} ms ({} batches queued); the driver's free waits "
-				"for the GPU, which may wait for later work", ms, queued);
-	}
-
-private:
-	// A free still running after this is logged by the next Post.
-	static constexpr double kStuckFreeMs = 1000.0;
-
-	void Run() {
-		t_onDeleter = true;
-		std::unique_lock lock(m_mutex);
-		for (;;) {
-			m_wake.wait(lock, [&] { return m_stopping || !m_queue.empty(); });
-			// Stopping drains the queue first: nothing handed over is left behind.
-			if (m_queue.empty()) return;
-			auto [objects, what] = std::move(m_queue.front());
-			m_queue.pop_front();
-			const auto queued = m_queue.size();
-			lock.unlock();
-			const auto begin = std::chrono::steady_clock::now();
-			m_busySince.store(begin.time_since_epoch().count(), std::memory_order_release);
-			{
-				BT_ZONE_SCOPE("ORG.Runtime.DestroyDetached");
-				objects.reset();
-			}
-			m_busySince.store(0, std::memory_order_release);
-			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-			if (ms >= kSlowFreeMs)
-				spdlog::warn("ORG runtime: freeing a batch of {} took {:.0f} ms on the deleter thread ({} batches queued behind it); a "
-					"retired object's slow free is logged above with its name", what, ms, queued);
-			lock.lock();
-		}
-	}
-
-	std::mutex m_mutex;
-	std::condition_variable m_wake;
-	struct Entry {
-		std::shared_ptr<void> objects;
-		const char* what = "objects";
-	};
-	std::deque<Entry> m_queue;
-	bool m_stopping = false;
-	// When the free in progress started (steady clock ticks), or 0; and the start last reported as stuck.
-	std::atomic<int64_t> m_busySince{0};
-	std::atomic<int64_t> m_stuckLogged{0};
-	std::thread m_thread;
-};
 
 namespace {
 std::atomic<Runtime*> g_current{nullptr};
@@ -256,7 +172,8 @@ void Runtime::Initialize() {
 
 	for (auto kind : { rhi::QueueKind::Graphics, rhi::QueueKind::Compute, rhi::QueueKind::Copy })
 		RegisterQueue(m_desc.device.GetQueue(kind));
-	m_deleter = std::make_unique<Deleter>();
+	// The render thread and a graph host's thread hand their frees to the process's deleter thread (runtime::Deleter).
+	m_deleter = runtime::Deleter::Shared();
 	DeletionManager::GetInstance().Initialize();
 	DeletionManager::GetInstance().SetFrontier([this] { return Frontier(); }, [this](const runtime::SubmittedPoint& point) { return Reached(point); }, Gate());
 	// Descriptor releases and freed pinned regions wait for the scopes open at them too: a submission still queued on a
@@ -282,7 +199,9 @@ void Runtime::Initialize() {
 
 Runtime::~Runtime() {
 	if (g_current.load() != this) return;  // Create failed before publishing it
-	m_deleter.reset();   // Drops what it still holds while the device and the services are alive.
+	// Drops what the deleter still holds while the device and the services are alive.
+	if (m_deleter) m_deleter->Drain();
+	m_deleter.reset();
 	{
 		std::scoped_lock lock(m_relaysMutex);
 		m_relays.clear(); // Their last signals were waited for with the queues that consumed them.

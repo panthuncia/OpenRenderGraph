@@ -24,6 +24,7 @@ class IDescriptorService;
 class IStatisticsService;
 class IRenderGraphSettingsService;
 class StagedUploadBatch;
+class Deleter;
 }
 
 namespace org::persistent { class ResourceSequencer; }
@@ -210,8 +211,7 @@ private:
 	uint64_t m_nextAssignment = 1;
 
 	// The thread DestroyDetached and RetireDetached hand objects to.
-	class Deleter;
-	std::unique_ptr<Deleter> m_deleter;
+	std::shared_ptr<runtime::Deleter> m_deleter;
 
 	struct DeviceRelay;
 	std::mutex m_relaysMutex;
