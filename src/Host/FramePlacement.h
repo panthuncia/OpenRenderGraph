@@ -1,17 +1,16 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <vector>
 
 #include "Render/RenderGraph/FramePlacement.h"
+#include "Render/Runtime/ITaskService.h"
 
 namespace org {
 
@@ -21,9 +20,10 @@ class PersistentAliasArena;
 /**
  * @brief GraphHost's frame-wide placement of transients.
  *
- * Each epoch graph's alias plan publishes a usage summary (Publish). This keeps the latest summary of each epoch. A worker
- * thread of its own computes a frame placement (FramePlacementVersion) from them once they have been quiet for a while, so
- * a burst of builds gives one computation. Each new layout is logged with what it would need against today's pools.
+ * Each epoch graph's alias plan publishes a usage summary (Publish). This keeps the latest summary of each epoch. A task on
+ * the runtime's task service computes a frame placement (FramePlacementVersion) from them once they have been quiet for a
+ * while, so a burst of builds gives one computation. One step runs at a time; a wait is a delayed step, and a change wakes a
+ * step at once. Each new layout is logged with what it would need against today's pools.
  *
  * With the placement enabled, a new layout becomes the current version (Current). Graphs take it at their next alias plan,
  * which runs at their first preparation after a build. A version is never changed once published: a new layout is a new
@@ -32,7 +32,7 @@ class PersistentAliasArena;
  * The first summary with candidates computes the first version at once, on the publishing thread, from the summaries so far,
  * so the plan that published it places from it (a graph publishes its summary before its first plan takes a version). The
  * later epochs' first plans fit their candidates into its free bytes and report what it leaves uncovered, which computes the
- * next version at once. The worker thread computes no version until every frame epoch (SetFrameEpochs) has a summary, so no
+ * next version at once. The steps compute no version until every frame epoch (SetFrameEpochs) has a summary, so no
  * version is made from no summary at all.
  *
  * Once the versions have been quiet for Settings::trimAfter, a version whose heaps are larger than its need (growth headroom,
@@ -56,7 +56,8 @@ public:
 		std::chrono::milliseconds trimAfter{2000};
 	};
 
-	explicit FramePlacement(std::vector<uint32_t> epochOrder);
+	FramePlacement(std::vector<uint32_t> epochOrder, std::shared_ptr<runtime::ITaskService> tasks);
+	// Drops a queued step and waits for a running one. Not on the task service's own threads.
 	~FramePlacement();
 	FramePlacement(const FramePlacement&) = delete;
 	FramePlacement& operator=(const FramePlacement&) = delete;
@@ -70,7 +71,7 @@ public:
 	 * epoch's graph is not built, no version is computed, so graphs place on their own.
 	 */
 	void SetFrameEpochs(std::vector<uint32_t> epochs);
-	/** @brief An epoch graph's latest summary. Starts the worker on the first call. */
+	/** @brief An epoch graph's latest summary. The first one that changes something starts the steps. */
 	void Publish(PlacementSummary summary);
 	/** @brief The version graphs place from: null while disabled or before the first one. */
 	std::shared_ptr<const FramePlacementVersion> Current() const;
@@ -99,7 +100,15 @@ public:
 	void LogMemory(PersistentAliasArena* pools, const std::string& graphs) const;
 
 private:
-	void Run();
+	// A step at once, unless one is queued or running (that one looks again).
+	void Wake();
+	void WakeLocked();
+	// One step: what changed since the last, computed until the next wait, which it schedules. timer: the delayed step's id, 0
+	// for one a wake queued.
+	void Step(uint64_t timer);
+	// Under m_mutex (unlocked while a version is computed): the work due now. Returns when the next is due, none when nothing
+	// is.
+	std::optional<std::chrono::steady_clock::time_point> RunLocked(std::unique_lock<std::mutex>& lock);
 	// Under m_mutex: whether every frame epoch has a summary.
 	bool SummariesCompleteLocked() const;
 	// Under m_mutex: the inputs of a computation from the latest summaries, which summaries receives.
@@ -111,7 +120,6 @@ private:
 
 	const std::vector<uint32_t> m_epochOrder;
 	mutable std::mutex m_mutex;
-	std::condition_variable m_wake;
 	Settings m_settings;
 	std::weak_ptr<FrameAliasArena> m_frameArena;
 	std::map<uint32_t, std::shared_ptr<const PlacementSummary>> m_summaries;
@@ -128,8 +136,15 @@ private:
 	std::atomic<uint64_t> m_currentId{0};  // m_current's id
 	std::atomic<bool> m_enabled{false};    // m_settings.enabled
 	std::chrono::steady_clock::time_point m_nextMemoryLog{};  // MemoryLogDue, under m_mutex
+	const std::shared_ptr<runtime::ITaskService> m_tasks;
+	std::shared_ptr<runtime::ITaskScope> m_scope;
+	// Under m_mutex.
 	bool m_stopping = false;
-	std::thread m_thread;
+	bool m_working = false;    // a summary arrived: steps may run
+	bool m_stepping = false;   // a step is queued or running
+	bool m_stepAgain = false;  // a wake came while it was
+	uint64_t m_timer = 0;      // the delayed step that stands, 0 for none
+	uint64_t m_timerSerial = 0;
 };
 
 }  // namespace org

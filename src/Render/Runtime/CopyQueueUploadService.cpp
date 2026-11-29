@@ -181,6 +181,7 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Cre
 }
 
 std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::AcquirePage() {
+	bool held = false;
 	{
 		std::lock_guard lock(m_pageMutex);
 		if (!m_freePages.empty()) {
@@ -188,7 +189,10 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Acq
 			m_freePages.pop_back();
 			return page;
 		}
+		held = !m_closedPages.empty();
 	}
+	// Pages a batch in flight holds come back only when the submitter completes it: it waits on the GPU for them from now on.
+	if (held && !m_pageWanted.exchange(true, std::memory_order_acq_rel)) Wake();
 	return CreatePage(m_config.pageBytes, false);
 }
 
@@ -199,7 +203,7 @@ void CopyQueueUploadService::ClosePage(std::shared_ptr<StagingPage> page) {
 	m_closedPages.push_back(std::move(page));
 }
 
-void CopyQueueUploadService::RetirePages() {
+bool CopyQueueUploadService::RetirePages() {
 	std::vector<std::shared_ptr<StagingPage>> closed;
 	{
 		std::lock_guard lock(m_pageMutex);
@@ -236,6 +240,7 @@ void CopyQueueUploadService::RetirePages() {
 		m_stats.pagesDropped += dropped;
 	}
 	if (recycled != 0) basic_telemetry::AddCounter("ORG.Upload.Worker.PagesRecycled", static_cast<std::int64_t>(recycled));
+	return !stillPending.empty();
 }
 
 // Stages up to chunkBytes from the segment cursor into one page region.
@@ -978,16 +983,22 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 					submittedAny = true;
 				}
 			}
-			RetirePages();
+			const bool pagesHeld = RetirePages();
+			// A wanted page came back, or none is held any more.
+			if (!pagesHeld) m_pageWanted.store(false, std::memory_order_release);
 			if (m_inFlight.empty() && m_intake.Count() == 0 && !m_carried) {
 				NotifyIdle();
 			}
 			if (stopToken.stop_requested() && m_inFlight.empty()) break;
 			if (submittedAny) continue;
-			// Sleep until the oldest batch in flight completes or a producer (or Cleanup) wakes the thread. Nothing polls.
+			// Sleep until a producer (or Cleanup) wakes the thread. Nothing polls. Batches in flight complete when it next wakes,
+			// unless something needs a completion now: then the oldest batch's completion ends the sleep too.
+			const bool slotsFull = m_inFlight.size() >= m_config.maxInFlightBatches && (m_intake.Count() != 0 || m_carried);
+			const bool needCompletion = slotsFull || (pagesHeld && m_pageWanted.load(std::memory_order_acquire)) ||
+				m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested();
 			rhi::TimelinePoint oldest{};
 			uint32_t points = 0;
-			if (!m_inFlight.empty()) {
+			if (!m_inFlight.empty() && needCompletion) {
 				oldest = { (*m_timeline)->GetHandle(), m_inFlight.front().timelineValue };
 				points = 1;
 			}
@@ -1015,6 +1026,12 @@ bool CopyQueueUploadService::WaitIdle(uint32_t timeoutMs) {
 			m_inFlightCount.load(std::memory_order_acquire) == 0;
 	};
 	if (idle()) return true;
+	// Counted before the wake: the submitter then waits on the GPU for the batches in flight.
+	m_idleWaiters.fetch_add(1, std::memory_order_acq_rel);
+	struct Leave {
+		std::atomic<uint32_t>& waiters;
+		~Leave() { waiters.fetch_sub(1, std::memory_order_acq_rel); }
+	} leave{ m_idleWaiters };
 	Wake();
 	if (timeoutMs == UINT32_MAX) {
 		m_idle.wait(lock, idle);

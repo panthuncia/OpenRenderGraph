@@ -435,6 +435,10 @@ void Runtime::RetireDetached(const std::source_location& where) {
 	DestroyDetached(RetireElsewhere(where), "deferred deletions");
 }
 
+void Runtime::WakeDeleter() noexcept {
+	if (m_deleter) m_deleter->Wake();
+}
+
 void Runtime::DestroyDetached(std::shared_ptr<void> objects, const char* what) {
 	if (!objects) return;
 	// No deleter (the runtime is being torn down): dropped here.

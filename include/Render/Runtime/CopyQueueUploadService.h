@@ -29,8 +29,11 @@ namespace org::runtime {
 //   the producer pushes a copy descriptor onto a lock-free MPSC queue.
 // - One submitter thread batches the descriptors into copy lists. It submits
 //   them on the copy queue with its own timeline, keeps several batches in
-//   flight, and completes tickets as the timeline passes them. It sleeps on the
-//   oldest batch's value and on a wake the producers give (rhi::CompletionWait).
+//   flight, and completes tickets as the timeline passes them when it next
+//   wakes. It sleeps on a wake the producers give (rhi::CompletionWait), and on
+//   the oldest batch's value only when it needs a completion: every batch slot
+//   is taken while work waits, a producer needs a page that a batch in flight
+//   holds, WaitIdle waits, or Cleanup stops it.
 // - A page is recycled when every region it carried has completed on the GPU.
 // Every backend records the same barriers: Common -> CopyDest -> Common, and
 // Common -> CopySource -> Common for buffer copy sources. Correctness across
@@ -225,7 +228,8 @@ private:
     bool RecordAndSubmit(Batch& batch);
     void CompleteFinishedBatches(uint64_t completedValue);
     void FinishBatch(Batch& batch, bool cancelled);
-    void RetirePages();
+    // Recycles closed pages the GPU is done with. Returns whether closed pages still wait for it.
+    bool RetirePages();
     CommandPair AcquireCommandPair();
     void RecycleCommandPair(CommandPair&& pair);
     ThreadSlot& Slot();
@@ -253,6 +257,10 @@ private:
     std::vector<std::shared_ptr<StagingPage>> m_closedPages;
     std::vector<std::weak_ptr<StagingPage>> m_allPages;
     std::atomic<uint64_t> m_nextPageIndex{ 0 };
+    // A producer found no free page while closed pages waited for the GPU: the submitter waits on the GPU until one comes back.
+    std::atomic<bool> m_pageWanted{ false };
+    // WaitIdle callers waiting: the submitter waits on the GPU while there are any.
+    std::atomic<uint32_t> m_idleWaiters{ 0 };
 
     // Made on the first texture zero fill, released by Cleanup.
     std::mutex m_zeroMutex;

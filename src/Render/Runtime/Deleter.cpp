@@ -30,6 +30,8 @@ struct Deleter::State {
     std::atomic<Node*> head{nullptr};
     std::atomic<uint64_t> pending{0}, wake{0};
     std::atomic<bool> closing{false};
+    // Drain calls waiting: their posts wake the thread, since no frame may come to.
+    std::atomic<uint32_t> draining{0};
     // When the free in progress started (steady clock ticks), or 0; and the start last reported as stuck.
     std::atomic<int64_t> busySince{0};
     std::atomic<int64_t> stuckLogged{0};
@@ -105,7 +107,11 @@ void Deleter::Post(Node* node) noexcept {
     auto* head = m_state->head.load(std::memory_order_relaxed);
     do { node->next = head; }
     while (!m_state->head.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_relaxed));
-    m_state->Notify();
+    if (m_state->draining.load(std::memory_order_acquire)) m_state->Notify();
+}
+
+void Deleter::Wake() noexcept {
+    if (m_state->head.load(std::memory_order_acquire)) m_state->Notify();
 }
 
 void Deleter::Post(std::shared_ptr<void> objects, const char* what) {
@@ -129,7 +135,11 @@ void Deleter::Post(std::shared_ptr<void> objects, const char* what) {
 
 void Deleter::Drain() {
     if (t_onDeleter) throw std::logic_error("Deleter::Drain on the deleter's own thread would wait for itself");
+    // Counted before the wake: a post that missed the count is in the list the wake hands over.
+    m_state->draining.fetch_add(1, std::memory_order_acq_rel);
+    m_state->Notify();
     for (auto count = Pending(); count; count = Pending()) m_state->pending.wait(count, std::memory_order_acquire);
+    m_state->draining.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 uint64_t Deleter::Pending() const noexcept { return m_state->pending.load(std::memory_order_acquire); }

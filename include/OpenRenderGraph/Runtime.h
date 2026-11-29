@@ -161,6 +161,9 @@ public:
 	// on a thread that must not block on a driver free. Null is ignored. Any thread.
 	// what names them in the deleter's log of a slow batch.
 	void DestroyDetached(std::shared_ptr<void> objects, const char* what = "objects");
+	// Starts the deleter's pass for what DestroyDetached, RetireDetached and the cleanup queues posted since the last: the host
+	// calls it once a frame, so the thread wakes once a frame. Any thread.
+	void WakeDeleter() noexcept;
 
 	// The process-unique identity of a timeline, what admission and the ledgers name its points by (never 0; below
 	// RenderGraph::kFrameWaitTimelineIdentity). Stable for the timeline's life; a timeline created later in its place (the same

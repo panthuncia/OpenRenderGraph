@@ -513,7 +513,7 @@ GraphHost::GraphHost(Desc desc)
 	}
 	m_declared.resize(m_instances.size());
 	m_builds = std::make_unique<BuildsCell[]>(m_instances.size());
-	m_framePlacement = std::make_shared<FramePlacement>(m_desc.epochOrder);
+	m_framePlacement = std::make_shared<FramePlacement>(m_desc.epochOrder, m_desc.runtime->Tasks());
 	// Made with the host, so the queue's pointer never changes while another thread drains it.
 	if (m_desc.submissionThread) {
 		if (m_desc.mergeTicketSubmissions) m_submitCarry = RenderGraph::MakeSubmitCarry();
@@ -530,7 +530,7 @@ GraphHost::~GraphHost() {
 	StopSubmitThread();
 	StopAsync();
 	DestroyGraph();
-	// Its worker stops here. Graphs still alive hold it weakly and publish nothing more.
+	// Its steps stop here. Graphs still alive hold it weakly and publish nothing more.
 	m_framePlacement.reset();
 	// The host's queue timelines go last: what was submitted on them completes first, and the runtime's ledgers stop waiting on them.
 	for (const auto& timeline : m_timelines) {

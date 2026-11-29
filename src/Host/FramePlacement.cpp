@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
-#include "OpenRenderGraph/ThreadIdentity.h"
 #include "Render/RenderGraph/FrameAliasArena.h"
 #include "Render/RenderGraph/PersistentAliasArena.h"
 
@@ -27,15 +27,35 @@ const char* MemoryName(PlacementMemory memory) {
 }
 }  // namespace
 
-FramePlacement::FramePlacement(std::vector<uint32_t> epochOrder) : m_epochOrder(std::move(epochOrder)) {}
+FramePlacement::FramePlacement(std::vector<uint32_t> epochOrder, std::shared_ptr<runtime::ITaskService> tasks)
+	: m_epochOrder(std::move(epochOrder)), m_tasks(std::move(tasks)) {
+	if (!m_tasks) throw std::invalid_argument("FramePlacement requires a task service");
+	m_scope = m_tasks->CreateScope("ORG frame placement");
+}
 
 FramePlacement::~FramePlacement() {
 	{
 		std::lock_guard lock(m_mutex);
 		m_stopping = true;
 	}
-	m_wake.notify_all();
-	if (m_thread.joinable()) m_thread.join();
+	// A queued or delayed step is dropped, a running one finishes: no step runs once this returns.
+	m_scope->CancelAndWait();
+}
+
+void FramePlacement::Wake() {
+	std::lock_guard lock(m_mutex);
+	WakeLocked();
+}
+
+void FramePlacement::WakeLocked() {
+	if (m_stopping || !m_working) return;
+	// A step queued or running looks again before it ends.
+	if (m_stepping) {
+		m_stepAgain = true;
+		return;
+	}
+	m_stepping = true;
+	if (!m_tasks->Submit(m_scope, runtime::TaskPriority::Background, "ORG frame placement", [this] { Step(0); })) m_stepping = false;
 }
 
 void FramePlacement::SetSettings(Settings settings) {
@@ -49,9 +69,9 @@ void FramePlacement::SetSettings(Settings settings) {
 		if (!m_settings.enabled) m_current.reset();
 		++m_changes;
 		m_lastChange = std::chrono::steady_clock::now();
-		if (!m_summaries.empty() && !m_thread.joinable() && !m_stopping) m_thread = std::thread([this] { Run(); });
+		if (!m_summaries.empty()) m_working = true;
+		WakeLocked();
 	}
-	m_wake.notify_all();
 }
 
 FramePlacement::Settings FramePlacement::GetSettings() const {
@@ -70,8 +90,8 @@ void FramePlacement::SetFrameEpochs(std::vector<uint32_t> epochs) {
 		m_frameEpochs = std::move(epochs);
 		++m_changes;
 		m_lastChange = std::chrono::steady_clock::now();
+		WakeLocked();
 	}
-	m_wake.notify_all();
 }
 
 bool FramePlacement::SummariesCompleteLocked() const {
@@ -105,7 +125,7 @@ void FramePlacement::Publish(PlacementSummary summary) {
 		if (!changed) return;
 		++m_changes;
 		m_lastChange = std::chrono::steady_clock::now();
-		if (!m_thread.joinable() && !m_stopping) m_thread = std::thread([this] { Run(); });
+		m_working = true;
 		// The first summary with candidates makes the first version now, from the summaries so far, so the plan that published
 		// it places from it instead of on its own path. With several frame epochs the later epochs' first plans then fit their
 		// candidates into the version's free bytes, and report what it leaves uncovered (a resource the earlier epoch shares
@@ -141,7 +161,7 @@ void FramePlacement::Publish(PlacementSummary summary) {
 			}
 		}
 	}
-	m_wake.notify_all();
+	Wake();
 	if (first) {
 		std::string epochs;
 		for (const auto& summary : summaries) epochs += (epochs.empty() ? "" : ",") + std::to_string(summary->epoch);
@@ -284,22 +304,42 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::TrimDueLock
 	return (std::max)(m_lastChange, m_lastPublish) + m_settings.trimAfter;
 }
 
-void FramePlacement::Run() {
-	NameCurrentThread(L"ORG frame placement");
+void FramePlacement::Step(uint64_t timer) {
 	std::unique_lock lock(m_mutex);
+	if (timer) {
+		// A timer a later wake replaced, or one that finds a step already queued: that step looks.
+		if (timer != m_timer || m_stopping) return;
+		m_timer = 0;
+		if (m_stepping) {
+			m_stepAgain = true;
+			return;
+		}
+		m_stepping = true;
+	}
+	for (;;) {
+		m_stepAgain = false;
+		const auto due = RunLocked(lock);
+		if (m_stopping) break;
+		if (m_stepAgain) continue;
+		if (due) {
+			// The settle or trim wait, as a delayed step. A wake before it starts a step of its own.
+			const auto delay = (std::max)(*due - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero());
+			const auto id = m_timer = ++m_timerSerial;
+			if (!m_tasks->ScheduleAfter(m_scope, delay, runtime::TaskPriority::Background, "ORG frame placement", [this, id] { Step(id); })) m_timer = 0;
+		}
+		break;
+	}
+	m_stepping = false;
+}
+
+std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(std::unique_lock<std::mutex>& lock) {
 	while (!m_stopping) {
 		if (m_changes == m_computed) {
 			// Quiet. Once the current version has been quiet for the trim time, heaps larger than its need (growth headroom, a
 			// class it no longer uses) are trimmed.
 			const auto trimDue = TrimDueLocked();
-			if (!trimDue) {
-				m_wake.wait(lock);
-				continue;
-			}
-			if (std::chrono::steady_clock::now() < *trimDue) {
-				m_wake.wait_until(lock, *trimDue);
-				continue;
-			}
+			if (!trimDue) return std::nullopt;
+			if (std::chrono::steady_clock::now() < *trimDue) return trimDue;
 			const auto current = m_current;
 			m_trimChecked = current->Id();
 			// The latest layout (the current one, or a newer one the current version served in place of) on exact heaps, when
@@ -340,10 +380,7 @@ void FramePlacement::Run() {
 		}
 		// Wait until the summaries have been quiet for the settle time, so a burst of builds gives one computation.
 		const auto due = m_lastChange + m_settings.settle;
-		if (std::chrono::steady_clock::now() < due) {
-			m_wake.wait_until(lock, due);
-			continue;
-		}
+		if (std::chrono::steady_clock::now() < due) return due;
 		// Without a plan's summary that made one at once, the first version waits for a summary of every frame epoch
 		// (SetFrameEpochs), so no version comes from no summary at all.
 		if (!m_current && !SummariesCompleteLocked()) {
@@ -390,6 +427,7 @@ void FramePlacement::Run() {
 		if (newLayout) LogVersion(*toLog, summaries, detailed);
 		lock.lock();
 	}
+	return std::nullopt;
 }
 
 void FramePlacement::LogVersion(const FramePlacementVersion& version, const std::vector<std::shared_ptr<const PlacementSummary>>& summaries,
