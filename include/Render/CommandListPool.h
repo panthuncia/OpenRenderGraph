@@ -125,7 +125,7 @@ public:
         uint64_t acquisitionWaitCount = 0;
         uint64_t acquisitionWaitDurationNs = 0;
         uint64_t inlineCreateFallbackCount = 0;
-        uint64_t resetWaitTimeouts = 0;  // acquisitions that stopped waiting for a queued reset and made their lists themselves
+        uint64_t resetsTakenOver = 0;  // acquisitions that took over a queued reset and made their lists themselves
         uint64_t startupStallCount = 0;
         uint64_t growthStallCount = 0;
         uint64_t backgroundCreatedCount = 0;
@@ -210,7 +210,10 @@ private:
     std::condition_variable m_availableReady;
     std::shared_ptr<org::runtime::ITaskService> m_taskService;
     std::shared_ptr<org::runtime::ITaskScope> m_taskScope;
-    std::atomic<bool> m_backgroundResetScheduled{false};
+    // The background reset: none, queued (its task has not started), or running. A queued one is run by whoever takes it
+    // first: its task, or an acquisition that needs lists now.
+    enum class ResetState : uint8_t { Idle, Queued, Running };
+    std::atomic<ResetState> m_resetState{ResetState::Idle};
     bool m_stopBackgroundReset = false;
     size_t m_backgroundCreateActiveCount = 0;
     size_t m_checkedOutCount = 0;

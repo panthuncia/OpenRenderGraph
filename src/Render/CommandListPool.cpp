@@ -116,7 +116,7 @@ void CommandListPool::ShutdownBackgroundReset() {
     }
     m_availableReady.notify_all();
     if (scope) scope->CancelAndWait();
-    m_backgroundResetScheduled.store(false, std::memory_order_release);
+    m_resetState.store(ResetState::Idle, std::memory_order_release);
     std::lock_guard lock(m_mutex);
     m_taskService.reset();
 }
@@ -447,34 +447,28 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
         if (m_available.size() >= count) break;
         if (m_stopBackgroundReset)
             throw std::runtime_error("Command-list pool stopped before satisfying batch demand");
-        // A queued reset may not start soon: its task service's threads can be busy, or blocked on what this caller holds (a
-        // submission holds the sequencer here). Wait a little for it, then make the shortfall on this thread.
-        bool inlineAfterWait = false;
-        if (m_backgroundResetScheduled.load(std::memory_order_acquire)) {
+        // A running reset makes lists now, so wait for it. A queued one may not start soon (its task service's threads can be
+        // busy, or blocked on what this caller holds: a submission holds the sequencer here), so this thread takes it over
+        // and makes the shortfall itself, and the queued task finds nothing to do.
+        ResetState state = m_resetState.load(std::memory_order_acquire);
+        if (state == ResetState::Running) {
             waited = true;
-            // The reset's worker runs at this thread's priority meanwhile.
-            const auto raised = m_taskService ? m_taskService->RaiseWorkersForWait() : nullptr;
-            const bool ready = m_availableReady.wait_for(lock, std::chrono::milliseconds(20), [this, count] {
-                return m_available.size() >= count || m_stopBackgroundReset
-                    || m_backgroundFailure
-                    || !m_backgroundResetScheduled.load(std::memory_order_acquire);
+            m_availableReady.wait(lock, [this, count] {
+                return m_available.size() >= count || m_stopBackgroundReset || m_backgroundFailure
+                    || m_resetState.load(std::memory_order_acquire) != ResetState::Running;
             });
-            if (ready) continue;
-            inlineAfterWait = true;
-            ++m_diagnostics.resetWaitTimeouts;
+            continue;
+        }
+        const bool tookOver = state == ResetState::Queued;
+        if (tookOver) {
+            if (!m_resetState.compare_exchange_strong(state, ResetState::Running, std::memory_order_acq_rel)) continue;
+            ++m_diagnostics.resetsTakenOver;
         }
 
         const size_t shortage = count - m_available.size();
         // The capacity target covers what one generation asks for. The lists still in flight are not idle, so grow the
-        // capacity by the shortage. Grow asynchronously before falling back to driver work on this thread.
+        // capacity by the shortage.
         m_capacityTargetCount = (std::max)(m_capacityTargetCount, TotalOwnedLocked() + shortage);
-        UpdateDiagnosticsCountsLocked();
-        lock.unlock();
-        if (!inlineAfterWait && ScheduleBackgroundReset()) {
-            waited = true;
-            continue;
-        }
-        lock.lock();
         m_backgroundCreateActiveCount += shortage;
         ++m_diagnostics.inlineCreateFallbackCount;
         UpdateDiagnosticsCountsLocked();
@@ -487,13 +481,21 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
         } catch (...) {
             lock.lock();
             m_backgroundCreateActiveCount -= shortage;
+            if (tookOver) m_resetState.store(ResetState::Idle, std::memory_order_release);
             UpdateDiagnosticsCountsLocked();
+            lock.unlock();
+            m_availableReady.notify_all();
             throw;
         }
         lock.lock();
         m_backgroundCreateActiveCount -= shortage;
         for (auto& pair : created) m_available.emplace_back(std::move(pair));
+        if (tookOver) m_resetState.store(ResetState::Idle, std::memory_order_release);
         UpdateDiagnosticsCountsLocked();
+        if (tookOver) {
+            lock.unlock();
+            m_availableReady.notify_all();
+        }
     }
 
     if (waited) {
@@ -608,11 +610,16 @@ bool CommandListPool::ScheduleBackgroundReset() {
         scope = m_taskScope;
     }
     if (!service || !scope) return false;
-    bool expected = false;
-    if (!m_backgroundResetScheduled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return true;
-    if (!service->Submit(scope, priority,
-            "ORG.CommandListReset", [this] { BackgroundResetDrain(); })) {
-        m_backgroundResetScheduled.store(false, std::memory_order_release);
+    ResetState expected = ResetState::Idle;
+    if (!m_resetState.compare_exchange_strong(expected, ResetState::Queued, std::memory_order_acq_rel)) return true;
+    // The task runs the reset only while it is still queued: an acquisition may have taken it over, and a later reset may be
+    // queued by then, which this task then runs.
+    if (!service->Submit(scope, priority, "ORG.CommandListReset", [this] {
+            ResetState queued = ResetState::Queued;
+            if (m_resetState.compare_exchange_strong(queued, ResetState::Running, std::memory_order_acq_rel))
+                BackgroundResetDrain();
+        })) {
+        m_resetState.store(ResetState::Idle, std::memory_order_release);
         spdlog::error("ORG command-list reset submission was rejected for {} queue",
             QueueKindDebugName(m_type));
         m_availableReady.notify_all();
@@ -700,7 +707,7 @@ void CommandListPool::BackgroundResetDrain() {
             std::lock_guard lock(m_mutex);
             m_backgroundCreateActiveCount -= createWarmCount;
             m_backgroundFailure = std::current_exception();
-            m_backgroundResetScheduled.store(false, std::memory_order_release);
+            m_resetState.store(ResetState::Idle, std::memory_order_release);
             UpdateDiagnosticsCountsLocked();
         }
         m_availableReady.notify_all();
@@ -718,7 +725,7 @@ void CommandListPool::BackgroundResetDrain() {
         m_diagnostics.backgroundCreatedCount += warmPairs.size();
         if (!warmPairs.empty())
             basic_telemetry::AddCounter(m_telemetryPrefix + "BackgroundCreated", static_cast<int64_t>(warmPairs.size()));
-        m_backgroundResetScheduled.store(false, std::memory_order_release);
+        m_resetState.store(ResetState::Idle, std::memory_order_release);
         hasMore = !m_stopBackgroundReset && TotalOwnedLocked() < m_capacityTargetCount;
         UpdateDiagnosticsCountsLocked();
     }
