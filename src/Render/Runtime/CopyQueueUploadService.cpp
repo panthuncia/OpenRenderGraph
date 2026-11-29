@@ -1,7 +1,9 @@
 #include "Render/Runtime/CopyQueueUploadService.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -136,6 +138,13 @@ void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue
 	{
 		std::lock_guard lock(m_statsMutex);
 		m_stats = {};
+	}
+
+	// Made once and kept until the service goes: a producer that passed Initialized() may still wake it after a Cleanup.
+	if (!m_wake && rhi::Failed(m_device.CreateCompletionWait(m_wake))) {
+		m_timeline.reset();
+		spdlog::error("CopyQueueUploadService '{}': completion wait creation failed", m_config.debugName);
+		return;
 	}
 
 	m_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -318,7 +327,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUpload(
 		if (remaining == 0) copy.ticket = ticket;
 		m_intake.Push(std::move(copy));
 	}
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -387,7 +396,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 			const size_t chunk = (std::min)(range.size - done, m_config.pageBytes);
 			if (entry.page && entry.page->tail + chunk > entry.page->capacity) closeEntry(false);
 			if (!entry.page && !openEntry(chunk, ranges.size() - i)) {
-				if (pushed) m_wake.notify_one();
+				if (pushed) Wake();
 				ticket->Cancel();
 				return ticket;
 			}
@@ -402,7 +411,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 		}
 	}
 	closeEntry(true);
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -432,7 +441,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferCopyRang
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
 	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -508,7 +517,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
 	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -594,7 +603,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
 	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -649,7 +658,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueSignal(std::sh
 	signal.ticket = ticket;
 	signal.queued = std::chrono::steady_clock::now();
 	m_intake.Push(std::move(signal));
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -661,7 +670,7 @@ bool CopyQueueUploadService::QueueWait(std::span<const std::pair<std::shared_ptr
 	if (wait.waits.empty()) return true;
 	wait.queued = std::chrono::steady_clock::now();
 	m_intake.Push(std::move(wait));
-	m_wake.notify_one();
+	Wake();
 	return true;
 }
 
@@ -935,9 +944,24 @@ void CopyQueueUploadService::CompleteFinishedBatches(uint64_t completedValue) {
 	}
 }
 
+void CopyQueueUploadService::Wake() noexcept {
+	if (const auto result = m_wake->Notify(); rhi::Failed(result)) {
+		static std::atomic<bool> logged{ false };
+		if (!logged.exchange(true))
+			spdlog::error("CopyQueueUploadService '{}': waking the submitter failed ({})", m_config.debugName, static_cast<int>(result));
+	}
+}
+
+void CopyQueueUploadService::NotifyIdle() {
+	{ std::lock_guard lock(m_idleMutex); }
+	m_idle.notify_all();
+}
+
 void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 	try {
 		for (;;) {
+			// Taken before the thread looks for work: a wake after this ends the sleep below at once.
+			const uint64_t seen = m_wake->WakeVersion();
 			if (!m_inFlight.empty()) {
 				CompleteFinishedBatches((*m_timeline)->GetCompletedValue());
 			}
@@ -954,20 +978,19 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			}
 			RetirePages();
 			if (m_inFlight.empty() && m_intake.Count() == 0 && !m_carried) {
-				m_idle.notify_all();
+				NotifyIdle();
 			}
 			if (stopToken.stop_requested() && m_inFlight.empty()) break;
 			if (submittedAny) continue;
-			std::unique_lock lock(m_wakeMutex);
+			// Sleep until the oldest batch in flight completes or a producer (or Cleanup) wakes the thread. Nothing polls.
+			rhi::TimelinePoint oldest{};
+			uint32_t points = 0;
 			if (!m_inFlight.empty()) {
-				// Poll completion at millisecond granularity; a new upload wakes us sooner.
-				m_wake.wait_for(lock, stopToken, std::chrono::milliseconds(1), [this] {
-					return m_intake.Count() != 0 || m_hasCarried.load(std::memory_order_acquire);
-				});
-			} else {
-				m_wake.wait(lock, stopToken, [this] {
-					return m_intake.Count() != 0 || m_hasCarried.load(std::memory_order_acquire);
-				});
+				oldest = { (*m_timeline)->GetHandle(), m_inFlight.front().timelineValue };
+				points = 1;
+			}
+			if (rhi::Failed(m_wake->Wait({ &oldest, points }, seen))) {
+				throw std::runtime_error("the wait for the copy queue's completion failed");
 			}
 		}
 	} catch (const std::exception& error) {
@@ -984,13 +1007,13 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 
 bool CopyQueueUploadService::WaitIdle(uint32_t timeoutMs) {
 	if (!Initialized()) return true;
-	std::unique_lock lock(m_wakeMutex);
+	std::unique_lock lock(m_idleMutex);
 	const auto idle = [this] {
 		return m_intake.Count() == 0 && !m_hasCarried.load(std::memory_order_acquire) &&
 			m_inFlightCount.load(std::memory_order_acquire) == 0;
 	};
 	if (idle()) return true;
-	m_wake.notify_one();
+	Wake();
 	if (timeoutMs == UINT32_MAX) {
 		m_idle.wait(lock, idle);
 		return true;
@@ -1021,7 +1044,7 @@ void CopyQueueUploadService::Cleanup() {
 	// below cancels it.
 	if (m_submitter.joinable()) {
 		m_submitter.request_stop();
-		m_wake.notify_all();
+		Wake();
 		m_submitter.join();
 	}
 	// Drain the carried entry first, because it comes before the intake. Then drain the intake.

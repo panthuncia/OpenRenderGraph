@@ -29,7 +29,8 @@ namespace org::runtime {
 //   the producer pushes a copy descriptor onto a lock-free MPSC queue.
 // - One submitter thread batches the descriptors into copy lists. It submits
 //   them on the copy queue with its own timeline, keeps several batches in
-//   flight, and completes tickets by polling the timeline.
+//   flight, and completes tickets as the timeline passes them. It sleeps on the
+//   oldest batch's value and on a wake the producers give (rhi::CompletionWait).
 // - A page is recycled when every region it carried has completed on the GPU.
 // Every backend records the same barriers: Common -> CopyDest -> Common, and
 // Common -> CopySource -> Common for buffer copy sources. Correctness across
@@ -217,6 +218,8 @@ private:
     void ClosePage(std::shared_ptr<StagingPage> page);
     bool StageChunk(std::span<const StreamingUploadSegment> segments, size_t& segmentIndex, size_t& segmentOffset,
         size_t chunkBytes, std::shared_ptr<StagingPage>& outPage, size_t& outOffset);
+    void Wake() noexcept;
+    void NotifyIdle();
     void SubmitterMain(std::stop_token stopToken);
     bool CollectBatch(Batch& batch);
     bool RecordAndSubmit(Batch& batch);
@@ -255,10 +258,12 @@ private:
     std::mutex m_zeroMutex;
     std::shared_ptr<const ZeroSource> m_zeroSource;
 
+    // Ends the submitter's sleep: producers and Cleanup notify it, and the oldest batch's completion ends it too.
+    std::unique_ptr<rhi::CompletionWait> m_wake;
     std::jthread m_submitter;
-    std::mutex m_wakeMutex;
-    std::condition_variable_any m_wake;
-    std::condition_variable_any m_idle;
+    // WaitIdle sleeps here until the submitter finds nothing queued or in flight.
+    std::mutex m_idleMutex;
+    std::condition_variable m_idle;
     // Submitter-owned. The allocator every list shares, where the backend allows it. Only the submitter thread resets,
     // records and frees the lists, so no further synchronization is needed. Declared before the lists so that the lists
     // are freed first.
