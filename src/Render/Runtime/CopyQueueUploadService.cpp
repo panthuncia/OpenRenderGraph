@@ -14,6 +14,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 
 namespace org::runtime {
 
@@ -936,6 +937,7 @@ void CopyQueueUploadService::CompleteFinishedBatches(uint64_t completedValue) {
 }
 
 void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
+	NameCurrentThread(L"ORG copy-queue submit");
 	try {
 		for (;;) {
 			if (!m_inFlight.empty()) {

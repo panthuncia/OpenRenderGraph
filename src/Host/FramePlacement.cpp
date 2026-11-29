@@ -8,6 +8,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
+#include "OpenRenderGraph/ThreadIdentity.h"
 #include "Render/RenderGraph/FrameAliasArena.h"
 #include "Render/RenderGraph/PersistentAliasArena.h"
 
@@ -284,6 +285,7 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::TrimDueLock
 }
 
 void FramePlacement::Run() {
+	NameCurrentThread(L"ORG frame placement");
 	std::unique_lock lock(m_mutex);
 	while (!m_stopping) {
 		if (m_changes == m_computed) {
