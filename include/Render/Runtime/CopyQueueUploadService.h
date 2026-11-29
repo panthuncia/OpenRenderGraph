@@ -33,7 +33,8 @@ namespace org::runtime {
 //   wakes. It sleeps on a wake the producers give (rhi::CompletionWait), and on
 //   the oldest batch's value only when it needs a completion: every batch slot
 //   is taken while work waits, a producer needs a page that a batch in flight
-//   holds, WaitIdle waits, or Cleanup stops it.
+//   holds, a ticket in flight has a subscriber, WaitIdle waits, or Cleanup
+//   stops it.
 // - A page is recycled when every region it carried has completed on the GPU.
 // Every backend records the same barriers: Common -> CopyDest -> Common, and
 // Common -> CopySource -> Common for buffer copy sources. Correctness across
@@ -261,6 +262,14 @@ private:
     std::atomic<bool> m_pageWanted{ false };
     // WaitIdle callers waiting: the submitter waits on the GPU while there are any.
     std::atomic<uint32_t> m_idleWaiters{ 0 };
+    // What a ticket's subscriber wakes: the submitter, while the service lives (a ticket can outlive it).
+    struct WakeHandle {
+        std::mutex mutex;
+        CopyQueueUploadService* service = nullptr;
+    };
+    std::shared_ptr<WakeHandle> m_wakeHandle = std::make_shared<WakeHandle>();
+    // Submitter-owned: whether a batch in flight has a ticket someone subscribed to.
+    bool AnyWatched() const;
 
     // Made on the first texture zero fill, released by Cleanup.
     std::mutex m_zeroMutex;

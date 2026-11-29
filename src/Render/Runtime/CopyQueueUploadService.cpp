@@ -98,6 +98,15 @@ CopyQueueUploadService::CopyQueueUploadService() = default;
 
 CopyQueueUploadService::~CopyQueueUploadService() {
 	Cleanup();
+	std::lock_guard lock(m_wakeHandle->mutex);
+	m_wakeHandle->service = nullptr;
+}
+
+bool CopyQueueUploadService::AnyWatched() const {
+	for (const auto& batch : m_inFlight)
+		for (const auto& copy : batch.copies)
+			if (copy.ticket && copy.ticket->Watched()) return true;
+	return false;
 }
 
 CopyQueueUploadService::ThreadSlot& CopyQueueUploadService::Slot() {
@@ -146,6 +155,10 @@ void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue
 		m_timeline.reset();
 		spdlog::error("CopyQueueUploadService '{}': completion wait creation failed", m_config.debugName);
 		return;
+	}
+	{
+		std::lock_guard lock(m_wakeHandle->mutex);
+		m_wakeHandle->service = this;
 	}
 
 	m_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -850,6 +863,12 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		copy.ticket->isTimelineComplete = [timeline](uint64_t value) {
 			return timeline && *timeline && (*timeline)->GetCompletedValue() >= value;
 		};
+		copy.ticket->onWatched = [handle = std::weak_ptr<WakeHandle>(m_wakeHandle)] {
+			if (const auto live = handle.lock()) {
+				std::lock_guard lock(live->mutex);
+				if (live->service) live->service->Wake();
+			}
+		};
 	}
 	const rhi::CommandList lists[] = { batch.pair.list.Get() };
 	// Signal the batch's own value first. Then signal each signal entry's timeline, at the largest value the batch carries
@@ -995,7 +1014,7 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			// unless something needs a completion now: then the oldest batch's completion ends the sleep too.
 			const bool slotsFull = m_inFlight.size() >= m_config.maxInFlightBatches && (m_intake.Count() != 0 || m_carried);
 			const bool needCompletion = slotsFull || (pagesHeld && m_pageWanted.load(std::memory_order_acquire)) ||
-				m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested();
+				m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested() || AnyWatched();
 			rhi::TimelinePoint oldest{};
 			uint32_t points = 0;
 			if (!m_inFlight.empty() && needCompletion) {
