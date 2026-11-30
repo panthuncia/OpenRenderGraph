@@ -871,7 +871,7 @@ public:
 		// revision's recording.
 		uint64_t revisionCopiesRecorded = 0, revisionRecordings = 0, revisionSubmissions = 0;
 		// Revision-driven tickets held for the next seal because every copy held an unsealed run (EpochCopiesBusyError), and copy
-		// waits: a submission whose copy's last run was sealed but not done, waited for on the host's thread.
+		// waits: a ticket whose copy's last run was sealed but not done, put off on the host's thread until the run completes.
 		uint64_t copiesBusy = 0, copyWaits = 0;
 		// Revision-driven tickets given back at submission because they held another copy than the one the caller named
 		// (SetEpochCopy), each replaced by a ticket for the named copy.

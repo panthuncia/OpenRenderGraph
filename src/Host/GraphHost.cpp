@@ -160,6 +160,9 @@ struct GraphHost::Async {
 	std::atomic<bool> anyCopiesBusy{false};
 	std::vector<uint8_t> copiesBusyLogged;
 	std::atomic<uint64_t> copiesBusy{0}, copyWaits{0};
+	// Host thread, per epoch index: its last preparation was put off because its copy's last run was still on the GPU
+	// (TakeCopyLease). The thread does not wait for it: the other epochs' tickets go on, and a completion wakes it to try again.
+	std::vector<uint8_t> copyDeferred;
 	// Per epoch index: the published copy its next ticket takes (GraphHost::SetEpochCopy), or RunRef::kNoCopy to take any. The
 	// submitting thread writes it, the host's thread reads it when it prepares the epoch's ticket.
 	std::unique_ptr<std::atomic<uint32_t>[]> pinnedCopy;
@@ -2815,6 +2818,7 @@ void GraphHost::StartAsync() {
 	async->sealsPushed = &m_sealsPushed;
 	async->copiesBusyAt = std::make_unique<std::atomic<uint64_t>[]>(async->epochs.size());
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_relaxed);
+	async->copyDeferred.assign(async->epochs.size(), 0);
 	async->copiesBusyLogged.assign(async->epochs.size(), 0);
 	async->pinnedCopy = std::make_unique<std::atomic<uint32_t>[]>(async->epochs.size());
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->pinnedCopy[index].store(RunRef::kNoCopy, std::memory_order_relaxed);
@@ -3075,6 +3079,8 @@ void GraphHost::StartAsync() {
 						state->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_release);
 					}
 					PrepareTicket(*state, index, nullptr);
+					// Put off: its copy is still on the GPU. The next epoch's ticket comes first; the copy's completion wakes this thread.
+					if (std::exchange(state->copyDeferred[index], uint8_t{0})) continue;
 					prepared = true;
 					// A message waits (an attach holding for this thread, say): read it before the next epoch's first ticket. The
 					// epochs still without one come first again on the next pass.
@@ -3401,10 +3407,15 @@ GraphHost::RunLease* GraphHost::TakeCopyLease(Async& state, uint32_t epochIndex)
 		return nullptr;
 	}
 	if (taken->state == RunLease::State::Submitted) {
-		// Sealed: on the device, so the wait ends. Its lists, statistics range and pinned regions are reused next.
-		BT_ZONE_SCOPE("ORG.Host.WaitCopy");
-		state.copyWaits.fetch_add(1, std::memory_order_relaxed);
-		for (const auto& [timeline, value] : taken->points) (void)(*timeline)->HostWait(value);
+		// Sealed: on the device, so it completes. Its lists, statistics range and pinned regions are reused next, so the ticket waits
+		// for that. This thread does not: blocked here, it prepared no other epoch's ticket, and the render thread waited for those
+		// (a 12-15 ms frame on 2-5% of frames). The ticket is put off until the run completes. This thread sleeps on the submitted
+		// runs' completions when it has nothing else to do.
+		if (!PointsReached(taken->points)) {
+			state.copyWaits.fetch_add(1, std::memory_order_relaxed);
+			state.copyDeferred[epochIndex] = 1;
+			return nullptr;
+		}
 		RetireLease(*taken, &state);
 	}
 	std::scoped_lock lock(m_leaseMutex);
