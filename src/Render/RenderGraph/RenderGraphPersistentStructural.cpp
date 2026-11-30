@@ -547,12 +547,58 @@ bool AliasPlacedByOtherEpoch(const void* resource, uint32_t epoch) {
 	return found != g_aliasPlaced.end() && found->second != epoch;
 }
 
+// The epoch whose graph placed it last, if one did.
+std::optional<uint32_t> AliasPlacedEpoch(const void* resource) {
+	std::lock_guard lock(g_aliasPlacedMutex);
+	const auto found = g_aliasPlaced.find(resource);
+	if (found == g_aliasPlaced.end()) return std::nullopt;
+	return found->second;
+}
+
 // Placed: recorded, with the epoch that placed it. Not placed: forgotten; returns whether it was recorded.
 bool NoteAliasPlaced(const void* resource, bool placed, uint32_t epoch = UINT32_MAX) {
 	std::lock_guard lock(g_aliasPlacedMutex);
 	if (placed) return g_aliasPlaced.insert_or_assign(resource, epoch).second;
 	return g_aliasPlaced.erase(resource) != 0;
 }
+
+// Transients that graphs of more than one epoch placed. Each graph packs only its own uses, so two graphs that place one such
+// resource choose different offsets as soon as their other transients differ. The later placement then moves it under the
+// other graph's executable, which refused it ("Binding replacement requires a structural alias edit"). Without a frame
+// placement, which plans every epoch's uses at once, these get memory of their own. Kept for the resource's life.
+std::mutex g_multiEpochMutex;
+std::unordered_map<const void*, std::weak_ptr<Resource>> g_multiEpoch;
+
+bool IsMultiEpochTransient(Resource* concrete) {
+	std::lock_guard lock(g_multiEpochMutex);
+	const auto found = g_multiEpoch.find(concrete);
+	return found != g_multiEpoch.end() && found->second.lock().get() == concrete;
+}
+
+// Returns whether it is new.
+bool NoteMultiEpochTransient(Resource* concrete) {
+	std::lock_guard lock(g_multiEpochMutex);
+	// Records of resources that are gone are dropped now and then.
+	if (g_multiEpoch.size() > 4096) std::erase_if(g_multiEpoch, [](const auto& entry) { return entry.second.expired(); });
+	auto& slot = g_multiEpoch[concrete];
+	if (slot.lock().get() == concrete) return false;
+	slot = concrete->weak_from_this();
+	return true;
+}
+
+// The recent backing changes alias planning made, by resource (AliasPlacementHistory). A few per resource.
+struct AliasPlacementEvent {
+	const char* what = "";
+	uint32_t epoch = UINT32_MAX;
+	uint64_t frame = 0, poolID = 0, offset = 0, size = 0, generation = 0;
+};
+struct AliasPlacementEvents {
+	std::weak_ptr<const Resource> resource;
+	std::array<AliasPlacementEvent, 6> events{};
+	uint32_t count = 0;
+};
+std::mutex g_placementEventsMutex;
+std::unordered_map<const void*, AliasPlacementEvents> g_placementEvents;
 
 // Resources placed from a frame placement: where, and at which backing generation. A graph that finds a resource already at its
 // frame placement binds it as it is. Another epoch's graph placed it there from the same version, and its bindings stay valid.
@@ -624,6 +670,38 @@ std::vector<FramePlacedResident> FramePlacedResidents() {
 	return out;
 }
 
+void persistent_impl::NoteAliasPlacementEvent(const Resource& resource, const char* what, uint32_t epoch, uint64_t frame,
+	uint64_t poolID, uint64_t offset, uint64_t size) {
+	const auto* backed = dynamic_cast<const BackedResource*>(&resource);
+	AliasPlacementEvent event{what, epoch, frame, poolID, offset, size, backed ? backed->GetBackingGeneration() : 0};
+	std::lock_guard lock(g_placementEventsMutex);
+	if (g_placementEvents.size() > 4096) std::erase_if(g_placementEvents, [](const auto& entry) { return entry.second.resource.expired(); });
+	auto& events = g_placementEvents[&resource];
+	if (events.resource.lock().get() != &resource) {
+		events = {};
+		events.resource = resource.weak_from_this();
+	}
+	events.events[events.count++ % events.events.size()] = event;
+}
+
+std::string persistent_impl::AliasPlacementHistory(const void* resource) {
+	std::lock_guard lock(g_placementEventsMutex);
+	const auto found = g_placementEvents.find(resource);
+	if (found == g_placementEvents.end() || found->second.resource.lock().get() != resource) return {};
+	const auto& events = found->second;
+	const uint32_t size = static_cast<uint32_t>(events.events.size());
+	const uint32_t first = events.count > size ? events.count - size : 0;
+	std::string out;
+	for (uint32_t i = first; i < events.count; ++i) {
+		const auto& e = events.events[i % size];
+		out += fmt::format("{}{} by epoch {} at frame {}", out.empty() ? "" : "; ", e.what,
+			e.epoch == UINT32_MAX ? std::string("(none)") : std::to_string(e.epoch), e.frame);
+		if (e.size) out += fmt::format(" (pool {:#x} offset {} size {})", e.poolID, e.offset, e.size);
+		out += fmt::format(", generation {}", e.generation);
+	}
+	return out;
+}
+
 void persistent_impl::ReleaseOwnAliasPlacements(const std::unordered_map<Resource*, AliasPlacementOwner>& owners, const void* self) noexcept {
 	size_t released = 0;
 	for (const auto& [concrete, owner] : owners) {
@@ -641,6 +719,10 @@ void persistent_impl::ReleaseOwnAliasPlacements(const std::unordered_map<Resourc
 			continue;
 		}
 		NoteAliasPlaced(concrete, false);
+		try {
+			NoteAliasPlacementEvent(*resource, "given back at a graph's end", UINT32_MAX, 0);
+		} catch (...) {
+		}
 		++released;
 	}
 	if (released) spdlog::info("Persistent alias placements given back at a graph's end: {}", released);
@@ -835,6 +917,10 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		// Placed by another graph's alias pool (the graph this one replaces, whatever its arena): an ORG transient all the same.
 		if (c.materialized)
 			c.materialized = !AliasPlacedAnywhere(concrete);
+		// A graph of another epoch placed it: the two graphs share it, and neither may place it alone (IsMultiEpochTransient).
+		if (const auto other = AliasPlacedEpoch(concrete); other && *other != m_passEpochFilter && NoteMultiEpochTransient(concrete))
+			spdlog::info("Persistent alias plan: '{}' is used by the graphs of epochs {} and {}; without a frame placement it gets memory "
+				"of its own", concrete->GetName(), *other, m_passEpochFilter);
 		const auto index = static_cast<uint32_t>(candidates.size());
 		candidateByConcrete.emplace(concrete, index);
 		candidates.push_back(std::move(c));
@@ -1238,6 +1324,17 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		c.keepBacking = true;
 	}
 
+	// A transient graphs of several epochs use, with no frame placement to plan it. This graph's pools see only its own uses, so
+	// it would place the resource where it suits this graph alone, under the other graph's executable. It gets memory of its own.
+	// A manual pool is the host's choice, and a shared pool places on both devices: those stay.
+	if (!framePlacement) {
+		for (auto& c : candidates) {
+			if (!c.pooled || c.framePlaced || c.version || c.shared || c.manualPool || !IsMultiEpochTransient(c.concrete)) continue;
+			c.pooled = false;
+			c.exclusion = "used by several epochs' graphs (only a frame placement places it)";
+		}
+	}
+
 	excludedCount = 0;
 	for (const auto& c : candidates)
 		if (c.exclusion) ++excludedCount;
@@ -1476,6 +1573,19 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		}
 		changed = true;
 	};
+	// The backing this graph placed is still the resource's: no other graph placed it again or gave it memory of its own since.
+	const auto stillPlacedHere = [&](const State::AliasPlacementRecord& record, const BackedResource& backed) {
+		return !record.generation || (backed.IsMaterialized() && backed.GetBackingGeneration() == record.generation);
+	};
+	// Records this graph's placement with the backing it made, for stillPlacedHere and BindPersistentFrame.
+	const auto notePlaced = [&](Resource* concrete, State::AliasPlacementRecord record, const BackedResource& backed) {
+		record.resource = concrete->weak_from_this();
+		record.generation = backed.GetBackingGeneration();
+		state.aliasPlaced[concrete] = std::move(record);
+	};
+	const auto noteEvent = [&](Resource* concrete, const char* what, uint64_t poolID = 0, uint64_t offset = 0, uint64_t size = 0) {
+		NoteAliasPlacementEvent(*concrete, what, m_passEpochFilter, state.frameNumber, poolID, offset, size);
+	};
 	state.adoptedBackings.clear();
 	for (auto& c : candidates) {
 		auto* backed = dynamic_cast<BackedResource*>(c.concrete);
@@ -1500,15 +1610,16 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			}
 			const bool atFramePlacement = c.framePlaced && backed->IsMaterialized()
 				&& AtFramePlacement(c.concrete, heap.get(), c.offset, backed->GetBackingGeneration());
-			if (previous != state.aliasPlaced.end() && previous->second == record && backed->IsMaterialized()
+			if (previous != state.aliasPlaced.end() && previous->second == record && stillPlacedHere(previous->second, *backed)
 				&& (!c.framePlaced || atFramePlacement)) continue;
 			if (atFramePlacement) {
 				// Already at its frame placement, by another epoch's graph. Its backing stays, so that graph's bindings stay valid.
 				// This graph's bindings may still name the backing it had before that graph placed it. Then they are bound again
 				// here, in this structural edit. Otherwise the next recording would meet the new placement as a plain binding
 				// change, which the executable refuses.
-				const bool movedSincePlan = previous == state.aliasPlaced.end() || !(previous->second == record);
-				state.aliasPlaced[c.concrete] = record;
+				const bool movedSincePlan = previous == state.aliasPlaced.end() || !(previous->second == record)
+					|| !stillPlacedHere(previous->second, *backed);
+				notePlaced(c.concrete, record, *backed);
 				NoteAliasPlaced(c.concrete, true, m_passEpochFilter);
 				// A version outlives the graph, so the graph's end never gives it back.
 				if (c.frameShared || c.version) state.aliasPlacementOwners.erase(c.concrete);
@@ -1523,6 +1634,10 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 				if (unbound || movedSincePlan) rebind(c.concrete);
 				continue;
 			}
+			// Another graph placed it again since this one did. Then this placement moves it under that graph, which plans again.
+			if (previous != state.aliasPlaced.end() && !stillPlacedHere(previous->second, *backed))
+				spdlog::info("Persistent alias plan: epoch {} places '{}' again after another graph moved it (pool {:#x} offset {})",
+					m_passEpochFilter, c.concrete->GetName(), c.poolID, c.offset);
 			if (backed->IsMaterialized()) { dematerialize(c.concrete); ++rematerialized; }
 			if (c.texture) {
 				PixelBuffer::MaterializeOptions options{};
@@ -1534,8 +1649,9 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 				static_cast<BufferBase*>(c.concrete)->Materialize(&options);
 			}
 			TrackTransientFrameResource(c.concrete);
-			state.aliasPlaced[c.concrete] = record;
+			notePlaced(c.concrete, record, *backed);
 			NoteAliasPlaced(c.concrete, true, m_passEpochFilter);
+			noteEvent(c.concrete, "placed", c.poolID, c.offset, c.sizeBytes);
 			if (c.framePlaced)
 				NoteFramePlaced(c.concrete, heap.get(), c.offset, backed->GetBackingGeneration(), &state, c.sizeBytes, m_passEpochFilter);
 			// A resource several epochs use is not this graph's alone: the graph's end leaves its placement to the others. A version
@@ -1553,21 +1669,48 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 				MaterializePersistentStandalone(std::span<Resource* const>{&c.concrete, 1}, false);
 				++standalone;
 			}
-		} else if (c.keepBacking && backed->IsMaterialized() && !state.aliasPlaced.contains(c.concrete)) {
+		} else if (c.keepBacking && backed->IsMaterialized() && [&] {
+				// Not placed by this graph, or moved by another graph since.
+				const auto previous = state.aliasPlaced.find(c.concrete);
+				return previous == state.aliasPlaced.end() || !stillPlacedHere(previous->second, *backed);
+			}()) {
 			// Placed by another graph and shared with it: bound as it is, in this structural edit, so the executable admits its
 			// current placement. If that graph moves it, this one re-places (adoptedBackings).
+			state.aliasPlaced.erase(c.concrete);
 			state.aliasPlacementOwners.erase(c.concrete);
 			rebind(c.concrete);
 			state.adoptedBackings[c.concrete] = {c.concrete->weak_from_this(), backed->GetBackingGeneration()};
 		} else {
 			state.aliasPlacementOwners.erase(c.concrete);
-			if (state.aliasPlaced.erase(c.concrete) && backed->IsMaterialized()) { dematerialize(c.concrete); ++rematerialized; }
+			// Placed by this graph before. If it is still at that placement, the placement is given back. If another graph moved it
+			// since, that graph's backing stays, and this graph's bindings follow it below.
+			bool movedAway = false;
+			if (const auto previous = state.aliasPlaced.find(c.concrete); previous != state.aliasPlaced.end()) {
+				movedAway = !stillPlacedHere(previous->second, *backed);
+				state.aliasPlaced.erase(previous);
+				if (!movedAway && backed->IsMaterialized()) {
+					dematerialize(c.concrete);
+					++rematerialized;
+					noteEvent(c.concrete, "given back by its plan");
+				}
+			}
 			// Placed by another graph of the arena and standalone in this one: it leaves that placement for a backing of its own.
-			if (NoteAliasPlaced(c.concrete, false) && backed->IsMaterialized()) { dematerialize(c.concrete); ++rematerialized; }
+			if (NoteAliasPlaced(c.concrete, false) && backed->IsMaterialized()) {
+				dematerialize(c.concrete);
+				++rematerialized;
+				noteEvent(c.concrete, "taken out of another graph's placement");
+			}
 			if (!backed->IsMaterialized()) {
 				MaterializePersistentStandalone(std::span<Resource* const>{&c.concrete, 1}, false);
 				++standalone;
+				noteEvent(c.concrete, "made standalone");
 				rebind(c.concrete);
+			} else {
+				// Moved away: its bindings name the backing this graph placed. The current one is bound here, in this structural edit:
+				// as a plain binding change the executable refuses it. Unbound (a first build): bound here too.
+				bool unbound = false;
+				for (const auto entryIndex : entriesByConcrete[c.concrete]) unbound = unbound || !state.entries[entryIndex].isBound;
+				if (movedAway || unbound) rebind(c.concrete);
 			}
 		}
 	}

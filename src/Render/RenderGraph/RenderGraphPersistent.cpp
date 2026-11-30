@@ -1139,7 +1139,26 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				break;
 			}
 		}
-		if ((packingChanged || framePlacementChanged || adoptedMoved) && !state.pending) {
+		// A transient this graph placed whose backing another graph changed since: placed again elsewhere (a graph of another epoch
+		// that uses it too), or given memory of its own. This graph's executable admits only the placement it planned, so it plans
+		// again, in a structural edit. A frozen graph keeps the backings it bound (FreezeAliasedBindings).
+		Resource* placementMoved = nullptr;
+		if (!state.freezeAliased.load(std::memory_order_acquire))
+			for (const auto& [concrete, record] : state.aliasPlaced) {
+				if (!record.generation) continue;
+				const auto resource = record.resource.lock();
+				const auto* backed = resource ? dynamic_cast<const BackedResource*>(resource.get()) : nullptr;
+				if (backed && (!backed->IsMaterialized() || backed->GetBackingGeneration() != record.generation)) {
+					placementMoved = concrete;
+					break;
+				}
+			}
+		if (placementMoved && !state.pending) {
+			const auto history = AliasPlacementHistory(placementMoved);
+			spdlog::info("Persistent alias plan: epoch {} plans again, since another graph moved '{}', which it placed (frame {}){}{}",
+				m_passEpochFilter, placementMoved->GetName(), state.frameNumber, history.empty() ? "" : "; its history: ", history);
+		}
+		if ((packingChanged || framePlacementChanged || adoptedMoved || placementMoved) && !state.pending) {
 			BT_ZONE_SCOPE("ORG.Persistent.ForcedRealias");
 			auto forced = state.program.BeginEdit();
 			// Re-placement is only valid in a structural edit (the executable must
@@ -1160,7 +1179,8 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			++state.structuralBuilds;
 			spdlog::info("Persistent alias re-placement ({}): frame={}",
 				packingChanged ? "packing strategy changed" : framePlacementChanged ? "new frame placement"
-				: adoptedMoved ? "a shared resource another epoch placed moved" : "forced", state.frameNumber);
+				: adoptedMoved ? "a shared resource another epoch placed moved"
+				: placementMoved ? "another graph moved a resource this graph placed" : "forced", state.frameNumber);
 		} else if (!state.pending && state.framePlacementTaken && m_framePlacementEnabled && m_framePlacementEnabled()) {
 			// A versioned candidate whose current version changed since the latest plan (a new extent, a new version). The new
 			// version has a key of its own, so the graph plans again to publish it in its usage summary. It keeps the memory its
@@ -1358,6 +1378,15 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				if (entry.isBound && key == entry.bound) continue;
 				// Frozen (FreezeAliasedBindings): a transient this graph placed keeps the backing it bound.
 				if (entry.isBound && state.freezeAliased.load(std::memory_order_acquire) && state.aliasPlaced.contains(UnwrapDynamic(entry.resource))) continue;
+				// Moved by another graph while a structural build is in flight: the binding stays until that build installs, whose
+				// plan binds the new backing in its structural edit.
+				if (entry.isBound && state.pending && placementMoved) {
+					const auto placed = state.aliasPlaced.find(UnwrapDynamic(entry.resource));
+					if (placed != state.aliasPlaced.end() && placed->second.generation) {
+						const auto* backed = dynamic_cast<const BackedResource*>(placed->first);
+						if (backed && (!backed->IsMaterialized() || backed->GetBackingGeneration() != placed->second.generation)) continue;
+					}
+				}
 				if (!entry.isBound && !key.concreteID) continue;
 				// A backing of another shape (a texture swapped for one with more mips, say) is a new declaration, not a
 				// binding edit: the slot was admitted with its shape. Its subscribers re-lower, which gives the resource a
@@ -1384,7 +1413,24 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				const bool concreteChanged = key.concreteID != entry.bound.concreteID;
 				const bool wasBound = entry.isBound;
 				const auto previousConcreteID = entry.bound.concreteID;
-				if (BindEntry(state, transaction, index)) {
+				bool bound = false;
+				try {
+					bound = BindEntry(state, transaction, index);
+				} catch (const std::invalid_argument& error) {
+					// A refused alias change names its resource, what this graph placed, and the resource's recent placements.
+					std::string context = fmt::format(" (epoch {}, frame {}, '{}'", m_passEpochFilter, state.frameNumber,
+						entry.resource->GetName());
+					auto* concrete = UnwrapDynamic(entry.resource);
+					if (const auto placed = state.aliasPlaced.find(concrete); placed != state.aliasPlaced.end())
+						context += fmt::format(", which this graph placed at pool {:#x} offset {} with backing generation {}", placed->second.poolID,
+							placed->second.offset, placed->second.generation);
+					else context += ", which this graph did not place";
+					if (const auto* backed = dynamic_cast<const BackedResource*>(concrete))
+						context += fmt::format("; its backing is now generation {}", backed->GetBackingGeneration());
+					if (const auto history = AliasPlacementHistory(concrete); !history.empty()) context += "; its history: " + history;
+					throw std::invalid_argument(std::string(error.what()) + context + ")");
+				}
+				if (bound) {
 					++rotated;
 					if (concreteChanged || !wasBound) {
 						if (wasBound) QueueSlotPatch(state, entry, previousConcreteID, false);

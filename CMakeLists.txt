@@ -535,6 +535,11 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 target_sources(OpenRenderGraphPersistentVulkanHostTests PRIVATE
                     "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
                 target_link_libraries(OpenRenderGraphPersistentVulkanHostTests PRIVATE Streamline::headers)
+            elseif(WIN32 AND BASICRHI_STREAMLINE_HEADERS_DIR AND EXISTS "${BASICRHI_STREAMLINE_HEADERS_DIR}/sl.h")
+                # Headers by path (an embedding host's submodule): the same stubs.
+                target_sources(OpenRenderGraphPersistentVulkanHostTests PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+                target_include_directories(OpenRenderGraphPersistentVulkanHostTests PRIVATE "${BASICRHI_STREAMLINE_HEADERS_DIR}")
             endif()
             if(WIN32 AND TARGET Pix::headers)
                 find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
@@ -568,6 +573,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Built COMMAND OpenRenderGraphPersistentVulkanHostTests built)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.BuiltOpen COMMAND OpenRenderGraphPersistentVulkanHostTests built open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Arena COMMAND OpenRenderGraphPersistentVulkanHostTests arena)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Several COMMAND OpenRenderGraphPersistentVulkanHostTests several)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Placement COMMAND OpenRenderGraphPersistentVulkanHostTests placement)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Leases COMMAND OpenRenderGraphPersistentVulkanHostTests leases)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesOpen COMMAND OpenRenderGraphPersistentVulkanHostTests leases open)

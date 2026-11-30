@@ -171,6 +171,13 @@ struct AliasPlacementOwner {
 // self: the state ending. Placements another state claimed since are left alone.
 void ReleaseOwnAliasPlacements(const std::unordered_map<Resource*, AliasPlacementOwner>& owners, const void* self) noexcept;
 
+// The recent backing changes alias planning made to a resource (placed, made standalone, given back), across every graph, as one
+// line for an error message. Empty when there are none. Kept for every resource, since plans are rare.
+std::string AliasPlacementHistory(const void* resource);
+// Notes a backing change for AliasPlacementHistory. what: "placed", "standalone", "given back" and so on.
+void NoteAliasPlacementEvent(const Resource& resource, const char* what, uint32_t epoch, uint64_t frame, uint64_t poolID = 0,
+	uint64_t offset = 0, uint64_t size = 0);
+
 struct RotationKey {
 	uint64_t concreteID = 0, backingGeneration = 0;
 	const void* views = nullptr;
@@ -482,7 +489,14 @@ struct RenderGraph::PersistentInstanceState {
 		const AliasHeapGeneration* heap = nullptr;
 		// The placement continues from an earlier execution of the frame (aliasContinues). A change binds it again.
 		bool continues = false;
-		bool operator==(const AliasPlacementRecord&) const = default;
+		// The resource and its backing generation right after this graph placed it (0: not tracked, a shared placement). Another
+		// graph that places it again, or gives it a backing of its own, moves the generation. They are not part of the place.
+		std::weak_ptr<Resource> resource;
+		uint64_t generation = 0;
+		bool operator==(const AliasPlacementRecord& other) const {
+			return poolID == other.poolID && offset == other.offset && sizeBytes == other.sizeBytes && heap == other.heap
+				&& continues == other.continues;
+		}
 	};
 	std::unordered_map<Resource*, AliasPlacementRecord> aliasPlaced; // Concrete resources placed by this planner.
 	// Concrete resources the latest alias plan placed from a frame placement whose contents carry over into this graph's

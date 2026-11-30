@@ -486,6 +486,50 @@ private:
 	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
 };
 
+// "several": one transient, auto-aliased, that the graphs of two epochs use. Epoch 0 writes it and copies it to its host buffer.
+// Epoch 1 first writes a scratch buffer of its own, then writes the shared transient from it and copies that. Each graph packs
+// only its own uses, so epoch 1 alone puts its scratch buffer first and the shared transient after it, while epoch 0 puts the
+// shared transient at offset 0. Both placing it moved it under the other graph ("Binding replacement requires a structural
+// alias edit"). Both graphs hold the same object, as Community Shaders' stages hold a declared transient.
+class SeveralEpochsExtension final : public org::RenderGraph::IRenderGraphExtension {
+public:
+	struct Resources {
+		std::array<std::shared_ptr<org::Buffer>, 2> inputs;
+		std::shared_ptr<org::Buffer> shared, own;
+		std::array<std::shared_ptr<org::ExternalBufferResource>, 2> outputs;
+	};
+	SeveralEpochsExtension(Resources resources, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision)
+		: m_resources(std::move(resources)), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)) {}
+	void PrepareForBuild(org::RenderGraph& graph) override {
+		graph.RegisterResource(org::ResourceIdentifier("test.several.input.0"), m_resources.inputs[0]);
+		graph.RegisterResource(org::ResourceIdentifier("test.several.input.1"), m_resources.inputs[1]);
+		graph.RegisterResource(org::ResourceIdentifier("test.several.shared"), m_resources.shared);
+		graph.RegisterResource(org::ResourceIdentifier("test.several.own"), m_resources.own);
+		graph.RegisterResource(org::ResourceIdentifier("test.several.output.0"), m_resources.outputs[0]);
+		graph.RegisterResource(org::ResourceIdentifier("test.several.output.1"), m_resources.outputs[1]);
+	}
+	void GatherStructuralPasses(org::RenderGraph&, std::vector<org::RenderGraph::ExternalPassDesc>& out) override {
+		const auto write = [&](const char* name, const std::shared_ptr<org::Buffer>& input, const std::shared_ptr<org::Buffer>& target, uint32_t epoch) {
+			out.push_back(org::RenderGraph::ExternalPassDesc::Compute(name,
+				std::static_pointer_cast<org::RenderPass>(std::make_shared<WritePass>(input, target, m_program))).Epoch(epoch));
+		};
+		const auto copy = [&](const char* name, const std::shared_ptr<org::Buffer>& source, const std::shared_ptr<org::ExternalBufferResource>& output,
+			uint32_t epoch) {
+			out.push_back(org::RenderGraph::ExternalPassDesc::Copy(name,
+				std::static_pointer_cast<org::RenderPass>(std::make_shared<CopyToHostPass>(source, output, m_outputRevision))).Epoch(epoch));
+		};
+		write("test.several.write.0", m_resources.inputs[0], m_resources.shared, 0);
+		copy("test.several.copy.0", m_resources.shared, m_resources.outputs[0], 0);
+		write("test.several.own.1", m_resources.inputs[1], m_resources.own, 1);
+		write("test.several.write.1", m_resources.own, m_resources.shared, 1);
+		copy("test.several.copy.1", m_resources.shared, m_resources.outputs[1], 1);
+	}
+private:
+	Resources m_resources;
+	std::shared_ptr<const ComputeProgram> m_program;
+	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
+};
+
 // "placement": writes into scratch buffers that the frame placement places, and their copies to host buffers. Every scratch
 // buffer has the same name and size, so only their ordinals tell their keys apart (PlacementUse::key).
 class PlacementExtension final : public org::RenderGraph::IRenderGraphExtension {
@@ -626,6 +670,10 @@ static int Run(int argc, char** argv) {
 	// "arena": two epochs whose transient scratch buffers share the host's alias arena (the second's write on the compute queue
 	// when the family has a second queue), against two of their own.
 	const bool arena = argc > 1 && std::strcmp(argv[1], "arena") == 0;
+	// "several": one auto-aliased transient the graphs of two epochs use, which each would pack at another offset
+	// (SeveralEpochsExtension). Each epoch reads what it wrote, through first builds, rebuilds of one epoch and async epochs, and
+	// no epoch fails on a binding that moved under it.
+	const bool several = argc > 1 && std::strcmp(argv[1], "several") == 0;
 	// "placement": frame placement with one epoch (GraphHost::SetFramePlacement): two transients of one name and description
 	// are both placed from it, the first plan places from the first version, a rebuilt graph's new resources take their
 	// predecessors' entries, new versions are taken in place without a rebuild, and heaps grown with headroom are trimmed.
@@ -1444,6 +1492,102 @@ static int Run(int argc, char** argv) {
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
 				std::puts("placement: one name, two resources, the first version at once, rebuilds, in-place versions and a trim");
+			}
+			runtime.reset();
+		} else if (several) {
+			// Aggressive auto aliasing: the scratch buffers are candidates whatever their score.
+			auto aliasing = org::runtime::GetOpenRenderGraphSettings();
+			aliasing.autoAliasMode = 3;
+			org::runtime::SetOpenRenderGraphSettings(aliasing);
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1},
+					.sharedAliasArena = true});
+				std::string failures;
+				host.SetEpochFailedCallback([&](const org::GraphHost::EpochFailure& failure) {
+					failures += "epoch " + std::to_string(failure.epoch) + ": " + failure.error + "\n";
+				});
+				auto program = CreateProgram(device.Get());
+				REQUIRE(program, "compute program");
+				constexpr uint64_t kMB = 1024ull * 1024ull;
+				const auto scratch = [&](const char* name) {
+					auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kMB, true);
+					org::BufferBase::DescriptorRequirements requirements{};
+					requirements.createUAV = true;
+					requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					requirements.createSRV = true;
+					requirements.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					buffer->SetDescriptorRequirements(requirements);
+					buffer->SetName(name);
+					buffer->SetAllowAlias(true);
+					return buffer;
+				};
+				SeveralEpochsExtension::Resources resources;
+				for (uint32_t epoch = 0; epoch < 2; ++epoch) {
+					auto& input = resources.inputs[epoch];
+					input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+					org::BufferBase::DescriptorRequirements inputViews{};
+					inputViews.createSRV = true;
+					inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = 4}};
+					input->SetDescriptorRequirements(inputViews);
+					input->SetName("test.several.input." + std::to_string(epoch));
+				}
+				resources.shared = scratch("test.several.shared");
+				resources.own = scratch("test.several.own");
+				resources.outputs = {ImportHostBuffer(device.Get(), first, "test.several.output.0"),
+					ImportHostBuffer(device.Get(), second, "test.several.output.1")};
+				REQUIRE(resources.outputs[0] && resources.outputs[1], "import host buffers");
+				std::array<uint32_t, 2> values{};
+				const auto upload = [&](uint32_t epoch) {
+					return [&, epoch](org::RenderGraph&) {
+						BUFFER_UPLOAD(&values[epoch], sizeof(uint32_t), org::runtime::UploadTarget::FromShared(resources.inputs[epoch]), 0);
+					};
+				};
+				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
+				host.AddExtension("test.several", [&] { return std::make_unique<SeveralEpochsExtension>(resources, program, outputRevision); });
+				const auto run = [&](uint32_t frame, bool async) -> int {
+					values = {90000u + 10u * frame, 95000u + 10u * frame};
+					try {
+						if (async) {
+							host.SubmitEpoch(0, upload(0));
+							host.SubmitEpoch(1, upload(1));
+						} else {
+							host.ExecuteFrame(nullptr, upload(0), 0);
+							host.ExecuteFrame(nullptr, upload(1), 1);
+						}
+					} catch (const std::exception& error) {
+						host.PollEpochFailures();
+						std::printf("several: frame %u threw: %s\n%s", frame, error.what(), failures.c_str());
+						return 1;
+					}
+					host.PollEpochFailures();
+					if (!failures.empty()) {
+						std::printf("several: frame %u: %s", frame, failures.c_str());
+						return 1;
+					}
+					REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, values[0]) && Matches(second, values[1]),
+						"several: each epoch copies what it wrote into the shared transient");
+					return 0;
+				};
+				for (uint32_t frame = 0; frame < 4; ++frame)
+					if (const int failed = run(frame, false)) return failed;
+				// A rebuild of one epoch alone: its new graph finds the transient the other epoch's graph uses.
+				for (uint32_t epoch = 0; epoch < 2; ++epoch) {
+					host.RequestRebuild(epoch, "test: rebuild one epoch");
+					for (uint32_t frame = 4 + 2 * epoch; frame < 6 + 2 * epoch; ++frame)
+						if (const int failed = run(frame, false)) return failed;
+				}
+				host.SetAsyncEpochs({0, 1});
+				for (uint32_t frame = 8; frame < 16; ++frame)
+					if (const int failed = run(frame, true)) return failed;
+				host.SetAsyncEpochs({});
+				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
+				host.DestroyGraph();
+				std::puts("several: one transient the graphs of two epochs use keeps a backing both admit");
 			}
 			runtime.reset();
 		} else if (arena) {

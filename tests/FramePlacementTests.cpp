@@ -4,6 +4,7 @@
 #include "Render/RenderGraph/FramePlacement.h"
 #include "../src/Host/FramePlacement.h"
 #include "TestSupport.h"
+#include "TestTaskService.h"
 
 #include <chrono>
 #include <cstdio>
@@ -103,7 +104,7 @@ int TestFramePlacementCompute() {
 	// The first summary with candidates publishes the first version at once (the upload epoch's empty one does not); a later
 	// epoch's summary that reports candidates the version leaves uncovered publishes the next one at once.
 	{
-		org::FramePlacement placement({0, 1, 2});
+		org::FramePlacement placement({0, 1, 2}, std::make_shared<org::test::TestTaskService>(1));
 		org::FramePlacement::Settings settings;
 		settings.enabled = true;
 		settings.settle = std::chrono::milliseconds(10);
@@ -152,7 +153,7 @@ int TestFramePlacementCompute() {
 	}
 	// Without frame epochs, the epoch order is the set.
 	{
-		org::FramePlacement placement({1});
+		org::FramePlacement placement({1}, std::make_shared<org::test::TestTaskService>(1));
 		org::FramePlacement::Settings settings;
 		settings.enabled = true;
 		settings.trimAfter = std::chrono::milliseconds(0);

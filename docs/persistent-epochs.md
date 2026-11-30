@@ -86,6 +86,16 @@ submission point is an **epoch**.
         its own plan and binds that placement in the same structural edit. Before, such a transient kept the other graph's placement, and
         a build that bootstrapped while that graph placed it found its binding moved at its first preparation ("Binding replacement
         requires a structural alias edit").
+    -   A transient the graphs of several epochs use (one object registered in each, like Community Shaders' declared
+        transients) is not placed by any of them while no frame placement plans it. Each graph packs only its own uses, so two
+        graphs put it at different offsets as soon as their other transients differ, and the later placement moved it under the
+        other graph ("Binding replacement requires a structural alias edit", seen when one epoch was rebuilt alone). A plan that
+        finds such a resource placed by another epoch's graph marks it (`IsMultiEpochTransient`) and gives it memory of its own.
+    -   A graph whose placed transient got another backing since (another graph placed it, or made it standalone) plans again in
+        a structural edit at its next preparation, instead of meeting the new backing as a plain binding change. A frozen graph
+        keeps its bindings, and one with a structural build in flight keeps them until that build installs.
+    -   The fatal names the resource, what the failing graph placed, and the resource's last placements across graphs
+        (`AliasPlacementHistory`). Test: `PersistentVulkanHostTests several`.
     -   A second staging replaces the first (its graph is retired by the work submitted so far). `AttachEpochGraph` on the epoch drops a
         staged graph too, and so does `StopAsync`, which then asks for a rebuild. An epoch with a staged graph is never reported stale
         (`StaleAliasPlacementEpochs`): the staged graph's placement is what grew the pool.
