@@ -5,6 +5,7 @@
 #include "Resources/MemoryStatisticsComponents.h"
 #include "Resources/ResourceIdentifier.h"
 
+#include <optional>
 #include <unordered_map>
 
 namespace org::memory {
@@ -30,12 +31,24 @@ public:
         })) {
     }
 
+    // The query's release frees it into the world's allocators, so it needs the world's ownership too.
+    // Graphs die on any thread (a retired graph on the render thread), while a staged build makes a new query.
+    ~ECSMemorySnapshotProvider() override {
+        if (m_hostWorld)
+            m_memoryQuery.reset();
+        else
+            ECSManager::GetInstance().Access([this](flecs::world&) { m_memoryQuery.reset(); });
+    }
+
+    ECSMemorySnapshotProvider(const ECSMemorySnapshotProvider&) = delete;
+    ECSMemorySnapshotProvider& operator=(const ECSMemorySnapshotProvider&) = delete;
+
     void BuildSnapshot(std::vector<ResourceMemoryRecord>& out) override {
         out.clear();
         out.reserve(2048);
 
         auto read = [&](flecs::world&) {
-        m_memoryQuery.each([&](flecs::entity e, const MemoryStatisticsComponents::MemSizeBytes& sz) {
+        m_memoryQuery->each([&](flecs::entity e, const MemoryStatisticsComponents::MemSizeBytes& sz) {
             ResourceMemoryRecord row;
             row.bytes = sz.size;
 
@@ -123,7 +136,8 @@ public:
 
 private:
     flecs::world* m_hostWorld;  // null means ORG's tracking world
-    flecs::query<const MemoryStatisticsComponents::MemSizeBytes> m_memoryQuery;
+    // Built, read and released only with the world owned.
+    std::optional<flecs::query<const MemoryStatisticsComponents::MemSizeBytes>> m_memoryQuery;
 };
 }
 
