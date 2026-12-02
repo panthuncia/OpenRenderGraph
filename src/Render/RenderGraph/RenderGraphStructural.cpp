@@ -95,6 +95,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			par.resources.recordAtExecution = d.recordAtExecution || b.m_recordAtExecution;
 			par.resources.preferredQueueKind = ResolveExternalPreferredQueueKind(d);
 			par.resources.queueAssignmentPolicy = ResolveExternalQueueAssignmentPolicy(d);
+			par.resources.queueName = d.queueName;
 			if (logStructuralMaterialize) {
 				spdlog::info("RG structural materialize render pass='{}' referenced resources begin", d.name);
 			}

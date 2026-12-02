@@ -227,6 +227,11 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 		const bool automatic = resources.queueAssignmentPolicy == QueueAssignmentPolicy::Automatic && kindCompatible(kind);
 		if (automatic || kind == resources.preferredQueueKind) compatible.push_back(static_cast<uint32_t>(slot));
 	}
+	// A pass pinned to a named queue (ExternalPassDesc::queueName) runs there alone, whatever that queue's scheduling policy.
+	if (!resources.queueName.empty()) {
+		const auto named = queues.FindNamedOwnedSlot(resources.preferredQueueKind, resources.queueName);
+		if (ToUnderlying(named) < queues.SlotCount()) compatible = {static_cast<uint32_t>(ToUnderlying(named))};
+	}
 	// Pick the pass's device. It is the primary device unless the pass's backend affinity names another one. A preferred
 	// device falls back to the primary when it is not available.
 	const auto& affinity = resources.backendAffinity;

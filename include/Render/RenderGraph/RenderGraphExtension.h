@@ -60,6 +60,10 @@ struct ExternalPassDesc {
 	std::shared_ptr<RenderPass> pass;
 	std::optional<QueueKind> preferredQueueKind;
 	std::optional<QueueAssignmentPolicy> queueAssignmentPolicy;
+	// A queue the extension made (RenderGraph::CreateQueue in Initialize, of the pass's queue kind): the pass runs only there,
+	// also when that queue is ManualOnly. Work on other queues waits for it through the graph's cross-queue waits as usual.
+	// Empty, or no such queue: by kind and policy as above.
+	std::string queueName;
 
 	bool isGeometryPass = false; // Optional: opts pass into statistics tracking for rasterization
 	bool collectStatistics = true;
@@ -122,6 +126,16 @@ struct ExternalPassDesc {
 	ExternalPassDesc PreferQueue(QueueKind queueKind) && {
 		preferredQueueKind = queueKind;
 		queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
+		return std::move(*this);
+	}
+
+	ExternalPassDesc& OnQueue(std::string name) & {
+		queueName = std::move(name);
+		return *this;
+	}
+
+	ExternalPassDesc OnQueue(std::string name) && {
+		queueName = std::move(name);
 		return std::move(*this);
 	}
 

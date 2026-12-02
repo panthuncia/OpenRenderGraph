@@ -1,6 +1,7 @@
 #pragma once
 #include "Render/PreparedPass.h"
 
+#include <string>
 #include <vector>
 #include <unordered_set>
 #include <rhi.h>
@@ -63,6 +64,8 @@ struct PassParameters {
 	bool recordAtExecution = false;
 	QueueKind preferredQueueKind = QueueKind::Graphics;
 	QueueAssignmentPolicy queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
+	// A named queue of preferredQueueKind the pass is pinned to (ExternalPassDesc::queueName); empty: none.
+	std::string queueName;
 	BackendAffinity backendAffinity{};
 };
 using RenderPassParameters = PassParameters;
