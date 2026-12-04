@@ -825,6 +825,9 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		// The frame placement knows other epochs use it, but does not cover it here. Another epoch's graph may have placed it,
 		// so this graph keeps whatever backing it has rather than move it under that graph's executable.
 		bool keepBacking = false;
+		// The frame placement knows it and chose not to place it (a first use that reads, a gated first write). No newer version
+		// would place it either, so it is not uncovered (PlacementSummary::uncovered).
+		bool versionDeclined = false;
 		// The current version of a versioned slot (frame placement only). It is placed only at a frame placement's offset, never
 		// in the graph's own pools. The graph's end never gives it back, since the version outlives the graph. version keeps
 		// the version alive for the plan. Its key in usage summaries holds the version number, so each version is an entry of
@@ -1033,7 +1036,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 	const auto uncoveredCount = [&] {
 		uint32_t count = 0;
 		for (const auto& c : candidates)
-			if (c.eligible && !c.framePlaced && (c.pooled || c.keepBacking)) ++count;
+			if (c.eligible && !c.framePlaced && !c.versionDeclined && (c.pooled || c.keepBacking)) ++count;
 		return count;
 	};
 	// countUncovered false: the first summary, before any version placed anything.
@@ -1119,7 +1122,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			c.pooled = c.ownPooled;
 			c.poolID = c.ownPoolID;
 			c.exclusion = c.ownExclusion;
-			c.framePlaced = c.frameShared = c.keepBacking = c.continues = false;
+			c.framePlaced = c.frameShared = c.keepBacking = c.continues = c.versionDeclined = false;
 			c.frameBlock = UINT32_MAX;
 			c.offset = 0;
 		}
@@ -1178,6 +1181,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			} else if (entry->MultiEpoch()) {
 				// Other epochs use it too, but the version does not place it (a first use that reads, a gated first write).
 				withhold(c);
+				c.versionDeclined = !entry->placed;
 			} else {
 				++frameOwnPath;
 			}
