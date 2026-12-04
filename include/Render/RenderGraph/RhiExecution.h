@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <BasicTelemetry/Tracy.h>
+#include <spdlog/spdlog.h>
 
 namespace org::compiler {
 
@@ -555,6 +556,10 @@ public:
         if (m_inline) a_into.lists.push_back(recorded);
         else a_into.lists.insert(a_into.lists.end(), m_lists.begin(), m_lists.end());
         a_into.signals.insert(a_into.signals.end(), signals.begin(), signals.end());
+        if (m_inline) {
+            m_lastSignalTimeline = signal->handle;
+            m_lastSignalValue = batch.signal.value;
+        }
         return {SubmissionState::Signaled};
     }
     // The queue this packet submits on.
@@ -660,6 +665,12 @@ private:
     mutable uint64_t m_keptUntouched = 0;  // the untouched resources' signature the kept list was recorded with
     mutable std::atomic_bool m_deferredRecorded{false};
     mutable uint64_t m_deferredSignal = 0;  // set by CommitExternal. RecordDeferred commits its passes with it.
+    // An inline late batch: the signal of the submission that last held its list (Gather). BASICRHI_LIST_LIFETIME checks it
+    // is reached before the list is submitted again or begun (CheckInlineListIdle).
+    mutable rhi::TimelineHandle m_lastSignalTimeline{};
+    mutable uint64_t m_lastSignalValue = 0;
+    // Logs (and with BASICRHI_LIST_LIFETIME=2 ends the process) when the inline list's last submission is not reached.
+    void CheckInlineListIdle(const char* a_use) const noexcept;
 };
 
 // One owned recording packet. The binding table transitively owns descriptor
@@ -1417,9 +1428,11 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         }
         if (keyed && m_keptList && allocation.closed && allocation.pool && allocation.pair.list) {
             if (skips == m_keptSkips && untouched == m_keptUntouched && keys == m_keptKeys) {
+                CheckInlineListIdle("kept list submitted again");
                 return allocation.pair.list.Get();
             }
         }
+        CheckInlineListIdle(m_keptList ? "kept list recorded again" : "list recorded again");
         m_keptList = false;
         // A new list at the first submission. A replayable packet records again at each one, into the same list: its last
         // submission is done by then (a list is never pending twice; GraphHost submits a kept recording's copy only once
@@ -1450,6 +1463,53 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
     } catch (...) {
         basic_telemetry::AddCounter("ORG.Execution.InlineRecordingFailures");
         return {};
+    }
+}
+
+inline int OrgListLifetimeMode() noexcept {
+    static const int mode = [] {
+        char value[16]{};
+        const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
+        return n && n < sizeof(value) ? std::atoi(value) : 0;
+    }();
+    return mode;
+}
+
+inline void PreparedRhiExecutionBatch::CheckInlineListIdle(const char* a_use) const noexcept {
+    if (OrgListLifetimeMode() <= 0 || !m_lastSignalValue || !m_lastSignalTimeline.valid()) return;
+    try {
+        // Shows the check ran: the first kept list submitted again, then every 2^k-th.
+        if (std::string_view(a_use) == "kept list submitted again") {
+            static std::atomic<uint64_t> resubmits{0};
+            const uint64_t r = resubmits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((r & (r - 1)) == 0 && (r == 1 || r >= 1024))
+                spdlog::info("ORG list lifetime: kept inline lists submitted again {} times (checked)", r);
+        }
+        // The queue's progress timeline names the device; the batch's signal timeline is read through it.
+        auto timeline = m_queue.Progress().timeline;
+        if (!timeline) return;
+        rhi::Timeline signal{m_lastSignalTimeline};
+        signal.impl = timeline.impl;
+        signal.vt = timeline.vt;
+        const uint64_t completed = signal.GetCompletedValue();
+        if (completed >= m_lastSignalValue) return;
+        static std::atomic<uint64_t> count{0};
+        const uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 256 || (n & (n - 1)) == 0) {
+            std::string passes;
+            for (size_t i = 0; i < m_deferred->passes.size() && i < 8; ++i)
+                passes += (i ? ", '" : "'") + std::string(m_deferred->passes[i].DebugName()) + "'";
+            spdlog::critical("ORG list lifetime #{}: inline late batch {} before its last submission's signal was reached: "
+                             "timeline {} signal {} completed {}; run stable {}; passes: {}",
+                n, a_use, m_lastSignalTimeline.index, m_lastSignalValue, completed, m_deferred->run.Stable(), passes);
+            spdlog::default_logger()->flush();
+        }
+        if (OrgListLifetimeMode() >= 2) {
+            spdlog::critical("ORG list lifetime: BASICRHI_LIST_LIFETIME=2 ends the process");
+            spdlog::default_logger()->flush();
+            std::abort();
+        }
+    } catch (...) {
     }
 }
 

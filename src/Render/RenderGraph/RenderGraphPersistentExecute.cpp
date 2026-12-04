@@ -284,7 +284,13 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 		job.recording.external = inStream;
 		// Inline: the packet records the batch when it submits it, from the queue's shared pool (AcquireCommandLists skips it).
 		job.recording.inlineAtExecution = late && !external;
-		job.recording.keepsList = m_queueRegistry.GetBackend(index) != rhi::Backend::D3D12;
+		// CS_ORG_D3D12_KEEP_LISTS=1 keeps them on D3D12 too: a temporary switch for the list lifetime diagnosis.
+		static const bool d3d12KeepsLists = [] {
+			char value[8]{};
+			const DWORD n = GetEnvironmentVariableA("CS_ORG_D3D12_KEEP_LISTS", value, sizeof(value));
+			return n && n < sizeof(value) && value[0] == '1';
+		}();
+		job.recording.keepsList = m_queueRegistry.GetBackend(index) != rhi::Backend::D3D12 || d3d12KeepsLists;
 		if (job.recording.inlineAtExecution) job.recording.allocation->pool = job.pool;
 		job.recording.bindings = segment.bindings;
 		job.recording.run = run.execution.options.run.value_or(RunRef::Unleased(frameIndex));
