@@ -1429,6 +1429,17 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         if (keyed && m_keptList && allocation.closed && allocation.pool && allocation.pair.list) {
             if (skips == m_keptSkips && untouched == m_keptUntouched && keys == m_keptKeys) {
                 CheckInlineListIdle("kept list submitted again");
+                // CS_ORG_KEPT_LIST_DELAY_US: spins this long, standing in for the time a recording would take (temporary, for
+                // the list lifetime diagnosis: does the time, rather than the new list, avoid the D3D12 hang?).
+                static const int64_t delayUs = [] {
+                    char value[16]{};
+                    const DWORD n = GetEnvironmentVariableA("CS_ORG_KEPT_LIST_DELAY_US", value, sizeof(value));
+                    return n && n < sizeof(value) ? static_cast<int64_t>(std::atoll(value)) : int64_t{0};
+                }();
+                if (delayUs > 0) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delayUs);
+                    while (std::chrono::steady_clock::now() < until) {}
+                }
                 return allocation.pair.list.Get();
             }
         }
