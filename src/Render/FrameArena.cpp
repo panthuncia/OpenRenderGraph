@@ -223,8 +223,13 @@ void FrameArena::ReleaseRunLocked(RunRegions& run) {
 	m_stats.runs -= 1;
 }
 
+bool FrameArena::Retired(const RunRef& run) const noexcept {
+	return run.Leased() && !run.Stable() && run.lease < kRetiredSlots && m_retired[run.lease].load(std::memory_order_acquire) >= run.generation;
+}
+
 void FrameArena::ReleaseRun(uint32_t lease, uint32_t generation) {
 	std::scoped_lock lock(m_mutex);
+	if (lease < kRetiredSlots && m_retired[lease].load(std::memory_order_relaxed) < generation) m_retired[lease].store(generation, std::memory_order_release);
 	if (lease >= m_runs.size() || m_runs[lease].generation != generation) return;
 	ReleaseRunLocked(m_runs[lease]);
 }

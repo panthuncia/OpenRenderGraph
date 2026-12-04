@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -81,6 +82,9 @@ public:
 	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes);
 	// The host retired the run's lease: its regions are free.
 	void ReleaseRun(uint32_t lease, uint32_t generation);
+	// Whether the run's lease retired: a region asked for it now would be memory the arena hands to other runs. A stable run
+	// never retires. Any thread, without the arena's lock.
+	bool Retired(const RunRef& run) const noexcept;
 
 	// Frees chunks that stayed empty for more than idleCalls calls, keeping one spare. The host calls it once a frame.
 	void Trim(uint32_t idleCalls = 240);
@@ -113,6 +117,9 @@ private:
 	Chunk* m_current = nullptr;        // where leased runs bump-allocate
 	Chunk* m_currentPinned = nullptr;  // where pinned regions bump-allocate
 	std::vector<RunRegions> m_runs;    // by lease index
+	// By lease index: the newest generation whose run retired (ReleaseRun). Generations only grow, so a run at or below it is over.
+	static constexpr uint32_t kRetiredSlots = 4096;
+	std::unique_ptr<std::atomic<uint32_t>[]> m_retired = std::make_unique<std::atomic<uint32_t>[]>(kRetiredSlots);
 	std::vector<PendingFree> m_pending;
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;

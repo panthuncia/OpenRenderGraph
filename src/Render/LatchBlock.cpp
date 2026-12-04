@@ -1,6 +1,7 @@
 #include "Render/LatchBlock.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -10,6 +11,7 @@
 #include "Resources/Buffers/Buffer.h"
 
 #include <rhi_feature_info.h>
+#include <spdlog/spdlog.h>
 
 namespace org {
 
@@ -241,6 +243,14 @@ LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 		// A host-only run's region handed out: whoever asked may write any of it.
 		if (IsHostOnly(run.lease) && std::exchange(m_stableHigh[run.lease], region.size) == 0) NoteLive(this, run.lease);
 		return region;
+	}
+	// A run whose lease retired: its region went back to the arena, which may have handed it to another run. Logged, since the GPU
+	// then reads (or the host writes) another run's values. Diagnostic: it names the block and the run.
+	if (m_arena->Retired(run)) {
+		static std::atomic<uint32_t> reports{ 0 };
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 32)
+			spdlog::error("[ORG] latch block '{}': run {}/{} asked for its region after its lease retired; that memory may hold another run's values (logged 32 times)",
+				m_name, run.lease, run.generation);
 	}
 	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
 	auto& entry = m_runs[run.lease];
