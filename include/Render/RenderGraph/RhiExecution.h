@@ -794,6 +794,10 @@ struct OwnedRecordingList {
     // other lists for the same queue. A replayable packet whose passes are all keyed by their skip answers
     // (PreparedPass::KeyedBySkip) submits its list again, without recording, while the answers are unchanged.
     bool inlineAtExecution = false;
+    // An inline replayable packet may keep its list between submissions (the keyed resubmission above). False on D3D12, where a
+    // kept list submitted again hangs the GPU in its draws and dispatches once the resources around it were replaced (a settings
+    // change, a load); each submission records it there. CS's plans/d3d12hang.md has the evidence.
+    bool keepsList = true;
     // Record for resubmission, when every pass of the packet is replayable (PreparedRhiExecutionBatch's replayable
     // packets). The list then has no profiler GPU zones or ranges, because a resubmission would write their queries
     // again. Nothing a list records may name a resource its recording does not own. Its statistics queries, if any, are
@@ -1345,7 +1349,7 @@ inline PreparedRhiExecutionBatch::PreparedRhiExecutionBatch(uint32_t queueSlot, 
         && std::all_of(m_deferred->passes.begin(), m_deferred->passes.end(), [](const PreparedPass& pass) { return pass.IsReplayable(); });
     if (!m_replayable) m_submissionEffects = m_deferred->passes;
     // Only on a stable run, whose latch regions are pinned: a pass keyed by its skips may record a latch region's address.
-    m_keyedBySkips = m_inline && m_replayable && m_deferred->run.Stable();
+    m_keyedBySkips = m_inline && m_replayable && m_deferred->keepsList && m_deferred->run.Stable();
     for (uint32_t pass = 0; pass < m_deferred->passes.size(); ++pass)
         if (!m_deferred->passes[pass].KeyedBySkip()) m_unkeyedPasses.push_back(pass);
 }
