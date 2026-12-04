@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -58,8 +59,10 @@ public:
 	Region At(const RunRef& run) const;
 	uint64_t Offset(const RunRef& run) const { return At(run).offset; }
 	uint32_t SrvIndex(const RunRef& run) const { return At(run).srvIndex; }
+	// The run's region for the host to write. ORG_LATCH_WRITE_CHECK checks it as a write.
 	std::span<std::byte> Bytes(const RunRef& run) const {
 		const auto region = At(run);
+		if (run.Stable() && !m_buffer && WriteCheckEnabled()) CheckStableWrite(run.lease, region, 0, region.size, "Bytes");
 		return {region.mapped, region.size};
 	}
 	// Zeroes the run's region. A host-only run's (MarkHostOnlyRun) only as far as anything was written to it, which it then resets,
@@ -96,6 +99,14 @@ public:
 	// regions are plain cached host memory, not the arena's GPU-visible memory, so reading them back (CopyStableRun) is cheap. Such a
 	// region has no buffer or view; nothing may record GPU work that reads it. Call before any region of the index is made.
 	static void MarkHostOnlyRun(uint32_t lease);
+
+	// Diagnostic, ORG_LATCH_WRITE_CHECK=1 (2 also ends the process at the first event). The host's test of a stable run's last
+	// submission: it returns false, with the fence values in `detail`, while GPU work that read the lease's regions may still run.
+	// Every host write into a stable run's GPU-visible regions (Write, CopyStableRun's target, ZeroStableRun) asks it, and an
+	// event is logged with the block, the region and the run. A host sets it once; an empty function clears it.
+	using StableRunProbe = std::function<bool(uint32_t lease, std::string& detail)>;
+	static void SetStableRunProbe(StableRunProbe probe);
+	static bool WriteCheckEnabled() noexcept;
 	// A dedicated block's buffer, its view and its bytes (null, 0 and empty for an arena block).
 	const std::shared_ptr<Buffer>& Resource() const noexcept { return m_buffer; }
 	uint32_t SrvIndex() const noexcept { return m_srvIndex; }
@@ -121,6 +132,8 @@ private:
 	mutable std::vector<uint32_t> m_stableHigh;
 	// The stable run's region at lease index `lease`, made (zeroed) if needed. Under m_mutex.
 	Region StableRegion(uint32_t lease) const;
+	// ORG_LATCH_WRITE_CHECK: asks the probe before a host write into the stable run's region at lease (see SetStableRunProbe).
+	void CheckStableWrite(uint32_t lease, const Region& region, uint32_t offset, uint32_t bytes, const char* what) const;
 	// A dedicated block's buffer.
 	uint32_t m_srvIndex = 0;
 	std::shared_ptr<Buffer> m_buffer;

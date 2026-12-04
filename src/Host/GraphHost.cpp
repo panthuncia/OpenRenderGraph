@@ -67,6 +67,45 @@ bool PointsReached(const TimelinePoints& points) {
 	return true;
 }
 
+// ORG_LATCH_WRITE_CHECK: each lease index's last submitted points, which LatchBlock's probe compares with the timelines' completed
+// values before a host write into the lease's stable regions. Kept apart from RunLease::points, which retirement clears.
+struct LatchProbeTable {
+	std::mutex mutex;
+	std::vector<std::pair<TimelinePoints, uint64_t>> leases;  // by lease index: the points and the submission number
+};
+LatchProbeTable& LatchProbe() {
+	static LatchProbeTable table;
+	return table;
+}
+void NoteLatchPoints(uint32_t index, const TimelinePoints& points, uint64_t submission) {
+	if (!LatchBlock::WriteCheckEnabled()) return;
+	auto& table = LatchProbe();
+	std::scoped_lock lock(table.mutex);
+	if (table.leases.size() <= index) table.leases.resize(size_t{index} + 1);
+	table.leases[index] = {points, submission};
+}
+bool LatchPointsReached(uint32_t lease, std::string& detail) {
+	TimelinePoints points;
+	uint64_t submission = 0;
+	{
+		auto& table = LatchProbe();
+		std::scoped_lock lock(table.mutex);
+		if (lease >= table.leases.size()) return true;
+		points = table.leases[lease].first;
+		submission = table.leases[lease].second;
+	}
+	bool reached = true;
+	for (const auto& [timeline, value] : points) {
+		if (!timeline || !*timeline) continue;
+		const uint64_t completed = (*timeline)->GetCompletedValue();
+		if (completed == UINT64_MAX || completed >= value) continue;
+		reached = false;
+		detail += fmt::format("{}timeline {} completed {} < {}", detail.empty() ? "" : "; ", static_cast<const void*>(timeline.get()), completed, value);
+	}
+	if (!reached) detail += fmt::format(" (submission #{})", submission);
+	return reached;
+}
+
 // Completed values read once per timeline, for a pass over many leases: each read is a driver call.
 struct CompletedValues {
 	std::vector<std::pair<const rhi::TimelinePtr*, uint64_t>> values;
@@ -506,6 +545,10 @@ GraphHost::GraphHost(Desc desc)
 	if (!m_desc.runtime) throw std::invalid_argument("GraphHost requires a runtime");
 	m_device = m_desc.runtime->Device();
 	m_leaseTable = std::make_unique<std::atomic<RunLease*>[]>(Runtime::kMaxSlots);
+	if (LatchBlock::WriteCheckEnabled()) {
+		LatchBlock::SetStableRunProbe(&LatchPointsReached);
+		spdlog::info("[ORG] latch write check on (ORG_LATCH_WRITE_CHECK): host writes into stable runs' regions are checked against their last submission");
+	}
 	// A graph per epoch, in the frame's order; one of every pass without epochs.
 	if (m_desc.epochOrder.empty()) m_instances.emplace_back();
 	for (const auto epoch : m_desc.epochOrder) {
@@ -528,6 +571,7 @@ GraphHost::GraphHost(Desc desc)
 GraphHost::~GraphHost() {
 	// Nothing queued is completed from here on: its callers may be torn down before the host.
 	m_ending = true;
+	if (LatchBlock::WriteCheckEnabled()) LatchBlock::SetStableRunProbe({});
 	m_recordingQueue->accepting.store(false, std::memory_order_release);
 	// What the submission thread still holds is finished first: it submits on the async state that StopAsync ends.
 	StopSubmitThread();
@@ -2393,6 +2437,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 			const auto queueSlot = static_cast<QueueSlotIndex>(static_cast<uint8_t>(queueIndex));
 			if (const auto next = queues.GetCurrentFenceValue(queueSlot); next > 1) lease.points.emplace_back(queues.GetFenceOwner(queueSlot), next - 1);
 		}
+		NoteLatchPoints(lease.index, lease.points, 0);
 		{
 			std::scoped_lock lock(m_leaseMutex);
 			lease.state = RunLease::State::Submitted;
@@ -2414,6 +2459,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		}
 		lease.hostFrame = m_frameNumber;
 		lease.submission = ++m_submissions;
+		NoteLatchPoints(lease.index, lease.points, lease.submission);
 		lease.seal = m_sealsPushed.load(std::memory_order_relaxed);
 		if (heldResources) {
 			const auto& owner = m_uncertainExecutionOwners.back();
@@ -2900,6 +2946,7 @@ void GraphHost::StartAsync() {
 							lease.points.emplace_back(graph.GetQueueRegistry().GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queue))), value);
 						lease.hostFrame = RenderGraph::PersistentTicketHostFrame(*message.ticket);
 						lease.submission = message.number;
+						NoteLatchPoints(lease.index, lease.points, message.number);
 						lease.seal = message.seal;
 						state->submissionsSeen = (std::max)(state->submissionsSeen, message.number);
 						if (state->outstanding[message.epochIndex] == message.ticket) state->outstanding[message.epochIndex].reset();

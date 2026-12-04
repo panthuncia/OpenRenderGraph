@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -86,6 +87,63 @@ void AppendStableAt(uint32_t lease, std::vector<const LatchBlock*>& out) {
 }
 }
 
+namespace {
+// ORG_LATCH_WRITE_CHECK: 0 off, 1 logs, 2 logs and ends the process.
+int WriteCheckLevel() {
+	static const int level = [] {
+		char value[8]{};
+		const DWORD n = GetEnvironmentVariableA("ORG_LATCH_WRITE_CHECK", value, sizeof(value));
+		return n && n < sizeof(value) ? std::atoi(value) : 0;
+	}();
+	return level;
+}
+std::mutex& ProbeMutex() {
+	static std::mutex mutex;
+	return mutex;
+}
+LatchBlock::StableRunProbe& Probe() {
+	static LatchBlock::StableRunProbe probe;
+	return probe;
+}
+std::atomic<uint64_t> g_checked{0};
+std::atomic<uint64_t> g_events{0};
+}
+
+bool LatchBlock::WriteCheckEnabled() noexcept { return WriteCheckLevel() > 0; }
+
+void LatchBlock::SetStableRunProbe(StableRunProbe probe) {
+	std::scoped_lock lock(ProbeMutex());
+	Probe() = std::move(probe);
+}
+
+void LatchBlock::CheckStableWrite(uint32_t lease, const Region& region, uint32_t offset, uint32_t bytes, const char* what) const {
+	if (!WriteCheckLevel() || !bytes || !region.buffer) return;
+	std::string detail;
+	bool done = true;
+	{
+		std::scoped_lock lock(ProbeMutex());
+		if (!Probe()) return;
+		done = Probe()(lease, detail);
+	}
+	const auto checked = g_checked.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (done) {
+		if ((checked & 0xFFFF) == 0)
+			spdlog::info("[ORG] latch write check: {} host writes into stable runs' regions checked, {} while the GPU could still read them",
+				checked, g_events.load(std::memory_order_relaxed));
+		return;
+	}
+	const auto events = g_events.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (events <= 64)
+		spdlog::error("[ORG] latch write check: {} into block '{}' run lease {} (chunk view {}, region offset {}, bytes {}+{}) while its last submission "
+			"may still read it: {} (event {}, logged 64 times)",
+			what, m_name, lease, region.srvIndex, region.offset, offset, bytes, detail, events);
+	if (WriteCheckLevel() >= 2) {
+		spdlog::critical("[ORG] latch write check: ORG_LATCH_WRITE_CHECK=2 ends the process");
+		spdlog::default_logger()->flush();
+		std::abort();
+	}
+}
+
 void LatchBlock::ZeroStableRun(uint32_t lease) {
 	std::scoped_lock registry(RegistryMutex());
 	// A host-only run's region is cleared only as far as anything was written to it (m_stableHigh): only its live blocks. Any other
@@ -103,6 +161,7 @@ void LatchBlock::ZeroStableRun(uint32_t lease) {
 		if (lease >= block->m_stable.size() || !block->m_stable[lease]) continue;
 		auto& high = block->m_stableHigh[lease];
 		const uint32_t bytes = hostOnly ? high : block->m_stable[lease].size;
+		if (!hostOnly) block->CheckStableWrite(lease, block->m_stable[lease], 0, bytes, "ZeroStableRun");
 		if (bytes) std::memset(block->m_stable[lease].mapped, 0, bytes);
 		high = 0;
 	}
@@ -148,6 +207,7 @@ void LatchBlock::CopyStableRun(uint32_t from, uint32_t to) {
 		if (!written && !left) continue;
 		const Region target = block->StableRegion(to);
 		const uint32_t copied = (std::min)(written, target.size);
+		block->CheckStableWrite(to, target, 0, (std::max)(copied, (std::min)(left, target.size)), "CopyStableRun");
 		if (copied) std::memcpy(target.mapped, block->m_stable[from].mapped, copied);
 		if (left > copied) std::memset(target.mapped + copied, 0, (std::min)(left, target.size) - copied);
 		block->m_stableHigh[to] = copied;
@@ -264,6 +324,7 @@ LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 void LatchBlock::Zero(const RunRef& run) const {
 	if (m_buffer || !run.Stable() || !IsHostOnly(run.lease)) {
 		const auto region = At(run);
+		if (!m_buffer && run.Stable()) CheckStableWrite(run.lease, region, 0, region.size, "Zero");
 		std::memset(region.mapped, 0, region.size);
 		return;
 	}
@@ -287,6 +348,7 @@ void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::
 	}
 	std::scoped_lock lock(m_mutex);
 	const auto region = StableRegion(run.lease);
+	CheckStableWrite(run.lease, region, offset, static_cast<uint32_t>(bytes.size()), "Write");
 	std::memcpy(region.mapped + offset, bytes.data(), bytes.size());
 	auto& high = m_stableHigh[run.lease];
 	if (!high && !bytes.empty()) NoteLive(this, run.lease);
