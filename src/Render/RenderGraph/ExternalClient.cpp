@@ -23,15 +23,41 @@ struct ExternalClient::SlotState {
 // backing (RotationKeyOfResource), range and state. Consecutive uploads usually touch the same backings, so a hit skips
 // capturing bindings and building. The bindings' captured states may be out of date by then, but admission only uses them
 // for a backing the ledgers don't know yet.
+// A publication's bindings hold their backings' allocations. So an entry goes once a resource it was built from is gone or
+// has another backing: its key can never match again, and it would keep the old memory alive. Native mode makes few
+// external submissions once a scene settles, so without this a texture made again at each window resize stayed in memory.
 struct ExternalClient::PublicationCache {
 	static constexpr size_t kEntries = 32;
+	struct Source {
+		std::weak_ptr<Resource> resource;  // empty for a resource no shared_ptr owns; such a source is never stale
+		RotationKey backing;
+		bool tracked = false;
+	};
 	struct Entry {
 		std::vector<uint64_t> key;
 		std::shared_ptr<const persistent::SelectedPublication> publication;
+		std::vector<Source> sources;
 		uint64_t lastUse = 0;
 	};
 	std::vector<Entry> entries;
 	uint64_t clock = 0;
+
+	// Drops the entries a resource of which is gone. Cheap: no lock is taken.
+	void DropExpired() {
+		std::erase_if(entries, [](const Entry& entry) {
+			return std::ranges::any_of(entry.sources, [](const Source& source) { return source.tracked && source.resource.expired(); });
+		});
+	}
+	// Drops the entries a resource of which is gone or has another backing now.
+	void DropStale() {
+		std::erase_if(entries, [](const Entry& entry) {
+			return std::ranges::any_of(entry.sources, [](const Source& source) {
+				if (!source.tracked) return false;
+				const auto resource = source.resource.lock();
+				return !resource || !(RotationKeyOfResource(*resource) == source.backing);
+			});
+		});
+	}
 };
 
 ExternalClient::ExternalClient(Desc desc) : m_desc(std::move(desc)) {
@@ -151,6 +177,7 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	}
 	basic_telemetry::AddCounter("ORG.ExternalClient.Accesses", static_cast<int64_t>(accesses.size()));
 	auto& cache = *m_publications;
+	cache.DropExpired();
 	std::shared_ptr<const persistent::SelectedPublication> publication;
 	auto found = cachePublication ? std::ranges::find(cache.entries, key, &PublicationCache::Entry::key) : cache.entries.end();
 	if (found != cache.entries.end()) {
@@ -175,9 +202,19 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 		publication = persistent::BuildExternalPublication(*m_empty, queues, slotIndex, lowered, *m_workspace);
 		if (!publication) throw std::runtime_error("ExternalClient publication failed to build");
 		if (cachePublication) {
+			cache.DropStale();
 			if (cache.entries.size() >= PublicationCache::kEntries)
 				cache.entries.erase(std::ranges::min_element(cache.entries, {}, &PublicationCache::Entry::lastUse));
-			cache.entries.push_back({std::move(key), publication, ++cache.clock});
+			std::vector<PublicationCache::Source> sources;
+			sources.reserve(accesses.size());
+			for (const auto& access : accesses) {
+				PublicationCache::Source source;
+				source.resource = access.resource->weak_from_this();
+				source.tracked = !source.resource.expired();
+				if (source.tracked) source.backing = RotationKeyOfResource(*access.resource);
+				sources.push_back(std::move(source));
+			}
+			cache.entries.push_back({std::move(key), publication, std::move(sources), ++cache.clock});
 		}
 	}
 
