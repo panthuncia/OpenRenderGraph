@@ -671,6 +671,11 @@ private:
     mutable uint64_t m_lastSignalValue = 0;
     // Logs (and with BASICRHI_LIST_LIFETIME=2 ends the process) when the inline list's last submission is not reached.
     void CheckInlineListIdle(const char* a_use) const noexcept;
+    // For RecordInline's zone: "<reason> <first pass> +<other passes> [<pass the reason names>]". The reason is one of
+    // kept, first, was-unkeyed, not-replayable, keeps-off, unstable-run, unkeyed-pass-runs, skips-changed,
+    // untouched-changed, key-changed.
+    // The text is kept per thread until the next call.
+    const std::string& InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed, const std::vector<uint64_t>& a_keys) const;
 };
 
 // One owned recording packet. The binding table transitively owns descriptor
@@ -1426,6 +1431,11 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
             keys.reserve(m_deferred->passes.size());
             for (const auto& pass : m_deferred->passes) keys.push_back(pass.RecordKey(context));
         }
+        // For the profiler: the zone's text names the batch and why its list is kept or recorded.
+        if (BT_TRACY_CONNECTED()) {
+            const auto& why = InlineReason(skips, untouched, keyed, keys);
+            BT_ZONE_TEXT(why.data(), why.size());
+        }
         if (keyed && m_keptList && allocation.closed && allocation.pool && allocation.pair.list) {
             if (skips == m_keptSkips && untouched == m_keptUntouched && keys == m_keptKeys) {
                 CheckInlineListIdle("kept list submitted again");
@@ -1475,6 +1485,40 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         basic_telemetry::AddCounter("ORG.Execution.InlineRecordingFailures");
         return {};
     }
+}
+
+inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed,
+    const std::vector<uint64_t>& a_keys) const {
+    const auto& passes = m_deferred->passes;
+    const auto& allocation = *m_deferred->allocation;
+    const char* reason = "kept";
+    size_t named = SIZE_MAX;  // the pass the reason is about
+    const auto firstDifferent = [](const auto& a, const auto& b) {
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) if (a[i] != b[i]) return i;
+        return SIZE_MAX;
+    };
+    if (!m_replayable) reason = "not-replayable";
+    else if (!m_deferred->keepsList) reason = "keeps-off";
+    else if (!m_deferred->run.Stable()) reason = "unstable-run";
+    else if (!a_keyed) {
+        reason = "unkeyed-pass-runs";
+        for (const auto pass : m_unkeyedPasses) if (!a_skips[pass]) { named = pass; break; }
+    } else if (!m_keptList || !allocation.closed || !allocation.pool || !allocation.pair.list)
+        reason = m_deferredRecorded.load(std::memory_order_relaxed) ? "was-unkeyed" : "first";
+    else if (a_skips != m_keptSkips) {
+        reason = "skips-changed";
+        named = firstDifferent(a_skips, m_keptSkips);
+    } else if (a_untouched != m_keptUntouched) reason = "untouched-changed";
+    else if (a_keys != m_keptKeys) {
+        reason = "key-changed";
+        named = firstDifferent(a_keys, m_keptKeys);
+    }
+    thread_local std::string text;
+    text.assign(reason).push_back(' ');
+    text.append(passes.front().DebugName());
+    if (passes.size() > 1) text.append(" +").append(std::to_string(passes.size() - 1));
+    if (named < passes.size()) text.append(" [").append(passes[named].DebugName()).push_back(']');
+    return text;
 }
 
 inline int OrgListLifetimeMode() noexcept {
