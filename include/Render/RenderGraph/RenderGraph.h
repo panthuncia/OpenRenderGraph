@@ -537,6 +537,12 @@ private:
 		rhi::TimelinePoint signal{};
 		bool withBatches = false;  // set when they went in the ticket's first submission
 	};
+	// After the ticket's commit, on the thread that committed it, before the ticket goes to the submitting thread: records its inline
+	// late batches (SetInlineAtExecution). For each segment with one it asks the passes' skip answers once, finds the untouched
+	// resources from the ticket's own backings (its publication's and its frame rebindings: no ledger), keeps both for
+	// SubmitPersistentTicket, and records each inline batch's list (PreparedRhiExecutionBatch::RecordAhead). So the submitting
+	// thread admits, records the handoff barriers and submits, and records no pass. Not for an external epoch's ticket.
+	void RecordPersistentTicketLate(PersistentTicket& ticket);
 	bool SubmitPersistentTicket(PersistentTicket& ticket, std::span<uint64_t> nextQueueValues, PersistentTicketSubmission& out,
 		std::pair<uint32_t, uint64_t> uploadsDone = {UINT32_MAX, 0}, uint64_t frameWait = 0, bool streamUploads = false,
 		SubmitCarry* carry = nullptr, bool carryOut = false, TicketUploads* uploads = nullptr);

@@ -398,11 +398,23 @@ uint64_t RenderGraph::TakeSubmitCarryJoins(SubmitCarry& carry) noexcept { return
 namespace {
 // The held group while this thread records an inline late batch (SubmitPersistentTicket).
 thread_local void* t_recordingCarry = nullptr;  // a RenderGraph::SubmitCarry
+// Set while this thread records a ticket's inline late batches after its commit (RecordPersistentTicketLate).
+thread_local bool t_recordingLate = false;
 }
 
 bool RenderGraph::FlushRecordingSubmitCarry() {
+	// A pass recorded after the commit that submits work of its own would reach the queue ahead of the tickets the submitting
+	// thread still holds, and ahead of its own ticket's earlier batches. No pass does; one that starts to is an error.
+	if (t_recordingLate) {
+		basic_telemetry::AddCounter("ORG.Persistent.SubmitWhileRecordingLate");
+		static std::atomic_bool logged{false};
+		if (!logged.exchange(true))
+			spdlog::error("ORG: a pass recorded after its run's commit submitted work of its own (ExternalClient); it reaches the queue ahead of "
+				"earlier batches");
+	}
 	return !t_recordingCarry || FlushSubmitCarry(*static_cast<SubmitCarry*>(t_recordingCarry));
 }
+
 
 bool RenderGraph::FlushSubmitCarry(SubmitCarry& carry, uint32_t* merged) {
 	if (merged) *merged = carry.tickets;
@@ -428,6 +440,86 @@ void ResetInner(std::vector<std::vector<T>>& outer, size_t count) {
 	outer.resize(count);
 	for (auto& inner : outer) inner.clear();
 }
+}
+
+void RenderGraph::RecordPersistentTicketLate(PersistentTicket& ticket) {
+	if (ticket.external) return;
+	auto& state = *m_compilerState->persistent;
+	for (auto& segment : ticket.segments) {
+		if (!segment.recording || !segment.admission.publication) continue;
+		const auto& packets = segment.recording->packets;
+		if (!std::ranges::any_of(packets, [](const auto& packet) { const auto* rhi = RhiOf(packet); return rhi && rhi->Inline(); })) continue;
+		BT_ZONE_SCOPE("ORG.Persistent.RecordTicketLate");
+		struct Recording {
+			Recording() { t_recordingLate = true; }
+			~Recording() { t_recordingLate = false; }
+		} recordingLate;
+		const auto& publication = *segment.admission.publication;
+		const auto& graph = *publication.executable->graph;
+		const auto batchCount = static_cast<uint32_t>(graph.batches.size());
+		auto& late = segment.late;
+		late = {};
+		try {
+			ResetInner(late.skips, batchCount);
+			// As SubmitPersistentTicket finds them at the admission (its comment there): the late batches' answers, asked once, and
+			// the resources every use of which is skipped, whose barriers no list records.
+			if (!state.admission->ExternalHomeStates() && !diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed)) {
+				const auto* ahead = segment.recording->ahead.get();
+				std::vector<uint8_t> lateBatches(batchCount, 0);
+				bool lateSkips = false;
+				for (uint32_t batch = 0; batch < batchCount; ++batch) {
+					const auto* packet = batch < packets.size() ? RhiOf(packets[batch]) : nullptr;
+					if (packet && packet->Inline()) {
+						packet->AskSkips(late.skips[batch]);
+						lateBatches[batch] = 1;
+						lateSkips = lateSkips || std::ranges::any_of(late.skips[batch], [](uint8_t skip) { return skip != 0; });
+					} else if (ahead) {
+						const auto& snapshot = *segment.recording->snapshot;
+						for (const auto pass : graph.batches[batch].passes) {
+							const auto prepared = graph.structure->passes.at(pass).preparedPassIndex;
+							late.skips[batch].push_back(prepared < snapshot.passes.size() && snapshot.passes[prepared].SkippedAhead() ? 1 : 0);
+						}
+					}
+				}
+				if (lateSkips || ahead) {
+					const auto& recording = *segment.recording;
+					thread_local std::vector<uint8_t> flat;
+					flat.clear();
+					for (const auto& batch : late.skips) flat.insert(flat.end(), batch.begin(), batch.end());
+					if (recording.lateUntouchedPublication != segment.admission.publication || recording.lateUntouchedRebindings != segment.rebindings
+						|| recording.lateUntouchedSkips != flat) {
+						// The backings the admission will have: the publication's, with the ticket's frame rebindings in place.
+						const auto backings = publication.AdmissionBackings().first;
+						std::vector<std::pair<uint32_t, const compiler::PreparedBackingState*>> overrides;
+						for (const auto& rebinding : persistent::RebindingsOf(segment.rebindings))
+							overrides.emplace_back(publication.executable->resourceIndexBySlot.at(rebinding.slot.index), &rebinding.backing);
+						recording.lateUntouched = compiler::FindUntouched(graph, *backings, late.skips, lateBatches, ahead, overrides);
+						recording.lateUntouchedSkips = flat;
+						recording.lateUntouchedPublication = segment.admission.publication;
+						recording.lateUntouchedRebindings = segment.rebindings;
+					}
+					late.untouched = recording.lateUntouched;
+				}
+				late.untouchedChecked = true;
+			} else {
+				for (uint32_t batch = 0; batch < batchCount && batch < packets.size(); ++batch)
+					if (const auto* packet = RhiOf(packets[batch]); packet && packet->Inline()) packet->AskSkips(late.skips[batch]);
+			}
+		} catch (const std::exception& e) {
+			// Nothing is recorded yet: the submission asks and records as it would without this step.
+			late = {};
+			basic_telemetry::AddCounter("ORG.Persistent.RecordTicketLateFailures");
+			static std::atomic_bool logged{false};
+			if (!logged.exchange(true))
+				spdlog::error("ORG: a ticket's late batches could not be prepared after its commit ({}); its submission records them", e.what());
+			continue;
+		}
+		late.ready = true;
+		// A failed recording leaves the batch for its submission to abandon (Gather).
+		for (uint32_t batch = 0; batch < batchCount && batch < packets.size(); ++batch)
+			if (const auto* packet = RhiOf(packets[batch]); packet && packet->Inline())
+				(void)packet->RecordAhead(late.skips[batch], late.untouched.Empty() ? nullptr : &late.untouched);
+	}
 }
 
 bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uint64_t> nextQueueValues, PersistentTicketSubmission& out,
@@ -490,7 +582,12 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 		auto& skips = scratch.skips;
 		ResetInner(skips, batchCount);
 		compiler::UntouchedResources untouched;
-		if (!ticket.external && !state.admission->ExternalHomeStates()
+		if (segment.late.ready) {
+			// Found when the late batches were recorded after the commit (RecordPersistentTicketLate), from the same backings.
+			for (uint32_t batch = 0; batch < batchCount && batch < segment.late.skips.size(); ++batch) skips[batch] = segment.late.skips[batch];
+			untouched = segment.late.untouched;
+			if (segment.late.untouchedChecked) admission.unmoved = untouched.indices;
+		} else if (!ticket.external && !state.admission->ExternalHomeStates()
 			&& !diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed)) {
 			BT_ZONE_SCOPE("ORG.Persistent.TicketUntouched");
 			const auto& packets = segment.recording->packets;

@@ -4265,6 +4265,12 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 	commit.context = m_submissionContext;
 	commit.ticket = std::move(ticket);
 	lap(m_lastTimings.checkUs);
+	// The ticket's inline late batches are recorded here, after the commit they read, on the thread that made it. The submitting
+	// thread then admits and submits finished lists.
+	if (!commit.external) {
+		BT_ZONE_SCOPE("ORG.Host.RecordLate");
+		graph.RecordPersistentTicketLate(*commit.ticket);
+	}
 	return commit;
 }
 

@@ -979,7 +979,8 @@ bool BackingStateAdmissionLedger::CommitCells(StateGrid& grid, const PreparedSta
 }
 
 UntouchedResources FindUntouched(const Schedule& graph, std::span<const PreparedBackingState> backings,
-    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late, const UntouchedResources* ahead) {
+    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late, const UntouchedResources* ahead,
+    std::span<const std::pair<uint32_t, const PreparedBackingState*>> overrides) {
     UntouchedResources result;
     if (!graph.structure) return result;
     const auto& passes = graph.structure->passes;
@@ -1010,7 +1011,8 @@ UntouchedResources FindUntouched(const Schedule& graph, std::span<const Prepared
     uint64_t signature = 1469598103934665603ull;
     for (uint32_t resource = 0; resource < count; ++resource) {
         if (state[resource] != 1) continue;
-        const auto& backing = backings[resource];
+        const auto overridden = std::ranges::find(overrides, resource, &std::pair<uint32_t, const PreparedBackingState*>::first);
+        const auto& backing = overridden != overrides.end() ? *overridden->second : backings[resource];
         if (!backing.resource.valid() || backing.exempt) continue;
         result.indices.push_back(resource);
         result.keys.push_back(Key(backing.resource));

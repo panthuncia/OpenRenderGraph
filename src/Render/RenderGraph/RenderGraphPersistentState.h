@@ -223,6 +223,13 @@ struct RenderGraph::PersistentRecording {
 	mutable std::vector<uint8_t> untouchedSkips;
 	mutable uint64_t untouchedBackings = 0;
 	mutable compiler::UntouchedResources untouched;
+	// Likewise for RecordPersistentTicketLate, which finds them before the admission: keyed by the publication and the frame
+	// rebindings, which give the backings (held, so a later one at the same address is not taken for them). The committing
+	// thread's: a recording serves one run at a time.
+	mutable std::vector<uint8_t> lateUntouchedSkips;
+	mutable std::shared_ptr<const persistent::SelectedPublication> lateUntouchedPublication;
+	mutable persistent::SharedFrameRebindings lateUntouchedRebindings;
+	mutable compiler::UntouchedResources lateUntouched;
 	// Likewise the batches that wait for the frame's values (persistent::FrameWaitReaders), and the backing set they were found for.
 	mutable std::vector<uint8_t> frameReaders;
 	mutable uint64_t frameReadersBackings = 0;
@@ -274,6 +281,14 @@ struct RenderGraph::PersistentTicket {
 		persistent::SharedFrameRebindings rebindings;
 		bool admitted = false;   // admission is the submission's, pending
 		bool committed = false;  // and committed
+		// What RecordPersistentTicketLate found for the segment's inline late batches, which SubmitPersistentTicket uses as found:
+		// each batch's skip answers, and the resources no running pass touches (untouchedChecked: they were looked for).
+		struct Late {
+			bool ready = false;
+			bool untouchedChecked = false;
+			std::vector<std::vector<uint8_t>> skips;
+			compiler::UntouchedResources untouched;
+		} late;
 	};
 	std::vector<Segment> segments;
 	// The first pass whose preparation cannot be checked (no revision hash, hosted or captured): diagnostics for a stale ticket.

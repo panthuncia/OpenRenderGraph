@@ -275,8 +275,10 @@ struct UntouchedResources {
 // skips this execution. late[batch]: the batch is recorded at execution; empty: every batch is. A pass of a batch recorded
 // ahead counts as running for every resource but those in `ahead`: the resources whose every use was skipped ahead, which
 // the lists recorded ahead left out. Reserved and exempt backings are never in the result.
+// overrides: backings that replace backings[index] (a ticket's frame rebindings, before its admission), as (index, backing).
 UntouchedResources FindUntouched(const Schedule& graph, std::span<const PreparedBackingState> backings,
-    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late = {}, const UntouchedResources* ahead = nullptr);
+    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late = {}, const UntouchedResources* ahead = nullptr,
+    std::span<const std::pair<uint32_t, const PreparedBackingState*>> overrides = {});
 
 // Ordered admission state. Compile workers never access this object. Prepare is
 // transactional; CommitBatch is called only for work known to have submitted.
