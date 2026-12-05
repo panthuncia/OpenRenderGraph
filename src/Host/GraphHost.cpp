@@ -1228,6 +1228,9 @@ struct GraphHost::BuildInputs {
 		std::shared_ptr<const ModuleBindings> bindings;  // null for none
 	};
 	std::vector<Extension> factories;  // the extensions made into the epoch's graph
+	// Every registered extension's bindings, made into this graph or not: their shader slot aliases apply to host shaders in
+	// any graph (RenderGraph::AddShaderSlotAliases).
+	std::vector<std::shared_ptr<const ModuleBindings>> slotAliasBindings;
 	std::vector<SharedQueueTimeline> timelines;
 	std::vector<uint32_t> externalEpochs;
 	bool inlineAtExecution = false;
@@ -1257,6 +1260,8 @@ GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
 	// Only the extensions made into this epoch's graph (AddExtension's epochs): the others are not made, and gather nothing.
 	for (const auto& entry : m_extensions)
 		if (ExtensionInEpoch(entry, instance.epoch)) inputs.factories.push_back({entry.id, entry.factory, entry.bindings});
+	for (const auto& entry : m_extensions)
+		if (entry.bindings) inputs.slotAliasBindings.push_back(entry.bindings);
 	inputs.timelines = m_timelines;
 	inputs.externalEpochs = m_externalEpochs;
 	inputs.inlineAtExecution = m_inlineAtExecution;
@@ -1329,6 +1334,7 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 		// The factories run here, on the building thread.
 		for (const auto& [id, factory, bindings] : inputs.factories)
 			if (auto extension = factory()) graph->RegisterExtension(std::move(extension), id, bindings ? *bindings : ModuleBindings{});
+		for (const auto& bindings : inputs.slotAliasBindings) graph->AddShaderSlotAliases(*bindings);
 		runtime::ScopedActiveGraphServices services(graph->GetUploadService(), graph->GetDescriptorService());
 		graph->PrepareExtensionsForBuild();
 		// The graph's memory snapshots (its VRAM dump, a host's memory UI): ORG's tracking world, as the contributor host's.

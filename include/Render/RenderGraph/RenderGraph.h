@@ -1294,6 +1294,9 @@ private:
 	std::vector<std::shared_ptr<const ModuleBindingScope>> m_extensionBindingScopes;
 	// Some extension's bindings translate resource names. Without that, no lookup reads the active scope.
 	bool m_moduleBindingsActive = false;
+	// Host name hash -> the hashes of the logical names extensions bind to it (ShaderSlotAliases). Kept like
+	// m_moduleBindingsActive by ClearExtensions, since passes the graph still holds may declare again.
+	std::unordered_map<size_t, std::vector<size_t>> m_moduleSlotAliasesByHost;
 	// Provider keys registered under a host name other than the provider's own key: host name -> the provider's key, which
 	// ProvideResource and ProvideResolver are asked with. Empty unless module bindings remap a provider's keys.
 	std::unordered_map<ResourceIdentifier, ResourceIdentifier, ResourceIdentifier::Hasher> m_providerKeysByHostName;
@@ -1383,6 +1386,17 @@ private:
 		const auto found = m_providerKeysByHostName.find(hostId);
 		return found != m_providerKeysByHostName.end() ? found->second : hostId;
 	}
+	// The other names a pass's declaration of `id` also names for its shader slots (RenderPassBuilder::NameUseViews):
+	// - in a module pass (a binding scope is applied), the host name the logical name is bound to, so shader text a host
+	//   supplies to the module (its implementation of a module's shader interface) can name the host's resource;
+	// - in any pass, the logical names extensions bind to `id` as a host name, so a host shader that includes a module's
+	//   headers finds the host resource it declared.
+	// Empty when no extension's bindings translate names.
+	std::vector<size_t> ShaderSlotAliases(const ResourceIdentifier& id) const;
+	// Adds the host-name aliases of bindings whose extension is not made into this graph. A host shader in this graph may
+	// include headers of a module whose passes run in another graph (GraphHost passes every extension's bindings).
+	// RegisterExtension adds its own extension's.
+	void AddShaderSlotAliases(const ModuleBindings& bindings);
 	const ModuleBindingScope* ExtensionBindingScope(size_t index) const noexcept {
 		return index < m_extensionBindingScopes.size() ? m_extensionBindingScopes[index].get() : nullptr;
 	}

@@ -17,7 +17,10 @@
 //
 // Shader slot names stay logical. A pass's ResourceDescriptorIndex(name) slots, the names in its declared use layout
 // (NameUseViews) and the prefix checks of its ResourceRegistryView all use the module's own names. Only the graph's lookups
-// are translated.
+// are translated. A declared slot also answers to the other name of a binding (RenderGraph::ShaderSlotAliases): in a module
+// pass, to the host name its logical name is bound to; in any pass, to the logical names bound to the host name it declared.
+// So host-written shader text (a host's implementation of a module's shader interface) and host shaders that include a
+// module's headers bind either way.
 //
 // Logical names in a manifest are "::"-segmented and contain no dots, for example "HairIn::Camera". ResourceIdentifier splits
 // names on "::" only, and prefix checks (ownedPrefix, PipelineBindOptions::absentPrefixes, feature domains) compare

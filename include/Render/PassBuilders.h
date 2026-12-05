@@ -250,6 +250,8 @@ struct BuilderGraphAccess {
     static Resource* Resolve(RenderGraph* graph, ResourceRegistry::RegistryHandle handle);
     static void AddRenderPass(RenderGraph* graph, std::shared_ptr<RenderPass> pass, RenderPassParameters& resources, std::string name,
         std::vector<ResolverSnapshot> resolverSnapshots);
+    // The other names a declared name's shader slot also answers to, through module bindings (RenderGraph::ShaderSlotAliases).
+    static std::vector<size_t> ShaderSlotAliases(RenderGraph* graph, const ResourceIdentifier& id);
 };
 
 std::vector<ResourceHandleAndRange> expandToRanges(ResourceIdentifierAndRange const& rir, RenderGraph* graph);
@@ -983,10 +985,17 @@ private:
                     static_cast<uint32_t>(group - groups.begin()), *view};
         }
         if (!named) return;
-        auto found = std::find_if(layout.namedViews.begin(), layout.namedViews.end(),
-            [&](const auto& entry) { return entry.nameHash == identifier.hash; });
-        if (found == layout.namedViews.end()) layout.namedViews.push_back(*named);
-        else if (named->kind == BindlessViewKind::UnorderedAccess && found->kind != BindlessViewKind::UnorderedAccess) *found = *named;
+        const auto record = [&](size_t nameHash) {
+            auto entry = *named;
+            entry.nameHash = nameHash;
+            auto found = std::find_if(layout.namedViews.begin(), layout.namedViews.end(),
+                [&](const auto& existing) { return existing.nameHash == nameHash; });
+            if (found == layout.namedViews.end()) layout.namedViews.push_back(entry);
+            else if (entry.kind == BindlessViewKind::UnorderedAccess && found->kind != BindlessViewKind::UnorderedAccess) *found = entry;
+        };
+        record(identifier.hash);
+        // Module bindings make one resource answer to two names: shader text written against either finds the declared view.
+        for (const size_t alias : BuilderGraphAccess::ShaderSlotAliases(graph, identifier)) record(alias);
     }
     DeclaredResourceUse DeclareResourceUse(const IResourceResolver& resolver, ResourceUseSpecification specification) {
         return DeclareResourceUse(ResourceResolverAndRange{resolver}, std::move(specification));

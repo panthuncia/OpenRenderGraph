@@ -11,7 +11,8 @@
 // - a required import that does not resolve, with a precise error;
 // - an optional import that is unbound, so the module skips its pass;
 // - strict bindings, which refuse a host name the module names directly and let its own names through;
-// - manifest validation and a shape check.
+// - manifest validation and a shape check;
+// - shader slot aliases: a pass's named slot answers to the bound logical or host name as well.
 
 #include "OpenRenderGraph/GraphHost.h"
 #include "OpenRenderGraph/Runtime.h"
@@ -164,6 +165,7 @@ std::shared_ptr<org::Buffer> MakeBuffer(rhi::HeapType heap, const char* name) {
 namespace org {
 struct RenderGraphTestAccess {
 	static void CompileStructural(RenderGraph& graph) { graph.CompileStructural(); }
+	static void AddShaderSlotAliases(RenderGraph& graph, const ModuleBindings& bindings) { graph.AddShaderSlotAliases(bindings); }
 };
 }
 namespace {
@@ -440,6 +442,57 @@ int TestStrict(const std::shared_ptr<org::Runtime>& runtime) {
 	return 0;
 }
 
+// Declares one buffer by name as a shader resource and keeps the use layout, to inspect its named shader slots.
+struct SlotBindings { org::ResourceBindingToken resource; };
+class NamedReadPass final : public org::TypedRenderGraphPass<NamedReadPass, org::EmptyPassFrameData, SlotBindings> {
+public:
+	explicit NamedReadPass(std::string name) : m_name(std::move(name)) {}
+	SlotBindings Declare(org::PassBuilder& builder) {
+		auto use = builder.ShaderResource(org::ResourceIdentifier{ m_name });
+		layout = builder.ResourceUses();
+		return { use.Resource() };
+	}
+	static void Record(const SlotBindings&, org::PassRecordContext&) {}
+	bool Names(const char* name) const { return layout && layout->FindNamedView(org::ResourceIdentifier{ name }.hash) != nullptr; }
+	std::shared_ptr<const org::ResourceUseLayout> layout;
+private:
+	std::string m_name;
+};
+
+// A module pass that declares a logical name also answers to the host name it is bound to (host-written shader text in a
+// module pass), and a host pass that declares a host name also answers to the logical names bound to it (a host shader
+// that includes module headers). Unbound names get no alias.
+int TestShaderSlotAliases(const std::shared_ptr<org::Runtime>& runtime) {
+	Structure structure;
+	auto hostRead = std::make_shared<NamedReadPass>("Host::Source");
+	auto hostUnbound = std::make_shared<NamedReadPass>("Host::Destination");
+	auto moduleRead = std::make_shared<NamedReadPass>("ModIn::Source");
+	structure.host->passes.push_back(org::ExternalPassDesc::Render("Host::Read", hostRead));
+	structure.host->passes.push_back(org::ExternalPassDesc::Render("Host::ReadUnbound", hostUnbound));
+	structure.module->passes.push_back(org::ExternalPassDesc::Render("Mod::Read", moduleRead));
+	org::ModuleBindings bindings;
+	bindings.resources = { { "ModIn::Source", "Host::Source" } };
+	CHECK(structure.Build(runtime, std::move(bindings)).empty());
+	CHECK(hostRead->Names("Host::Source") && hostRead->Names("ModIn::Source"));
+	CHECK(moduleRead->Names("ModIn::Source") && moduleRead->Names("Host::Source"));
+	CHECK(hostUnbound->Names("Host::Destination") && !hostUnbound->Names("ModOut::Destination"));
+
+	// A graph the module is not made into (GraphHost passes every extension's bindings to every graph it builds): a host pass
+	// still answers to the logical name.
+	auto host = std::make_shared<HostState>();
+	host->resources = { { "Host::Source", MakeBuffer(rhi::HeapType::Upload, "host.source") } };
+	auto otherRead = std::make_shared<NamedReadPass>("Host::Source");
+	host->passes.push_back(org::ExternalPassDesc::Render("Host::Read", otherRead));
+	org::RenderGraph graph(runtime);
+	graph.RegisterExtension(std::make_unique<HostExtension>(host), "test.host");
+	org::ModuleBindings other;
+	other.resources = { { "ModIn::Source", "Host::Source" } };
+	org::RenderGraphTestAccess::AddShaderSlotAliases(graph, other);
+	CHECK(BuildStructure(graph).empty());
+	CHECK(otherRead->Names("Host::Source") && otherRead->Names("ModIn::Source"));
+	return 0;
+}
+
 int TestShapeAndManifest(const std::shared_ptr<org::Runtime>& runtime) {
 	{
 		// A texture import bound to a buffer.
@@ -485,6 +538,7 @@ int main() {
 	if (const int line = TestOptionalImport(runtime)) return line;
 	if (const int line = TestStrict(runtime)) return line;
 	if (const int line = TestShapeAndManifest(runtime)) return line;
+	if (const int line = TestShaderSlotAliases(runtime)) return line;
 	CHECK(device.Get().WaitIdle() == rhi::Result::Ok);
 	runtime.reset();
 	std::puts("PASS: ModuleBindingsTests");

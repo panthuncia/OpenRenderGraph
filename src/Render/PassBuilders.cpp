@@ -40,6 +40,10 @@ void BuilderGraphAccess::RegisterResolvedResourceAlias(RenderGraph* graph, Resou
     graph->RegisterResolvedResourceAlias(id, std::move(resource));
 }
 
+std::vector<size_t> BuilderGraphAccess::ShaderSlotAliases(RenderGraph* graph, const ResourceIdentifier& id) {
+    return graph ? graph->ShaderSlotAliases(id) : std::vector<size_t>{};
+}
+
 void BuilderGraphAccess::AddResource(RenderGraph* graph, std::shared_ptr<Resource> resource) {
     graph->AddResource(std::move(resource));
 }

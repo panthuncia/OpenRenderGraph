@@ -416,6 +416,7 @@ void RenderGraph::ShutdownOwnedState() {
     m_extensionRegistrationIds.clear();
 	m_extensionBindingScopes.clear();
 	m_moduleBindingsActive = false;
+	m_moduleSlotAliasesByHost.clear();
 	_providerMap.clear();
 	m_providerKeysByHostName.clear();
 	_providers.clear();
@@ -596,7 +597,31 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
         m_extensions.pop_back();
         throw;
     }
-	if (scope && scope->Translates()) m_moduleBindingsActive = true;
+	if (scope && scope->Translates()) {
+		m_moduleBindingsActive = true;
+		AddShaderSlotAliases(scope->Bindings());
+	}
+}
+
+void RenderGraph::AddShaderSlotAliases(const ModuleBindings& bindings) {
+	for (const auto& [logical, host] : bindings.resources) {
+		if (host.empty() || host == logical) continue;
+		auto& aliases = m_moduleSlotAliasesByHost[ResourceIdentifier{ host }.hash];
+		const size_t logicalHash = ResourceIdentifier{ logical }.hash;
+		if (std::find(aliases.begin(), aliases.end(), logicalHash) == aliases.end()) aliases.push_back(logicalHash);
+	}
+}
+
+std::vector<size_t> RenderGraph::ShaderSlotAliases(const ResourceIdentifier& id) const {
+	std::vector<size_t> aliases;
+	if (!m_moduleBindingsActive && m_moduleSlotAliasesByHost.empty()) return aliases;
+	if (const auto* scope = detail::ActiveModuleBindingScope(this))
+		if (const auto host = scope->MappedHostName(id.name); host && !host->empty() && *host != id.name)
+			aliases.push_back(ResourceIdentifier{ *host }.hash);
+	if (const auto found = m_moduleSlotAliasesByHost.find(id.hash); found != m_moduleSlotAliasesByHost.end())
+		for (const size_t alias : found->second)
+			if (alias != id.hash && std::find(aliases.begin(), aliases.end(), alias) == aliases.end()) aliases.push_back(alias);
+	return aliases;
 }
 
 bool RenderGraph::IsModuleImportBound(const IRenderGraphExtension& extension, std::string_view logical) const {
