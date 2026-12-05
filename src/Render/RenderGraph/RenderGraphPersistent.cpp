@@ -2484,6 +2484,8 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 					if (!immediate) throw std::logic_error("Pre pass '" + any.name + "' does not record immediate commands");
 					ImmediateExecutionContext context{device, {org::imm::ImmediatePassKind::Render, m_immediateDispatch,
 						&PersistentResolveByIdThunk, &PersistentResolveByPtrThunk, this}, frameIndex, hostData};
+					// Names the commands resolve are a module pass's logical names.
+					const auto bindingScope = ApplyBindingScope(value.resources.moduleBindings.get());
 					immediate->RecordImmediateCommands(context);
 					const bool hasWork = context.list.HasRecordedWork();
 					auto frame = context.list.Finalize();

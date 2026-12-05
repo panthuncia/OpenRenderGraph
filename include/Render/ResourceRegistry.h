@@ -20,6 +20,7 @@
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Interfaces/IResourceResolver.h"
+#include "Render/RenderGraph/ModuleBindings.h"
 
 
 namespace org {
@@ -526,9 +527,17 @@ class ResourceRegistryView {
     std::vector<ResourceIdentifier>  _allowedPrefixes;
 	std::unordered_set<uint64_t> _allowedConcreteResourceIDs;
 	std::vector<std::function<bool(uint64_t)>> _allowedConcretePredicates;
+	// The module bindings of the pass's extension, or null. The allowed prefixes hold the names the pass declared, which are
+	// its logical names. So the access check uses the name the pass asks for, and the registry is asked for the host name.
+	std::shared_ptr<const ModuleBindingScope> _moduleBindings;
     uint64_t epoch = 0; // guard
+
+	const ResourceIdentifier& HostIdentifier(ResourceIdentifier const& id) const {
+		return _moduleBindings && _moduleBindings->Translates() ? _moduleBindings->ToHost(id) : id;
+	}
 public:
 	void AllowConcreteResourceID(uint64_t id) { _allowedConcreteResourceIDs.insert(id); }
+	void SetModuleBindings(std::shared_ptr<const ModuleBindingScope> bindings) { _moduleBindings = std::move(bindings); }
 	void AllowConcretePredicate(std::function<bool(uint64_t)> predicate) {
 		_allowedConcretePredicates.push_back(std::move(predicate));
 	}
@@ -551,6 +560,7 @@ public:
           _allowedPrefixes(std::move(other._allowedPrefixes)),
           _allowedConcreteResourceIDs(std::move(other._allowedConcreteResourceIDs)),
           _allowedConcretePredicates(std::move(other._allowedConcretePredicates)),
+          _moduleBindings(std::move(other._moduleBindings)),
           epoch(other.epoch) {
 	}
 
@@ -590,7 +600,7 @@ public:
         }
 
         // mint handle from registry (key+generation), then stamp view epoch
-        auto h = _global.MakeHandle(id);
+        auto h = _global.MakeHandle(HostIdentifier(id));
         if (h.GetGeneration() == 0) {
             throw std::runtime_error("Unknown resource: \"" + id.ToString() + "\"");
         }
@@ -613,7 +623,7 @@ public:
     std::shared_ptr<Resource> RequestShared(ResourceIdentifier const& id) const {
         auto h = RequestHandle(id);
         if (!IsValid(h)) return nullptr;
-        return _global.RequestShared(id);
+        return _global.RequestShared(HostIdentifier(id));
     }
 
     template<class T>
@@ -632,7 +642,7 @@ public:
                 "Access denied to resolver \"" + id.ToString() + "\" (not declared)");
         }
 
-        auto resolver = _global.GetResolver(id);
+        auto resolver = _global.GetResolver(HostIdentifier(id));
         if (!resolver) {
             throw std::runtime_error("Unknown resolver: \"" + id.ToString() + "\"");
         }

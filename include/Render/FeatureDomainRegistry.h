@@ -74,6 +74,10 @@ namespace std {
 
 namespace org {
 
+// Feature domains let a pipeline name an optional feature's resources without the pass declaring them. A resource prefix maps
+// to a domain. A pipeline slot under that prefix binds UINT32_MAX in a pass whose declarations did not activate the domain,
+// instead of failing. ORG registers no domains of its own: a host registers its domains once at startup, before its passes
+// record.
 class FeatureDomainRegistry {
 public:
     struct ResourceDomainMapping {

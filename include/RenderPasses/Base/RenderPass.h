@@ -67,6 +67,9 @@ struct PassParameters {
 	// A named queue of preferredQueueKind the pass is pinned to (ExternalPassDesc::queueName); empty: none.
 	std::string queueName;
 	BackendAffinity backendAffinity{};
+	// The module bindings of the extension that contributed the pass (ModuleBindings.h), or null. The graph applies them when it
+	// declares the pass again, and the pass's registry view translates through them. identifierSet keeps the logical names.
+	std::shared_ptr<const ModuleBindingScope> moduleBindings;
 };
 using RenderPassParameters = PassParameters;
 

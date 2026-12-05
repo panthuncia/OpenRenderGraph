@@ -153,6 +153,12 @@ host.AddExtension("my.extension", [] { return std::make_unique<MyExtension>(); }
 
 `ExternalPassDesc` places a pass (`At`: after or before other passes), names its queue, and tags it with an epoch.
 
+An extension written as a reusable module uses names of its own: logical resource names, symbolic anchors and symbolic
+epochs. The host maps them to its own when it adds the extension (`AddExtension`'s `ModuleBindings`). The graph translates
+every lookup the module and its passes make, while shader slot names stay logical. A module's manifest
+(`IRenderGraphExtension::GetManifest`) lists its imports, which the graph checks at build. See
+[docs/module-bindings.md](docs/module-bindings.md).
+
 Resources are `Buffer`, `PixelBuffer` and the wrappers built on them (`VersionedBuffer`, `ExternalTextureResource`,
 ...). They are created unmaterialized and get memory when the graph first uses them; transient ones may share memory
 with others whose lifetimes do not overlap (automatic aliasing). Providers and resolvers supply resources by name and

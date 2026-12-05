@@ -414,7 +414,10 @@ void RenderGraph::ShutdownOwnedState() {
 	m_passBuildersByName.clear();
 	m_extensions.clear();
     m_extensionRegistrationIds.clear();
+	m_extensionBindingScopes.clear();
+	m_moduleBindingsActive = false;
 	_providerMap.clear();
+	m_providerKeysByHostName.clear();
 	_providers.clear();
 	_resolverMap.clear();
 	_registry = ResourceRegistry();
@@ -550,7 +553,7 @@ std::vector<std::shared_ptr<Resource>> RenderGraph::CaptureRetainedAnonymousKeep
 }
 
 
-void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, std::optional<std::string_view> id) {
+void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, std::optional<std::string_view> id, ModuleBindings bindings) {
 	if (!ext) return;
 
     auto* extPtr = ext.get();
@@ -566,37 +569,148 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
 		}
 	}
 
+	// A module's manifest and bindings become one scope, which the extension's passes share. An extension with neither gets
+	// none, and its names are used as they are.
+	std::shared_ptr<const ModuleBindingScope> scope;
+	const ModuleManifest* manifest = ext->GetManifest();
+	if (manifest) ValidateModuleManifest(*manifest);
+	if (manifest || !bindings.Empty()) {
+		scope = std::make_shared<const ModuleBindingScope>(registrationId, std::move(bindings),
+			manifest ? std::optional<ModuleManifest>(*manifest) : std::nullopt);
+	}
+
 	// Let the extension see the current registry immediately.
 	ext->OnRegistryReset(&_registry);
 	m_extensions.push_back(std::move(ext));
     try {
         m_extensionRegistrationIds.push_back(registrationId);
+		try {
+			m_extensionBindingScopes.push_back(scope);
+		}
+		catch (...) {
+			m_extensionRegistrationIds.pop_back();
+			throw;
+		}
     }
     catch (...) {
         m_extensions.pop_back();
         throw;
     }
+	if (scope && scope->Translates()) m_moduleBindingsActive = true;
+}
+
+bool RenderGraph::IsModuleImportBound(const IRenderGraphExtension& extension, std::string_view logical) const {
+	const auto bound = [&](const ModuleBindingScope* scope) {
+		std::string hostName(logical);
+		if (scope) {
+			if (const auto mapped = scope->MappedHostName(logical)) hostName = std::string(*mapped);
+			else if (scope->Bindings().strict && !scope->PassesUnmapped(logical)) return false;
+		}
+		return !hostName.empty() && HostNameAvailable(ResourceIdentifier{ hostName });
+	};
+	for (size_t index = 0; index < m_extensions.size(); ++index)
+		if (m_extensions[index].get() == &extension) return bound(ExtensionBindingScope(index));
+	// An extension a host wraps (the wrapper is what the graph registered) asks from inside a call the graph makes into the
+	// wrapper: the scope applied on this thread is the module's.
+	if (const auto* active = detail::ActiveModuleBindingScope(this)) return bound(active);
+	return false;
+}
+
+bool RenderGraph::HostNameAvailable(ResourceIdentifier const& hostId) const {
+	return _registry.GetHandleFor(hostId).has_value() || _providerMap.contains(hostId) || _resolverMap.contains(hostId);
+}
+
+namespace {
+	// The kind and format of a registered resource, for a module import's shape check. Empty when it is neither a buffer
+	// nor a texture the graph knows.
+	struct ImportShape {
+		std::optional<ResourceKind> kind;
+		std::optional<rhi::Format> format;
+	};
+
+	ImportShape ShapeOf(Resource* resource) {
+		resource = UnwrapDynamicResource(resource);
+		if (auto* texture = dynamic_cast<PixelBuffer*>(resource)) return { ResourceKind::Texture, texture->GetFormat() };
+		if (auto* texture = dynamic_cast<ExternalTextureResource*>(resource)) return { ResourceKind::Texture, texture->GetFormat() };
+		if (dynamic_cast<BufferBase*>(resource)) return { ResourceKind::Buffer, std::nullopt };
+		uint64_t bytes = 0;
+		if (resource && resource->TryGetBufferByteSize(bytes)) return { ResourceKind::Buffer, std::nullopt };
+		return {};
+	}
+
+	const char* ResourceKindName(ResourceKind kind) noexcept {
+		return kind == ResourceKind::Texture ? "texture" : "buffer";
+	}
+} // namespace
+
+void RenderGraph::ValidateModuleImports(const ModuleBindingScope& scope, std::string_view passName) const {
+	const auto* manifest = scope.Manifest();
+	if (!manifest) return;
+	const auto prefix = [&] {
+		return "Module '" + scope.ModuleName() + "' (extension '" + scope.ExtensionId() + "'), pass '" + std::string(passName) + "': ";
+	};
+	for (const auto& import : manifest->imports) {
+		const auto mapped = scope.MappedHostName(import.logical);
+		const bool strictUnbound = !mapped && scope.Bindings().strict && !scope.PassesUnmapped(import.logical);
+		const std::string hostName = mapped ? std::string(*mapped) : import.logical;
+		if (strictUnbound || hostName.empty()) {
+			if (!import.required) continue;
+			const std::string message = prefix() + "required import '" + import.logical + "' is "
+				+ (strictUnbound ? "not mapped by the strict bindings" : "bound to nothing");
+			spdlog::error("{}", message);
+			throw std::runtime_error(message);
+		}
+		const ResourceIdentifier hostId{ hostName };
+		if (!HostNameAvailable(hostId)) {
+			if (!import.required) continue;
+			const std::string message = prefix() + "required import '" + import.logical + "' resolves to host resource '" + hostName
+				+ "', which is not registered (no resource, provider or resolver) when the module's passes are declared";
+			spdlog::error("{}", message);
+			throw std::runtime_error(message);
+		}
+		if (!import.kind && !import.format) continue;
+		// Only a registered resource has a shape to check. A provider's or resolver's resource is checked when it exists.
+		const auto resource = _registry.RequestShared(hostId);
+		if (!resource) continue;
+		const auto shape = ShapeOf(resource.get());
+		if (import.kind && shape.kind && *import.kind != *shape.kind) {
+			const std::string message = prefix() + "import '" + import.logical + "' expects a " + ResourceKindName(*import.kind)
+				+ ", but host resource '" + hostName + "' is a " + ResourceKindName(*shape.kind);
+			spdlog::error("{}", message);
+			throw std::runtime_error(message);
+		}
+		if (import.format && shape.format && *import.format != *shape.format) {
+			const std::string message = prefix() + "import '" + import.logical + "' expects format "
+				+ std::to_string(static_cast<uint32_t>(*import.format)) + ", but host resource '" + hostName + "' has format "
+				+ std::to_string(static_cast<uint32_t>(*shape.format));
+			spdlog::error("{}", message);
+			throw std::runtime_error(message);
+		}
+	}
 }
 
 void RenderGraph::PrepareExtensionsForBuild() {
-	for (auto& ext : m_extensions) {
-		if (ext) {
+	for (size_t index = 0; index < m_extensions.size(); ++index) {
+		if (auto& ext = m_extensions[index]) {
+			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
 			ext->PrepareForBuild(*this);
 		}
 	}
 }
 
 void RenderGraph::FinishExtensionsBuild() {
-	for (auto& ext : m_extensions) {
-		if (ext) {
+	for (size_t index = 0; index < m_extensions.size(); ++index) {
+		if (auto& ext = m_extensions[index]) {
+			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
 			ext->FinishBuild(*this);
 		}
 	}
 }
 
 void RenderGraph::ShutdownExtensions() {
-	for (auto& ext : m_extensions) {
-		if (ext) {
+	for (size_t index = 0; index < m_extensions.size(); ++index) {
+		if (auto& ext = m_extensions[index]) {
+			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
 			ext->Shutdown(*this);
 		}
 	}
@@ -606,6 +720,8 @@ void RenderGraph::ClearExtensions() {
 	ShutdownExtensions();
 	m_extensions.clear();
 	m_extensionRegistrationIds.clear();
+	m_extensionBindingScopes.clear();
+	// m_moduleBindingsActive stays set: passes the graph still holds may keep their extension's bindings.
 }
 
 void RenderGraph::ResetForRebuild()
@@ -632,6 +748,7 @@ void RenderGraph::ResetForRebuild()
 	renderPassesByName.clear();
 
 	_providerMap.clear();
+	m_providerKeysByHostName.clear();
 	_providers.clear();
 	_resolverMap.clear();
 	_registry = ResourceRegistry();
@@ -772,8 +889,11 @@ void RenderGraph::Setup() {
 
 	// Notify extensions that the render graph is set up.
 	// Extensions may create additional queues or allocate resources here.
-	for (auto& ext : m_extensions) {
-		if (ext) ext->Initialize(*this);
+	for (size_t index = 0; index < m_extensions.size(); ++index) {
+		if (auto& ext = m_extensions[index]) {
+			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
+			ext->Initialize(*this);
+		}
 	}
 
 	// Queue extensions and the automatic scheduler can add slots after the
@@ -825,6 +945,8 @@ void RenderGraph::SetupRenderPass(AnyPassAndResources& pass) {
 	if (pass.type != PassType::Render) return;
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	auto& renderPass = std::get<RenderPassAndResources>(pass.pass);
+	// A module's pass sets up under its extension's bindings, so lookups it makes through the graph translate.
+	const auto bindingScope = ApplyBindingScope(renderPass.resources.moduleBindings.get());
 	renderPass.pass->ConfigureRuntimeServices(m_uploadService, m_descriptorService);
 	if (traceLifecycle) spdlog::info("RG setup render pass '{}' begin", renderPass.name);
 	renderPass.pass->ConfigureResourceRegistryView(MakePassResourceRegistryView(_registry, renderPass.resources), renderPass.resources);
@@ -1193,30 +1315,41 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 		return;
 	}
 
+	// A module's provider advertises its own keys. They are registered under the host names its bindings give them, and the
+	// provider is still asked with its own key (ProviderKeyFor).
+	// Returns `key` itself, or the scope's identifier for it: no copy for a provider without bindings.
+	const auto hostKeyFor = [&](const ResourceIdentifier& key) -> const ResourceIdentifier& {
+		const auto& host = ToHostIdentifier(key);
+		if (&host != &key && host != key) m_providerKeysByHostName.insert_or_assign(host, key);
+		return host;
+	};
+
 	auto keys = prov->GetSupportedKeys();
 	for (const auto& key : keys) {
-		auto existing = _providerMap.find(key);
+		const auto& hostKey = hostKeyFor(key);
+		auto existing = _providerMap.find(hostKey);
 		if (existing != _providerMap.end()) {
 			if (existing->second == prov) {
 				continue;
 			}
-			std::string name = key.ToString();
+			std::string name = hostKey.ToString();
 			throw std::runtime_error("Resource provider already registered for key: " + name);
 		}
-		_providerMap[key] = prov;
+		_providerMap[hostKey] = prov;
 	}
 	if (std::find(_providers.begin(), _providers.end(), prov) == _providers.end()) {
 		_providers.push_back(prov);
 	}
 
 	for (const auto& key : prov->GetSupportedKeys()) {
-		if (_registry.GetHandleFor(key).has_value()) {
+		const auto& hostKey = hostKeyFor(key);
+		if (_registry.GetHandleFor(hostKey).has_value()) {
 			continue;
 		}
 
 		auto resource = prov->ProvideResource(key);
 		if (resource) {
-			RegisterResource(key, resource, prov);
+			RegisterHostResource(hostKey, resource, prov);
 		}
 		else {
 			spdlog::warn("Provider returned null for advertised key: {}", key.ToString());
@@ -1225,12 +1358,13 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 
 	// Register resolvers from this provider
 	for (const auto& key : prov->GetSupportedResolverKeys()) {
-		if (_resolverMap.contains(key)) {
+		const auto& hostKey = hostKeyFor(key);
+		if (_resolverMap.contains(hostKey)) {
 			continue;
 		}
 
 		if (const auto resolver = prov->ProvideResolver(key); resolver) {
-			RegisterResolver(key, resolver);
+			RegisterHostResolver(hostKey, resolver);
 		}
 		else {
 			spdlog::warn("Provider returned null resolver for advertised key: {}", key.ToString());
@@ -1239,6 +1373,10 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 }
 
 void RenderGraph::RegisterResolver(ResourceIdentifier id, const std::shared_ptr<IResourceResolver>& resolver) {
+	RegisterHostResolver(ToHostIdentifier(id), resolver);
+}
+
+void RenderGraph::RegisterHostResolver(ResourceIdentifier const& id, const std::shared_ptr<IResourceResolver>& resolver) {
 	if (_resolverMap.contains(id)) {
 		throw std::runtime_error("Resolver already registered for key: " + id.ToString());
 	}
@@ -1262,6 +1400,10 @@ void RenderGraph::RegisterResolver(ResourceIdentifier id, const std::shared_ptr<
 }
 
 std::shared_ptr<IResourceResolver> RenderGraph::RequestResolver(ResourceIdentifier const& rid, bool allowFailure) {
+	return RequestHostResolver(ToHostIdentifier(rid), allowFailure);
+}
+
+std::shared_ptr<IResourceResolver> RenderGraph::RequestHostResolver(ResourceIdentifier const& rid, bool allowFailure) {
 	if (auto it = _resolverMap.find(rid); it != _resolverMap.end()) {
 		return it->second;
 	}
@@ -1271,6 +1413,14 @@ std::shared_ptr<IResourceResolver> RenderGraph::RequestResolver(ResourceIdentifi
 }
 
 void RenderGraph::RegisterResource(ResourceIdentifier id, std::shared_ptr<Resource> resource,
+	IResourceProvider* provider) {
+	const auto& hostId = ToHostIdentifier(id);
+	// A provider registered under a translated name is asked with the name its code knows.
+	if (provider && &hostId != &id && hostId != id) m_providerKeysByHostName.insert_or_assign(hostId, id);
+	RegisterHostResource(hostId, std::move(resource), provider);
+}
+
+void RenderGraph::RegisterHostResource(ResourceIdentifier const& id, std::shared_ptr<Resource> resource,
 	IResourceProvider* provider) {
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	if (traceLifecycle) {
@@ -1295,10 +1445,11 @@ void RenderGraph::RegisterResource(ResourceIdentifier id, std::shared_ptr<Resour
 }
 
 void RenderGraph::RegisterResolvedResourceAlias(
-	ResourceIdentifier const& id, std::shared_ptr<Resource> resource) {
+	ResourceIdentifier const& logicalId, std::shared_ptr<Resource> resource) {
 	if (!resource) return;
 
-	const auto existing = RequestResourcePtr(id, true);
+	const auto& id = ToHostIdentifier(logicalId);
+	const auto existing = RequestHostResourcePtr(id, true);
 	const bool dynamicAlias = dynamic_cast<DynamicResource*>(existing.get()) != nullptr;
 	if (dynamicAlias) {
 		m_resolvedResourceAliases.insert(id);
@@ -1307,7 +1458,7 @@ void RenderGraph::RegisterResolvedResourceAlias(
 			id.ToString(), resource->GetGlobalResourceID(), resource->GetName());
 	}
 	if (dynamicAlias || m_resolvedResourceAliases.contains(id)) {
-		RegisterResource(id, std::move(resource), nullptr);
+		RegisterHostResource(id, std::move(resource), nullptr);
 	}
 }
 
@@ -1322,6 +1473,10 @@ bool RenderGraph::LookedUp(ResourceIdentifier const& rid) const {
 }
 
 std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier const& rid, bool allowFailure) {
+	return RequestHostResourcePtr(ToHostIdentifier(rid), allowFailure);
+}
+
+std::shared_ptr<Resource> RenderGraph::RequestHostResourcePtr(ResourceIdentifier const& rid, bool allowFailure) {
 	NoteLookup(rid);
 	// If it's already in our registry, return it
 	auto cached = _registry.RequestShared(rid);
@@ -1335,7 +1490,7 @@ std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier con
 		// If we have a provider for this key, use it to provide the resource
 		auto provider = providerIt->second;
 		if (provider) {
-			auto resource = provider->ProvideResource(rid);
+			auto resource = provider->ProvideResource(ProviderKeyFor(rid));
 			if (resource) {
 				// Register the resource in our registry
 				_registry.RegisterOrUpdate(rid, resource);
@@ -1357,6 +1512,10 @@ std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier con
 }
 
 ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(ResourceIdentifier const& rid, bool allowFailure) {
+	return RequestHostResourceHandle(ToHostIdentifier(rid), allowFailure);
+}
+
+ResourceRegistry::RegistryHandle RenderGraph::RequestHostResourceHandle(ResourceIdentifier const& rid, bool allowFailure) {
 	NoteLookup(rid);
 	// If it's already in our registry, return it
 	auto cached = _registry.GetHandleFor(rid);
@@ -1370,7 +1529,7 @@ ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(ResourceIden
 		// If we have a provider for this key, use it to provide the resource
 		auto provider = providerIt->second;
 		if (provider) {
-			auto resource = provider->ProvideResource(rid);
+			auto resource = provider->ProvideResource(ProviderKeyFor(rid));
 			if (resource) {
 				// Register the resource in our registry
 				_registry.RegisterOrUpdate(rid, resource);

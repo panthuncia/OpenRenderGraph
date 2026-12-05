@@ -17,6 +17,8 @@ class RenderGraph;
 class RenderGraphPass;
 class RenderPass;
 class ResourceRegistry;
+struct ModuleManifest;
+class ModuleBindingScope;
 
 enum class ExternalInsertKind : uint8_t { Begin, End, Before, After };
 
@@ -26,6 +28,8 @@ struct ExternalInsertPoint {
 	// default: preserve extension-local emission order
 	bool keepExtensionOrder = true;
 
+	// Anchor keys are pass names. For an extension with module bindings they may be symbolic anchors, which the graph
+	// resolves through the bindings (ModuleBindings::anchors) when it orders the passes.
 	std::vector<std::string> after;   // anchor keys that must precede this pass
 	std::vector<std::string> before;  // anchor keys that must follow this pass
 
@@ -70,6 +74,14 @@ struct ExternalPassDesc {
 	// Persistent execution: the host epoch the pass runs in. persistent::AllEpochs
 	// means every epoch. See SetPersistentEpochOrder.
 	uint32_t epoch = UINT32_MAX;
+	// A symbolic epoch, resolved through the extension's module bindings (ModuleBindings::epochs) before the graph filters
+	// passes by epoch. When set and bound, it replaces `epoch`. Unbound, strict bindings fail the build. Otherwise `epoch`
+	// stays as it is and the graph logs a warning. Empty: none.
+	std::string symbolicEpoch;
+	// The module binding scope the pass's names translate through, when it is not the gathering extension's: a host that
+	// gathers a module's passes through a wrapper or forwards them to another graph keeps them in the module's scope. The
+	// pass's symbolic epoch and anchors resolve through it too. Null: the gathering extension's scope.
+	std::shared_ptr<const ModuleBindingScope> bindingScope;
 	// Persistent execution only. The pass is recorded when the epoch executes, not ahead with the other passes:
 	// - of an external epoch (SetExternalPersistentEpochs): in ExternalEpochExecution::Execute, on the host's thread, into the
 	//   host's command buffer. It must run on the graphics queue.
@@ -209,10 +221,24 @@ struct ExternalPassDesc {
 		epoch = value;
 		return std::move(*this);
 	}
+
+	ExternalPassDesc& SymbolicEpoch(std::string name) & {
+		symbolicEpoch = std::move(name);
+		return *this;
+	}
+
+	ExternalPassDesc SymbolicEpoch(std::string name) && {
+		symbolicEpoch = std::move(name);
+		return std::move(*this);
+	}
 };
 
 struct IRenderGraphExtension {
 	virtual ~IRenderGraphExtension() = default;
+	// What the extension declares as a module (ModuleBindings.h): its imports, anchors and epochs. The graph reads it once,
+	// when the extension is registered, validates it, and checks the imports when the extension's passes are declared.
+	// Null: the extension is no module, and nothing is checked.
+	virtual const ModuleManifest* GetManifest() const { return nullptr; }
 	virtual void PrepareForBuild(RenderGraph& rg) { (void)rg; }
 	// Called on the building thread when the build that PrepareForBuild began has ended, built or failed. State an extension
 	// keeps for the build's thread (such as a snapshot its lookups read) ends here.

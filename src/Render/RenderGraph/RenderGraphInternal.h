@@ -88,7 +88,9 @@ template<class PassResourceData>
 std::unique_ptr<ResourceRegistryView> MakePassResourceRegistryView(
 	ResourceRegistry& registry, const PassResourceData& resources)
 {
+	// The pass's declared names are logical. The view checks access by them and looks up the host names they are bound to.
 	auto view = std::make_unique<ResourceRegistryView>(registry, resources.identifierSet);
+	view->SetModuleBindings(resources.moduleBindings);
 	for (const auto& requirement : resources.staticResourceRequirements) {
 		view->AllowConcreteResourceID(requirement.resourceHandleAndRange.resource.GetGlobalResourceID());
 	}

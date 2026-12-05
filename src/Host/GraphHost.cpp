@@ -1079,7 +1079,7 @@ bool GraphHost::AnyBuildDue() const noexcept {
 	return false;
 }
 
-void GraphHost::AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs) {
+void GraphHost::AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs, ModuleBindings bindings) {
 	// Added again: the graphs it was made into, and the ones it is now, are built again with it; the others keep theirs.
 	const auto existing = std::ranges::find(m_extensions, id, &Registered::id);
 	const bool again = existing != m_extensions.end();
@@ -1090,7 +1090,9 @@ void GraphHost::AddExtension(std::string id, ExtensionFactory factory, std::vect
 		NoteConfigurationOf(*existing);
 		m_extensions.erase(existing);
 	}
-	m_extensions.push_back({std::move(id), std::move(factory), std::move(epochs)});
+	// Shared by the build inputs of every graph the extension is made into.
+	auto sharedBindings = bindings.Empty() ? nullptr : std::make_shared<const ModuleBindings>(std::move(bindings));
+	m_extensions.push_back({std::move(id), std::move(factory), std::move(epochs), std::move(sharedBindings)});
 	RequestRebuildOf(m_extensions.back(), reason);
 	NoteConfigurationOf(m_extensions.back());
 }
@@ -1220,7 +1222,12 @@ void GraphHost::EnsureTimelines() {
 struct GraphHost::BuildInputs {
 	size_t index = 0;
 	uint32_t epoch = UINT32_MAX;
-	std::vector<std::pair<std::string, ExtensionFactory>> factories;  // the extensions made into the epoch's graph
+	struct Extension {
+		std::string id;
+		ExtensionFactory factory;
+		std::shared_ptr<const ModuleBindings> bindings;  // null for none
+	};
+	std::vector<Extension> factories;  // the extensions made into the epoch's graph
 	std::vector<SharedQueueTimeline> timelines;
 	std::vector<uint32_t> externalEpochs;
 	bool inlineAtExecution = false;
@@ -1249,7 +1256,7 @@ GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
 	inputs.epoch = instance.epoch;
 	// Only the extensions made into this epoch's graph (AddExtension's epochs): the others are not made, and gather nothing.
 	for (const auto& entry : m_extensions)
-		if (ExtensionInEpoch(entry, instance.epoch)) inputs.factories.emplace_back(entry.id, entry.factory);
+		if (ExtensionInEpoch(entry, instance.epoch)) inputs.factories.push_back({entry.id, entry.factory, entry.bindings});
 	inputs.timelines = m_timelines;
 	inputs.externalEpochs = m_externalEpochs;
 	inputs.inlineAtExecution = m_inlineAtExecution;
@@ -1320,8 +1327,8 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 		if (detached) graph->DeferSharedSetup({detail::kUploadPassName});
 		graph->RegisterExtension(std::move(hostUploads), "org.host.io");
 		// The factories run here, on the building thread.
-		for (const auto& [id, factory] : inputs.factories)
-			if (auto extension = factory()) graph->RegisterExtension(std::move(extension), id);
+		for (const auto& [id, factory, bindings] : inputs.factories)
+			if (auto extension = factory()) graph->RegisterExtension(std::move(extension), id, bindings ? *bindings : ModuleBindings{});
 		runtime::ScopedActiveGraphServices services(graph->GetUploadService(), graph->GetDescriptorService());
 		graph->PrepareExtensionsForBuild();
 		// The graph's memory snapshots (its VRAM dump, a host's memory UI): ORG's tracking world, as the contributor host's.

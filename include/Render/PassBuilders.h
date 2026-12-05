@@ -235,6 +235,10 @@ class RenderGraph;
 
 // The calls that pass builders make into the graph. RenderGraph defines them alongside itself, so declaring a pass
 // does not need RenderGraph.h.
+// The calls that take a name (RequestResolver, RegisterResolvedResourceAlias, and expandToRanges through the graph's
+// RequestResourceHandle) are translated by the graph through the module bindings of the pass being declared
+// (ModuleBindings.h). The builder itself keeps the logical names: the declared identifiers, the named shader slots
+// (NameUseViews) and the feature domains a declaration activates all use the name the pass wrote.
 struct BuilderGraphAccess {
     static ResourceRegistry::RegistryHandle RequestResourceHandle(RenderGraph* graph, Resource* resource, bool allowFailure = false);
     static std::shared_ptr<IResourceResolver> RequestResolver(RenderGraph* graph, ResourceIdentifier const& id, bool allowFailure = false);
@@ -435,6 +439,8 @@ namespace detail {
         for (auto const& e : list) extractId(out, e);
     }
 
+    // Takes the logical name a module pass declared, not the host name it is bound to. A pipeline's slot resolution checks
+    // feature domains by the slot name (RecordingContext::DescriptorSlotIndices), which is the logical name too.
     inline void TrackFeatureDomainActivation(
         std::unordered_set<FeatureDomainIdentifier, FeatureDomainIdentifier::Hasher>& activeDomains,
         const ResourceIdentifier& id)

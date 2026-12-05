@@ -32,7 +32,7 @@ namespace {
 
 } // namespace
 
-RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const ExternalPassDesc& d)
+RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const ExternalPassDesc& d, std::shared_ptr<const ModuleBindingScope> scope)
 {
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	const bool logStructuralMaterialize = traceLifecycle;
@@ -66,6 +66,14 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			b.built_ = true;
 			b.params = {};
 			b.params.isGeometryPass = d.isGeometryPass;
+			// The pass keeps its extension's bindings, so its later redeclarations and its registry view translate the same way.
+			// Its declarations translate through the scope applied on this thread. Only the graph's lookups take host names:
+			// - _declaredIds, and so identifierSet, keep the logical names. The pass's registry view checks access by the names
+			//   the pass asks for, and translates them when it looks them up.
+			// - NameUseViews keeps the logical names, which are the shader slot names.
+			// - Feature domains are tracked by the logical name, because the shader slot resolution checks them by that name.
+			b.params.moduleBindings = scope;
+			const auto bindingScope = ApplyBindingScope(scope.get());
 			b._declaredIds.clear();
 			if (traceLifecycle) {
 				spdlog::info("RG materialize external render pass '{}' declare begin", d.name);
@@ -96,6 +104,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			par.resources.preferredQueueKind = ResolveExternalPreferredQueueKind(d);
 			par.resources.queueAssignmentPolicy = ResolveExternalQueueAssignmentPolicy(d);
 			par.resources.queueName = d.queueName;
+			par.resources.moduleBindings = std::move(scope);
 			if (logStructuralMaterialize) {
 				spdlog::info("RG structural materialize render pass='{}' referenced resources begin", d.name);
 			}
@@ -174,10 +183,6 @@ void RenderGraph::CompileStructural() {
 		size_t order = 0;          // global stable order across all gathered externals
 	};
 
-	auto makeAny = [&](ExternalPassDesc const& d) -> AnyPassAndResources {
-		return MaterializeExternalPass(d);
-	};
-
 	// Sentinels (must not collide with real pass names)
 	static constexpr const char* kBeginKey = "__rg_begin__";
 	static constexpr const char* kAfterBaseKey = "__rg_after_base__";
@@ -225,6 +230,12 @@ void RenderGraph::CompileStructural() {
 	for (int ei = 0; ei < (int)m_extensions.size(); ++ei) {
 		auto& ext = m_extensions[ei];
 		if (!ext) continue;
+		// Everything the extension does here, and its passes' declarations, translate through its module bindings.
+		const std::shared_ptr<const ModuleBindingScope> scopePointer = static_cast<size_t>(ei) < m_extensionBindingScopes.size()
+			? m_extensionBindingScopes[static_cast<size_t>(ei)] : nullptr;
+		const ModuleBindingScope* scope = scopePointer.get();
+		const auto bindingScope = ApplyBindingScope(scope);
+		bool importsValidated = false;
 
 		std::vector<ExternalPassDesc> local;
 		local.reserve(16);
@@ -262,14 +273,41 @@ void RenderGraph::CompileStructural() {
 			BT_ZONE_TEXT(d.name.data(), d.name.size());
 			if (d.type == PassType::Unknown) continue;
 			if (!d.pass) continue;
+			// A symbolic epoch takes its host epoch from the bindings before the epoch filter reads it.
+			// A pass may carry its module's scope (ExternalPassDesc::bindingScope) when it is not the gathering extension's.
+			const std::shared_ptr<const ModuleBindingScope> passScopePointer = d.bindingScope ? d.bindingScope : scopePointer;
+			const ModuleBindingScope* passScope = passScopePointer.get();
+			// A pass forwarded from another graph brings a scope this graph's extensions may not have: translate with it.
+			if (passScope && passScope != scope && passScope->Translates()) m_moduleBindingsActive = true;
+			if (!d.symbolicEpoch.empty()) {
+				if (const auto epoch = passScope ? passScope->ResolveEpoch(d.symbolicEpoch) : std::nullopt) {
+					d.epoch = *epoch;
+				}
+				else if (passScope && passScope->Bindings().strict) {
+					const std::string message = "Module '" + passScope->ModuleName() + "' (extension '" + passScope->ExtensionId() + "'), pass '" + d.name
+						+ "': symbolic epoch '" + d.symbolicEpoch + "' is not mapped by the strict bindings";
+					spdlog::error("{}", message);
+					throw std::runtime_error(message);
+				}
+				else {
+					spdlog::warn("External pass '{}' names symbolic epoch '{}', which its extension's bindings do not map; using epoch {}.",
+						d.name, d.symbolicEpoch, d.epoch);
+				}
+			}
 			// Another epoch's pass, in a graph of one epoch (SetPassEpochFilter).
 			if (m_passEpochFilter != persistent::AllEpochs && d.epoch != persistent::AllEpochs && d.epoch != m_passEpochFilter) continue;
+			// A module's required imports must resolve before its first pass declares them.
+			if (passScope && passScope != scope) ValidateModuleImports(*passScope, d.name);
+			else if (scope && !importsValidated) {
+				ValidateModuleImports(*scope, d.name);
+				importsValidated = true;
+			}
 
 			ExtItem it;
 			if (m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled()) {
 				spdlog::info("RG gather structural extension {} materialize begin name='{}' type={} localOrder={}", ei, d.name, static_cast<int>(d.type), localOrder);
 			}
-			it.pr = MaterializeExternalPass(d);
+			it.pr = MaterializeExternalPass(d, passScopePointer);
 			if (m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled()) {
 				spdlog::info("RG gather structural extension {} materialize complete name='{}'", ei, d.name);
 			}
@@ -283,6 +321,21 @@ void RenderGraph::CompileStructural() {
 
 			if (d.where.has_value()) {
 				it.where = *d.where;
+				// Symbolic anchors become host pass names. An anchor bound to "" drops its constraint. The graph's own
+				// sentinels ("__rg_...") are left alone.
+				if (passScope) {
+					const auto resolveAnchors = [&](std::vector<std::string>& anchors) {
+						std::vector<std::string> resolved;
+						resolved.reserve(anchors.size());
+						for (auto& anchor : anchors) {
+							if (anchor.starts_with("__rg_")) resolved.push_back(std::move(anchor));
+							else if (auto host = passScope->ResolveAnchor(anchor)) resolved.push_back(std::move(*host));
+						}
+						anchors = std::move(resolved);
+					};
+					resolveAnchors(it.where.after);
+					resolveAnchors(it.where.before);
+				}
 			}
 			else {
 				it.where = ExternalInsertPoint{};
@@ -588,6 +641,8 @@ void RenderGraph::RedeclarePass(PassAndResources& p, PassType type)
 		auto pass = std::dynamic_pointer_cast<Pass>(p.pass);
 		if (!pass)
 			throw std::logic_error(std::string(kind) + "-tagged pass '" + p.name + "' does not implement its declaration interface");
+		// A module's pass declares again under the bindings it was first declared with.
+		const auto bindingScope = ApplyBindingScope(p.resources.moduleBindings.get());
 		// Enough of a built builder for pass code that queries ResourceProvider().
 		Builder b(this, p.name);
 		b.pass = pass;

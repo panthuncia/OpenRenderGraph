@@ -54,8 +54,11 @@ void RenderGraph::ExecuteTakenPersistentFrame(PersistentExecution& execution, Pa
 
 void RenderGraph::RunPersistentAfterExecute() {
 	BT_ZONE_SCOPE("ORG.Persistent.AfterExecute");
-	for (auto& extension : m_extensions)
-		if (extension) extension->AfterExecute(*this);
+	for (size_t index = 0; index < m_extensions.size(); ++index) {
+		if (!m_extensions[index]) continue;
+		const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
+		m_extensions[index]->AfterExecute(*this);
+	}
 }
 
 void RenderGraph::ExecutePersistentRun(PersistentExecution& execution, PassExecutionContext& context, bool taken) {
@@ -152,8 +155,11 @@ void RenderGraph::ExecutePersistentRun(PersistentExecution& execution, PassExecu
 	compiler.lastExecutedPreparationSlot = execution.frameIndex;
 	if (!ticket) {
 		BT_ZONE_SCOPE("ORG.Persistent.AfterExecute");
-		for (auto& extension : m_extensions)
-			if (extension) extension->AfterExecute(*this);
+		for (size_t index = 0; index < m_extensions.size(); ++index) {
+			if (!m_extensions[index]) continue;
+			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
+			m_extensions[index]->AfterExecute(*this);
+		}
 	}
 	compiler.lastSubmittedFrameData = execution.frameData;
 	basic_telemetry::AddCounter("ORG.Persistent.SubmittedFrames");

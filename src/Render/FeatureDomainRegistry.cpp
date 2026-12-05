@@ -9,10 +9,8 @@ FeatureDomainRegistry& FeatureDomainRegistry::Get() {
     return instance;
 }
 
-FeatureDomainRegistry::FeatureDomainRegistry() {
-    RegisterResourceDomain(ResourceIdentifier{ "Builtin::Shadows" }, FeatureDomainIdentifier{ "Builtin::FeatureDomains::Shadows" });
-    RegisterResourceDomain(ResourceIdentifier{ "Builtin::GTAO" }, FeatureDomainIdentifier{ "Builtin::FeatureDomains::GTAO" });
-}
+// Empty: a host registers its own domains (RegisterResourceDomain) before its passes record.
+FeatureDomainRegistry::FeatureDomainRegistry() = default;
 
 void FeatureDomainRegistry::RegisterResourceDomain(const ResourceIdentifier& resourcePrefix, const FeatureDomainIdentifier& domain) {
     std::scoped_lock lock(m_mutex);

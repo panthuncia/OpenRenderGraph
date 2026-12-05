@@ -166,7 +166,10 @@ public:
 	// An extension whose passes and registered resources only some epochs use names them: the other epochs' graphs never
 	// make it, and adding it again, or removing it, rebuilds only its epochs' graphs. Adding or removing one without epochs
 	// rebuilds every graph.
-	void AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs = {});
+	// bindings: how the extension's own resource names, anchors and epochs map to the host's (ModuleBindings.h). Each graph
+	// the extension is made into applies them to its instance. Empty: its names are used as they are. Changing them means
+	// adding the extension again, which rebuilds its graphs.
+	void AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs = {}, ModuleBindings bindings = {});
 	void RemoveExtension(const std::string& id);
 	/** @brief Whether an extension is registered under id (AddExtension). Owner thread. */
 	bool HasExtension(std::string_view id) const noexcept {
@@ -1418,6 +1421,7 @@ private:
 		std::string id;
 		ExtensionFactory factory;
 		std::vector<uint32_t> epochs;  // AddExtension's: empty for every graph
+		std::shared_ptr<const ModuleBindings> bindings;  // AddExtension's: null for none
 	};
 	// Whether the extension is made into the epoch's graph (Registered::epochs).
 	static bool ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept;

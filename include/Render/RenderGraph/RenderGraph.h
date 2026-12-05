@@ -48,6 +48,7 @@
 #include "Render/RenderGraph/ScheduleTrace.h"
 #include "Interfaces/IResourceResolver.h"
 #include "Render/RenderGraph/RenderGraphExtension.h"
+#include "Render/RenderGraph/ModuleBindings.h"
 
 namespace org::compiler { struct ExecutionTimelinePoint; struct PreparedTimelineBinding; }
 
@@ -728,7 +729,19 @@ public:
 	// The runtime's services for those this graph has none of (never set, or dropped by a rebuild).
 	void UseRuntimeServices();
 	void ClearExtensions();
-	void RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, std::optional<std::string_view> id = std::nullopt);
+	// bindings: how the extension's own names map to this graph's (ModuleBindings.h). Empty: its names are used as they are.
+	// The graph reads the extension's manifest (GetManifest) here and throws std::invalid_argument when it is not valid.
+	void RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, std::optional<std::string_view> id = std::nullopt,
+		ModuleBindings bindings = {});
+	/**
+	 * @brief Building thread: whether a module's logical resource name resolves in this graph now. The name is translated
+	 * through the extension's bindings, or used as it is without a mapping. It is bound when the result is a registered
+	 * resource, a provider key or a resolver. A name bound to "", and in strict bindings a name neither mapped nor owned, is
+	 * unbound. An extension asks this for an optional import (ModuleImport::required false) in GatherStructuralPasses and skips
+	 * the passes that need it. A shader slot of the name read through OptionalResourceDescriptorIndex then binds UINT32_MAX.
+	 * False for an extension this graph does not hold.
+	 */
+	bool IsModuleImportBound(const IRenderGraphExtension& extension, std::string_view logical) const;
 	std::optional<PresentDependency> GetLastPresentDependency() const noexcept { return m_lastPresentDependency; }
 	// The latest execution (Execute, or the one a ticket prepared). Empty before the first. Owner thread.
 	ExecutionHandle LastExecution() const;
@@ -807,7 +820,7 @@ public:
 
 	// The resource registered under rid (RegisterResource), or null. Unlike RequestResourcePtr it asks no provider and is not
 	// a lookup (WasLookedUp), so a host can check a registration before it adds its own. The building thread only.
-	std::shared_ptr<Resource> RegisteredResource(ResourceIdentifier const& rid) const { return _registry.RequestShared(rid); }
+	std::shared_ptr<Resource> RegisteredResource(ResourceIdentifier const& rid) const { return _registry.RequestShared(ToHostIdentifier(rid)); }
 	// The graph's registry: what its passes' registry handles resolve in. A host of several graphs points the shared upload
 	// service at the registry of the graph it prepares (GraphHost::ExecuteFrame).
 	ResourceRegistry& GetResourceRegistry() noexcept { return _registry; }
@@ -945,6 +958,8 @@ private:
 	// or its own frames.
 	friend class GraphHost;
 	friend class GraphInstance;
+	// Tests that drive a structural build directly (tests/ModuleBindingsTests.cpp); defined only there.
+	friend struct RenderGraphTestAccess;
 	// The executable of the selected publication. Null before the first preparation. Owner thread.
 	std::shared_ptr<const persistent::ExecutableGeneration> SelectedExecutable() const;
 	void CompileStructural();
@@ -1222,6 +1237,7 @@ private:
 	std::unordered_map<ResourceIdentifier, IResourceProvider*, ResourceIdentifier::Hasher> _providerMap;
 	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> m_resolvedResourceAliases;
 	// The names looked up (LookedUp). Locked: a pass may resolve a name while its graph is prepared on the host's thread.
+	// Records the host name: a module's lookup is translated before it is noted, so a host's rebuild by name still finds it.
 	void NoteLookup(ResourceIdentifier const& rid);
 	mutable std::mutex m_lookupMutex;
 	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> m_lookedUp;
@@ -1274,6 +1290,13 @@ private:
 
 	std::vector<std::unique_ptr<IRenderGraphExtension>> m_extensions;
     std::vector<std::string> m_extensionRegistrationIds;
+	// Parallel to m_extensions: each extension's module bindings and manifest, null for an extension with neither.
+	std::vector<std::shared_ptr<const ModuleBindingScope>> m_extensionBindingScopes;
+	// Some extension's bindings translate resource names. Without that, no lookup reads the active scope.
+	bool m_moduleBindingsActive = false;
+	// Provider keys registered under a host name other than the provider's own key: host name -> the provider's key, which
+	// ProvideResource and ProvideResolver are asked with. Empty unless module bindings remap a provider's keys.
+	std::unordered_map<ResourceIdentifier, ResourceIdentifier, ResourceIdentifier::Hasher> m_providerKeysByHostName;
 
 	UINT64 GetNextQueueFenceValue(size_t queueSlotIndex) {
 		return m_queueRegistry.GetNextFenceValue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queueSlotIndex)));
@@ -1343,8 +1366,39 @@ private:
 	// lowers from this directly; the old compiler's RefreshRetainedDeclarationsForFrame also updates its declaration cache.
 	void RedeclarePass(PassAndResources& p, PassType type);
 	void WriteVramUsageDebugDump(uint32_t frameIndex) const;
-	AnyPassAndResources MaterializeExternalPass(const ExternalPassDesc& desc);
+	// scope: the module bindings of the extension that contributed the pass, kept on the pass (PassParameters::moduleBindings).
+	AnyPassAndResources MaterializeExternalPass(const ExternalPassDesc& desc, std::shared_ptr<const ModuleBindingScope> scope = nullptr);
 	void RegisterExternalPassName(const ExternalPassDesc& desc, AnyPassAndResources& any);
+
+	// Module bindings. The public lookups and registrations translate a name through the scope applied on the calling thread
+	// (ToHostIdentifier), then call the Host* variants, which take host names. Code that already holds a host name calls those.
+	const ResourceIdentifier& ToHostIdentifier(ResourceIdentifier const& rid) const {
+		if (!m_moduleBindingsActive) return rid;
+		const auto* scope = detail::ActiveModuleBindingScope(this);
+		return scope && scope->Translates() ? scope->ToHost(rid) : rid;
+	}
+	// The key a provider registered for a host name advertised (m_providerKeysByHostName), or the host name itself.
+	const ResourceIdentifier& ProviderKeyFor(ResourceIdentifier const& hostId) const {
+		if (m_providerKeysByHostName.empty()) return hostId;
+		const auto found = m_providerKeysByHostName.find(hostId);
+		return found != m_providerKeysByHostName.end() ? found->second : hostId;
+	}
+	const ModuleBindingScope* ExtensionBindingScope(size_t index) const noexcept {
+		return index < m_extensionBindingScopes.size() ? m_extensionBindingScopes[index].get() : nullptr;
+	}
+	// Applies a scope on this thread while the graph calls into an extension or its pass. Does nothing without translating bindings.
+	detail::ModuleBindingScopeGuard ApplyBindingScope(const ModuleBindingScope* scope) const noexcept {
+		return { this, scope, m_moduleBindingsActive };
+	}
+	// A registered resource, a provider key or a resolver answers the host name.
+	bool HostNameAvailable(ResourceIdentifier const& hostId) const;
+	// Throws when a required import of the scope's manifest does not resolve, or a bound import's shape does not match.
+	void ValidateModuleImports(const ModuleBindingScope& scope, std::string_view passName) const;
+	void RegisterHostResource(ResourceIdentifier const& id, std::shared_ptr<Resource> resource, IResourceProvider* provider);
+	void RegisterHostResolver(ResourceIdentifier const& id, const std::shared_ptr<IResourceResolver>& resolver);
+	std::shared_ptr<IResourceResolver> RequestHostResolver(ResourceIdentifier const& rid, bool allowFailure);
+	std::shared_ptr<Resource> RequestHostResourcePtr(ResourceIdentifier const& rid, bool allowFailure);
+	ResourceRegistry::RegistryHandle RequestHostResourceHandle(ResourceIdentifier const& rid, bool allowFailure);
 
 	struct PassView {
 		bool isCompute = false;

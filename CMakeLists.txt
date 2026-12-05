@@ -151,6 +151,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PersistentGraph.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphDiagnostics.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphStructural.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/ModuleBindings.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/RenderGraph/ModuleBindings.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphPersistent.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphPersistentExecute.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphPersistentStructural.cpp"
@@ -470,6 +472,26 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         target_link_libraries(OpenRenderGraphVersionedResourceTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
     endif()
     add_test(NAME OpenRenderGraphVersionedResourceTests COMMAND OpenRenderGraphVersionedResourceTests)
+    # Module bindings: a module's names mapped to a host's resources, anchors and epochs (WARP).
+    add_executable(OpenRenderGraphModuleBindingsTests tests/ModuleBindingsTests.cpp)
+    target_compile_features(OpenRenderGraphModuleBindingsTests PRIVATE cxx_std_23)
+    target_include_directories(OpenRenderGraphModuleBindingsTests PRIVATE src/include)
+    target_compile_definitions(OpenRenderGraphModuleBindingsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(WIN32 AND BASICRHI_ENABLE_STREAMLINE)
+        target_sources(OpenRenderGraphModuleBindingsTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+        if(TARGET Streamline::headers)
+            target_link_libraries(OpenRenderGraphModuleBindingsTests PRIVATE Streamline::headers)
+        endif()
+    endif()
+    if(MSVC)
+        target_compile_options(OpenRenderGraphModuleBindingsTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(OpenRenderGraphModuleBindingsTests PRIVATE OpenRenderGraph BasicRHI::BasicRHI d3d12 dxgi)
+    if(WIN32 AND TARGET Pix::headers)
+        target_link_libraries(OpenRenderGraphModuleBindingsTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+    endif()
+    add_test(NAME OpenRenderGraphModuleBindingsTests COMMAND OpenRenderGraphModuleBindingsTests)
     add_custom_target(OpenRenderGraphOffscreenTests DEPENDS OpenRenderGraphExternalResourceTests)
     if(WIN32)
         # Keep the offscreen suite runnable from its build directory without a
