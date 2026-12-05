@@ -253,6 +253,12 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 
 		rhi::ma::AllocationDesc allocationDesc;
 		allocationDesc.heapType = rhi::HeapType::DeviceLocal;
+		// On D3D12 a placed render target or depth texture must be initialized by a clear, a discard or a copy before any
+		// other use, and the upload service's copy-queue fills (banded copies after a copy-queue discard) do not count. A
+		// committed texture in zeroed memory needs no initialization, so these textures are committed on D3D12.
+		if (!vulkanInitialUndefined && (desc.hasRTV || desc.hasDSV)) {
+			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+		}
 
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
 		const auto result = DeviceManager::GetInstance().CreateResourceTracked(
