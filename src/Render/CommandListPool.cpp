@@ -18,6 +18,16 @@ namespace {
     // Idle lists kept beyond the high water of one generation's demand. The rest of the capacity grows on demand, to
     // cover the lists still in flight.
     constexpr size_t kWarmSlackCommandLists = 2;
+    // D3D12: recordings a shard takes between allocator resets, and lists made in one shard. A shard whose reset a kept
+    // list blocks holds at most this many recordings.
+    constexpr uint32_t kRecordingsPerShard = 16;
+    // D3D12: the AMD driver removes the device near 2048 allocators that hold command memory (RX 6600). One warning at
+    // half of that.
+    constexpr size_t kUnsharedAllocatorWarning = 1024;
+
+    std::atomic<size_t> g_liveUnshared{0};
+    std::atomic<size_t> g_peakUnshared{0};
+    std::atomic<bool> g_unsharedWarned{false};
 
     const char* QueueKindDebugName(rhi::QueueKind type) noexcept {
         switch (type) {
@@ -32,9 +42,31 @@ namespace {
 // ---------------------------------------------------------------------------
 // Shards and pairs
 
+CommandAllocatorShard::CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared) noexcept
+    : m_allocator(std::move(allocator)), m_shared(shared) {
+    if (m_shared) return;
+    const size_t live = g_liveUnshared.fetch_add(1, std::memory_order_relaxed) + 1;
+    size_t peak = g_peakUnshared.load(std::memory_order_relaxed);
+    while (live > peak && !g_peakUnshared.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    if (live <= peak) return;
+    // A new peak. Logged every 64 allocators, so growth shows in the log.
+    if (live % 64 == 0) spdlog::info("ORG command allocators: {} live D3D12 allocators (session peak)", live);
+    if (live >= kUnsharedAllocatorWarning && !g_unsharedWarned.exchange(true, std::memory_order_relaxed))
+        spdlog::warn("ORG command allocators: {} live D3D12 allocators; the AMD driver removes the device near 2048", live);
+}
+
 CommandAllocatorShard::~CommandAllocatorShard() {
     // Nothing else holds the shard now. Free its lists before its allocator.
     m_orphans.clear();
+    if (!m_shared) g_liveUnshared.fetch_sub(1, std::memory_order_relaxed);
+}
+
+size_t CommandAllocatorShard::LiveUnsharedAllocators() noexcept {
+    return g_liveUnshared.load(std::memory_order_relaxed);
+}
+
+size_t CommandAllocatorShard::PeakUnsharedAllocators() noexcept {
+    return g_peakUnshared.load(std::memory_order_relaxed);
 }
 
 void CommandAllocatorShard::Orphan(rhi::CommandListPtr&& list) noexcept {
@@ -121,6 +153,27 @@ void CommandListPool::ShutdownBackgroundReset() {
     m_taskService.reset();
 }
 
+void CommandListPool::PushAvailableLocked(CommandListPair&& pair) {
+    if (pair.shard) pair.shard->idle.fetch_add(1, std::memory_order_release);
+    m_available.emplace_back(std::move(pair));
+}
+
+CommandListPair CommandListPool::PopAvailableLocked() {
+    CommandListPair pair = std::move(m_available.back());
+    m_available.pop_back();
+    if (pair.shard) pair.shard->idle.fetch_sub(1, std::memory_order_release);
+    return pair;
+}
+
+bool CommandListPool::CanRecord(const CommandAllocatorShard& shard, bool ownIdle) noexcept {
+    if (shard.Shared()) return true;
+    // The allocator can be reset when every list but the begun one is idle. The begun list is busy in the counts unless
+    // ownIdle: it is still in the idle set, or not made yet.
+    const uint32_t idle = shard.idle.load(std::memory_order_acquire) + (ownIdle ? 0u : 1u);
+    if (idle == shard.lists.load(std::memory_order_acquire)) return true;  // the allocator can be reset
+    return shard.recordings < kRecordingsPerShard;
+}
+
 size_t CommandListPool::TotalOwnedLocked() const noexcept {
     return m_available.size() + m_checkedOutCount + m_inFlight.size() + m_backgroundCreateActiveCount;
 }
@@ -163,16 +216,20 @@ std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard() {
     return shard;
 }
 
-std::shared_ptr<CommandAllocatorShard> CommandListPool::ClaimAnyShard() {
+std::shared_ptr<CommandAllocatorShard> CommandListPool::ClaimAnyShard(bool mayCreate) {
     {
         std::lock_guard lock(m_mutex);
-        // An allocator that cannot share lists gets one list only, so every new list needs a new shard.
-        if (m_sharedLists == 1) {
-            for (const auto& shard : m_shards)
-                if (shard->TryClaim()) return shard;
+        for (const auto& shard : m_shards) {
+            if (!shard->TryClaim()) continue;
+            // D3D12: each shard gets a few lists only, so that most lists record in their own shard. A new list is in
+            // neither count yet.
+            if (shard->Shared()
+                || (shard->lists.load(std::memory_order_acquire) < kRecordingsPerShard && CanRecord(*shard, true)))
+                return shard;
+            shard->Release();
         }
     }
-    return CreateShard();
+    return mayCreate ? CreateShard() : nullptr;
 }
 
 rhi::CommandListPtr CommandListPool::CreateList(CommandAllocatorShard& shard) {
@@ -201,9 +258,15 @@ void CommandListPool::ResetClaimed(CommandListPair& pair) {
     BT_ZONE_SCOPE("CommandListPool::ResetClaimed");
     auto& shard = *pair.shard;
     if (shard.HasOrphans()) shard.DestroyOrphans();
-    // A shard of one list resets its whole allocator. A shared one resets only this list (CommandList::Recycle with the
-    // list's own allocator).
-    if (!shard.Shared()) shard.Allocator().Recycle();
+    // D3D12: the whole allocator is reset when every other list of the shard is idle. Otherwise the list's reset adds to
+    // the allocator's memory (CanRecord bounds how often). Vulkan resets only this list.
+    if (!shard.Shared()) {
+        if (shard.idle.load(std::memory_order_acquire) + 1 == shard.lists.load(std::memory_order_acquire)) {
+            shard.Allocator().Recycle();
+            shard.recordings = 0;
+        }
+        ++shard.recordings;
+    }
     pair.list->Recycle(shard.Allocator());
 }
 
@@ -214,19 +277,28 @@ void CommandListPool::Begin(CommandListPair& pair) {
         ResetClaimed(pair);
         return;
     }
-    // The list's own shard, when nobody holds it.
+    // The list's own shard, when nobody holds it and it can record the list.
     if (pair.list && pair.shard && pair.shard->TryClaim()) {
-        pair.m_claimed = true;
-        ResetClaimed(pair);
-        return;
+        if (CanRecord(*pair.shard, false)) {
+            pair.m_claimed = true;
+            ResetClaimed(pair);
+            return;
+        }
+        pair.shard->Release();
     }
     // Otherwise trade the list for an idle one of a free shard. The traded list is idle too: the GPU is done with it.
     {
         std::lock_guard lock(m_mutex);
         for (auto it = m_available.rbegin(); it != m_available.rend(); ++it) {
             if (!it->list || !it->shard || !it->shard->TryClaim()) continue;
+            if (!CanRecord(*it->shard, true)) {
+                it->shard->Release();
+                continue;
+            }
+            it->shard->idle.fetch_sub(1, std::memory_order_release);
             std::swap(pair.list, it->list);
             std::swap(pair.shard, it->shard);
+            if (it->list && it->shard) it->shard->idle.fetch_add(1, std::memory_order_release);
             if (!it->list) m_available.erase(std::next(it).base());
             pair.m_claimed = true;
             UpdateDiagnosticsCountsLocked();
@@ -251,7 +323,7 @@ void CommandListPool::Begin(CommandListPair& pair) {
         old.list = std::move(pair.list);
         old.shard = std::move(pair.shard);
         std::lock_guard lock(m_mutex);
-        m_available.emplace_back(std::move(old));
+        PushAvailableLocked(std::move(old));
         UpdateDiagnosticsCountsLocked();
     }
     pair.list = std::move(list);
@@ -299,8 +371,10 @@ void CommandListPool::BeginGroup(std::span<CommandListPair* const> pairs) {
                     std::lock_guard lock(m_mutex);
                     for (auto it = m_available.rbegin(); it != m_available.rend(); ++it) {
                         if (!it->list || it->shard != shard) continue;
+                        it->shard->idle.fetch_sub(1, std::memory_order_release);
                         std::swap(pair.list, it->list);
                         std::swap(pair.shard, it->shard);
+                        if (it->list && it->shard) it->shard->idle.fetch_add(1, std::memory_order_release);
                         if (!it->list) m_available.erase(std::next(it).base());
                         traded = true;
                         UpdateDiagnosticsCountsLocked();
@@ -314,7 +388,7 @@ void CommandListPool::BeginGroup(std::span<CommandListPair* const> pairs) {
                         old.list = std::move(pair.list);
                         old.shard = std::move(pair.shard);
                         std::lock_guard lock(m_mutex);
-                        m_available.emplace_back(std::move(old));
+                        PushAvailableLocked(std::move(old));
                         UpdateDiagnosticsCountsLocked();
                     }
                     pair.list = std::move(list);
@@ -337,31 +411,27 @@ std::vector<CommandListPair> CommandListPool::CreateIdlePairs(size_t count, bool
     std::vector<CommandListPair> created;
     created.reserve(count);
     std::shared_ptr<CommandAllocatorShard> shard;
-    if (!mayCreateShard) {
-        // Warming only: a free shard of a pool that has one. Every new pool costs the driver about 2 MB (RX 6600), and
-        // the shards are all claimed only while lists are being recorded.
+    bool mayCreate = mayCreateShard;
+    {
+        // Vulkan warming only uses a free shard of a pool that has one. Every new pool costs the driver about 2 MB
+        // (RX 6600), and the shards are all claimed only while lists are being recorded. A D3D12 shard can stay unable to
+        // take lists while a kept list blocks its reset, so warming there may make a shard.
         std::lock_guard lock(m_mutex);
-        if (m_sharedLists == 1 && !m_shards.empty()) {
-            for (const auto& candidate : m_shards)
-                if (candidate->TryClaim()) {
-                    shard = candidate;
-                    break;
-                }
-            if (!shard) return created;
-        }
+        if (m_shards.empty() || m_sharedLists == 0) mayCreate = true;
     }
     try {
         for (size_t i = 0; i < count; ++i) {
-            // One claim serves every list made in a shared shard. A shard of one list is released after its list.
-            if (!shard) shard = ClaimAnyShard();
+            // One claim serves every list made in a Vulkan shard. A D3D12 shard takes a few lists only (ClaimAnyShard).
+            if (shard && !shard->Shared() && shard->lists.load(std::memory_order_acquire) >= kRecordingsPerShard) {
+                shard->Release();
+                shard.reset();
+            }
+            if (!shard) shard = ClaimAnyShard(mayCreate);
+            if (!shard) break;
             CommandListPair pair;
             pair.list = CreateList(*shard);
             pair.shard = shard;
             created.emplace_back(std::move(pair));
-            if (!shard->Shared()) {
-                shard->Release();
-                shard.reset();
-            }
         }
     } catch (...) {
         if (shard) shard->Release();
@@ -489,7 +559,7 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
         }
         lock.lock();
         m_backgroundCreateActiveCount -= shortage;
-        for (auto& pair : created) m_available.emplace_back(std::move(pair));
+        for (auto& pair : created) PushAvailableLocked(std::move(pair));
         if (tookOver) m_resetState.store(ResetState::Idle, std::memory_order_release);
         UpdateDiagnosticsCountsLocked();
         if (tookOver) {
@@ -509,10 +579,7 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
     }
     std::vector<CommandListPair> result;
     result.reserve(count);
-    for (size_t index = 0; index < count; ++index) {
-        result.emplace_back(std::move(m_available.back()));
-        m_available.pop_back();
-    }
+    for (size_t index = 0; index < count; ++index) result.emplace_back(PopAvailableLocked());
     m_checkedOutCount += count;
     m_diagnostics.acquiredCount += count;
     basic_telemetry::AddCounter(m_telemetryPrefix + "Acquired", static_cast<int64_t>(count));
@@ -532,7 +599,7 @@ void CommandListPool::RecycleForNextRequest(CommandListPair&& pair) {
         std::lock_guard lock(m_mutex);
         if (m_checkedOutCount != 0) --m_checkedOutCount;
         if (pair.list && pair.shard) {
-            m_available.emplace_back(std::move(pair));
+            PushAvailableLocked(std::move(pair));
             ++m_diagnostics.recycleQueuedCount;
         }
         UpdateDiagnosticsCountsLocked();
@@ -569,7 +636,7 @@ void CommandListPool::RecycleCompleted(uint64_t completedFenceValue) {
     {
         std::lock_guard lock(m_mutex);
         while (!m_inFlight.empty() && m_inFlight.front().first <= completedFenceValue) {
-            m_available.emplace_back(std::move(m_inFlight.front().second));
+            PushAvailableLocked(std::move(m_inFlight.front().second));
             m_inFlight.pop_front();
             ++movedCount;
         }
@@ -639,7 +706,10 @@ void CommandListPool::ShedIdle() {
             const size_t excess = (std::min)(m_available.size() - m_readyTargetCount,
                 TotalOwnedLocked() - m_capacityTargetCount);
             shed.reserve(excess);
-            for (size_t i = 0; i < excess; ++i) shed.emplace_back(std::move(m_available[i]));
+            for (size_t i = 0; i < excess; ++i) {
+                if (m_available[i].shard) m_available[i].shard->idle.fetch_sub(1, std::memory_order_release);
+                shed.emplace_back(std::move(m_available[i]));
+            }
             m_available.erase(m_available.begin(), m_available.begin() + static_cast<std::ptrdiff_t>(excess));
             m_diagnostics.backgroundResetCount += excess;
             UpdateDiagnosticsCountsLocked();
@@ -720,7 +790,7 @@ void CommandListPool::BackgroundResetDrain() {
     {
         std::lock_guard lock(m_mutex);
         m_available.reserve(m_available.size() + warmPairs.size());
-        for (auto& pair : warmPairs) m_available.emplace_back(std::move(pair));
+        for (auto& pair : warmPairs) PushAvailableLocked(std::move(pair));
         m_backgroundCreateActiveCount -= createWarmCount;
         m_diagnostics.backgroundCreatedCount += warmPairs.size();
         if (!warmPairs.empty())

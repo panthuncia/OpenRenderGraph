@@ -33,16 +33,22 @@ namespace org {
 //   or makes a new one. So the shard count follows the peak number of open lists.
 // - A list is freed only by a thread that holds its shard's claim. A list dropped without it goes to its shard's
 //   orphans. The next claimant of the shard frees it.
-// - A shared allocator is never reset as a whole. Each list is reset on its own when it is begun. So a kept list, or one
+// - On Vulkan a shard's allocator is never reset as a whole. Each list is reset on its own when it is begun. So a kept list, or one
 //   the GPU still runs, stays valid while other lists of its shard are reset. Trim runs only under a claim.
 // - Submitting a closed list, or executing a closed secondary from another list, needs no claim.
 //
-// D3D12 allocators cannot share lists (rhi::CommandAllocator::SupportsSharedLists). There each list keeps a shard of its
-// own, and Begin resets the whole allocator, as before.
+// D3D12 allocators cannot reset one list alone (rhi::CommandAllocator::SupportsSharedLists): a list's reset adds to its
+// allocator's memory, and only the allocator's reset frees it. Lists still share shards there, because the AMD driver
+// removes the device once about 2048 allocators hold command memory. The D3D12 rules:
+// - Begin resets the whole allocator when every other list of the shard is idle (in the pool's idle set). The GPU is
+//   then done with all of them, and none is kept for a later submission.
+// - Otherwise the list is reset onto the allocator, which adds its commands to the allocator's memory. A shard takes at
+//   most kRecordingsPerShard such recordings between allocator resets. So a kept list, which blocks the reset as long
+//   as it lives, holds a bounded amount of memory.
+// - A full shard that cannot be reset takes no more recordings. Its lists move to another shard when begun.
 class CommandAllocatorShard {
 public:
-    CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared) noexcept
-        : m_allocator(std::move(allocator)), m_shared(shared) {}
+    CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared) noexcept;
     ~CommandAllocatorShard();
     CommandAllocatorShard(const CommandAllocatorShard&) = delete;
     CommandAllocatorShard& operator=(const CommandAllocatorShard&) = delete;
@@ -50,7 +56,7 @@ public:
     const rhi::CommandAllocator& Allocator() const noexcept { return m_allocator.Get(); }
     // Only the claimant uses the mutable allocator (reset, trim).
     rhi::CommandAllocator& Allocator() noexcept { return m_allocator.Get(); }
-    // True when many lists share this allocator. False on D3D12, where each list has its own.
+    // True when one list of the allocator can be reset alone (Vulkan). False on D3D12 (see the rules above).
     bool Shared() const noexcept { return m_shared; }
 
     bool TryClaim() noexcept {
@@ -70,6 +76,14 @@ public:
 
     // Lists alive in this shard, orphans included. A shard with none can be dropped.
     std::atomic<uint32_t> lists{0};
+    // Lists of this shard in the pool's idle set. Changed under the pool's lock.
+    std::atomic<uint32_t> idle{0};
+    // D3D12: recordings since the allocator's last reset. Only the claimant uses it.
+    uint32_t recordings = 0;
+
+    // Unshared (D3D12) allocators alive in the process, and their peak.
+    static size_t LiveUnsharedAllocators() noexcept;
+    static size_t PeakUnsharedAllocators() noexcept;
 
 private:
     rhi::CommandAllocatorPtr m_allocator;
@@ -182,8 +196,15 @@ public:
     }
 
 private:
-    // Takes the claim on a free shard, or makes a new claimed shard. Never waits.
-    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard();
+    // Takes the claim on a free shard that can take a new list, or makes a new claimed shard. Never waits.
+    // mayCreate false: returns null when no free shard can take one.
+    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard(bool mayCreate = true);
+    // D3D12: true when a claimed shard can record one more list. ownIdle: the begun list is not counted as busy (it is
+    // in the idle set, or not made yet).
+    static bool CanRecord(const CommandAllocatorShard& shard, bool ownIdle) noexcept;
+    // Idle-set changes, under m_mutex. They keep each shard's idle count.
+    void PushAvailableLocked(CommandListPair&& pair);
+    CommandListPair PopAvailableLocked();
     std::shared_ptr<CommandAllocatorShard> CreateShard();
     // Makes a list in a shard the caller has claimed. A primary list is closed, so Begin can reset it.
     rhi::CommandListPtr CreateList(CommandAllocatorShard& shard);
