@@ -796,6 +796,23 @@ inline const char* OwnedRecordingBarrierRangeName(std::string_view where, std::s
     return names.insert(name).first->c_str();
 }
 
+// A recording's barriers with those of its skipped passes folded (FoldBarriersOfSkipped), for one set of skip answers and
+// untouched backings. Immutable once made: a recording keeps the last one and hands it out shared.
+struct FoldedPassBarriers {
+    std::vector<uint8_t> skips;
+    std::vector<uint64_t> untouched;  // UntouchedResources::keys
+    std::vector<PreparedBatchBarriers::BeforePass> before, after;
+    size_t removed = 0;
+    bool asPlanned = false;  // nothing changed: the recording's own barriers apply
+};
+
+// The last fold of a recording's barriers (FoldedBarriersOf). Late batches skip the same passes run after run, so the fold
+// is made again only when the skip answers or the untouched backings change.
+struct FoldedPassBarriersCache {
+    std::mutex mutex;
+    std::shared_ptr<const FoldedPassBarriers> last;
+};
+
 struct OwnedRecordingList {
     OwnedRecordingList() = default;
     OwnedRecordingList(OwnedRecordingList&&) = default;
@@ -826,6 +843,8 @@ struct OwnedRecordingList {
     // What the passes' commands name at record time (RecordingContext::Retain): released with the list's lease, after
     // its last submission retires.
     std::shared_ptr<RecordingRetention> retention = std::make_shared<RecordingRetention>();
+    // The last fold of barriersBeforePass and barriersAfterPass for skipped passes (FoldedBarriersOf).
+    std::shared_ptr<FoldedPassBarriersCache> foldedBarriers = std::make_shared<FoldedPassBarriersCache>();
     // RecordingContext::Run for the passes of this list.
     RunRef run{};
     // RecordingContext::Tag for the passes of this list: the graph's tags (RenderGraph::RecordingTagSet). Held as long as
@@ -1069,6 +1088,40 @@ inline size_t FoldSkippedPassBarriers(OwnedRecordingList& recording, const Untou
     return removed;
 }
 
+// The recording's barriers with those of the passes skips marks folded into the next pass that runs, and those on untouched
+// resources left out (FoldBarriersOfSkipped; where that cannot fold, DropUntouchedBarriers alone). The recording's barriers
+// are fixed once it is built, so the result is kept and made again only when skips or the untouched backings change.
+inline std::shared_ptr<const FoldedPassBarriers> FoldedBarriersOf(const OwnedRecordingList& recording, const std::vector<uint8_t>& skips,
+    const UntouchedResources* untouched) {
+    if (untouched && untouched->Empty()) untouched = nullptr;
+    const std::span<const uint64_t> keys = untouched ? std::span<const uint64_t>(untouched->keys) : std::span<const uint64_t>{};
+    auto& cache = *recording.foldedBarriers;
+    {
+        std::scoped_lock lock(cache.mutex);
+        if (cache.last && cache.last->skips == skips && std::ranges::equal(cache.last->untouched, keys)) return cache.last;
+    }
+    auto folded = std::make_shared<FoldedPassBarriers>();
+    folded->skips = skips;
+    folded->untouched.assign(keys.begin(), keys.end());
+    if (!FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skips, folded->before, folded->after,
+            folded->removed, untouched)) {
+        if (untouched) {
+            // Not folded: the barriers stay where the plan put them, but those on the untouched resources go all the same.
+            folded->before = recording.barriersBeforePass;
+            folded->after = recording.barriersAfterPass;
+            folded->removed = DropUntouchedBarriers(folded->before, *untouched) + DropUntouchedBarriers(folded->after, *untouched);
+        } else {
+            folded->before.clear();
+            folded->after.clear();
+            folded->removed = 0;
+            folded->asPlanned = true;
+        }
+    }
+    std::scoped_lock lock(cache.mutex);
+    cache.last = folded;
+    return folded;
+}
+
 // ahead: the resources every use of which in the execution is skipped ahead (FindUntouched over the passes' SkippedAhead). The
 // list leaves out their barriers, and every execution of it must leave them unmoved (FrameAdmission::unmoved).
 inline OwnedRecordingList BuildPersistentRecordingList(std::shared_ptr<const RenderFrameSnapshot> sealed, uint32_t batch,
@@ -1214,11 +1267,11 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
     // A late batch asks each pass first whether it skips this run. The barriers of the passes that skip fold into the next
     // pass that runs, as a list built with passes skipped ahead does (FoldSkippedPassBarriers): a pass with nothing to do
     // costs no barrier batch of its own. Every backing still ends in the state the plan gives it.
-    // Kept per thread, so a late batch allocates nothing here once they have grown. A recording recorded inside another one's pass
-    // on the same thread (none does today) takes its own.
+    // The skip answers are kept per thread, so a late batch allocates nothing for them once they have grown. A recording
+    // recorded inside another one's pass on the same thread (none does today) takes its own. The fold is kept by the
+    // recording (FoldedBarriersOf).
     struct FoldScratch {
         std::vector<uint8_t> skips;
-        std::vector<PreparedBatchBarriers::BeforePass> before, after;
         bool busy = false;
     };
     thread_local FoldScratch kept;
@@ -1230,8 +1283,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         ~Release() { scratch.busy = false; }
     } release{scratch};
     auto& skips = scratch.skips;
-    auto& foldedBefore = scratch.before;
-    auto& foldedAfter = scratch.after;
+    std::shared_ptr<const FoldedPassBarriers> folded;
     skips.clear();
     const auto* beforeBatches = &recording.barriersBeforePass;
     const auto* afterBatches = &recording.barriersAfterPass;
@@ -1251,21 +1303,13 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         }
         const bool keep = diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed);
         const bool untouched = a_untouched && !a_untouched->Empty();
-        size_t removed = 0;
         if ((late || untouched) && !keep) {
-            if (FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skips, foldedBefore, foldedAfter, removed,
-                    a_untouched)) {
-                beforeBatches = &foldedBefore;
-                afterBatches = &foldedAfter;
-            } else if (untouched) {
-                // Not folded: the barriers stay where the plan put them, but those on the untouched resources go all the same.
-                foldedBefore = recording.barriersBeforePass;
-                foldedAfter = recording.barriersAfterPass;
-                removed = DropUntouchedBarriers(foldedBefore, *a_untouched) + DropUntouchedBarriers(foldedAfter, *a_untouched);
-                beforeBatches = &foldedBefore;
-                afterBatches = &foldedAfter;
+            folded = FoldedBarriersOf(recording, skips, a_untouched);
+            if (!folded->asPlanned) {
+                beforeBatches = &folded->before;
+                afterBatches = &folded->after;
             }
-            if (removed) diagnostics::FoldedAtExecutionBarriers().fetch_add(removed, std::memory_order_relaxed);
+            if (folded->removed) diagnostics::FoldedAtExecutionBarriers().fetch_add(folded->removed, std::memory_order_relaxed);
         }
     }
     const auto recordPassBarriers = [&](const std::vector<PreparedBatchBarriers::BeforePass>& all, size_t passIndex, const char* where,
