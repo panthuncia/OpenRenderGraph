@@ -35,12 +35,27 @@ public:
      */
     UINT AllocateDescriptorRange(UINT count);
     void ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner = {});
+    /**
+     * @brief Allocates two adjacent slots and returns the first, or 0 when the heap has no room.
+     *
+     * A pair released with ReleaseDescriptorPair is reused as a pair before the never-used tail is touched. Its slots never go
+     * to the single-slot free list, so pairs and single slots do not fragment each other.
+     */
+    UINT AllocateDescriptorPair() noexcept;
+    /** @brief Gives back a pair from AllocateDescriptorPair. The caller guarantees no GPU work still reads it. */
+    void ReleaseDescriptorPair(UINT first) noexcept;
+    /**
+     * @brief Makes this heap the one `device` writes buffer view ref pairs into (rhi::Device::SetBufferViewRefSlots), with slots
+     * from AllocateDescriptorPair. The heap clears that when it is destroyed. One heap serves a device at a time.
+     */
+    void ServeBufferViewRefs(rhi::Device device);
     // CPU frames retain slots before they have submission fences. Retirement
     // requests reclamation; a retained slot cannot return to the free list.
     std::shared_ptr<const void> CaptureDescriptorLease(UINT index);
 
 private:
     rhi::DescriptorHeapPtr m_heap;
+    rhi::Device m_viewRefDevice{};  // the device this heap serves buffer view ref pairs for, if any
     UINT m_descriptorSize;
     UINT m_numDescriptorsAllocated;
     uint32_t m_totalSize;
@@ -55,6 +70,7 @@ private:
     struct Lease;
     void ReleaseLease(UINT index, uint64_t generation);
     std::vector<SlotState> m_slots;
+    std::vector<UINT> m_freePairs;  // first slots of released pairs
     rhi::DescriptorHeapType m_type;
     bool m_shaderVisible;
     std::mutex m_allocationMutex;

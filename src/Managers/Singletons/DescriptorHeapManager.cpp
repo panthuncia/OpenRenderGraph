@@ -139,6 +139,8 @@ void DescriptorHeapManager::Initialize() {
         capacities.resources,
         true,
         "cbvSrvUavHeap");
+    // Buffer view ref pairs share this heap's slots with every other descriptor.
+    m_cbvSrvUavHeap->ServeBufferViewRefs(device);
 
     m_samplerHeap = std::make_shared<DescriptorHeap>(
         device,
@@ -194,6 +196,9 @@ void DescriptorHeapManager::RegisterBackend(BackendInstanceId backendInstance, r
 	const ShaderVisibleCapacities capacities = QueryShaderVisibleCapacities(device);
 	heaps.cbvSrvUav = std::make_shared<DescriptorHeap>(device, rhi::DescriptorHeapType::CbvSrvUav,
 		capacities.resources, true, "cbvSrvUavHeap" + suffix);
+	// A device of its own gets its buffer view ref pairs from this heap. A device the primary heap already serves keeps that.
+	if (const auto* primary = FindBackendHeaps(BackendInstanceId::Primary); !primary || primary->device.impl != device.impl)
+		heaps.cbvSrvUav->ServeBufferViewRefs(device);
 	heaps.sampler = std::make_shared<DescriptorHeap>(device, rhi::DescriptorHeapType::Sampler,
 		capacities.samplers, true, "samplerHeap" + suffix);
 	heaps.rtv = std::make_shared<DescriptorHeap>(device, rhi::DescriptorHeapType::RTV,
