@@ -65,6 +65,10 @@ std::shared_ptr<FrameAliasArena::Reservation> FrameAliasArena::ReserveRange(uint
 	alignment = (std::max<uint64_t>)(alignment, 1);
 	auto& impl = *m_impl;
 	std::lock_guard lock(impl.mutex);
+	// DiagnosticFrameAliasJitter: every other reservation is shifted by 4 MB.
+	static uint64_t jitterCount = 0;
+	const uint64_t shift = diagnostics::DiagnosticFrameAliasJitter().load(std::memory_order_relaxed) && (jitterCount++ & 1) ? 4ull * 1024ull * 1024ull : 0;
+	size += shift;
 	Impl::Block* chosen = nullptr;
 	uint64_t offset = UINT64_MAX;
 	// The first block of the class where the range fits beside the ranges it may not share bytes with.
@@ -135,8 +139,8 @@ std::shared_ptr<FrameAliasArena::Reservation> FrameAliasArena::ReserveRange(uint
 	auto reservation = std::shared_ptr<Reservation>(new Reservation());
 	reservation->m_arena = m_self;
 	reservation->m_heap = chosen->heap;
-	reservation->m_offset = offset;
-	reservation->m_size = size;
+	reservation->m_offset = offset + shift;
+	reservation->m_size = size - shift;
 	reservation->m_poolID = chosen->poolID;
 	reservation->m_id = impl.nextRange++;
 	chosen->ranges.push_back({reservation->m_id, {offset, offset + size, span.first, span.last, lane}, name, frameTransient});
