@@ -624,6 +624,16 @@ std::vector<size_t> RenderGraph::ShaderSlotAliases(const ResourceIdentifier& id)
 	return aliases;
 }
 
+std::shared_ptr<const ModuleBindingScope> RenderGraph::ModuleBindingScopeOf(const IRenderGraphExtension& extension) const {
+	for (size_t index = 0; index < m_extensions.size(); ++index)
+		if (m_extensions[index].get() == &extension) return index < m_extensionBindingScopes.size() ? m_extensionBindingScopes[index] : nullptr;
+	if (const auto* active = detail::ActiveModuleBindingScope(this)) {
+		for (const auto& scope : m_extensionBindingScopes)
+			if (scope.get() == active) return scope;
+	}
+	return nullptr;
+}
+
 bool RenderGraph::IsModuleImportBound(const IRenderGraphExtension& extension, std::string_view logical) const {
 	const auto bound = [&](const ModuleBindingScope* scope) {
 		std::string hostName(logical);

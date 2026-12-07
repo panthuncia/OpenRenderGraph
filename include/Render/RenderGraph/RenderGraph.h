@@ -742,6 +742,12 @@ public:
 	 * False for an extension this graph does not hold.
 	 */
 	bool IsModuleImportBound(const IRenderGraphExtension& extension, std::string_view logical) const;
+	// The binding scope an extension's names translate through in this graph; null for an extension this graph does not hold.
+	// For an extension a host wraps (the wrapper is what the graph registered), the scope applied on this thread: ask from inside
+	// a call the graph makes into the extension (PrepareForBuild, GatherStructuralPasses), not from inside another extension's.
+	// An extension whose passes another extension gathers (a shadow writer's passes, gathered by the shadow map) sets it on
+	// them (ExternalPassDesc::bindingScope), so they keep resolving its names.
+	std::shared_ptr<const ModuleBindingScope> ModuleBindingScopeOf(const IRenderGraphExtension& extension) const;
 	std::optional<PresentDependency> GetLastPresentDependency() const noexcept { return m_lastPresentDependency; }
 	// The latest execution (Execute, or the one a ticket prepared). Empty before the first. Owner thread.
 	ExecutionHandle LastExecution() const;
