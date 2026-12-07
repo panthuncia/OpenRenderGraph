@@ -32,6 +32,11 @@ struct ExternalInsertPoint {
 	// resolves through the bindings (ModuleBindings::anchors) when it orders the passes.
 	std::vector<std::string> after;   // anchor keys that must precede this pass
 	std::vector<std::string> before;  // anchor keys that must follow this pass
+	// Anchor keys that order this pass only when the graph has them. A missing required anchor is logged as a warning. A
+	// missing optional one is skipped without a message. Use these for passes that only some builds have, such as a host's
+	// optional reflections.
+	std::vector<std::string> afterIfPresent;
+	std::vector<std::string> beforeIfPresent;
 
 	static ExternalInsertPoint Begin(int prio = 0) { ExternalInsertPoint p; p.priority = prio; p.before.push_back("__rg_begin__"); return p; }
 	static ExternalInsertPoint End(int prio = 0) { ExternalInsertPoint p; p.priority = prio; p.after.push_back("__rg_end__");   return p; }
@@ -48,6 +53,8 @@ struct ExternalInsertPoint {
 
 	ExternalInsertPoint& AlsoAfter(std::string a) { after.push_back(std::move(a)); return *this; }
 	ExternalInsertPoint& AlsoBefore(std::string a) { before.push_back(std::move(a)); return *this; }
+	ExternalInsertPoint& AlsoAfterIfPresent(std::string a) { afterIfPresent.push_back(std::move(a)); return *this; }
+	ExternalInsertPoint& AlsoBeforeIfPresent(std::string a) { beforeIfPresent.push_back(std::move(a)); return *this; }
 };
 
 // Every pass is a RenderPass; its queue is declaration data (ExternalPassDesc::preferredQueueKind, PassBuilder::PreferQueue).

@@ -335,6 +335,8 @@ void RenderGraph::CompileStructural() {
 					};
 					resolveAnchors(it.where.after);
 					resolveAnchors(it.where.before);
+					resolveAnchors(it.where.afterIfPresent);
+					resolveAnchors(it.where.beforeIfPresent);
 				}
 			}
 			else {
@@ -481,9 +483,7 @@ void RenderGraph::CompileStructural() {
 		for (auto const& a : e.where.after) {
 			auto idxOpt = resolveAnchor(a);
 			if (!idxOpt) {
-				if (!a.starts_with("CLodShadow::")) {
-					spdlog::warn("External pass '{}' requested After('{}') but anchor not found; ignoring.", e.key, a);
-				}
+				spdlog::warn("External pass '{}' requested After('{}') but anchor not found; ignoring.", e.key, a);
 				continue;
 			}
 			addEdge(*idxOpt, passNode);
@@ -497,15 +497,29 @@ void RenderGraph::CompileStructural() {
 		for (auto const& b : e.where.before) {
 			auto idxOpt = resolveAnchor(b);
 			if (!idxOpt) {
-				if (!e.key.starts_with("CLodShadow::")) {
-					spdlog::warn("External pass '{}' requested Before('{}') but anchor not found; ignoring.", e.key, b);
-				}
+				spdlog::warn("External pass '{}' requested Before('{}') but anchor not found; ignoring.", e.key, b);
 				continue;
 			}
 			addEdge(passNode, *idxOpt);
 			if (b != kBeginKey && b != kAfterBaseKey && b != kEndKey && b != kFirstBaseKey) {
 				m_structuralExplicitAfterByName.push_back({ e.key, b });
 			}
+			anyConstraint = true;
+		}
+
+		// Optional anchors order the pass the same way when the graph has them. A missing one is skipped without a message.
+		for (auto const& a : e.where.afterIfPresent) {
+			const auto idxOpt = resolveAnchor(a);
+			if (!idxOpt) continue;
+			addEdge(*idxOpt, passNode);
+			m_structuralExplicitAfterByName.push_back({ a, e.key });
+			anyConstraint = true;
+		}
+		for (auto const& b : e.where.beforeIfPresent) {
+			const auto idxOpt = resolveAnchor(b);
+			if (!idxOpt) continue;
+			addEdge(passNode, *idxOpt);
+			m_structuralExplicitAfterByName.push_back({ e.key, b });
 			anyConstraint = true;
 		}
 	}
