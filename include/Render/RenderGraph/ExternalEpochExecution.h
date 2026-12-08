@@ -63,12 +63,25 @@ public:
 	 * executing thread. Afterwards, everything a_primary had bound is undefined: pipeline, heaps, push data and dynamic state.
 	 */
 	void Execute(size_t a_segment, rhi::CommandList a_primary) const;
-	// How many segments were executed (Execute): the first ones, in order.
-	size_t ExecutedSegments() const noexcept { return m_executed.load(std::memory_order_acquire); }
+	// How many segments are settled, the first ones in order: executed (Execute), or signalled unexecuted by the host
+	// (GraphHost::SignalExternalExecutionUnexecuted, or the host settling an execution its caller dropped or held past StopAsync).
+	size_t ExecutedSegments() const noexcept { return m_progress->settled.load(std::memory_order_acquire); }
 	bool Executed() const noexcept { return ExecutedSegments() == segments.size(); }
 
+	// Shared with the host that issued the execution, so it can settle what a dropped execution left unsettled.
+	struct Progress {
+		std::atomic<size_t> settled{ 0 };  // the first segments, in order, executed or signalled
+		// The first segment signalled unexecuted ahead of the settled ones (SignalExternalExecutionUnexecuted with an explicit
+		// first): from it on nothing is the caller's. SIZE_MAX: none.
+		std::atomic<size_t> signalledFrom{ SIZE_MAX };
+		bool Settled(size_t segmentCount) const noexcept {
+			return settled.load(std::memory_order_acquire) >= (std::min)(segmentCount, signalledFrom.load(std::memory_order_acquire));
+		}
+	};
+	const std::shared_ptr<Progress>& SharedProgress() const noexcept { return m_progress; }
+
 private:
-	mutable std::atomic<size_t> m_executed{ 0 };
+	std::shared_ptr<Progress> m_progress = std::make_shared<Progress>();
 };
 
 }  // namespace org

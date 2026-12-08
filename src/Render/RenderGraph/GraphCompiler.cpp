@@ -93,6 +93,10 @@ std::shared_ptr<const GraphExecutionTimeline> ExecutionTimelineAdmission::Prepar
     std::vector<std::shared_ptr<const IPreparedExecutionBatch>> preparedBatches,
     std::span<const ExecutionTimelinePoint> reservedSignals) {
     BT_ZONE_SCOPE("ORG.Execution.PrepareTimelines");
+    if (m_hostHeldRuns && !m_failed && !m_pending && InFlight() >= m_maximumInFlight) {
+        m_maximumInFlight *= 2;
+        m_retained.reserve(m_maximumInFlight);
+    }
     if (m_failed || m_pending || InFlight() >= m_maximumInFlight)
         throw std::logic_error("Admission unavailable");
     if (!bundle || !bundle->graph || !bundle->input || !bundle->graph->structure

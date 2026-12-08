@@ -341,6 +341,19 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphEpochRecordingsTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphEpochRecordingsTests PRIVATE NOMINMAX)
     target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE OpenRenderGraph)
+    # Its fixtures pull the D3D12 backend: provide the Streamline API and the PIX runtime as the recording tests do.
+    if(WIN32 AND TARGET BasicRHI::StreamlineStubs)
+        target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE BasicRHI::StreamlineStubs)
+    endif()
+    if(WIN32 AND TARGET Pix::headers)
+        find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
+            HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
+        target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+        add_custom_command(TARGET OpenRenderGraphEpochRecordingsTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
+                "$<TARGET_FILE_DIR:OpenRenderGraphEpochRecordingsTests>")
+    endif()
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
     # Recording tags keyed per extension (no device).
     add_executable(OpenRenderGraphRecordingTagTests tests/RecordingTagTests.cpp)

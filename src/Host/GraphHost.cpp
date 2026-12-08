@@ -3483,19 +3483,54 @@ bool GraphHost::InlineAtExecution() const {
 	return m_inlineAtExecution;
 }
 
-void GraphHost::SignalExternalExecutionUnexecuted(const ExternalEpochExecution& execution, size_t a_first) {
+namespace {
+std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>> ExternalSegmentPoints(const ExternalEpochExecution& execution) {
+	std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>> points;
+	points.reserve(execution.segments.size());
+	for (const auto& segment : execution.segments) points.emplace_back(segment.waits, segment.signals);
+	return points;
+}
+}  // namespace
+
+void GraphHost::SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progress, size_t from,
+	const std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>>& segments) {
 	if (!m_async) throw std::logic_error("An external execution without async epochs");
+	if (from >= segments.size()) return;
+	// Segments ahead of the settled ones are the caller's no more: Execute refuses them from here on.
+	size_t first = progress.signalledFrom.load(std::memory_order_acquire);
+	while (from < first && !progress.signalledFrom.compare_exchange_weak(first, from, std::memory_order_acq_rel)) {}
 	// Each segment not executed, in its own submission: a later segment may wait for a batch on another queue that waits for an
-	// earlier one's signal.
-	for (size_t index = a_first == SIZE_MAX ? execution.ExecutedSegments() : a_first; index < execution.segments.size(); ++index) {
-		const auto& segment = execution.segments[index];
-		auto waits = segment.waits;
-		auto signals = segment.signals;
+	// earlier one's signal. One already settled (executed, or signalled before) is skipped; the claim keeps two settlers apart.
+	for (size_t index = from; index < segments.size(); ++index) {
+		size_t expected = index;
+		const bool claimed = progress.settled.compare_exchange_strong(expected, index + 1, std::memory_order_acq_rel);
+		if (!claimed && expected > index) continue;
+		auto waits = segments[index].first;
+		auto signals = segments[index].second;
 		const auto result = m_async->graphicsQueue.Submit({}, {{waits.data(), static_cast<uint32_t>(waits.size())},
 			{signals.data(), static_cast<uint32_t>(signals.size())}});
 		if (result != rhi::Result::Ok)
 			throw std::runtime_error(std::string("An unexecuted external execution could not be signalled (rhi::Result ") + rhi::ResultName(result) + ")");
 	}
+}
+
+void GraphHost::SignalExternalExecutionUnexecuted(const ExternalEpochExecution& execution, size_t a_first) {
+	SubmitUnexecutedSegments(*execution.SharedProgress(), a_first == SIZE_MAX ? execution.ExecutedSegments() : a_first,
+		ExternalSegmentPoints(execution));
+}
+
+void GraphHost::SettleExternalExecutions(bool settleLive) {
+	if (m_issuedExternal.empty()) return;
+	std::erase_if(m_issuedExternal, [&](IssuedExternalExecution& issued) {
+		if (issued.progress->Settled(issued.segments.size())) return true;
+		if (!settleLive && !issued.execution.expired()) return false;
+		// Dropped unsettled (or the host is stopping): what its caller did not execute completes without running.
+		spdlog::warn("ORG: an external execution was {} with {} of {} segments settled; the rest are signalled unexecuted",
+			issued.execution.expired() ? "dropped" : "held past StopAsync", issued.progress->settled.load(std::memory_order_acquire),
+			issued.segments.size());
+		SubmitUnexecutedSegments(*issued.progress, issued.progress->settled.load(std::memory_order_acquire), issued.segments);
+		return true;
+	});
 }
 
 void GraphHost::StartAsync() {
@@ -4363,6 +4398,10 @@ void GraphHost::StopAsync() {
 	if (!m_async) return;
 	// Tickets still on the submission thread submit on this async state: they go first.
 	DrainSubmissions("async epochs stopping");
+	// External executions not settled - dropped by their callers, or still held - are signalled unexecuted, or the runs' timelines
+	// below would wait for them forever. One still held cannot be executed after this.
+	m_externalExecution.reset();
+	SettleExternalExecutions(true);
 	auto async = std::move(m_async);
 	Async::Message stop;
 	stop.kind = Async::Message::Kind::Stop;
@@ -5116,6 +5155,10 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 			auto& leading = execution->segments.front().leading;
 			leading.insert(leading.begin(), commands);
 		}
+		// What earlier callers dropped unsettled completes first (an untaken execution replaced here is one of them).
+		m_externalExecution.reset();
+		SettleExternalExecutions(false);
+		m_issuedExternal.push_back({execution, execution->SharedProgress(), ExternalSegmentPoints(*execution)});
 		m_externalExecution = std::move(execution);
 	}
 	if (submitted.uploadSignal.second) stats.sparedUploadWaits += RenderGraph::PersistentTicketSparedUploadWaits(*ticket);

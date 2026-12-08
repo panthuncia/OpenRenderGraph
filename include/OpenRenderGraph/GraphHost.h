@@ -1622,6 +1622,20 @@ private:
 	std::vector<uint32_t> m_externalEpochs;  // SetExternalEpochs; set on every build's graph
 	bool m_inlineAtExecution = false;        // SetInlineAtExecution; set on every build's graph
 	std::shared_ptr<ExternalEpochExecution> m_externalExecution;  // submitting thread: the last external SubmitEpoch's
+	// Submitting thread: the external executions issued and not yet settled (every segment executed or signalled unexecuted),
+	// with their segments' waits and signals. One its caller dropped unsettled is signalled unexecuted at the next external
+	// submission, and every unsettled one at StopAsync: the graphs' timelines wait for those signals, and teardown with them.
+	struct IssuedExternalExecution {
+		std::weak_ptr<ExternalEpochExecution> execution;
+		std::shared_ptr<ExternalEpochExecution::Progress> progress;
+		std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>> segments;  // waits, signals
+	};
+	std::vector<IssuedExternalExecution> m_issuedExternal;
+	// Signals unexecuted the unsettled segments of the issued executions their callers dropped (all of them: settleLive).
+	void SettleExternalExecutions(bool settleLive);
+	// Claims segments [from, to) of `progress` in order and submits each as unexecuted: no lists, its waits and signals.
+	void SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progress, size_t from,
+		const std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>>& segments);
 	std::shared_ptr<const EpochRecording> m_chosenRecording;  // submitting thread: UseEpochRecording's, until SubmitEpoch takes it
 	// Submitting thread, during SubmitTicket's beforeSubmit: the ticket being submitted.
 	const RenderGraph::PersistentTicket* m_submittingTicket = nullptr;

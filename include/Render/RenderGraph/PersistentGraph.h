@@ -307,6 +307,10 @@ public:
     std::vector<uint32_t> SharingChanges() const;
     // The binding this transaction has for a slot index. Null for a retired slot.
     const BindingVersion* BindingAt(uint32_t index) const noexcept { return m_bindings.TryAt(index); }
+    // Whether ReplaceBinding(slot, binding) would be admitted as far as alias placement goes. A binding-only edit cannot give a
+    // slot a placement it did not have, or move its placement (heap, pool, offset, size, continuation): the selected executable
+    // never checked the new overlaps, so only a structural edit may (ReplaceBinding throws). Always true once the edit is structural.
+    bool AdmitsPlacementOf(ResourceSlotId slot, const BindingVersion& binding) const;
     // Takes the edits that change which slots share a backing out of this transaction, so the rest builds as a
     // binding-only edit. Each such slot goes back to its base binding, and the bindings taken out are returned for a
     // structural build of their own (on a worker, say). Slots are taken out in whole sharing sets: after the split,
@@ -564,6 +568,10 @@ public:
     // External home states, an interop option (BackingStateAdmissionLedger::Prepare externalHome): every host-owned texture an
     // execution touches leaves it in its home state on the graphics queue. Set before the first Prepare.
     void SetExternalHomeStates(bool externalHome);
+    // Whether the host holds this graph's runs (external epochs). A host may hold many runs before it executes any of them,
+    // and the leases it holds bound them. Then PrepareFrame doubles the frame capacity when it is reached. Without held runs,
+    // running out of capacity means retirement fell behind, which is an error.
+    void SetHostHeldRuns(bool held) noexcept { m_hostHeldRuns = held; }
     bool ExternalHomeStates() const noexcept { return m_externalHome; }
     // The queue slot a host records its uploads on ahead of an execution (the graphics queue). Set, every admission fills
     // FrameAdmission::boundaryAccessWaits for the resources batches on other queues use, so a host can record their uploads
@@ -693,6 +701,7 @@ private:
     };
     std::vector<RetainedFrame> m_retained;
     size_t m_capacity;
+    bool m_hostHeldRuns = false;
     std::function<void(std::shared_ptr<const void>)> m_retireOwnership;
 };
 

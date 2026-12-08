@@ -215,6 +215,19 @@ struct AliasPlacementOwner {
 // placement stayed bound with no graph that uses it, and kept its pool's memory alive.
 // self: the state ending. Placements another state claimed since are left alone.
 void ReleaseOwnAliasPlacements(const std::unordered_map<Resource*, AliasPlacementOwner>& owners, const void* self) noexcept;
+// Textures some graph's pass uses through legacy-barrier interop (RenderPassBuilder::LegacyInterop, access Common), across every
+// graph. Such a list expects them in COMMON at its boundary (D3D12 enhanced/legacy barrier interop), but an aliased placement enters
+// each execution from Undefined through an activation barrier the graph records in the consumer's own list. So no graph places them
+// (IsPersistentAliasCandidate) and no graph reports them for a frame placement (SyncEpochUses): each has a backing of its own,
+// created in COMMON (BF-35). Process-wide because epochs share transients: an exemption one graph alone knew of left the texture
+// to another epoch's plan, whose moves the exempting graph could only rebind outside a structural edit.
+// NoteLegacyInterop returns whether the texture was new to the registry.
+bool NoteLegacyInterop(const void* resource);
+bool IsLegacyInterop(const void* resource);
+// Advances when a texture is new to the registry: a graph that placed it, or binds it at another graph's placement, plans again.
+uint64_t LegacyInteropSerial() noexcept;
+// Whether some graph has the resource in an alias placement now.
+bool IsAliasPlacedAnywhere(const void* resource);
 // Which graphs declare which transients, across every graph (by graph state, with its pass epoch filter). A graph's own pools see
 // only its own uses, so a transient a graph of another epoch also binds must never go there: only a frame placement places it,
 // or it keeps a backing of its own. DeclareEpochUses replaces the state's set (sorted, unique). It returns whether this made a
@@ -550,12 +563,18 @@ struct RenderGraph::PersistentInstanceState {
 	// backing generation then. When that graph re-places one (its own re-placement for a newer frame placement), this graph's
 	// executable no longer admits the backing: the next preparation re-places this graph too (BindPersistentFrame).
 	std::unordered_map<Resource*, AliasPlacementOwner> adoptedBackings;
+	// A backing poll met a bound slot whose resource sits at another alias placement now (another epoch's graph moved or gave
+	// back a placement this graph binds, and it was not followed through adoptedBackings, or it moved while a structural build was
+	// pending). A binding-only edit cannot admit that, so the slot keeps its binding and the next preparation without a pending
+	// build re-places in a structural edit (as for a moved adopted backing).
+	bool placementMovedUnderBinding = false;
 	// The transients this graph declares, as last given to DeclareEpochUses, and the cross-epoch serial its latest alias plan saw. A
 	// newer serial (another epoch's graph now binds a resource too) makes the next preparation check whether one of them lies in this
 	// graph's own pools, and re-place if so (BindPersistentFrame).
 	std::vector<const void*> declaredUses;
 	uint64_t crossEpochSerialAtPlan = 0;
 	uint64_t placementTakenSerialAtPlan = 0;
+	uint64_t legacyInteropSerialAtPlan = 0; // persistent_impl::LegacyInteropSerial at the latest plan.
 	// With a frame alias arena (RenderGraph::SetFrameAliasRegion): the range reserved for each pool's transients, by pool id. Each
 	// plan reserves its ranges again and gives back the previous ones. The state's end gives back the last ones.
 	std::unordered_map<uint64_t, std::shared_ptr<FrameAliasArena::Reservation>> frameRegions;

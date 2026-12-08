@@ -89,10 +89,34 @@ bool BindEntryOnly(State& state, persistent::GraphEditTransaction& edit, uint32_
 		basic_telemetry::AddCounter("ORG.Persistent.UnboundCaptures");
 		return false;
 	}
+	// A slot the edit binds already that this capture would move to another alias placement (or give one it did not have): only a
+	// structural edit admits that, and the backing poll's edits are binding-only (the live publication's, or the pending build's
+	// log replayed onto its result). Left bound as it is, with its old key, until a structural re-placement binds it.
+	if (entry.isBound && !edit.AdmitsPlacementOf(entry.slot, *binding)) {
+		if (!state.placementMovedUnderBinding) {
+			spdlog::info("Persistent slot {} ('{}'): its backing moved to another alias placement; rebound in a structural re-placement",
+				index, entry.resource->GetName());
+		}
+		state.placementMovedUnderBinding = true;
+		basic_telemetry::AddCounter("ORG.Persistent.PlacementMovesDeferred");
+		return false;
+	}
 	bool apply = true;
+	bool keepLiveKey = false;
 	if (LiveEdit(state, edit)) {
 		state.pending->bindingLog[entry.slot.index] = *binding;
 		apply = entry.slot.index < state.pending->baseSlotCount;
+	} else if (state.pending && &edit == state.pending->edit.get()) {
+		// Into the pending build's own edit (its alias plan, at install). The log replays onto the build's result what the live
+		// publication binds meanwhile, which may be an older backing of this slot: the newest binding goes in the log as well.
+		state.pending->bindingLog[entry.slot.index] = *binding;
+		// A slot the live publication has keeps its binding there until the build installs, and this frame may still prepare on it.
+		// For a backing of its own (no alias placement, which only a structural edit admits), entry.bound keeps naming what the live
+		// publication binds, and the backing poll (BindPersistentFrame) rebinds it there with a live edit. Before, entry.bound named
+		// the new backing at once: a buffer resized in Update while its pass's build was pending (RasterBucketCompactAndArgsPass,
+		// BF-43) was drawn from its old, released backing until the build installed.
+		keepLiveKey = entry.isBound && entry.slot.index < state.pending->baseSlotCount
+			&& !persistent_impl::IsAliasPlacedAnywhere(UnwrapDynamic(entry.resource));
 	}
 	if (apply) {
 		BT_ZONE_SCOPE("ORG.Persistent.BindEntry.Edit");
@@ -100,7 +124,7 @@ bool BindEntryOnly(State& state, persistent::GraphEditTransaction& edit, uint32_
 		else edit.BindReserved(entry.slot, std::move(*binding));
 	}
 	entry.isBound = true;
-	entry.bound = RotationKeyOf(entry);
+	if (!keepLiveKey) entry.bound = RotationKeyOf(entry);
 	return true;
 }
 // Every slot bound to one physical backing must carry the same admission
@@ -353,6 +377,23 @@ void persistent_impl::InstallMainPass(RenderGraph& graph, State& state, persiste
 			state.multiDeviceResources.insert(concrete);
 			state.aliasPlaced.erase(concrete); // Its placement, if any, is left unused: the representations replace it.
 			if (slotEntry.isBound) BindEntry(state, edit, index); // Rebound with its representations.
+		}
+		if (use.state.access == static_cast<uint64_t>(rhi::ResourceAccessType::Common)) {
+			auto* concrete = UnwrapDynamic(slotEntry.resource);
+			// Never placed by any graph from now on (persistent_impl::IsLegacyInterop). Placed already by an earlier plan of this
+			// graph: the placement is given back, as at the state's end, and the next build gives the texture a backing of its own
+			// (MaterializePersistentStandalone).
+			if (concrete && dynamic_cast<PixelBuffer*>(concrete)) {
+				const bool noted = persistent_impl::NoteLegacyInterop(concrete);
+				if (const auto owner = state.aliasPlacementOwners.find(concrete); owner != state.aliasPlacementOwners.end()) {
+					persistent_impl::ReleaseOwnAliasPlacements({*owner}, &state);
+					state.aliasPlacementOwners.erase(owner);
+				}
+				state.aliasPlaced.erase(concrete);
+				if (noted && persistent_impl::IsAliasPlacedAnywhere(concrete))
+					spdlog::info("Persistent legacy interop: '{}' is alias-placed already; the graph that placed it gives it back at its "
+								 "next preparation", concrete->GetName());
+			}
 		}
 		if (std::find(main.directEntries.begin(), main.directEntries.end(), index) == main.directEntries.end())
 			main.directEntries.push_back(index);
@@ -1008,6 +1049,7 @@ void RenderGraph::BootstrapPersistentGraph() {
 					basic_telemetry::AddCounter("ORG.Ownership.RetirementRejected");
 			}, m_runtime->Sequencer());
 		state.admission->SetExternalHomeStates(m_persistentExternalHomeStates);
+		state.admission->SetHostHeldRuns(!m_externalPersistentEpochs.empty());
 		state.ensureRepresentations = [this](Resource& resource) { EnsurePersistentRepresentations(resource); };
 		state.deferAliasPlacement = m_deferFirstAliasPlacement;
 		// Tickets record their uploads on the graphics queue, or on the queue that first uses them (RecordTakenUploads).
@@ -1340,7 +1382,21 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				if (!ownPoolShared) state.crossEpochSerialAtPlan = serial;
 			}
 		}
-		if ((packingChanged || framePlacementChanged || adoptedMoved || ownPoolShared) && !state.pending) {
+		// A texture declared for legacy-barrier interop since the plan (persistent_impl::IsLegacyInterop) that this graph placed: the
+		// plan gives the placement back (and graphs binding it there follow, adoptedBackings).
+		bool legacyInteropPlaced = false;
+		if (!state.pending) {
+			if (const auto serial = persistent_impl::LegacyInteropSerial(); serial != state.legacyInteropSerialAtPlan) {
+				for (const auto& [concrete, record] : state.aliasPlaced)
+					if (persistent_impl::IsLegacyInterop(concrete)) {
+						legacyInteropPlaced = true;
+						break;
+					}
+				if (!legacyInteropPlaced) state.legacyInteropSerialAtPlan = serial;
+			}
+		}
+		if (state.placementMovedUnderBinding && !state.pending) adoptedMoved = true;
+		if ((packingChanged || framePlacementChanged || adoptedMoved || ownPoolShared || legacyInteropPlaced) && !state.pending) {
 			BT_ZONE_SCOPE("ORG.Persistent.ForcedRealias");
 			const auto forcedBegin = std::chrono::steady_clock::now();
 			auto forced = state.program.BeginEdit();
@@ -1380,7 +1436,8 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			spdlog::info("Persistent alias re-placement ({}): frame={} in {:.2f} ms",
 				packingChanged ? "packing strategy changed" : framePlacementChanged ? "new frame placement"
 				: adoptedMoved ? "a shared resource another epoch placed moved"
-				: ownPoolShared ? "another epoch's graph now uses a resource in its own pools" : "forced", state.frameNumber,
+				: ownPoolShared ? "another epoch's graph now uses a resource in its own pools"
+				: legacyInteropPlaced ? "a texture it placed is used through legacy-barrier interop now" : "forced", state.frameNumber,
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - forcedBegin).count());
 		} else if (!state.pending && state.framePlacementTaken && m_framePlacementEnabled && m_framePlacementEnabled()) {
 			// A versioned candidate whose current version changed since the latest plan (a new extent, a new version). The new

@@ -783,6 +783,23 @@ void GraphEditTransaction::ReplaceSnapshot(ResourceSlotId slot, std::shared_ptr<
     MutationGuard guard{m_failed};
     ReplaceBinding(slot,BindingVersion::FromSnapshot(std::move(snapshot),initial,descriptorRevision,contentRevision));
 }
+namespace {
+    bool PlacementEquals(const compiler::PreparedBackingState& a, const compiler::PreparedBackingState& b) {
+        return a.aliasHeapIdentity == b.aliasHeapIdentity && a.aliasPoolID == b.aliasPoolID && a.aliasOffset == b.aliasOffset
+            && a.aliasSize == b.aliasSize && a.aliasContinues == b.aliasContinues;
+    }
+    bool HasPlacement(const compiler::PreparedBackingState& a) {
+        return a.aliasSize || a.aliasHeapIdentity || a.aliasPoolID || a.aliasOffset;
+    }
+}
+bool GraphEditTransaction::AdmitsPlacementOf(ResourceSlotId slot, const BindingVersion& binding) const {
+    if (m_structuralChanged || !binding.bound) return true;
+    const auto* current = m_bindings.TryAt(slot.index);
+    if (!current) return true;
+    const auto& previous = current->admission;
+    if (!previous) return !binding.admission || !HasPlacement(*binding.admission);
+    return binding.admission && PlacementEquals(*previous, *binding.admission);
+}
 void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion binding) {
     MutationGuard mutation{m_failed};
     m_bindings.At(slot);
@@ -887,8 +904,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
     if (!m_structuralChanged && !previous && binding.admission) {
         // Introducing placement metadata is not a compatible backing update:
         // the selected executable has never checked these physical overlaps.
-        if (binding.admission->aliasSize || binding.admission->aliasHeapIdentity || binding.admission->aliasPoolID
-            || binding.admission->aliasOffset)
+        if (HasPlacement(*binding.admission))
             throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} was not placed "
                 "and is now at pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), binding.admission->aliasPoolID,
                 binding.admission->aliasOffset, binding.admission->aliasSize));
@@ -897,9 +913,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         Require(bool(binding.admission), "Binding lost its admission contract");
         const auto& next = *binding.admission;
         // Whether an aliased backing continues decides where its entry barrier goes (body or entry), so a change is structural too.
-        if (!(previous->aliasHeapIdentity == next.aliasHeapIdentity && previous->aliasPoolID == next.aliasPoolID
-            && previous->aliasOffset == next.aliasOffset && previous->aliasSize == next.aliasSize
-            && previous->aliasContinues == next.aliasContinues))
+        if (!PlacementEquals(*previous, next))
             throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} moved from pool {:#x} "
                 "offset {} size {} to pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), previous->aliasPoolID,
                 previous->aliasOffset, previous->aliasSize, next.aliasPoolID, next.aliasOffset, next.aliasSize));
@@ -1639,6 +1653,10 @@ FrameAdmission SynchronousAdmission::PrepareFrame(std::shared_ptr<const Selected
         throw std::logic_error("Previous synchronous admission has not terminated (" + PendingOwners() + "; this one on thread "
             + std::to_string(CurrentThreadNumber()) + (entryOnly ? ", at submission" : "") + ")");
     Require(m_nextSequence != UINT64_MAX, "Admission sequence exhausted");
+    if (m_hostHeldRuns && m_retained.size() >= m_capacity) {
+        m_capacity *= 2;
+        m_retained.reserve(m_capacity);
+    }
     Require(m_retained.size() < m_capacity, "Synchronous frame capacity exhausted");
     if (SharingValidationEnabled()) ValidateSharedBackings(*publication->executable, publication->bindings);
     FrameAdmission frame;

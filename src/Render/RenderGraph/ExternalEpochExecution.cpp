@@ -10,8 +10,10 @@ void ExternalEpochExecution::Execute(size_t a_segment, rhi::CommandList a_primar
 	BT_ZONE_SCOPE("ORG.ExternalEpoch.Execute");
 	if (a_segment >= segments.size()) throw std::out_of_range("An external epoch's execution has no such segment");
 	size_t expected = a_segment;
-	if (!m_executed.compare_exchange_strong(expected, a_segment + 1, std::memory_order_acq_rel))
-		throw std::logic_error("An external epoch's segments are executed once each, in order");
+	if (a_segment >= m_progress->signalledFrom.load(std::memory_order_acquire))
+		throw std::logic_error("An external epoch's segment was executed after it was signalled unexecuted");
+	if (!m_progress->settled.compare_exchange_strong(expected, a_segment + 1, std::memory_order_acq_rel))
+		throw std::logic_error("An external epoch's segments are executed once each, in order, and not after the host settled them");
 	const auto execute = [&](std::span<rhi::CommandList> a_lists, rhi::DescriptorHeapHandle a_resources, rhi::DescriptorHeapHandle a_samplers) {
 		if (a_lists.empty()) return;
 		if (a_resources.valid())

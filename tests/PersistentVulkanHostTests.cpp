@@ -2474,8 +2474,9 @@ static int Run(int argc, char** argv) {
 					REQUIRE(Matches(first, expected), "the frame's last run wrote last");
 					// Every run of the frame had a lease of its own.
 					for (size_t a = 0; a < frameRuns.size(); ++a) {
-						// With replayable recordings a live run may hold a kept copy, which names its copy like a published one.
-						REQUIRE(frameRuns[a].Leased() && (wide || !frameRuns[a].Published()), "a live run is leased");
+						// With replayable recordings a live run may take a kept copy, which names its copy like a published one (RunRef::Copy,
+						// generation 0, so not Leased). Every other run is leased.
+						REQUIRE(frameRuns[a].Published() ? wide : frameRuns[a].Leased(), "a live run is leased or, with replayable recordings, a kept copy");
 						for (size_t b = 0; b < a; ++b) REQUIRE(!(frameRuns[a] == frameRuns[b]), "runs in flight have leases of their own");
 					}
 					frameRuns.clear();
@@ -2488,10 +2489,25 @@ static int Run(int argc, char** argv) {
 				// runs a frame.
 				const uint32_t kRuns = wide ? 260u : 6u;
 				const uint32_t kFrames = wide ? 3u : 6u;
+				// A submission that throws ends the test. Its held executions run first, so the graph's teardown does not wait for
+				// work that was never executed.
+				const auto submit = [&]() -> bool {
+					try {
+						host.SubmitEpoch(0, upload);
+						return true;
+					} catch (const std::exception& error) {
+						std::printf("FAIL: leases: a submission threw: %s\n", error.what());
+						std::fflush(stdout);
+						for (auto& execution : held) (void)executor.Execute(*execution);
+						(void)device->WaitIdle();
+						held.clear();
+						return false;
+					}
+				};
 				for (uint32_t frame = 0; frame < kFrames; ++frame) {
 					for (uint32_t run = 0; run < kRuns; ++run) {
 						value = 120000u + 100u * frame + 10u * run;
-						host.SubmitEpoch(0, upload);
+						REQUIRE(submit(), "a submission");
 						auto execution = host.TakeExternalExecution();
 						REQUIRE(execution, "an external execution per run");
 						held.push_back(std::move(execution));
@@ -2517,7 +2533,7 @@ static int Run(int argc, char** argv) {
 				uint32_t last = 0;
 				for (uint32_t run = 0; run < 4 * kRuns; ++run) {
 					value = 130000u + 10u * run;
-					host.SubmitEpoch(0, upload);
+					REQUIRE(submit(), "a submission");
 					auto execution = host.TakeExternalExecution();
 					REQUIRE(execution, "an external execution per run");
 					held.push_back(std::move(execution));
@@ -2954,6 +2970,14 @@ static int Run(int argc, char** argv) {
 				REQUIRE(skipped, "the execution to skip");
 				host.SignalExternalExecutionUnexecuted(*skipped);
 				REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, kept), "an unexecuted execution writes nothing");
+				// An execution its caller drops without executing or signalling it: the host signals it unexecuted at the next
+				// external submission, so the graph's timeline does not wait for it.
+				value = 95500u;
+				host.SubmitEpoch(0, upload);
+				{
+					auto dropped = host.TakeExternalExecution();
+					REQUIRE(dropped && !dropped->Executed(), "the execution to drop");
+				}
 				value = 96000u;
 				host.SubmitEpoch(0, upload);
 				auto next = host.TakeExternalExecution();
@@ -3007,7 +3031,17 @@ static int Run(int argc, char** argv) {
 				std::printf("external: %llu submissions, %llu prepared again\n", static_cast<unsigned long long>(stats.submitted),
 					static_cast<unsigned long long>(stats.stale));
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
+				// An execution never taken, then one taken and held: stopping the async epochs settles both (signals them unexecuted),
+				// so the stop's wait for the runs completes instead of hanging.
+				host.SubmitEpoch(0, upload);
+				host.SubmitEpoch(0, upload);
+				auto heldAtStop = host.TakeExternalExecution();
+				REQUIRE(heldAtStop && !heldAtStop->Executed(), "an execution held past the stop");
 				host.SetAsyncEpochs({});
+				REQUIRE(heldAtStop->Executed() || heldAtStop->ExecutedSegments() == heldAtStop->segments.size(),
+					"the stop settles an execution still held");
+				REQUIRE(waitIdle() == rhi::Result::Ok, "the settled executions complete");
+				heldAtStop.reset();
 				host.SetExternalEpochs({});
 			}
 			if (!revision && !external) {

@@ -461,6 +461,10 @@ public:
     // non-critical cleanup lane after owner-thread completion callbacks.
     std::vector<std::shared_ptr<GraphExecutionTimeline>> TakeRetiredGarbage();
     size_t InFlight() const { return m_retained.size() + (m_pending ? 1 : 0); }
+    // Whether the host holds this graph's runs (external epochs). The host may hold more runs than the in-flight limit before
+    // it executes any of them, and its leases bound them. Then Prepare doubles the limit when it is reached. Prepare runs
+    // before submission, so Commit still never allocates.
+    void SetHostHeldRuns(bool held) noexcept { m_hostHeldRuns = held; }
     std::span<const ExecutionTimelinePoint> Submitted() const { return m_submitted; }
     bool Failed() const { return m_failed; }
     const std::optional<FailedExecutionBatch>& Failure() const { return m_failure; }
@@ -472,6 +476,7 @@ private:
     std::vector<std::shared_ptr<GraphExecutionTimeline>> m_retiredGarbage;
     std::vector<ExecutionTimelinePoint> m_completed;
     size_t m_maximumInFlight;
+    bool m_hostHeldRuns = false;
     uint64_t m_sequence = 0;
     uint32_t m_nextBatch = 0;
     bool m_failed = false;

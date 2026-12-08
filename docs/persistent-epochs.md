@@ -384,6 +384,25 @@ submission thread instead of submitting it itself (O-M7-1). The calling thread k
     retirement (`RetirePersistentExecutions`) skips the admission's part while the sequencer is held, and with the thread busy
     it would fall behind until the admission runs out of frames ("Synchronous frame capacity exhausted"). So each execution also
     retires its graph's completed admissions when it takes the sequencer (`SubmitPersistentSegment`).
+-   **Admission capacity with host-held runs.** A graph's synchronous admission keeps `framesInFlight * 3 + 3` frames and its
+    timeline admission `framesInFlight * 3 + 6` executions in flight, reserved up front so `Commit` never allocates after
+    submission. A graph with external epochs (`SetExternalPersistentEpochs`) has runs its host holds and executes later, and
+    a host may hold more than that before executing any of them: 24 between seals in the `leases` test, 260 a frame in
+    `leases-wide`. The leases the host holds bound them. Both admissions are then told the runs are host-held
+    (`SetHostHeldRuns`), and they double their capacity and reserve it in `Prepare`/`PrepareFrame`, before submission, when
+    it is reached. Without external epochs, running out still throws: retirement fell behind.
+    **Executions that are dropped or held past teardown** (fixed 2026-12-08; before then, they hung `StopAsync`, which waits on
+    their timelines). `GraphHost` keeps a record of each external execution it issues: a weak reference, the execution's shared
+    `Progress`, and each segment's waits and signals.
+    - **Dropped executions.** At the next external submission, the host settles every execution its caller has dropped. It signals
+      the unsettled segments as unexecuted, with a warning, through the same path as `SignalExternalExecutionUnexecuted`: an
+      empty graphics-queue submission per segment that waits for the segment's waits and signals its signals.
+    - **Held executions.** `StopAsync` settles every execution that is still unsettled, including one the caller still holds.
+    - **Executing after settling.** `Execute` and the host claim each segment by compare-and-swap on `Progress::settled`, so a
+      segment is settled exactly once. Executing a segment the host has already settled throws.
+    The `external` mode of `OpenRenderGraphPersistentVulkanHostTests` covers both cases. It drops an execution it has taken, and
+    the next submission proceeds. At teardown it holds one execution and has never taken another; `SetAsyncEpochs({})` then
+    completes, and the held execution reports settled.
 -   **Graphs replaced at an attach.** The replaced graph's `StopFrameProduction` runs on the thread (it waits for the graph's
     build scope); its time is logged ("stopped its frame production on the submission thread in").
 -   **Statistics.** `SubmitThreadStats` counts the executions, the failed ones, the calling thread's waits for queued
@@ -701,6 +720,22 @@ What stays separate:
     which changes the schedule. A frame rebinding may not do that, so these stay binding edits.
 -   **A version's backing is the versioned slot's alone.** A frame rebinding may not use a backing another slot of the
     graph binds, so a version must not also be declared directly or through another resolver.
+-   **A backing change while a structural build is pending** (fixed 2026-12-08, BF-43). A resize gives a buffer a new backing
+    of its own, and the backing poll rebinds a slot when the slot's `RotationKey` differs from `entry.bound`. A pending build's
+    alias plan also binds its resources into the build's own edit (`pending->edit`) on the owner thread. That bind goes into
+    `bindingLog`, so the install replays it. For a backing of the resource's own, it does not update `entry.bound`: the
+    live publication still binds the old backing, and the poll must still see the slot as changed and rebind it live.
+    Before the fix the bind set `entry.bound`. The poll then skipped the slot, and the live graph kept the released backing
+    until the build installed. In CLod, that was one frame of undersized raster-bucket argument buffers.
+-   **A placement change reaching a binding edit** (hardened 2026-12-08, BF-46). The backing poll and a pending build's
+    binding-log replay make binding-only edits, and `GraphEditTransaction::ReplaceBinding` throws ("Binding replacement
+    requires a structural alias edit") when the new binding moves the slot's alias placement or gives it one. The poll can
+    meet a slot whose resource another epoch's graph moved or gave back without this graph following it through
+    `adoptedBackings`, or while a structural build is pending, which blocks the forced re-placement. `BindEntryOnly` asks
+    `AdmitsPlacementOf` first. If the change is not admitted, the slot keeps its binding and `entry.bound`, and
+    `placementMovedUnderBinding` makes the next preparation without a pending build re-place in a structural edit, as for a
+    moved adopted backing. The replay skips a logged version whose placement the result's plan replaced, because the plan's
+    binding is the newer one.
 
 What is left of the older mechanisms:
 

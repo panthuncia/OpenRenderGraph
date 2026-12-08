@@ -219,6 +219,8 @@ bool RenderGraph::IsPersistentAliasCandidate(Resource* concrete) const {
 	// A resource a pass on another device uses is placed only in a shared pool, and only when it qualifies for one.
 	if (m_compilerState->persistent && m_compilerState->persistent->multiDeviceResources.contains(concrete)
 		&& !IsSharedAliasEligible(concrete)) return false;
+	// Used through legacy-barrier interop by some graph: a backing of its own (persistent_impl::IsLegacyInterop).
+	if (persistent_impl::IsLegacyInterop(concrete)) return false;
 	const auto mode = m_getAutoAliasMode ? m_getAutoAliasMode() : AutoAliasMode::Off;
 	if (auto* texture = dynamic_cast<PixelBuffer*>(concrete)) {
 		const auto& desc = texture->GetDescription();
@@ -465,6 +467,9 @@ void RenderGraph::AdvancePersistentStructuralBuild(std::vector<uint32_t>& struct
 			}
 			if (current->bound && current->identity == version->identity && current->backingRevision == version->backingRevision
 				&& current->recording == version->recording) continue;
+			// The build's alias plan placed this slot's resource after the live publication bound what the log holds: the plan's
+			// binding is the newer one where the two place it differently (a binding-only replay could not admit the move anyway).
+			if (current->bound && !replay.AdmitsPlacementOf(slot, *version)) continue;
 			if (current->bound) replay.ReplaceBinding(slot, *version);
 			else replay.BindReserved(slot, *version);
 			++applied;
@@ -551,6 +556,10 @@ bool AliasPlacedByOtherEpoch(const void* resource, uint32_t epoch) {
 	const auto found = g_aliasPlaced.find(resource);
 	return found != g_aliasPlaced.end() && found->second != epoch;
 }
+
+std::mutex g_legacyInteropMutex;
+std::unordered_set<const void*> g_legacyInterop;
+std::atomic<uint64_t> g_legacyInteropSerial{0};
 
 // Placed: recorded, with the epoch that placed it. Not placed: forgotten; returns whether it was recorded.
 bool NoteAliasPlaced(const void* resource, bool placed, uint32_t epoch = UINT32_MAX) {
@@ -653,6 +662,22 @@ std::vector<FramePlacedResident> FramePlacedResidents() {
 	return out;
 }
 
+bool persistent_impl::NoteLegacyInterop(const void* resource) {
+	std::lock_guard lock(g_legacyInteropMutex);
+	if (!g_legacyInterop.insert(resource).second) return false;
+	g_legacyInteropSerial.fetch_add(1, std::memory_order_acq_rel);
+	return true;
+}
+
+uint64_t persistent_impl::LegacyInteropSerial() noexcept { return g_legacyInteropSerial.load(std::memory_order_acquire); }
+
+bool persistent_impl::IsLegacyInterop(const void* resource) {
+	std::lock_guard lock(g_legacyInteropMutex);
+	return g_legacyInterop.contains(resource);
+}
+
+bool persistent_impl::IsAliasPlacedAnywhere(const void* resource) { return AliasPlacedAnywhere(resource); }
+
 void persistent_impl::ReleaseOwnAliasPlacements(const std::unordered_map<Resource*, AliasPlacementOwner>& owners, const void* self) noexcept {
 	size_t released = 0;
 	for (const auto& [concrete, owner] : owners) {
@@ -749,7 +774,8 @@ void persistent_impl::SyncEpochUses(State& state, uint32_t epoch) {
 		auto* concrete = UnwrapDynamic(entry.resource);
 		// Only what an alias plan may place. Resources their makers materialize are bound as they are by every graph.
 		bool aliasable = false;
-		if (auto* texture = dynamic_cast<PixelBuffer*>(concrete)) aliasable = texture->GetDescription().allowAlias;
+		if (auto* texture = dynamic_cast<PixelBuffer*>(concrete))
+			aliasable = texture->GetDescription().allowAlias && !IsLegacyInterop(concrete);
 		else if (auto* buffer = dynamic_cast<BufferBase*>(concrete))
 			aliasable = buffer->IsAliasingAllowed() && buffer->GetAccessType() == rhi::HeapType::DeviceLocal;
 		if (aliasable) resources.push_back(concrete);
@@ -797,6 +823,8 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 	double acquireMs = 0.0;
 	size_t materializedCount = 0;
 	auto& state = *m_compilerState->persistent;
+	// The plan binds stale entries in its structural edit; a poll that still meets a moved placement after it sets this again.
+	state.placementMovedUnderBinding = false;
 	const auto& executable = *scheduled.executable;
 	const auto& graph = *executable.graph;
 	const auto& structure = *graph.structure;
@@ -1838,7 +1866,12 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 				if (c.version) continue;
 				bool unbound = false;
 				for (const auto entryIndex : entriesByConcrete[c.concrete]) unbound = unbound || !state.entries[entryIndex].isBound;
-				if (unbound || movedSincePlan) rebind(c.concrete);
+				bool stale = false;
+				for (const auto entryIndex : entriesByConcrete[c.concrete]) {
+					auto& entry = state.entries[entryIndex];
+					stale = stale || !(RotationKeyOf(entry) == entry.bound);
+				}
+				if (unbound || movedSincePlan || stale) rebind(c.concrete);
 				continue;
 			}
 			if (backed->IsMaterialized()) { dematerialize(c.concrete); ++rematerialized; }
@@ -1912,6 +1945,38 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			if (backed->IsMaterialized() && (c.otherEpochs || (!state.ownMaterialized.contains(c.concrete) && AliasPlacedAnywhere(c.concrete))))
 				state.adoptedBackings[c.concrete] = {c.concrete->weak_from_this(), backed->GetBackingGeneration()};
 		}
+	}
+	// Legacy-interop textures (persistent_impl::IsLegacyInterop) are no graph's candidates, and the interop may be declared after
+	// a plan placed one (by this graph, or by another epoch's graph that planned first). Placed by this graph: the placement is given
+	// back, and the texture takes a backing of its own. At another graph's placement: bound as it is in this structural edit and
+	// followed (adoptedBackings), so when that graph gives the placement back (its own next plan does, below) this graph binds the
+	// new backing in a structural edit too: a binding refresh cannot drop placement metadata.
+	state.legacyInteropSerialAtPlan = persistent_impl::LegacyInteropSerial();
+	for (auto& [concrete, indices] : entriesByConcrete) {
+		if (!concrete || candidateByConcrete.contains(concrete) || !persistent_impl::IsLegacyInterop(concrete)) continue;
+		auto* backed = dynamic_cast<BackedResource*>(concrete);
+		if (!backed) continue;
+		state.aliasPlacementOwners.erase(concrete);
+		const bool own = state.aliasPlaced.erase(concrete) != 0;
+		if (own && backed->IsMaterialized()) {
+			dematerialize(concrete);
+			NoteAliasPlaced(concrete, false);
+			NoteAliasPlacementTaken();
+			++rematerialized;
+		}
+		bool stale = false;
+		for (const auto entryIndex : indices) {
+			auto& entry = state.entries[entryIndex];
+			stale = stale || !entry.isBound || !(RotationKeyOf(entry) == entry.bound);
+		}
+		if (!backed->IsMaterialized()) {
+			MaterializePersistentStandalone(std::span<Resource* const>{&concrete, 1}, false);
+			++standalone;
+			stale = true;
+		}
+		if (stale) rebind(concrete);
+		if (!state.ownMaterialized.contains(concrete) && AliasPlacedAnywhere(concrete))
+			state.adoptedBackings[concrete] = {concrete->weak_from_this(), backed->GetBackingGeneration()};
 	}
 	state.aliasRematerializations += rematerialized;
 	{

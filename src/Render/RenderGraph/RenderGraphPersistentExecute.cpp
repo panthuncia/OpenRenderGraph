@@ -78,6 +78,7 @@ void RenderGraph::ExecutePersistentRun(PersistentExecution& execution, PassExecu
 		}
 		const size_t framesInFlight = m_renderGraphSettingsService ? m_renderGraphSettingsService->GetNumFramesInFlight() : 3;
 		state.timelines = std::make_unique<compiler::ExecutionTimelineAdmission>(std::move(queues), framesInFlight * 3 + 6);
+		state.timelines->SetHostHeldRuns(!m_externalPersistentEpochs.empty());
 	}
 	// A timeline other graphs share (SetSharedQueueTimelines): a synchronous execution's values come after theirs. A ticket's are
 	// assigned at its submission, after everything submitted before it, and recorded in that order (CompletePersistentTicket).
@@ -1305,6 +1306,10 @@ void RenderGraph::SetExternalPersistentEpochs(std::vector<uint32_t> epochs) {
 	std::sort(epochs.begin(), epochs.end());
 	epochs.erase(std::unique(epochs.begin(), epochs.end()), epochs.end());
 	m_externalPersistentEpochs = std::move(epochs);
+	if (m_compilerState && m_compilerState->persistent && m_compilerState->persistent->admission)
+		m_compilerState->persistent->admission->SetHostHeldRuns(!m_externalPersistentEpochs.empty());
+	if (m_compilerState && m_compilerState->persistent && m_compilerState->persistent->timelines)
+		m_compilerState->persistent->timelines->SetHostHeldRuns(!m_externalPersistentEpochs.empty());
 }
 
 bool RenderGraph::InHostStream(uint32_t slot) const noexcept {
