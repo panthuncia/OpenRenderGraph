@@ -16,7 +16,8 @@
 #include "Render/Runtime/ITaskService.h"
 
 namespace rhi { class CommandList; }
-namespace org::compiler { struct PreparedTimelineBinding; struct UntouchedResources; class PreparedRhiExecutionBatch; }
+#include "Render/RenderGraph/PreparedTimelineBinding.h"
+namespace org::compiler { struct UntouchedResources; class PreparedRhiExecutionBatch; }
 #include "Render/RenderGraph/CompilerAlgorithms.h"
 
 namespace org::compiler {

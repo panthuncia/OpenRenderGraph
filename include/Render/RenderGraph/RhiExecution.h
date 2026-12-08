@@ -383,12 +383,6 @@ inline std::shared_ptr<const RenderFrameSnapshot> BuildRenderFrameSnapshot(
         payload->resources, payload->preparationSlot, payload->frameData);
 }
 
-// Numeric IDs are admission identities, never casts of backend handles.
-struct PreparedTimelineBinding {
-    uint64_t identity;
-    rhi::TimelineHandle handle;
-};
-
 // Preparation records barriers and pass commands before closing these lists.
 // The lease must own their allocators, concrete backing/descriptor versions,
 // queue/device and timelines until retirement. A shared Resource alone is NOT
