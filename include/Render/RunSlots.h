@@ -18,20 +18,32 @@ class RunSlotsRegistry {
 public:
 	struct Entry {
 		virtual void MoveRun(const RunRef& from, const RunRef& to) const = 0;
+		virtual void DropRun(const RunRef& run) const = 0;
 	};
 
-	// Only the RunSlots that stored a value at `from`'s lease index since its last move are asked (NoteStored), not every one.
+	// Makes `to`'s values exactly what was stored at `from` since its last move: a RunSlots that stored a value at `from` moves it,
+	// and one that held a value at `to` from an earlier move but stored nothing at `from` drops it. So a consumer of `to` finds
+	// nothing where the commit stored nothing this time. Only the RunSlots noted at either lease index are asked, not every one.
 	static void MoveAll(const RunRef& from, const RunRef& to) {
 		auto& registry = Get();
 		std::scoped_lock lock(registry.m_mutex);
-		if (from.lease >= registry.m_stored.size() || from.lease == to.lease) return;
-		auto moved = std::move(registry.m_stored[from.lease]);
-		registry.m_stored[from.lease].clear();
-		for (const auto* entry : moved) entry->MoveRun(from, to);
-		if (registry.m_stored.size() <= to.lease) registry.m_stored.resize(static_cast<std::size_t>(to.lease) + 1);
+		if (from.lease == to.lease) return;
+		const auto size = static_cast<std::size_t>((std::max)(from.lease, to.lease)) + 1;
+		if (registry.m_stored.size() < size) registry.m_stored.resize(size);
+		auto moved = std::exchange(registry.m_stored[from.lease], {});
 		auto& target = registry.m_stored[to.lease];
-		for (const auto* entry : moved)
-			if (std::find(target.begin(), target.end(), entry) == target.end()) target.push_back(entry);
+		for (const auto* entry : target)
+			if (std::find(moved.begin(), moved.end(), entry) == moved.end()) entry->DropRun(to);
+		for (const auto* entry : moved) entry->MoveRun(from, to);
+		target = std::move(moved);
+	}
+
+	// Drops every value stored at `run`'s lease index, as a staging run's start does before its frame's values are gathered.
+	static void DropAll(const RunRef& run) {
+		auto& registry = Get();
+		std::scoped_lock lock(registry.m_mutex);
+		if (run.lease >= registry.m_stored.size()) return;
+		for (const auto* entry : std::exchange(registry.m_stored[run.lease], {})) entry->DropRun(run);
 	}
 
 	// A RunSlots stored a value at lease index `lease`.
@@ -65,11 +77,15 @@ private:
 
 	std::mutex m_mutex;
 	std::vector<const Entry*> m_entries;
-	std::vector<std::vector<const Entry*>> m_stored;  // by lease index: the entries that stored a value there since its last move
+	std::vector<std::vector<const Entry*>> m_stored;  // by lease index: the entries that may hold a value there
 };
 
-// One value per run, stored by a client's commit and taken by the pass that records that run.
-// A value is found only by its own run, so a later run of the same lease index takes nothing. Thread-safe.
+// One value per run, stored by a client's commit and taken by the pass that records that run. Thread-safe.
+// A value is found only by its own run. A leased run's index gets a new generation each run, so a later run of the index
+// finds nothing. A stable run (a published copy's, RunRef::Stable) is the same reference at every submission: its value stays
+// until it is taken, stored over, moved over (RunSlotsRegistry::MoveAll) or dropped (DropRun, RunSlotsRegistry::DropAll).
+// A consumer of such a run that must not see an earlier submission's value reads it through a staging run's move, or checks
+// that the run opened its gate.
 template<class T>
 class RunSlots final : public RunSlotsRegistry::Entry {
 public:
@@ -78,13 +94,21 @@ public:
 	RunSlots(const RunSlots&) = delete;
 	RunSlots& operator=(const RunSlots&) = delete;
 
-	// Moves run `from`'s value, if it has one, onto run `to`.
+	// Moves run `from`'s value onto run `to`. Without one, `to` is left with none.
 	void MoveRun(const RunRef& from, const RunRef& to) const override {
+		Slot replaced;  // let go after the lock
 		std::scoped_lock lock(m_mutex);
-		if (from.lease >= m_entries.size() || !(m_entries[from.lease].run == from)) return;
-		auto value = std::exchange(m_entries[from.lease].value, nullptr);
+		Slot moved;
+		if (from.lease < m_entries.size() && m_entries[from.lease].run == from) moved = {to, std::exchange(m_entries[from.lease].value, nullptr)};
 		if (m_entries.size() <= to.lease) m_entries.resize(static_cast<std::size_t>(to.lease) + 1);
-		m_entries[to.lease] = {to, std::move(value)};
+		replaced = std::exchange(m_entries[to.lease], std::move(moved));
+	}
+
+	// Drops whatever value is stored at the run's lease index.
+	void DropRun(const RunRef& run) const override {
+		Slot dropped;  // let go after the lock
+		std::scoped_lock lock(m_mutex);
+		if (run.lease < m_entries.size()) dropped = std::exchange(m_entries[run.lease], Slot{});
 	}
 
 	void Store(const RunRef& run, std::shared_ptr<const T> value) const {
