@@ -8,6 +8,8 @@
 #include <mutex>
 #include <vector>
 
+#include <rhi.h>
+
 #include "Render/RunRef.h"
 #include "Render/Runtime/SubmissionFrontier.h"
 
@@ -45,6 +47,14 @@ public:
 	// Oversize chunks up to this size are a power of two, so close sizes share them. Larger ones round up to kLargeStep.
 	static constexpr uint32_t kLargeOversizeBytes = 4u * 1024u * 1024u;
 	static constexpr uint32_t kLargeStep = 1024u * 1024u;
+
+	// The smallest GPU upload heap that DeviceUploadHeap uses. Without resizable BAR a device's host-visible video memory is a
+	// BAR window of 256 MB or less. Vulkan still reports it as a GPU upload heap, but the arena alone outgrows it during a load.
+	static constexpr uint64_t kMinDeviceUploadHeapBytes = 1024ull * 1024ull * 1024ull;
+	// The memory for buffers the host writes and the GPU reads every frame: GPUUpload (device-local) when the device's GPU
+	// upload heap is at least kMinDeviceUploadHeapBytes, else Upload (host memory). The arena, latch blocks and CS's engine
+	// buffer ring all use it. Decided once.
+	static rhi::HeapType DeviceUploadHeap();
 
 	// Where an oversize region's chunk lives.
 	// - Arena: the arena's memory, device-local host-visible where the device has it. The GPU reads it at video memory speed, and

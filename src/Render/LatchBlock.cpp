@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "OpenRenderGraph/Runtime.h"
-#include "Managers/Singletons/DeviceManager.h"
 #include "Resources/Buffers/Buffer.h"
 
 #include <rhi_feature_info.h>
@@ -266,10 +265,7 @@ LatchBlock::LatchBlock(DedicatedTag, std::string name, uint32_t bytes)
 	// No ECS entity: the block is not a graph resource, and a producer's thread may make it. Its last reference may drop on any
 	// thread, and its buffer then goes through ORG's deletion path like any other.
 	Resource::ScopedECSRegistrationSuppression suppressECS;
-	// Device-local memory the host can write when the device has it (ReBAR, D3D12's GPU upload heap), else host memory.
-	ResourceAllocationFeatureInfo allocation{};
-	const bool deviceLocal = DeviceManager::GetInstance().GetDevice().QueryFeatureInfo(&allocation.header) == rhi::Result::Ok && allocation.gpuUploadHeapSupported;
-	m_buffer = Buffer::CreateUnmaterializedStructuredBuffer(m_stride / 4, 4, false, false, false, deviceLocal ? rhi::HeapType::GPUUpload : rhi::HeapType::Upload);
+	m_buffer = Buffer::CreateUnmaterializedStructuredBuffer(m_stride / 4, 4, false, false, false, FrameArena::DeviceUploadHeap());
 	m_buffer->SetName(m_name);
 	m_buffer->Materialize();
 	void* mapped = nullptr;

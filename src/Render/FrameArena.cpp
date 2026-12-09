@@ -15,18 +15,6 @@
 namespace org {
 
 namespace {
-// Device-local memory that the host can write, when the device has it (ReBAR, or D3D12's GPU upload heap). Then every
-// dispatch that reads a region reads video memory instead of host memory over the bus. Otherwise host memory.
-rhi::HeapType ArenaHeap() {
-	static const rhi::HeapType heap = [] {
-		ResourceAllocationFeatureInfo allocation{};
-		const auto device = DeviceManager::GetInstance().GetDevice();
-		const bool deviceLocal = device.QueryFeatureInfo(&allocation.header) == rhi::Result::Ok && allocation.gpuUploadHeapSupported;
-		spdlog::info("[ORG] frame arena in {} memory", deviceLocal ? "device-local host-visible" : "host");
-		return deviceLocal ? rhi::HeapType::GPUUpload : rhi::HeapType::Upload;
-	}();
-	return heap;
-}
 
 uint32_t AlignUp(uint32_t bytes) noexcept {
 	return (bytes + FrameArena::kAlignment - 1) & ~(FrameArena::kAlignment - 1);
@@ -97,7 +85,7 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	// 32-bit words, read as a ByteAddressBuffer. The host writes it and never reads it back, because device-local
 	// host-visible memory is write-combined.
 	const bool host = chunk->memory == OversizeMemory::Host;
-	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : ArenaHeap());
+	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
 	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
 	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
 	chunk->buffer->Materialize();
@@ -112,6 +100,19 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	else if (pinned) m_stats.pinnedChunks += 1;
 	m_chunks.push_back(std::move(chunk));
 	return m_chunks.back().get();
+}
+
+rhi::HeapType FrameArena::DeviceUploadHeap() {
+	static const rhi::HeapType heap = [] {
+		ResourceAllocationFeatureInfo allocation{};
+		const auto device = DeviceManager::GetInstance().GetDevice();
+		const bool queried = device.QueryFeatureInfo(&allocation.header) == rhi::Result::Ok;
+		const bool deviceLocal = queried && allocation.gpuUploadHeapSupported && allocation.gpuUploadHeapBytes >= kMinDeviceUploadHeapBytes;
+		spdlog::info("[ORG] host-written GPU buffers in {} memory (GPU upload heap: {} MB)", deviceLocal ? "device-local host-visible" : "host",
+			queried && allocation.gpuUploadHeapSupported ? allocation.gpuUploadHeapBytes >> 20 : 0);
+		return deviceLocal ? rhi::HeapType::GPUUpload : rhi::HeapType::Upload;
+	}();
+	return heap;
 }
 
 FrameArena::Region FrameArena::TakeLocked(bool pinned, uint32_t bytes, Chunk** taken) {
