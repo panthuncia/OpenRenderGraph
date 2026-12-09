@@ -31,6 +31,14 @@ rhi::HeapType ArenaHeap() {
 uint32_t AlignUp(uint32_t bytes) noexcept {
 	return (bytes + FrameArena::kAlignment - 1) & ~(FrameArena::kAlignment - 1);
 }
+
+// An oversize chunk's capacity for a region of `bytes`: kChunkBytes or the next power of two, past kLargeOversizeBytes the next
+// kLargeStep (a power of two would waste up to half: a 33 MB region would take 64 MB).
+uint32_t OversizeCapacity(uint32_t bytes) noexcept {
+	const uint32_t needed = (std::max)(FrameArena::kChunkBytes, AlignUp(bytes));
+	if (needed <= FrameArena::kLargeOversizeBytes) return std::bit_ceil(needed);
+	return static_cast<uint32_t>((uint64_t{needed} + FrameArena::kLargeStep - 1) / FrameArena::kLargeStep * FrameArena::kLargeStep);
+}
 } // namespace
 
 struct FrameArena::Chunk {
@@ -43,6 +51,7 @@ struct FrameArena::Chunk {
 	uint32_t idle = 0;   // Trim calls it has been empty for
 	bool pinned = false;    // pinned regions, or an oversize one
 	bool oversize = false;  // one oversize region, at offset 0
+	OversizeMemory memory = OversizeMemory::Arena;  // an oversize chunk's memory
 
 	~Chunk() {
 		if (buffer && mapped) buffer->GetAPIResource().Unmap(0, capacity);
@@ -75,19 +84,21 @@ void FrameArena::SetFrontier(std::function<runtime::SubmissionFrontier()> fronti
 	dropped.swap(m_dropped);
 }
 
-FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind) {
+FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory) {
 	auto chunk = std::make_unique<Chunk>();
 	const bool pinned = kind != Kind::Run;
 	chunk->oversize = kind == Kind::Oversize;
-	chunk->capacity = chunk->oversize ? std::bit_ceil((std::max)(kChunkBytes, AlignUp(bytes))) : (std::max)(kChunkBytes, AlignUp(bytes));
+	chunk->memory = chunk->oversize ? memory : OversizeMemory::Arena;
+	chunk->capacity = chunk->oversize ? OversizeCapacity(bytes) : (std::max)(kChunkBytes, AlignUp(bytes));
 	chunk->pinned = pinned;
 	// No ECS entity: the arena is not a graph resource, and it may grow on any thread. Its last reference may drop on any
 	// thread, and its buffer then goes through ORG's deletion path like any other.
 	Resource::ScopedECSRegistrationSuppression suppressECS;
 	// 32-bit words, read as a ByteAddressBuffer. The host writes it and never reads it back, because device-local
 	// host-visible memory is write-combined.
-	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, ArenaHeap());
-	const char* name = chunk->oversize ? "ORG frame arena (oversize) " : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
+	const bool host = chunk->memory == OversizeMemory::Host;
+	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : ArenaHeap());
+	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
 	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
 	chunk->buffer->Materialize();
 	void* mapped = nullptr;
@@ -232,7 +243,7 @@ void FrameArena::FreePinned(const Region& region) {
 	m_pending.push_back({chunk, region.size, m_frontier()});
 }
 
-std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t bytes) {
+std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t bytes, OversizeMemory memory) {
 	if (!bytes || bytes > (1ull << 31)) throw std::invalid_argument("An oversize frame arena region needs 1 byte to 2 GiB, not " + std::to_string(bytes));
 	const auto size = AlignUp(static_cast<uint32_t>(bytes));
 	Region region;
@@ -241,10 +252,15 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		std::scoped_lock lock(m_mutex);
 		RetirePendingLocked(false);
 		dropped.swap(m_dropped);
+		// At most twice the capacity a new chunk would have: a large chunk taken by small regions never goes idle, so Trim never
+		// frees it.
+		const uint64_t largest = 2ull * OversizeCapacity(size);
 		Chunk* best = nullptr;
 		for (const auto& chunk : m_chunks)
-			if (chunk->oversize && chunk->live == 0 && chunk->capacity >= size && (!best || chunk->capacity < best->capacity)) best = chunk.get();
-		Chunk& chunk = best ? *best : *MakeChunkLocked(size, Kind::Oversize);
+			if (chunk->oversize && chunk->memory == memory && chunk->live == 0 && chunk->capacity >= size && chunk->capacity <= largest &&
+				(!best || chunk->capacity < best->capacity))
+				best = chunk.get();
+		Chunk& chunk = best ? *best : *MakeChunkLocked(size, Kind::Oversize, memory);
 		region.buffer = chunk.buffer.get();
 		region.srvIndex = chunk.srvIndex;
 		region.offset = 0;
@@ -307,11 +323,13 @@ void FrameArena::Trim(uint32_t idleCalls) {
 	std::scoped_lock lock(m_mutex);
 	RetirePendingLocked(false);
 	dropped.swap(m_dropped);
-	// The current chunks stay, and so does the first other empty chunk of each kind: the next runs take it at once.
-	bool spareKept[3] = {false, false, false};
+	// The current chunks stay, and so does the first other empty chunk of each kind (and oversize memory): the next runs take it
+	// at once.
+	bool spareKept[4] = {false, false, false, false};
 	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {
 		if (chunk->live != 0 || chunk.get() == m_current || chunk.get() == m_currentPinned) return false;
-		if (auto& spare = spareKept[chunk->oversize ? 2 : chunk->pinned ? 1 : 0]; !spare) {
+		const size_t kind = chunk->oversize ? (chunk->memory == OversizeMemory::Host ? 3 : 2) : chunk->pinned ? 1 : 0;
+		if (auto& spare = spareKept[kind]; !spare) {
 			spare = true;
 			return false;
 		}

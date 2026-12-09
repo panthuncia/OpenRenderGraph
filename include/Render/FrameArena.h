@@ -30,13 +30,27 @@ class Buffer;
 //   never hold a run's chunk. A freed pinned region is reused only once the GPU reached the point it was freed at.
 // - An oversize region (AcquireOversize) has a chunk of its own, of kChunkBytes or more: a client's staging data, such as
 //   vertices or texture rows, which may be larger than a chunk. It starts at the chunk's first byte. It is freed as a
-//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits.
+//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits. Its chunk
+//   is in the arena's memory or in host memory (OversizeMemory).
+//
+// A new chunk is new memory, and the GPU can read new memory only in work submitted after it was made. A batch already
+// submitted, waiting on a semaphore the CPU signals later, must not read a region made after its submission: the driver
+// maps the memory for later submissions only, and that batch faults. Acquire such a batch's regions before submitting it.
 //
 // Every region but an oversize one is zeroed when it is allocated. Any thread.
 class FrameArena : public std::enable_shared_from_this<FrameArena> {
 public:
 	static constexpr uint32_t kAlignment = 256;
 	static constexpr uint32_t kChunkBytes = 256u * 1024u;
+	// Oversize chunks up to this size are a power of two, so close sizes share them. Larger ones round up to kLargeStep.
+	static constexpr uint32_t kLargeOversizeBytes = 4u * 1024u * 1024u;
+	static constexpr uint32_t kLargeStep = 1024u * 1024u;
+
+	// Where an oversize region's chunk lives.
+	// - Arena: the arena's memory, device-local host-visible where the device has it. The GPU reads it at video memory speed, and
+	//   the CPU writes it over the bus.
+	// - Host: host memory. The CPU writes it at memory speed, the GPU reads it over the bus, and it takes no video memory.
+	enum class OversizeMemory : uint8_t { Arena, Host };
 
 	struct Region {
 		Buffer* buffer = nullptr;  // the chunk, alive while the region is
@@ -80,11 +94,13 @@ public:
 	void HoldForRun(const RunRef& run, std::shared_ptr<const void> owner);
 	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region.
 	void ReleaseAfterGpu(std::shared_ptr<const void> owner);
-	// An oversize region of at least `bytes`, in a chunk of its own: the smallest empty oversize chunk that holds it, else a
-	// new one of kChunkBytes or the next power of two. Its offset is 0, so the chunk's view reads it from its start. It is not
-	// zeroed. The last holder frees it, through FreePinned, so the holder must be what the GPU work that reads it retains
-	// (RecordingContext::Retain). Throws when it cannot be made. The arena must be owned by a shared_ptr.
-	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes);
+	// An oversize region of at least `bytes`, in a chunk of its own in `memory`: the smallest empty oversize chunk there that
+	// holds it and is at most twice the size a new one would be, else a new one (kChunkBytes or the next power of two, past
+	// kLargeOversizeBytes the next kLargeStep). Its offset
+	// is 0, so the chunk's view reads it from its start. It is not zeroed. The last holder frees it, through FreePinned, so the
+	// holder must be what the GPU work that reads it retains (RecordingContext::Retain). Throws when it cannot be made. The arena
+	// must be owned by a shared_ptr.
+	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes, OversizeMemory memory = OversizeMemory::Arena);
 	// The host retired the run's lease: its regions are free.
 	void ReleaseRun(uint32_t lease, uint32_t generation);
 	// Whether the run's lease retired: a region asked for it now would be memory the arena hands to other runs. A stable run
@@ -114,7 +130,7 @@ private:
 	using Owners = std::vector<std::shared_ptr<const void>>;
 
 	enum class Kind : uint8_t { Run, Pinned, Oversize };
-	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind);
+	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory = OversizeMemory::Arena);
 	Region TakeLocked(bool pinned, uint32_t bytes, Chunk** taken = nullptr);
 	void FreeLocked(Chunk& chunk, uint32_t size);
 	void ReleaseRunLocked(RunRegions& run);
