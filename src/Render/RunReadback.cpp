@@ -269,6 +269,8 @@ public:
 		const auto destination = state.buffer->GetAPIResource().GetHandle();
 		const uint64_t base = uint64_t(run.lease) * state.stride + state.bases[spec.part];
 		const auto latch = spec.latch->At(run);
+		// A host-only region (logged by At): nothing the GPU can copy from.
+		if (!latch.buffer) return;
 		commands.CopyBufferRegion(destination, base, latch.buffer->GetAPIResource().GetHandle(), latch.offset + spec.stamp, sizeof(uint32_t));
 		const auto source = recording.Resolve(bindings.source).GetHandle();
 		if (!spec.texture) {

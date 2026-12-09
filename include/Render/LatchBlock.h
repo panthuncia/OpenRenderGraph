@@ -7,6 +7,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Render/FrameArena.h"
@@ -28,9 +29,25 @@ class Buffer;
 //   whichever comes first allocates it and the other finds it. It is freed when the host retires the run's lease.
 // - A stable run's region (a published copy's, or an index outside a lease: RunRef::Stable) is pinned to the index for
 //   the block's life, because its recording is submitted again and reads the same place each time.
-// A region is zeroed when it is allocated. A leased run that reads a block without writing it reads zeros. A stable run's
-// region keeps what was last written to it, across submissions: a published copy that skips a write this time reads the
-// values of the last submission that wrote it. A client whose shader treats zero as "nothing this run" writes the zeros.
+//
+// What a run reads where nothing was written for it:
+// - A leased run's region is zeroed when it is allocated, so it reads zeros.
+// - A stable run's region follows the block's Unwritten policy. Zero (the default): a host that submits the run again
+//   clears it first (ResetStableRun, before the submission's beforeSubmit), so a writer that skips the block leaves zeros,
+//   as in a leased run. Keep: the region keeps what was last written to it, across submissions. A writer may then skip
+//   bytes that only change with a key of its own (LatchRegionsHeld), and must rewrite them when Clears changes.
+// - A run whose values are gathered in a staging run (GraphHost::EpochStagingRun) reads exactly the staging run's regions:
+//   CopyStableRun copies what was written there and clears the rest, whatever the policy.
+// - A live epoch's kept copy is cleared whole when it is taken again (ZeroStableRun), whatever the policy.
+//
+// The host tracks how far each stable region may be non-zero, so clearing and copying touch only written bytes. Host writes
+// therefore go through Write, WriteValue, Bytes or Zero. At's pointer is for locating the region, never for writing.
+//
+// A write may name an owner: memory its values point at, such as a staging buffer a shader reads through the region. The
+// owner is kept while the GPU may still read the region's values. For a leased run, until the run's lease retires
+// (FrameArena::HoldForRun). For a stable run, until the region is next cleared, copied over or written at the same offset,
+// which happens only once the run's last submission is done. An owner still held when the block dies goes once the GPU
+// reached what was submitted (FrameArena::ReleaseAfterGpu).
 //
 // Contract:
 //  - The host writes a run's region only from the run's start (GraphHost::CurrentRun inside its beforeSubmit or
@@ -46,56 +63,68 @@ class LatchBlock {
 public:
 	using Region = FrameArena::Region;
 
+	// What a stable run reads in a block that nothing wrote for its submission. See the class comment.
+	enum class Unwritten : uint8_t {
+		Zero,  // cleared before each submission of a published copy
+		Keep,  // the last values written, until the host writes, clears or copies over them
+	};
+
 	// bytesPerRun is rounded up to 256, so every region is aligned for any use. Any thread: the block makes nothing until a
 	// region is asked for. Needs a runtime (Runtime::Current).
-	LatchBlock(std::string name, uint32_t bytesPerRun);
-	static std::shared_ptr<LatchBlock> Create(std::string name, uint32_t bytesPerRun);
+	LatchBlock(std::string name, uint32_t bytesPerRun, Unwritten unwritten = Unwritten::Zero);
+	static std::shared_ptr<LatchBlock> Create(std::string name, uint32_t bytesPerRun, Unwritten unwritten = Unwritten::Zero);
 	~LatchBlock();
 	LatchBlock(const LatchBlock&) = delete;
 	LatchBlock& operator=(const LatchBlock&) = delete;
 
 	const std::string& Name() const noexcept { return m_name; }
 	uint32_t Stride() const noexcept { return m_stride; }
+	Unwritten UnwrittenPolicy() const noexcept { return m_unwritten; }
 
-	// The run's region, allocated on first use.
+	// The run's region, allocated on first use, for a recording to locate: its buffer, view and offset. Never write through its
+	// pointer: the host's clears and copies would not see the write. A host-only run's region (MarkHostOnlyRun) has no buffer or
+	// view, and asking for it here is logged, since no GPU work can read it.
 	Region At(const RunRef& run) const;
 	uint64_t Offset(const RunRef& run) const { return At(run).offset; }
 	uint32_t SrvIndex(const RunRef& run) const { return At(run).srvIndex; }
-	// The run's region for the host to write. ORG_LATCH_WRITE_CHECK checks it as a write.
-	std::span<std::byte> Bytes(const RunRef& run) const {
-		const auto region = At(run);
-		if (run.Stable() && !m_buffer && WriteCheckEnabled()) CheckStableWrite(run.lease, region, 0, region.size, "Bytes");
-		return {region.mapped, region.size};
-	}
-	// Zeroes the run's region. A host-only run's (MarkHostOnlyRun) only as far as anything was written to it, which it then resets,
-	// so CopyStableRun moves nothing for it until something is written again. Unlike Bytes, which marks a host-only region written.
+	// The run's region for the host to write. The whole region counts as written. ORG_LATCH_WRITE_CHECK checks it as a write.
+	std::span<std::byte> Bytes(const RunRef& run) const { return Bytes(run, 0, m_stride); }
+	// `size` bytes at `offset` of the run's region for the host to write; they count as written. Throws if they do not fit.
+	std::span<std::byte> Bytes(const RunRef& run, uint32_t offset, uint32_t size) const;
+	// Zeroes the run's region (a stable run's only as far as anything was written to it) and lets go of its owners.
 	void Zero(const RunRef& run) const;
-	// Copies bytes to the run's region at offset; throws if they do not fit.
-	void Write(const RunRef& run, uint32_t offset, std::span<const std::byte> bytes) const;
-	template<class T> void WriteValue(const RunRef& run, uint32_t offset, const T& value) const {
-		Write(run, offset, std::as_bytes(std::span<const T, 1>(&value, 1)));
+	// Copies bytes to the run's region at offset; throws if they do not fit. `owner`, when given, is kept while the GPU may read
+	// these values (see the class comment). A stable run's earlier owner at the same offset is let go, owner or not.
+	void Write(const RunRef& run, uint32_t offset, std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr) const;
+	template<class T> void WriteValue(const RunRef& run, uint32_t offset, const T& value, std::shared_ptr<const void> owner = nullptr) const {
+		Write(run, offset, std::as_bytes(std::span<const T, 1>(&value, 1)), std::move(owner));
 	}
+	// How many times the host cleared or copied over the stable run's region (ZeroStableRun, ResetStableRun, CopyStableRun, Zero).
+	// A writer that skips bytes it wrote before (LatchRegionsHeld) writes them again when this changed. 0 for a leased run.
+	uint64_t Clears(const RunRef& run) const;
 
 	// A block with a buffer of its own and one region, which every run names: a client's own staging buffer, which the client keeps
-	// from reuse while the GPU reads it (RecordingContext::Retain). Its region is zeroed when made.
+	// from reuse while the GPU reads it (RecordingContext::Retain). Its region is zeroed when made. The host never clears it.
 	static std::shared_ptr<LatchBlock> CreateDedicated(std::string name, uint32_t bytes);
 	// A block from a registration that names how many regions it has (ORGModuleServices' LatchRegistration): 1 makes a dedicated
 	// block, whose one region every run reads; any other count a frame arena block, whose regions follow the runs.
-	static std::shared_ptr<LatchBlock> Create(std::string name, uint32_t bytes, uint32_t regions) {
-		return regions == 1 ? CreateDedicated(std::move(name), bytes) : Create(std::move(name), bytes);
+	static std::shared_ptr<LatchBlock> Create(std::string name, uint32_t bytes, uint32_t regions, Unwritten unwritten = Unwritten::Zero) {
+		return regions == 1 ? CreateDedicated(std::move(name), bytes) : Create(std::move(name), bytes, unwritten);
 	}
 	bool Dedicated() const noexcept { return static_cast<bool>(m_buffer); }
-	// Clears the pinned region of the stable run at lease index `lease` in every arena block. A host calls it before a stable
-	// run's lease is reused for a new run whose writer may skip some blocks: those blocks then read zeros, as a leased run's
-	// fresh region would. The GPU must be done with the lease's last run.
+	// Clears the pinned region of the stable run at lease index `lease` in every arena block, whatever its policy, and lets go of
+	// their owners. For a staging run before a frame's values are gathered, and for a live epoch's kept copy before it is reused.
+	// The GPU must be done with the lease's last run.
 	static void ZeroStableRun(uint32_t lease);
-	// Makes the pinned regions of the stable run at lease index `to` a copy of those at `from`, in every arena block. A block with a
-	// region at `from` is copied (the region at `to` is made if needed). A block with a region only at `to` is zeroed. So `to` reads
-	// exactly what was written for `from`. For a host that gathers a run's values in a staging run before it takes the run
-	// (GraphHost::EpochStagingRun). The GPU must be done with `to`'s last run.
-	// Only bytes that can differ move. From a host-only run (MarkHostOnlyRun), only the part written since its last ZeroStableRun is
-	// copied: Write's range, or the whole region once At or Bytes handed it out. At `to`, only the part Write or an earlier copy left
-	// non-zero is cleared. So nothing may write `to`'s regions through At's or Bytes' pointer: Write and this copy only.
+	// Clears the pinned region of the stable run at lease index `lease` in every arena block whose policy is Zero, and lets go of
+	// their owners. Keep blocks are left as they are. A host calls it before each submission of a published copy, before the
+	// submission's beforeSubmit writes the run. The GPU must be done with the lease's last run.
+	static void ResetStableRun(uint32_t lease);
+	// Makes the pinned regions of the stable run at lease index `to` a copy of those at `from`, in every arena block, whatever its
+	// policy. The bytes written at `from` are copied, and the rest of `to` is cleared, so `to` reads exactly what was written for
+	// `from`. `from`'s owners become `to`'s too. For a host that gathers a run's values in a staging run before it takes the run
+	// (GraphHost::EpochStagingRun): it runs inside the copy's beforeSubmit, after the host's ResetStableRun. The GPU must be done
+	// with `to`'s last run.
 	static void CopyStableRun(uint32_t from, uint32_t to);
 	// The stable run at lease index `lease` is only ever written and read by the host (a staging run, GraphHost::EpochStagingRun): its
 	// regions are plain cached host memory, not the arena's GPU-visible memory, so reading them back (CopyStableRun) is cheap. Such a
@@ -104,8 +133,9 @@ public:
 
 	// Diagnostic, ORG_LATCH_WRITE_CHECK=1 (2 also ends the process at the first event). The host's test of a stable run's last
 	// submission: it returns false, with the fence values in `detail`, while GPU work that read the lease's regions may still run.
-	// Every host write into a stable run's GPU-visible regions (Write, CopyStableRun's target, ZeroStableRun) asks it, and an
-	// event is logged with the block, the region and the run. A host sets it once; an empty function clears it.
+	// Every host write into a stable run's GPU-visible regions (Write, Bytes, CopyStableRun's target, ZeroStableRun,
+	// ResetStableRun) asks it, and an event is logged with the block, the region and the run. A host sets it once; an empty function
+	// clears it.
 	using StableRunProbe = std::function<bool(uint32_t lease, std::string& detail)>;
 	static void SetStableRunProbe(StableRunProbe probe);
 	static bool WriteCheckEnabled() noexcept;
@@ -122,18 +152,29 @@ private:
 		uint32_t generation = 0;
 		Region region;
 	};
+	using Owners = std::vector<std::shared_ptr<const void>>;
+	// A stable run's region and what the host knows of it, by lease index.
+	struct StableEntry {
+		Region region;
+		// How many bytes from the region's start may be non-zero. Raised by Write, Bytes and CopyStableRun; reset by the clears.
+		uint32_t high = 0;
+		uint64_t clears = 0;  // Clears
+		std::vector<std::pair<uint32_t, std::shared_ptr<const void>>> owners;  // by the offset of the write that named them
+	};
 
 	std::string m_name;
 	uint32_t m_stride = 0;
+	Unwritten m_unwritten = Unwritten::Zero;
 	std::shared_ptr<FrameArena> m_arena;
 	mutable std::mutex m_mutex;
-	mutable std::vector<RunEntry> m_runs;    // by lease index: the leased run that last asked
-	mutable std::vector<Region> m_stable;    // by lease index: pinned for the block's life
-	// By lease index, with m_stable: how many bytes from the region's start may be non-zero. Kept by Write, CopyStableRun and
-	// ZeroStableRun, and the whole region once At or Bytes hand out a host-only run's region (CopyStableRun).
-	mutable std::vector<uint32_t> m_stableHigh;
-	// The stable run's region at lease index `lease`, made (zeroed) if needed. Under m_mutex.
-	Region StableRegion(uint32_t lease) const;
+	mutable std::vector<RunEntry> m_runs;       // by lease index: the leased run that last asked
+	mutable std::vector<StableEntry> m_stable;  // by lease index: pinned for the block's life
+	// The stable run's entry at lease index `lease`, its region made (zeroed) if needed. Under m_mutex.
+	StableEntry& Stable(uint32_t lease) const;
+	// Raises the stable entry's written mark to `end`, noting the block live at the lease. Under m_mutex.
+	void MarkWritten(StableEntry& entry, uint32_t lease, uint32_t end) const;
+	// Clears the stable entry's written bytes and moves its owners to `released`. Under m_mutex.
+	void ClearStable(StableEntry& entry, uint32_t lease, const char* what, Owners& released) const;
 	// ORG_LATCH_WRITE_CHECK: asks the probe before a host write into the stable run's region at lease (see SetStableRunProbe).
 	void CheckStableWrite(uint32_t lease, const Region& region, uint32_t offset, uint32_t bytes, const char* what) const;
 	// A dedicated block's buffer.

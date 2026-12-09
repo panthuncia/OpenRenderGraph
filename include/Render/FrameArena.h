@@ -75,6 +75,11 @@ public:
 	Region AllocatePinned(uint32_t bytes);
 	// The region is reused once the GPU reached what was submitted until now.
 	void FreePinned(const Region& region);
+	// Keeps `owner` until the leased run's lease retires (ReleaseRun), for memory the run's latch values name. A stable run never
+	// retires, so it is refused (std::invalid_argument): its holder keeps the owner itself and lets it go through ReleaseAfterGpu.
+	void HoldForRun(const RunRef& run, std::shared_ptr<const void> owner);
+	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region.
+	void ReleaseAfterGpu(std::shared_ptr<const void> owner);
 	// An oversize region of at least `bytes`, in a chunk of its own: the smallest empty oversize chunk that holds it, else a
 	// new one of kChunkBytes or the next power of two. Its offset is 0, so the chunk's view reads it from its start. It is not
 	// zeroed. The last holder frees it, through FreePinned, so the holder must be what the GPU work that reads it retains
@@ -96,14 +101,17 @@ private:
 	struct RunRegions {
 		uint32_t generation = 0;
 		std::vector<std::pair<Chunk*, uint32_t>> regions;  // the chunk and the region's size
+		std::vector<std::shared_ptr<const void>> owners;   // HoldForRun's, let go with the regions
 	};
 	struct PendingFree {
-		Chunk* chunk = nullptr;
+		Chunk* chunk = nullptr;  // null for an owner alone (ReleaseAfterGpu)
 		uint32_t size = 0;
 		runtime::SubmissionFrontier frontier;
 		bool open = false;  // freed while an assignment scope was open: frontier is not taken yet
 		uint64_t mark = 0;  // the gate's mark at the free, for an open one
+		std::shared_ptr<const void> owner;
 	};
+	using Owners = std::vector<std::shared_ptr<const void>>;
 
 	enum class Kind : uint8_t { Run, Pinned, Oversize };
 	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind);
@@ -121,6 +129,9 @@ private:
 	static constexpr uint32_t kRetiredSlots = 4096;
 	std::unique_ptr<std::atomic<uint32_t>[]> m_retired = std::make_unique<std::atomic<uint32_t>[]>(kRetiredSlots);
 	std::vector<PendingFree> m_pending;
+	// Owners let go under m_mutex. The caller destroys them after it unlocks: an owner's last reference may free an oversize
+	// region (FreePinned), which takes the lock again.
+	Owners m_dropped;
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;
 	runtime::AssignmentGate m_gate;

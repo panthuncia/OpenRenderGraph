@@ -334,6 +334,17 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
 -   **Stable runs.** A published copy's run (`RunRef::Copy`) and an index outside a lease (`RunRef::Unleased`, a graph
     executed on its own) get a pinned region per index, kept for the block's life, in pinned chunks of their own. A
     pinned region a dying block frees is reused only once the GPU reached the runtime's frontier at the free.
+-   **Unwritten bytes.** Each block has a policy for what a stable run reads where nothing was written for it
+    (`LatchBlock::Unwritten`). `Zero`, the default: before each submission of a published copy, ahead of its
+    `beforeSubmit`, the host clears the copy's regions in Zero blocks and its run gates' open bits
+    (`LatchBlock::ResetStableRun`, `RunGate::ClearOpenAll`). `Keep`: the region holds the last values written, so a writer
+    may skip bytes that only change with its own key (`LatchRegionsHeld`), rewriting them when `LatchBlock::Clears` moves.
+    The host tracks how far each stable region was written (`Write`, `Bytes`), so the clears and copies touch only those
+    bytes. `At` only locates a region; nothing writes through its pointer.
+-   **Owners.** `LatchBlock::Write` may name an owner, such as the staging buffer the values point at. A leased run keeps it
+    until its lease retires (`FrameArena::HoldForRun`). A stable run keeps it until the region is next cleared, copied over
+    or written at the same offset, all of which happen only once the run's last submission is done. A dying block's owners
+    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`).
 -   **Dedicated blocks** (`LatchBlock::CreateDedicated`): a buffer of the block's own with one region, for a client's own
     staging buffer that it keeps from reuse itself.
 -   **Size.** The arena holds what the runs in flight wrote. `SealSubmitted` trims chunks that stayed empty for a while,
@@ -358,8 +369,9 @@ effect). Pipelines and other objects a recording binds are retained by the recor
         is still current: the same build of the graph, no version published since (`NoteNewVersions`), and every pass's
         revision unchanged. Nothing is prepared or recorded for it. The submission checks the revisions again after the
         commit, and a stale one is prepared again for the same copy, as for any live ticket.
-    -   Before a copy is reused, its regions are cleared in every arena block (`LatchBlock::ZeroStableRun`). A block that the
-        run's commit does not write then reads zeros, as a new lease's would.
+    -   Before a copy is reused, its regions are cleared in every arena block, whatever its policy
+        (`LatchBlock::ZeroStableRun`), with its run gates' open bits. A block that the run's commit does not write then reads
+        zeros, as a new lease's would.
     -   Passes recorded at execution are still recorded at each submission (`PreparedPass::RecordAgain`).
     -   Statistics: `AsyncStats::liveReused`, `liveKept`, `liveUnkeepable` and `liveSpilled`.
 -   **Published recordings** are a revision-driven epoch's (below): recorded once, submitted many times.
@@ -409,7 +421,10 @@ recording per frame slot. These options serve it; each is independent of the oth
     never opened for a run, so no recording reads it. A host that gathers a copy's values at several points before it takes
     the copy writes them there (`UseRun(run)` makes it `CurrentRun()` until `EndHeldRun`). Inside the copy's `beforeSubmit`,
     `LatchBlock::CopyStableRun(staging, copy)` makes the copy's regions an exact copy of the staging ones (a block with nothing
-    staged reads zero). No ticket is held while the values are gathered. A staging run's regions are plain host memory
+    staged reads zero), whatever the blocks' policy. It runs after the host's own clear of the copy's Zero blocks, so that
+    clear only shortens it. `RunGate::CopyOpenAll` and `RunSlotsRegistry::MoveAll` move the gates' open bits and the run
+    slots the same way: a slot that stored nothing at the staging run is dropped at the copy. No ticket is held while the
+    values are gathered. A staging run's regions are plain host memory
     (`LatchBlock::MarkHostOnlyRun`): the arena's GPU-visible memory is write-combined, and reading it back for the copy cost about
     0.8 ms a stage.
 -   **One copy at a time.** `RequestEpochRecording(epoch, hostData, done, copy)` records that copy alone. The other copies of

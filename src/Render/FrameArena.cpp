@@ -52,20 +52,27 @@ struct FrameArena::Chunk {
 FrameArena::FrameArena() = default;
 
 FrameArena::~FrameArena() {
+	// The owners still held go after the lock: their deleters may take other locks.
+	std::vector<PendingFree> pending;
+	std::vector<RunRegions> runs;
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
-	m_pending.clear();
-	m_runs.clear();
+	pending.swap(m_pending);
+	runs.swap(m_runs);
+	dropped.swap(m_dropped);
 	m_current = m_currentPinned = nullptr;
 	m_chunks.clear();
 }
 
 void FrameArena::SetFrontier(std::function<runtime::SubmissionFrontier()> frontier, runtime::PointReached reached,
 	runtime::AssignmentGate gate) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	m_frontier = std::move(frontier);
 	m_reached = std::move(reached);
 	m_gate = std::move(gate);
 	if (!m_frontier) RetirePendingLocked(true);
+	dropped.swap(m_dropped);
 }
 
 FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind) {
@@ -140,7 +147,13 @@ void FrameArena::FreeLocked(Chunk& chunk, uint32_t size) {
 FrameArena::Region FrameArena::Allocate(const RunRef& run, uint32_t bytes) {
 	if (!bytes) throw std::invalid_argument("A frame arena region needs a size");
 	bytes = AlignUp(bytes);
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
+	struct Drop {
+		Owners& from;
+		Owners& to;
+		~Drop() { to.swap(from); }
+	} drop{m_dropped, dropped};
 	if (run.Stable()) return TakeLocked(true, bytes);
 	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
 	auto& regions = m_runs[run.lease];
@@ -160,8 +173,43 @@ FrameArena::Region FrameArena::Allocate(const RunRef& run, uint32_t bytes) {
 FrameArena::Region FrameArena::AllocatePinned(uint32_t bytes) {
 	if (!bytes) throw std::invalid_argument("A frame arena region needs a size");
 	bytes = AlignUp(bytes);
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
-	return TakeLocked(true, bytes);
+	auto region = TakeLocked(true, bytes);
+	dropped.swap(m_dropped);
+	return region;
+}
+
+void FrameArena::HoldForRun(const RunRef& run, std::shared_ptr<const void> owner) {
+	if (!owner) return;
+	if (!run.Leased() || run.Stable()) throw std::invalid_argument("FrameArena::HoldForRun needs a leased run");
+	Owners dropped;
+	std::scoped_lock lock(m_mutex);
+	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
+	auto& regions = m_runs[run.lease];
+	if (regions.generation != run.generation) {
+		ReleaseRunLocked(regions);
+		regions.generation = run.generation;
+	}
+	regions.owners.push_back(std::move(owner));
+	dropped.swap(m_dropped);
+}
+
+void FrameArena::ReleaseAfterGpu(std::shared_ptr<const void> owner) {
+	if (!owner) return;
+	// Without a frontier (a runtime shutting down) it goes now, after the lock.
+	std::shared_ptr<const void> now;
+	std::scoped_lock lock(m_mutex);
+	if (!m_frontier) {
+		now = std::move(owner);
+		return;
+	}
+	// As FreePinned: a submission still queued on a host's submission thread may read what the owner keeps.
+	if (const uint64_t mark = m_gate.Mark(); !m_gate.ClosedBefore(mark)) {
+		m_pending.push_back({nullptr, 0, {}, true, mark, std::move(owner)});
+		return;
+	}
+	m_pending.push_back({nullptr, 0, m_frontier(), false, 0, std::move(owner)});
 }
 
 void FrameArena::FreePinned(const Region& region) {
@@ -188,9 +236,11 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 	if (!bytes || bytes > (1ull << 31)) throw std::invalid_argument("An oversize frame arena region needs 1 byte to 2 GiB, not " + std::to_string(bytes));
 	const auto size = AlignUp(static_cast<uint32_t>(bytes));
 	Region region;
+	Owners dropped;
 	{
 		std::scoped_lock lock(m_mutex);
 		RetirePendingLocked(false);
+		dropped.swap(m_dropped);
 		Chunk* best = nullptr;
 		for (const auto& chunk : m_chunks)
 			if (chunk->oversize && chunk->live == 0 && chunk->capacity >= size && (!best || chunk->capacity < best->capacity)) best = chunk.get();
@@ -217,6 +267,8 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 }
 
 void FrameArena::ReleaseRunLocked(RunRegions& run) {
+	for (auto& owner : run.owners) m_dropped.push_back(std::move(owner));
+	run.owners.clear();
 	if (run.regions.empty()) return;
 	for (auto& [chunk, size] : run.regions) FreeLocked(*chunk, size);
 	run.regions.clear();
@@ -228,10 +280,12 @@ bool FrameArena::Retired(const RunRef& run) const noexcept {
 }
 
 void FrameArena::ReleaseRun(uint32_t lease, uint32_t generation) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	if (lease < kRetiredSlots && m_retired[lease].load(std::memory_order_relaxed) < generation) m_retired[lease].store(generation, std::memory_order_release);
 	if (lease >= m_runs.size() || m_runs[lease].generation != generation) return;
 	ReleaseRunLocked(m_runs[lease]);
+	dropped.swap(m_dropped);
 }
 
 void FrameArena::RetirePendingLocked(bool all) {
@@ -242,14 +296,17 @@ void FrameArena::RetirePendingLocked(bool all) {
 			pending.open = false;
 		}
 		if (!all && !runtime::Reached(pending.frontier, m_reached)) return false;
-		FreeLocked(*pending.chunk, pending.size);
+		if (pending.chunk) FreeLocked(*pending.chunk, pending.size);
+		if (pending.owner) m_dropped.push_back(std::move(pending.owner));
 		return true;
 	});
 }
 
 void FrameArena::Trim(uint32_t idleCalls) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	RetirePendingLocked(false);
+	dropped.swap(m_dropped);
 	// The current chunks stay, and so does the first other empty chunk of each kind: the next runs take it at once.
 	bool spareKept[3] = {false, false, false};
 	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {

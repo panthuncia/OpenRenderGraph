@@ -16,8 +16,10 @@ namespace org {
 // A per-run on/off switch for a client's indirect dispatches and draws that keeps their recording.
 //
 // A pass records an indirect dispatch or draw whose arguments live in the gate's latch block (Latch, Offset), so the
-// recording stays current whatever the gate says. A run's region starts zeroed, so every entry starts closed. The host
-// closes every gate of a client at the start of each run, and the client's commit opens the entries that have work.
+// recording stays current whatever the gate says. A run's region starts zeroed, so every entry starts closed: a leased run's
+// is allocated zeroed, and a host clears a stable run's (a published copy's, a kept copy's) before it submits the run again,
+// with its open bits (ClearOpenAll). The host closes every gate of a client at the start of each run, and the client's commit
+// opens the entries that have work.
 //
 // Beside the latch words, the gate keeps a bit per entry and lease index: whether the run opened the entry with work.
 // A pass recorded at execution reads it (IsOpen) to skip runs that left it closed.
@@ -60,7 +62,8 @@ public:
 	// CopyOpen for every live gate. A host that gathers a run's values in a staging run calls it when it takes the run.
 	static void CopyOpenAll(const RunRef& from, const RunRef& to);
 
-	// Clears every live gate's open bits for the run, not its latch words.
+	// Clears every live gate's open bits for the run, not its latch words. A host calls it wherever it clears a stable run's
+	// latch regions for reuse (LatchBlock::ZeroStableRun, LatchBlock::ResetStableRun), so the bits agree with the words.
 	static void ClearOpenAll(const RunRef& run);
 
 	// Whether the run opened `entry` with work to do. Only for passes recorded at execution.

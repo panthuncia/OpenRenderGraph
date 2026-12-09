@@ -104,9 +104,9 @@ public:
 		// recording made for it. While that recording is current, the next ticket of the copy binds it: nothing is prepared or
 		// recorded. Current means every pass's revision is unchanged, no new version was published since (NoteNewVersions), and
 		// the epoch's graph was not built again. Otherwise the ticket is prepared and recorded, and its recording is
-		// kept if it is replayable. Each reuse clears the copy's latch regions first (LatchBlock::ZeroStableRun), so a block the
-		// run's commit does not write reads zeros, as in a new lease. Passes recorded at execution are still recorded at every
-		// submission.
+		// kept if it is replayable. Each reuse clears the copy's latch regions first, whatever their blocks' policy
+		// (LatchBlock::ZeroStableRun), and its run gates' open bits (RunGate::ClearOpenAll), so a block the run's commit does not
+		// write reads zeros, as in a new lease. Passes recorded at execution are still recorded at every submission.
 		// The most kept copies a live epoch makes. When every copy holds a run that is neither done nor sealed, the run takes a
 		// lease of its own and records (AsyncStats::liveSpilled).
 		uint32_t liveCopiesMost = 64;
@@ -706,16 +706,19 @@ public:
 	/**
 	 * @brief Any thread, after SetAsyncEpochs listed the epoch as revision-driven: the run of its published copy `copy`
 	 * (RunRef::Copy of the copy's lease). Every submission of that copy names this run, so what a host writes for it
-	 * (LatchBlock::Write, run gates) is what the copy's recording reads at its next submission. Write it only while the
-	 * copy's last run is done: inside SubmitEpoch's beforeSubmit for that copy. Throws std::invalid_argument otherwise.
+	 * (LatchBlock::Write, run gates) is what the copy's recording reads at its next submission. Before each submission's
+	 * beforeSubmit, the host clears the run's regions in latch blocks whose policy is Zero (LatchBlock::ResetStableRun) and its
+	 * run gates' open bits; Keep blocks hold their last values. Write it only while the copy's last run is done: inside
+	 * SubmitEpoch's beforeSubmit for that copy. Throws std::invalid_argument otherwise.
 	 */
 	RunRef EpochCopyRun(uint32_t epoch, uint32_t copy) const;
 	/**
 	 * @brief Any thread, after SetAsyncEpochs listed the epoch as revision-driven: the staging run of its published copy `copy`. It
 	 * is a lease index of its own, never handed to a run and never read by a recording. A host that gathers a copy's per-run values
 	 * at several points before it takes the copy (its frame's hooks) writes them here (UseRun), then copies them into the copy's run
-	 * inside the copy's beforeSubmit (LatchBlock::CopyStableRun). No GPU work reads the staging regions, so they can be written at
-	 * any time. Throws std::invalid_argument for an epoch without published copies.
+	 * inside the copy's beforeSubmit (LatchBlock::CopyStableRun). The copy is exact: the run reads what was staged, whatever the
+	 * blocks' policy, after the host's own clear before beforeSubmit. No GPU work reads the staging regions, so they can be written
+	 * at any time. Throws std::invalid_argument for an epoch without published copies.
 	 */
 	RunRef EpochStagingRun(uint32_t epoch, uint32_t copy) const;
 	/**
@@ -920,12 +923,13 @@ public:
 	/**
 	 * @brief Submitting thread: the run the host may write per-run data for now (LatchBlock regions, CPU payloads). Inside
 	 * SubmitEpoch's beforeSubmit, the ticket's run; inside ExecuteFrame's beforePrepare, the execution's run; otherwise the run
-	 * UseRun named; otherwise the external run (BeginExternalRun) when one is active; otherwise the last run submitted.
-	 * RecordingContext::Run names the same run.
+	 * UseRun named; otherwise the external run (BeginExternalRun) when one is active; otherwise the last run submitted, which is
+	 * logged: that run's values may already be on the GPU, so a write there is late. RecordingContext::Run names the same run.
 	 */
 	RunRef CurrentRun() const noexcept {
 		if (m_heldRun && !m_submittingTicket) return *m_heldRun;
 		if (m_externalRun && !m_submittingTicket) return *m_externalRun;
+		if (!m_submittingTicket && !m_inBeforePrepare) NoteCurrentRunFallback();
 		return m_async ? m_asyncRun : m_syncRun;
 	}
 	/**
@@ -1414,6 +1418,10 @@ private:
 	std::shared_ptr<const EpochRecording> m_chosenRecording;  // submitting thread: UseEpochRecording's, until SubmitEpoch takes it
 	// Submitting thread, during SubmitTicket's beforeSubmit: the ticket being submitted.
 	const RenderGraph::PersistentTicket* m_submittingTicket = nullptr;
+	// Submitting thread, during ExecuteFrame's beforePrepare.
+	bool m_inBeforePrepare = false;
+	// CurrentRun() outside every run window: logs it (rate-limited).
+	void NoteCurrentRunFallback() const noexcept;
 	std::shared_ptr<void> m_submissionContext;  // submitting thread: SetSubmissionContext's
 	void* m_finishingContext = nullptr;         // the finishing thread, during FinishTicket: its ticket's context
 	AsyncStats m_asyncStats{};

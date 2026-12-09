@@ -22,6 +22,7 @@
 #include "Resources/Buffers/DynamicBufferBase.h"
 #include "Render/FrameArena.h"
 #include "Render/LatchBlock.h"
+#include "Render/RunGate.h"
 #include "Render/MemoryIntrospectionBackend.h"
 #include "Render/PassExecutionContext.h"
 #include "Render/RenderGraph/PersistentGraph.h"
@@ -2394,6 +2395,11 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		if (auto* uploads = graph.GetUploadService()) uploads->SetUploadResolveContext({&graph.GetResourceRegistry(), 0});
 	if (beforePrepare) {
 		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
+		struct Preparing {
+			GraphHost& host;
+			~Preparing() { host.m_inBeforePrepare = false; }
+		} preparing{*this};
+		m_inBeforePrepare = true;
 		beforePrepare(graph);
 	}
 	lap(m_lastTimings.beforePrepareUs);
@@ -2700,6 +2706,18 @@ RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
 			return copies[copy]->Ref();
 		}
 	throw std::invalid_argument("EpochCopyRun: epoch " + std::to_string(epoch) + " has no published copy " + std::to_string(copy));
+}
+
+void GraphHost::NoteCurrentRunFallback() const noexcept {
+	static std::atomic<uint32_t> reports{0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+	try {
+		const RunRef run = m_async ? m_asyncRun : m_syncRun;
+		spdlog::error("GraphHost: CurrentRun() was asked outside every run window (beforeSubmit, beforePrepare, UseRun, an external run). It "
+			"returns the last run submitted, lease {} generation {} copy {}, whose values may already be on the GPU (logged 32 times)",
+			run.lease, run.generation, run.copy == RunRef::kNoCopy ? -1 : static_cast<int64_t>(run.copy));
+	} catch (...) {
+	}
 }
 
 RunRef GraphHost::EpochStagingRun(uint32_t epoch, uint32_t copy) const {
@@ -3570,8 +3588,9 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 			const bool liveCopy = keepsLive && lease->copy != RunRef::kNoCopy;
 			if (liveCopy && !reprepare) {
 				// The copy's regions still hold its last run's values. A new lease's would be zeros, and a client whose commit does
-				// not write its block this run relies on that.
+				// not write its block this run relies on that. Its gates' open bits go with the words.
 				LatchBlock::ZeroStableRun(lease->index);
+				RunGate::ClearOpenAll(lease->Ref());
 				auto& kept = state.liveKept[epochIndex];
 				if (lease->copy < kept.size() && kept[lease->copy].recording) {
 					auto& entry = kept[lease->copy];
@@ -4164,6 +4183,15 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 	if (auto* uploads = graph.GetUploadService()) uploads->ProcessDeferredReleases(slot);
 	std::shared_ptr<void> retired = m_desc.runtime->RetireElsewhere();
 	lap(m_lastTimings.releaseUs);
+	// A published copy's run is the same at every submission, and its regions still hold the last one's values. Blocks whose policy
+	// is Zero are cleared, with the run gates' open bits, so a writer that skips them this time leaves zeros. Keep blocks hold
+	// their values. The copy's last run is done: it was taken only then (TakeCopyLease). A stage's staging copy
+	// (LatchBlock::CopyStableRun) comes after, inside beforeSubmit, and makes the run exactly what was staged.
+	if (async.revisionDriven[index] && run.Published()) {
+		BT_ZONE_SCOPE("ORG.Host.ResetCopyLatches");
+		LatchBlock::ResetStableRun(run.lease);
+		RunGate::ClearOpenAll(run);
+	}
 	if (beforeSubmit) {
 		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
 		struct Submitting {
