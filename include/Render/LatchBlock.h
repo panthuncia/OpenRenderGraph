@@ -28,7 +28,9 @@ class Buffer;
 //   whichever comes first allocates it and the other finds it. It is freed when the host retires the run's lease.
 // - A stable run's region (a published copy's, or an index outside a lease: RunRef::Stable) is pinned to the index for
 //   the block's life, because its recording is submitted again and reads the same place each time.
-// A region is zeroed when it is allocated. A run that reads a block without writing it reads zeros.
+// A region is zeroed when it is allocated. A leased run that reads a block without writing it reads zeros. A stable run's
+// region keeps what was last written to it, across submissions: a published copy that skips a write this time reads the
+// values of the last submission that wrote it. A client whose shader treats zero as "nothing this run" writes the zeros.
 //
 // Contract:
 //  - The host writes a run's region only from the run's start (GraphHost::CurrentRun inside its beforeSubmit or
