@@ -1529,6 +1529,11 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
                     while (std::chrono::steady_clock::now() < until) {}
                 }
                 kept.lastUse = ++m_keptClock;
+                // The list resolves its own queries again at this submission, so its frame slot's completion publishes them
+                // (OwnedRecordingStatistics::atCompletion), as after a recording. A keyed batch is replayable, so its queries
+                // are its own or there are none.
+                if (auto* statistics = m_deferred->statistics.get(); statistics && statistics->queries.owned)
+                    statistics->recorded.store(true, std::memory_order_release);
                 return kept.allocation->pair.list.Get();
             }
         }
