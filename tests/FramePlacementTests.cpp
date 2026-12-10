@@ -433,6 +433,27 @@ int TestFramePlacementKeeping() {
 			if (entry.placed && kept->AcquireBlock(entry.block) == heap)
 				ENSURE(entry.offset >= a->offset + a->size || entry.offset + entry.size <= a->offset);
 	}
+	// 3b. A held pin that no summary names (a texture declared for legacy-barrier interop after a graph placed it): a graph still
+	// binds it where it lies, so its bytes are held over the whole frame. Here it lies where A does, and A's graph no longer
+	// uses A, so only the held pin keeps those bytes. A pinned resource live with it moves.
+	{
+		const auto fresh = compute({Summary(1, 4, {Use(2, 101, 2, 3)}), Summary(2, 4, {Use(3, 200, 0, 3)})}, 8);
+		auto heldPins = pins;
+		heldPins.push_back({999, heap.get(), a->offset, a->size, true, "held"});
+		std::string why;
+		const auto kept = org::FramePlacementVersion::Keeping(*fresh, *base, heldPins, keptOne, 8, &why);
+		ENSURE(kept && !kept->FindObject(999));
+		kept->SetMemory(memory);
+		for (const auto& entry : kept->Entries())
+			if (entry.placed && kept->AcquireBlock(entry.block) == heap)
+				ENSURE(entry.offset >= a->offset + a->size || entry.offset + entry.size <= a->offset);
+		// B shared A's bytes in base. It is pinned there, but the held texture is live over the whole frame, so B moved.
+		ENSURE(kept->KeptMovedCount() >= 1 && std::ranges::find(kept->KeptMovedWith(), std::string("held")) != kept->KeptMovedWith().end());
+		// Not held: the bytes are free again, and B stays where base had it.
+		heldPins.back().held = false;
+		const auto free = org::FramePlacementVersion::Keeping(*fresh, *base, heldPins, keptOne, 9, &why);
+		ENSURE(free && free->KeptMovedCount() == 0 && free->FindObject(101)->offset == b->offset);
+	}
 	// 4. A pin in a heap the base has no block for cannot be kept: the caller packs from scratch.
 	{
 		const auto fresh = compute({epochOne, Summary(2, 4, {Use(3, 200, 0, 3)})}, 5);

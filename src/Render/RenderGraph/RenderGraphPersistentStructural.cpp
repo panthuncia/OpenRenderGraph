@@ -657,7 +657,10 @@ std::vector<FramePlacedResident> FramePlacedResidents() {
 		auto* backed = resource ? dynamic_cast<BackedResource*>(resource.get()) : nullptr;
 		// Only resources still at the placement the record names. A resource placed again elsewhere left that heap.
 		if (!backed || !backed->IsMaterialized() || backed->GetBackingGeneration() != record.generation) continue;
-		out.push_back({record.heap, resource->GetName(), record.offset, record.size, record.epoch, resource->GetGlobalResourceID() + 1});
+		FramePlacedResident resident{record.heap, resource->GetName(), record.offset, record.size, record.epoch, resource->GetGlobalResourceID() + 1};
+		// The legacy-interop lock is only ever taken alone or inside this one, never the other way round.
+		resident.legacyInterop = persistent_impl::IsLegacyInterop(resource.get());
+		out.push_back(std::move(resident));
 	}
 	return out;
 }

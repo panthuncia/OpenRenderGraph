@@ -57,6 +57,9 @@ struct FramePlacedResident {
 	uint64_t offset = 0, size = 0;
 	uint32_t epoch = UINT32_MAX;  // the epoch whose graph placed it
 	uint64_t objectId = 0;        // its identity, as PlacementUse::objectId
+	// A pass declared it for legacy-barrier interop after a graph placed it. No graph places it again, so no usage summary names
+	// it. It stays at this placement until the graph that placed it gives it back, and every graph that uses it binds it here.
+	bool legacyInterop = false;
 };
 
 /**
@@ -67,6 +70,10 @@ struct FramePlacementPin {
 	uint64_t objectId = 0;
 	const AliasHeapGeneration* heap = nullptr;
 	uint64_t offset = 0, size = 0;
+	// A resource that stays where it is although no usage summary names it (FramePlacedResident::legacyInterop). When the new
+	// layout has no entry for it, its bytes are held through the whole frame, so nothing else is placed there.
+	bool held = false;
+	std::string name;  // for the log of a pin that had to move
 };
 
 /** @brief The bytes a version's blocks of one memory class, backend set and heap lane need (FramePlacementVersion::BlockNeeds). */

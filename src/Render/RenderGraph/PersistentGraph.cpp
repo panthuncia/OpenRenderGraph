@@ -150,7 +150,7 @@ void RetireOwnership(const std::function<void(std::shared_ptr<const void>)>& sin
         basic_telemetry::AddCounter("ORG.Persistent.RetirementEnqueueFailures");
     }
 }
-void ValidateAliasOrder(const compiler::Schedule& graph, const BindingTable& bindings) {
+void ValidateAliasOrder(const compiler::Schedule& graph, const BindingTable& bindings, const LogicalGraph* logical) {
     const auto count = graph.structure->passes.size();
     std::vector<uint8_t> ordered(count * count);
     for (auto [from,to] : graph.schedulingEdges) ordered[from * count + to] = 1;
@@ -189,12 +189,33 @@ void ValidateAliasOrder(const compiler::Schedule& graph, const BindingTable& bin
             if (before || after) continue;
             // Name the pair: their pool offsets match the alias plan's placement lines, and the
             // users' prepared pass slots its rank lines.
-            std::string usersA, usersB;
-            for (auto u : users[a]) usersA += std::to_string(graph.structure->passes[u].preparedPassIndex) + " ";
-            for (auto v : users[b]) usersB += std::to_string(graph.structure->passes[v].preparedPassIndex) + " ";
-            throw std::invalid_argument("Alias placement has overlapping unordered lifetimes: offset " + std::to_string(x->aliasOffset) + " size "
-                + std::to_string(x->aliasSize) + " (pass slots " + usersA + ") and offset " + std::to_string(y->aliasOffset) + " size "
-                + std::to_string(y->aliasSize) + " (pass slots " + usersB + ")");
+            // The resource and pass names come from the logical graph's declarations, when it kept them.
+            const auto resourceName = [&](uint32_t resource) -> std::string {
+                const auto slot = graph.structure->resourceIDs[resource] - 1;
+                if (logical && slot < logical->declarations.diagnosticResourceNames.size()
+                    && !logical->declarations.diagnosticResourceNames[slot].empty())
+                    return "'" + logical->declarations.diagnosticResourceNames[slot] + "' ";
+                return {};
+            };
+            const auto passNames = [&](const std::vector<uint32_t>& passes) {
+                std::string out;
+                uint32_t previous = UINT32_MAX;
+                for (auto pass : passes) {
+                    const auto prepared = graph.structure->passes[pass].preparedPassIndex;
+                    if (prepared == previous) continue;
+                    previous = prepared;
+                    out += std::to_string(prepared);
+                    if (logical && prepared < logical->passSlots.size() && !logical->passSlots[prepared].debugName.empty())
+                        out += " " + logical->passSlots[prepared].debugName;
+                    out += ", ";
+                }
+                if (!out.empty()) out.resize(out.size() - 2);
+                return out;
+            };
+            throw std::invalid_argument("Alias placement has overlapping unordered lifetimes: " + resourceName(a) + "offset "
+                + std::to_string(x->aliasOffset) + " size " + std::to_string(x->aliasSize) + " (pass slots " + passNames(users[a]) + ") and "
+                + resourceName(b) + "offset " + std::to_string(y->aliasOffset) + " size " + std::to_string(y->aliasSize) + " (pass slots "
+                + passNames(users[b]) + ")");
         }
     }
 }
@@ -1358,7 +1379,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
         Require(graph->states.complete, "Incomplete persistent state plan");
         if (validateAliasOrder && std::ranges::any_of(m_bindings.m_pages, [](const auto& page) {
             return std::ranges::any_of(*page, [](const auto& binding) { return binding.admission && binding.admission->aliasSize; });
-        })) ValidateAliasOrder(*graph, m_bindings);
+        })) ValidateAliasOrder(*graph, m_bindings, m_logical ? &*m_logical : m_base->logical.get());
         const auto revision = executable->structuralRevision + 1;
         auto generationOf = [&](std::shared_ptr<const compiler::Schedule> compiled,
                                 std::shared_ptr<const compiler::GraphCompileInput> compiledInput) {
@@ -1421,7 +1442,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
             Require(splitGraph->states.complete, "Incomplete persistent epoch state plan");
             if (validateAliasOrder && std::ranges::any_of(m_bindings.m_pages, [](const auto& page) {
                 return std::ranges::any_of(*page, [](const auto& binding) { return binding.admission && binding.admission->aliasSize; });
-            })) ValidateAliasOrder(*splitGraph, m_bindings);
+            })) ValidateAliasOrder(*splitGraph, m_bindings, m_logical ? &*m_logical : m_base->logical.get());
             whole.epochs.emplace_back(epoch, std::make_shared<const ExecutableGeneration>(generationOf(std::move(splitGraph),std::move(splitInput))));
         }
         executable = std::make_shared<const ExecutableGeneration>(std::move(whole));

@@ -344,7 +344,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacement::KeepRunning(std::shared_p
 	// What the graphs bind now: every resource still where a frame placement put it.
 	std::vector<FramePlacementPin> pins;
 	for (const auto& resident : FramePlacedResidents())
-		if (resident.objectId) pins.push_back({resident.objectId, resident.heap, resident.offset, resident.size});
+		if (resident.objectId) pins.push_back({resident.objectId, resident.heap, resident.offset, resident.size, resident.legacyInterop, resident.name});
 	std::string why;
 	auto keeping = FramePlacementVersion::Keeping(*fresh, *base, pins, keptEpochs, fresh->Id(), &why, pinEpochs);
 	if (!keeping) {

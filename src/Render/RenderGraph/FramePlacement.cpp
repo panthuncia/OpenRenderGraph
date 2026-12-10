@@ -383,6 +383,32 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Keeping(const Fram
 		}
 		free.push_back(i);
 	}
+	// Held pins: resources that stay where they lie although no summary names them (FramePlacementPin::held). A graph still binds
+	// each one there until the graph that placed it gives it back. Their bytes are taken through the whole frame. A held pin in a
+	// heap that no block of base has cannot meet this version's resources, so it is left out.
+	std::vector<std::string> heldNames;
+	constexpr uint32_t kHeldOccupant = 0x80000000u;
+	{
+		std::unordered_set<uint64_t> named;
+		for (const auto& entry : version->m_entries)
+			if (entry.objectId) named.insert(entry.objectId);
+		for (const auto& pin : pins) {
+			if (!pin.held || !pin.objectId || named.contains(pin.objectId)) continue;
+			uint32_t block = UINT32_MAX;
+			for (uint32_t b = 0; b < baseBlocks && block == UINT32_MAX; ++b)
+				if (heaps[b] && heaps[b].get() == pin.heap) block = b;
+			if (block == UINT32_MAX) continue;
+			auto& target = version->m_blocks[block];
+			occupied[block].push_back({pin.offset, pin.offset + pin.size, 0, UINT32_MAX - 1, 0});
+			occupants[block].push_back(kHeldOccupant | static_cast<uint32_t>(heldNames.size()));
+			heldNames.push_back(pin.name);
+			target.capacity = (std::max)(target.capacity, AlignUp(pin.offset + pin.size, kBlockGranularity));
+			++target.members;
+		}
+	}
+	const auto occupantName = [&](uint32_t occupant) -> const std::string& {
+		return (occupant & kHeldOccupant) ? heldNames[occupant & ~kHeldOccupant] : version->m_entries[occupant].name;
+	};
 	// Two pinned resources that share bytes may now be live together: a resource newly shared with a later epoch now lives
 	// until that epoch, and the earlier epoch's next resource in its bytes does not wait for it. One of them must move, and the
 	// graph that binds it places again. Resources several epochs share are kept first (moving them moves them under every
@@ -403,7 +429,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Keeping(const Fram
 		if (conflictWith != UINT32_MAX) {
 			if (version->m_keptMoved.size() < 4) {
 				version->m_keptMoved.push_back(entry.name);
-				version->m_keptMovedWith.push_back(version->m_entries[conflictWith].name);
+				version->m_keptMovedWith.push_back(occupantName(conflictWith));
 			}
 			++version->m_keptMovedCount;
 			free.push_back(pin.entry);
