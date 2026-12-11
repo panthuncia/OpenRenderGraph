@@ -24,6 +24,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
+#include "Resources/UploadHold.h"
 
 namespace org::relocation {
 
@@ -32,12 +33,31 @@ Relocation::~Relocation() = default;
 Relocation::Relocation(Relocation&&) noexcept = default;
 Relocation& Relocation::operator=(Relocation&&) noexcept = default;
 
+UploadHold::UploadHold(std::shared_ptr<Resource> resource) noexcept : m_resource(std::move(resource)) {
+    if (m_resource) m_resource->AddUploadHold();
+}
+UploadHold::UploadHold(UploadHold&& other) noexcept : m_resource(std::move(other.m_resource)) { other.m_resource.reset(); }
+UploadHold& UploadHold::operator=(UploadHold&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        m_resource = std::move(other.m_resource);
+        other.m_resource.reset();
+    }
+    return *this;
+}
+UploadHold::~UploadHold() { Reset(); }
+void UploadHold::Reset() noexcept {
+    if (m_resource) m_resource->ReleaseUploadHold();
+    m_resource.reset();
+}
+
 const char* SourceName(Source value) noexcept {
     switch (value) {
     case Source::Dxvk: return "Dxvk";
     case Source::Defragmenter: return "Defragmenter";
     case Source::Owner: return "Owner";
     case Source::Stress: return "Stress";
+    case Source::Mover: return "Mover";
     default: return "Unknown";
     }
 }
@@ -377,7 +397,52 @@ struct Service::Poison {
     uint64_t filled = 0, filledBytes = 0, unfilled = 0;
 };
 
-Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std::make_unique<Poison>()) {
+// Timestamps around each relocation batch's copies (Service::CommitTimings). Owner thread.
+struct Service::GpuTimer {
+    static constexpr uint32_t kSlots = 16;
+    rhi::QueryPoolPtr pool;
+    rhi::ResourcePtr readback;  // two ticks per slot
+    uint64_t ticksPerSecond = 0;
+    bool unavailable = false;
+    struct Pending {
+        uint32_t slot = 0;
+        rhi::Timeline timeline;
+        uint64_t value = 0;
+    };
+    std::vector<Pending> pending;
+    uint32_t next = 0;
+    // A free slot, or kSlots when all of them wait for the GPU. Makes the pool on first use.
+    uint32_t Acquire() noexcept {
+        if (unavailable) return kSlots;
+        if (!pool) {
+            auto device = DeviceManager::GetInstance().GetDevice();
+            rhi::QueryPoolDesc desc;
+            desc.type = rhi::QueryType::Timestamp;
+            desc.count = kSlots * 2;
+            ticksPerSecond = device.GetTimestampCalibration(rhi::QueueKind::Graphics).ticksPerSecond;
+            auto buffer = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kSlots * 2 * sizeof(uint64_t), rhi::HeapType::Readback,
+                {}, "ORG relocation timestamps");
+            if (!ticksPerSecond || rhi::Failed(device.CreateQueryPool(desc, pool)) || !pool || pool->GetQueryResultInfo().elementSize != sizeof(uint64_t)
+                || rhi::Failed(device.CreateCommittedResource(buffer, readback)) || !readback) {
+                spdlog::warn("ORG relocation: no timestamps for the relocation batch; its GPU time is not reported");
+                unavailable = true;
+                pool.Reset();
+                readback.Reset();
+                return kSlots;
+            }
+        }
+        for (uint32_t tried = 0; tried < kSlots; ++tried) {
+            const uint32_t slot = (next + tried) % kSlots;
+            if (std::none_of(pending.begin(), pending.end(), [&](const Pending& entry) { return entry.slot == slot; })) {
+                next = (slot + 1) % kSlots;
+                return slot;
+            }
+        }
+        return kSlots;
+    }
+};
+
+Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std::make_unique<Poison>()), m_gpuTimer(std::make_unique<GpuTimer>()) {
     // A debug switch, read once from the environment like ORG's other ones. SetStress overrides it.
     if (const auto* value = std::getenv("ORG_RELOCATION_STRESS")) {
         const auto parsed = (std::min)(std::strtoul(value, nullptr, 10), 4096ul);
@@ -492,6 +557,10 @@ void Service::ReleasePoisoned() noexcept {
     poison.kept.clear();
     for (auto& release : TakePoisoned()) relocation::ReleasePoisoned(std::move(release));
     poison.pattern.Reset();
+    // The timestamps' pool and readback are device objects: they go while the device is alive. A later device makes new ones.
+    for (auto& entry : m_gpuTimer->pending)
+        if (entry.timeline.IsValid()) (void)entry.timeline.HostWait(entry.value);
+    m_gpuTimer = std::make_unique<GpuTimer>();
     if (poison.filled || poison.unfilled)
         spdlog::info("ORG relocation: poisoned {} freed allocations ({} MB), {} could not be filled", poison.filled,
             poison.filledBytes >> 20, poison.unfilled);
@@ -536,14 +605,10 @@ uint64_t Service::NoteUploadRecorded(Resource& resource, const char* what) noexc
     if (!OverlapCheck()) return 0;
     auto* backed = dynamic_cast<BackedResource*>(&resource);
     const uint64_t generation = backed ? backed->GetBackingGeneration() : 0;
-    bool relocating = false;
-    {
-        std::shared_lock lock(m_movedMutex);
-        if (const auto found = m_relocating.find(resource.GetGlobalResourceID()); found != m_relocating.end())
-            relocating = !found->second.timeline.IsValid() || found->second.timeline.GetCompletedValue() < found->second.value;
-    }
-    if (relocating)
-        NoteOverlapMiss("the uploader records {} for '{}' while its move is not done on the GPU", what ? what : "a copy", resource.GetName());
+    // The lock-out waited out any switch before the native resource was taken (Resource::WaitWhileRelocating). A move whose copy is
+    // still on the GPU is covered by the batch's wait (MoveInFlight).
+    if (resource.Relocating())
+        NoteOverlapMiss("the uploader records {} for '{}' while a commit switches its backing", what ? what : "a copy", resource.GetName());
     // Never 0 while the check is on, so NoteUploadSubmitted tells a recorded generation from none.
     return generation + 1;
 }
@@ -554,6 +619,45 @@ void Service::NoteUploadSubmitted(Resource& resource, uint64_t recorded, const c
     const uint64_t generation = backed ? backed->GetBackingGeneration() : 0;
     if (generation + 1 != recorded)
         NoteOverlapMiss("the uploader submits {} for '{}' recorded against a backing that moved since", what ? what : "a copy", resource.GetName());
+}
+
+bool Service::MoveInFlight(const Resource& resource, rhi::TimelinePoint& point) noexcept {
+    if (m_relocatingCount.load(std::memory_order_acquire) == 0) return false;
+    std::shared_lock lock(m_movedMutex);
+    const auto found = m_relocating.find(resource.GetGlobalResourceID());
+    if (found == m_relocating.end()) return false;
+    auto timeline = found->second.timeline;  // a handle; its queries are not const
+    if (!timeline.IsValid() || timeline.GetCompletedValue() >= found->second.value) return false;
+    point = {timeline.GetHandle(), found->second.value};
+    return true;
+}
+
+Service::CommitTimings Service::TakeCommitTimings() noexcept {
+    ReadGpuTimes();
+    return std::exchange(m_timings, {});
+}
+
+void Service::ReadGpuTimes() noexcept {
+    auto& timer = *m_gpuTimer;
+    if (timer.pending.empty() || !timer.readback) return;
+    std::erase_if(timer.pending, [&](GpuTimer::Pending& entry) {
+        if (entry.timeline.IsValid() && entry.timeline.GetCompletedValue() < entry.value) return false;
+        void* mapped = nullptr;
+        const uint64_t offset = uint64_t{entry.slot} * 2 * sizeof(uint64_t);
+        timer.readback->Map(&mapped, offset, 2 * sizeof(uint64_t));
+        if (mapped) {
+            // Map returns the start of the mapped range.
+            const auto* ticks = static_cast<const uint64_t*>(mapped);
+            if (ticks[1] >= ticks[0] && entry.timeline.IsValid()) {
+                const double ms = static_cast<double>(ticks[1] - ticks[0]) * 1000.0 / static_cast<double>(timer.ticksPerSecond);
+                ++m_timings.gpuSamples;
+                m_timings.gpuMsSum += ms;
+                m_timings.gpuMsMax = (std::max)(m_timings.gpuMsMax, ms);
+            }
+            timer.readback->Unmap(0, 0);
+        }
+        return true;
+    });
 }
 
 void Service::NoteReadOnly(const std::shared_ptr<Resource>& resource) {
@@ -667,9 +771,17 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         accesses.push_back({&target, RangeSpec{}, copyDest});
         rest.push_back({&target, RangeSpec{}, common});
     }
+    // Timestamps around the copies, for CommitTimings. The barriers the client adds run in a list of their own before them.
+    auto& timer = *m_gpuTimer;
+    const uint32_t timerSlot = timer.Acquire();
+    const bool timed = timerSlot < GpuTimer::kSlots;
     try {
         // Not cached: the publication names the old backings, which must go once the GPU is done with this batch.
         context.client->Submit(context.copySlot, accesses, [&](rhi::CommandList& list) {
+            if (timed) {
+                list.ResetQueries(timer.pool->GetHandle(), timerSlot * 2, 2);
+                list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2, rhi::Stage::Top);
+            }
             for (const auto& copy : plan) {
                 if (copy.bytes) {
                     list.CopyBufferRegion(copy.to, 0, copy.from, 0, copy.bytes);
@@ -685,7 +797,15 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
                         list.CopyTextureRegion(to, from);
                     }
             }
+            if (timed) {
+                list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2 + 1, rhi::Stage::Bottom);
+                list.ResolveQueryData(timer.pool->GetHandle(), timerSlot * 2, 2, timer.readback->GetHandle(), uint64_t{timerSlot} * 2 * sizeof(uint64_t));
+            }
         }, {}, {}, fence, false);
+        // Read against the graphics queue's progress, which lives with the device, not the client's timeline.
+        if (timed)
+            if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid())
+                timer.pending.push_back({timerSlot, progress.timeline, progress.submitted});
         // Barriers only: the client records CopyDest -> Common for each new backing.
         const auto signal = context.client->Submit(context.copySlot, rest, [](rhi::CommandList&) {}, {}, {}, {}, false);
         done = {signal.timeline, signal.value};
@@ -725,6 +845,10 @@ size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
     ProcessPoison(context);
     LogVerification();
+    ReadGpuTimes();
+    using Clock = std::chrono::steady_clock;
+    const auto msSince = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
+    const auto commitStart = Clock::now();
     std::vector<std::shared_ptr<IRelocationSource>> sources;
     {
         std::scoped_lock lock(m_sourcesMutex);
@@ -751,9 +875,12 @@ size_t Service::Commit(const CommitContext& context) {
     }
     if (const auto stress = Stress()) MakeStressRelocations(stress, pending);
     if (pending.empty()) return 0;
+    const double pollMs = msSince(commitStart);
 
     // The relocation batch goes behind everything the host still holds, so the ledgers see it in GPU order.
+    const auto drainStart = Clock::now();
     if (context.beforeSubmit) context.beforeSubmit();
+    const double drainMs = msSince(drainStart);
     const bool check = OverlapCheck();
     if (check && context.submissionsAhead)
         if (const auto ahead = context.submissionsAhead())
@@ -782,6 +909,24 @@ size_t Service::Commit(const CommitContext& context) {
             ignore(i, IgnoreReason::Stale);
     }
 
+    // The uploader lock-out (relocation-design.md 4.2, finding 4). After the drain, so nothing the drain waits for waits on the
+    // uploader. A resource the copy-queue uploader holds a copy of stays where it is. One taken here is marked relocating until
+    // the commit ends, and the uploader takes neither backing meanwhile. Nothing below waits for the uploader: the relocation
+    // client has room of its own, and the fence names only submitted points.
+    std::vector<Resource*> lockedOut;
+    lockedOut.reserve(pending.size());
+    struct LockOut {
+        std::vector<Resource*>& resources;
+        ~LockOut() {
+            for (auto* resource : resources) resource->EndRelocation();
+        }
+    } lockOut{lockedOut};
+    for (size_t i = 0; i < pending.size(); ++i) {
+        if (!live[i]) continue;
+        if (!pending[i].resource->TryBeginRelocation()) ignore(i, IgnoreReason::Uploading);
+        else lockedOut.push_back(pending[i].resource.get());
+    }
+
     // 1. The relocation batch: one submission on the graphics queue, before the frame's first graph submission.
     std::vector<Relocation*> copies;
     std::vector<size_t> copyIndices;
@@ -790,19 +935,33 @@ size_t Service::Commit(const CommitContext& context) {
             copies.push_back(&pending[i]);
             copyIndices.push_back(i);
         }
-    // The overlap check's relocating set: the uploader must not touch these until the GPU is past the batch.
-    if (check && !copies.empty()) {
+    // Check 4 of relocation-design.md 4.3: no move of a resource outside the ledgers' reach. The sources filter these out.
+    if (check)
+        for (auto* relocation : copies) {
+            auto& resource = *relocation->resource;
+            const char* outside = nullptr;
+            if (resource.GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) outside = "an attached API representation";
+            else if (dynamic_cast<ExternalTextureResource*>(&resource) || dynamic_cast<ExternalBufferResource*>(&resource)) outside = "an import";
+            else if (auto* buffer = dynamic_cast<BufferBase*>(&resource);
+                     buffer && (buffer->GetMemoryGroup() == MemoryGroup::PerFrame || buffer->GetMemoryGroup() == MemoryGroup::Mapped))
+                outside = "a mapped or per-frame buffer";
+            if (outside) NoteOverlapMiss("a commit moves '{}', {}", resource.GetName(), outside);
+        }
+    // The relocating set: the uploader's batches wait for the relocation batch (MoveInFlight).
+    if (!copies.empty()) {
         std::unique_lock lock(m_movedMutex);
         std::erase_if(m_relocating, [](const auto& entry) {
             auto timeline = entry.second.timeline;  // a handle; its queries are not const
             return timeline.IsValid() && timeline.GetCompletedValue() >= entry.second.value;
         });
         for (auto* relocation : copies) m_relocating[relocation->resourceID] = {};
+        m_relocatingCount.store(m_relocating.size(), std::memory_order_release);
     }
+    const auto submitStart = Clock::now();
     std::pair<rhi::Timeline, uint64_t> done{};
     if (!copies.empty() && !SubmitCopies(context, copies, fence, done))
         for (const auto index : copyIndices) ignore(index, IgnoreReason::Failed);
-    if (check && !copies.empty()) {
+    if (!copies.empty()) {
         // The graphics queue's progress, not the client's timeline, which goes with its graph.
         const auto progress = QueueProgressOf(context);
         std::unique_lock lock(m_movedMutex);
@@ -810,6 +969,7 @@ size_t Service::Commit(const CommitContext& context) {
             if (done.first.IsValid() && progress.timeline.IsValid()) m_relocating[relocation->resourceID] = {progress.timeline, progress.submitted};
             else m_relocating.erase(relocation->resourceID);
         }
+        m_relocatingCount.store(m_relocating.size(), std::memory_order_release);
     }
 
     // 2. Data another queue or API copied: every queue the graphs use waits for it before their next work.
@@ -817,8 +977,12 @@ size_t Service::Commit(const CommitContext& context) {
     for (size_t i = 0; i < pending.size(); ++i)
         if (live[i] && pending[i].ready.timeline.IsValid() && pending[i].ready.value)
             waits.push_back({pending[i].ready.timeline.GetHandle(), pending[i].ready.value});
-    // The fence's other half: each queue waits for the batch before its next work, whatever the ledgers know.
-    if (context.fencePoints && done.first.IsValid()) waits.push_back({done.first.GetHandle(), done.second});
+    // The fence's other half: each queue waits for the batch before its next work, whatever the ledgers know. The graphics queue's
+    // progress names the batch, and lives with the device: the client's timeline goes with its graph, and on Vulkan the wait is
+    // carried into each queue's next submission, which may come after a rebuild.
+    if (context.fencePoints && done.first.IsValid())
+        if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid())
+            waits.push_back({progress.timeline.GetHandle(), progress.submitted});
     if (!waits.empty())
         for (auto queue : context.queues) {
             if (!queue) continue;
@@ -828,6 +992,8 @@ size_t Service::Commit(const CommitContext& context) {
                 spdlog::error("ORG relocation: a queue's wait for {} moved resources failed: {}", waits.size(), rhi::ResultName(result));
         }
 
+    const double submitMs = msSince(submitStart);
+    const auto adoptStart = Clock::now();
     // 3. Sources finish their part before the switch (a defragmenter's EndPass).
     for (const auto& entry : polled)
         entry.source->BeforeAdopt(std::span<Relocation>(pending.data() + entry.first, entry.last - entry.first));
@@ -881,6 +1047,20 @@ size_t Service::Commit(const CommitContext& context) {
         entry.source->AfterAdopt(std::span<Relocation>(pending.data() + entry.first, entry.last - entry.first));
     detail::NoteJournalHead(m_journal.Head());
     basic_telemetry::AddCounter("ORG.Relocation.Moved", static_cast<int64_t>(committed));
+    const double adoptMs = msSince(adoptStart);
+    const double totalMs = msSince(commitStart);
+    ++m_timings.commits;
+    m_timings.moves += committed;
+    m_timings.totalMsSum += totalMs;
+    m_timings.totalMsMax = (std::max)(m_timings.totalMsMax, totalMs);
+    m_timings.pollMsSum += pollMs;
+    m_timings.pollMsMax = (std::max)(m_timings.pollMsMax, pollMs);
+    m_timings.drainMsSum += drainMs;
+    m_timings.drainMsMax = (std::max)(m_timings.drainMsMax, drainMs);
+    m_timings.submitMsSum += submitMs;
+    m_timings.submitMsMax = (std::max)(m_timings.submitMsMax, submitMs);
+    m_timings.adoptMsSum += adoptMs;
+    m_timings.adoptMsMax = (std::max)(m_timings.adoptMsMax, adoptMs);
     return committed;
 }
 

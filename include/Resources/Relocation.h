@@ -43,6 +43,7 @@ enum class Source : uint8_t {
     Defragmenter,  // ORG's defragmenter. The Allocation already names the new resource when the backing is adopted.
     Owner,         // An owner that rebuilt its resource itself (streaming windows).
     Stress,        // The ORG_RELOCATION_STRESS debug switch.
+    Mover,         // The mover (relocation::Mover): Static backings compacted during play, prepared on its worker.
     Count
 };
 const char* SourceName(Source value) noexcept;
@@ -165,7 +166,9 @@ private:
 
 // What a commit needs from the host. GraphHost::CommitRelocations fills it from its graphs.
 struct CommitContext {
-    // Submits the relocation batch (the copies). Required when any relocation has a copyTarget.
+    // Submits the relocation batch (the copies). Required when any relocation has a copyTarget. A client of relocation's own
+    // (RenderGraph::GetRelocationClient), so the batch never waits for the room other external work takes in a client: the
+    // commit holds the uploader lock-out meanwhile.
     ExternalClient* client = nullptr;
     // The client's graphics queue slot.
     uint32_t copySlot = 0;
@@ -204,8 +207,10 @@ public:
     // - a commit with submissions still held ahead of it (CommitContext::submissionsAhead),
     // - a relocation batch that takes an old backing without waiting for an earlier access to it on another queue
     //   (ExternalClient::SetExclusiveCheck),
-    // - an uploader copy recorded for a resource whose move is not done on the GPU yet, or recorded before a move and
-    //   submitted after it (NoteUploadRecorded, NoteUploadSubmitted).
+    // - an uploader copy recorded while a commit switches its resource (the lock-out failed), or recorded before a move and
+    //   submitted after it (NoteUploadRecorded, NoteUploadSubmitted),
+    // - a move of a resource outside the ledgers' reach: an import, a mapped or per-frame buffer, or one with an attached API
+    //   representation (check 4 of relocation-design.md 4.3).
     // Any thread.
     void SetOverlapCheck(bool on) noexcept;
     bool OverlapCheck() const noexcept { return m_overlapCheck.load(std::memory_order_acquire); }
@@ -216,12 +221,31 @@ public:
     // fill is done before it is freed. A late reader of the old backing then reads the pattern. Memory that cannot take a buffer
     // placed over it (a committed allocation) is freed unfilled and counted. Any thread.
     void SetPoison(bool on) noexcept;
-    // Owner thread, after the GPU is idle (host shutdown): frees everything poisoned and kept.
+    // Owner thread, after the GPU is idle (host shutdown): frees everything poisoned and kept, and the relocation batch timestamps'
+    // query pool and readback buffer.
     void ReleasePoisoned() noexcept;
 
     // The uploader, as it records a copy that names the resource (its native resource taken now). Returns what
     // NoteUploadSubmitted takes. Any thread; nothing while the overlap check is off.
     uint64_t NoteUploadRecorded(Resource& resource, const char* what) noexcept;
+    // The uploader, as it records a copy of the resource: the GPU point after which the resource's last move is done, while the GPU
+    // has not reached it. The copy's batch waits for it. Any thread.
+    bool MoveInFlight(const Resource& resource, rhi::TimelinePoint& point) noexcept;
+
+    // What commits that had relocations cost since the last call: the pickup on the owner thread and the relocation batch's copies
+    // on the GPU (timestamps around them, read once the GPU is past them). Owner thread.
+    struct CommitTimings {
+        uint64_t commits = 0;  // commits that had relocations
+        uint64_t moves = 0;    // relocations they committed
+        double totalMsSum = 0, totalMsMax = 0;    // Commit, from the first poll to the end
+        double pollMsSum = 0, pollMsMax = 0;      // the sources' polls and the stress switch's preparation (on this thread)
+        double drainMsSum = 0, drainMsMax = 0;    // CommitContext::beforeSubmit
+        double submitMsSum = 0, submitMsMax = 0;  // recording and submitting the relocation batch and the queues' waits
+        double adoptMsSum = 0, adoptMsMax = 0;    // the switches, the journal and the retirements
+        uint64_t gpuSamples = 0;
+        double gpuMsSum = 0, gpuMsMax = 0;        // the relocation batch's copies on the GPU
+    };
+    CommitTimings TakeCommitTimings() noexcept;
     // The uploader, just before it submits the copy NoteUploadRecorded saw. Any thread.
     void NoteUploadSubmitted(Resource& resource, uint64_t recorded, const char* what) noexcept;
 
@@ -246,6 +270,9 @@ private:
     Service();
     struct Candidates;
     struct Poison;
+    struct GpuTimer;
+    // Owner thread: reads the timestamps of relocation batches the GPU finished into m_timings.
+    void ReadGpuTimes() noexcept;
     // Owner thread, at each commit: fills what was parked for poisoning since, and frees what has been kept long enough.
     void ProcessPoison(const CommitContext& context) noexcept;
     // Owner thread, at each commit: while a development switch is on (stress, the overlap check, poison), every
@@ -264,13 +291,14 @@ private:
     std::vector<std::shared_ptr<IRelocationSource>> m_sources;
     RelocationJournal m_journal;
     mutable std::shared_mutex m_movedMutex;
-    // The overlap check's relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal
-    // (invalid until it is submitted). A resource leaves once the GPU reached it.
+    // The relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal (invalid until it is
+    // submitted). A resource leaves once the GPU reached it. The uploader's batches wait for it (MoveInFlight).
     struct Relocating {
         rhi::Timeline timeline;
         uint64_t value = 0;
     };
     std::unordered_map<uint64_t, Relocating> m_relocating;
+    std::atomic<size_t> m_relocatingCount{0};  // m_relocating's size, so the uploader skips the lock while it is empty
     std::atomic<bool> m_overlapCheck{false};
     std::atomic<uint64_t> m_overlapMisses{0};
     // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, or the clock): where its turn through the candidates starts.
@@ -278,6 +306,8 @@ private:
     std::atomic<uint32_t> m_stress{0};
     std::unique_ptr<Candidates> m_candidates;
     std::unique_ptr<Poison> m_poison;  // owner thread
+    std::unique_ptr<GpuTimer> m_gpuTimer;  // owner thread
+    CommitTimings m_timings;  // owner thread
 };
 
 inline Service& GetService() { return Service::Get(); }
@@ -286,7 +316,8 @@ inline Service& GetService() { return Service::Get(); }
 // same description, and a copy of the current backing into it in the relocation batch. Null when the resource may not move
 // now (MayMove with gpuIdle) or cannot move this way: no backing of its own, placed in an alias heap, multisampled,
 // depth-stencil, externally immutable, or represented on other devices. why says which.
-// Owner thread. The caller hands the result to a commit (from a source's Poll).
+// Any thread: it takes the resource's backing mutex only while it reads the backing and makes the new one (the mover prepares on
+// its worker). The caller hands the result to a commit (from a source's Poll), which checks the generation again.
 std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, bool gpuIdle = false,
     IgnoreReason* why = nullptr);
 

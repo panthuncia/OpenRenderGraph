@@ -309,6 +309,13 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 // ---------------------------------------------------------------------------
 // Producer API
 
+void CopyQueueUploadService::Enqueue(PendingCopy&& copy) {
+	// Held from here until FinishBatch drops the entry, so a relocation commit leaves both resources where they are meanwhile.
+	if (copy.destination && !copy.destinationHold) copy.destinationHold = relocation::UploadHold(copy.destination);
+	if (copy.source && !copy.sourceHold) copy.sourceHold = relocation::UploadHold(copy.source);
+	m_intake.Push(std::move(copy));
+}
+
 std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUpload(
 	std::span<const StreamingUploadSegment> segments, size_t totalSize,
 	org::WorkerOwnedDestination destination, size_t dstOffset) {
@@ -345,7 +352,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUpload(
 		remaining -= chunk;
 		cursor += chunk;
 		if (remaining == 0) copy.ticket = ticket;
-		m_intake.Push(std::move(copy));
+		Enqueue(std::move(copy));
 	}
 	Wake();
 	return ticket;
@@ -404,7 +411,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 	const auto closeEntry = [&](bool last) {
 		entry.page->buffer->Unmap(mappedFrom, writtenEnd - mappedFrom);
 		if (last) entry.ticket = ticket;
-		m_intake.Push(std::move(entry));
+		Enqueue(std::move(entry));
 		entry = PendingCopy{};
 		pushed = true;
 	};
@@ -460,7 +467,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferCopyRang
 	}
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
+	Enqueue(std::move(entry));
 	Wake();
 	return ticket;
 }
@@ -496,6 +503,9 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
+	// The native resource is taken here, so the relocation hold starts here, after any switch in progress.
+	relocation::UploadHold hold(destination.resource);
+	texture.WaitWhileRelocating();
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
@@ -530,13 +540,14 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 	if (auto* tracker = texture.GetStateTracker())
 		tracker->Reset(RangeSpec{}, ResourceState{ rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All });
 	auto ticket = std::make_shared<TrackedUploadTicket>();
+	entry.destinationHold = std::move(hold);
 	entry.destination = std::move(destination.resource);
 	entry.zeroSource = std::move(zero);
 	entry.textureMips = mips;
 	entry.textureSlices = slices;
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
+	Enqueue(std::move(entry));
 	Wake();
 	return ticket;
 }
@@ -550,6 +561,9 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
+	// The native resource is taken here, so the relocation hold starts here, after any switch in progress.
+	relocation::UploadHold hold(destination.resource);
+	texture.WaitWhileRelocating();
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
@@ -616,13 +630,14 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 	if (auto* tracker = texture.GetStateTracker())
 		tracker->Reset(RangeSpec{}, ResourceState{ rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All });
 	auto ticket = std::make_shared<TrackedUploadTicket>();
+	entry.destinationHold = std::move(hold);
 	entry.destination = std::move(destination.resource);
 	entry.zeroSource = std::move(source);
 	entry.textureMips = mips;
 	entry.textureSlices = slices;
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
+	Enqueue(std::move(entry));
 	Wake();
 	return ticket;
 }
@@ -677,7 +692,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueSignal(std::sh
 	signal.signalValue = value;
 	signal.ticket = ticket;
 	signal.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(signal));
+	Enqueue(std::move(signal));
 	Wake();
 	return ticket;
 }
@@ -689,7 +704,7 @@ bool CopyQueueUploadService::QueueWait(std::span<const std::pair<std::shared_ptr
 		if (timeline && *timeline && value) wait.waits.emplace_back(timeline, value);
 	if (wait.waits.empty()) return true;
 	wait.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(wait));
+	Enqueue(std::move(wait));
 	Wake();
 	return true;
 }
@@ -758,6 +773,24 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		return false;
 	}
 	auto& list = batch.pair.list.Get();
+
+	// The relocation lock-out. Each entry holds its resources from its queueing (Enqueue), so no commit starts moving them now.
+	// A commit that started before the entry was queued is waited out here, before any native resource is taken: the switch is
+	// short and the commit never waits for this thread. Its copy may still run on the GPU, so the batch waits for it.
+	std::vector<rhi::TimelinePoint> relocationWaits;
+	{
+		auto& relocations = relocation::Service::Get();
+		const auto lockOut = [&](const std::shared_ptr<Resource>& resource) {
+			if (!resource) return;
+			resource->WaitWhileRelocating();
+			rhi::TimelinePoint point{};
+			if (relocations.MoveInFlight(*resource, point)) relocationWaits.push_back(point);
+		};
+		for (const auto& copy : batch.copies) {
+			lockOut(copy.destination);
+			lockOut(copy.source);
+		}
+	}
 
 	// Record barriers on each side of the copies. There is one barrier per
 	// distinct destination (to CopyDest) and one per distinct buffer copy source
@@ -924,6 +957,8 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 			}
 		}
 	}
+	// A move's copy is already submitted on its queue (the commit submits before it switches), so the GPU wait is safe.
+	waits.insert(waits.end(), relocationWaits.begin(), relocationWaits.end());
 	for (const auto& [resource, noted] : relocationNotes) relocation::Service::Get().NoteUploadSubmitted(*resource, noted, "a copy");
 	if (rhi::Failed(m_copyQueue.Submit(lists, { .waits = { waits.data(), static_cast<uint32_t>(waits.size()) },
 			.signals = { signals.data(), static_cast<uint32_t>(signals.size()) } }))) {

@@ -39,6 +39,7 @@ enum class IgnoreReason : uint8_t {
     Stale,           // Its backing changed between the move's preparation and its commit.
     Unsupported,     // A kind of resource the follow path cannot move (multisampled, depth-stencil, exempt, ...).
     Failed,          // Making the new backing or the copy failed.
+    Uploading,       // The copy-queue uploader holds it (Resource::HasUploadHolds).
     Count
 };
 
@@ -65,6 +66,8 @@ public:
     // allocation, or when the resource is gone.
     std::shared_ptr<Resource> Owner() const;
     void SetOwner(std::weak_ptr<Resource> owner);
+    // The owner without taking a reference, for a thread that must not be the one to drop the last (the mover's planner).
+    std::weak_ptr<Resource> OwnerWeak() const;
     // The allocation is a backing its resource moved away from (Service::Commit marks it at the switch). Its free is poisoned
     // first while ORG_RELOCATION_POISON is on (ReleaseAllocation). Any thread.
     void MarkMovedAway() noexcept { m_movedAway.store(true, std::memory_order_release); }

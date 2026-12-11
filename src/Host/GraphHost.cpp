@@ -39,6 +39,7 @@
 #include "FramePlacement.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Defragmenter.h"
+#include "Resources/Mover.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
 #include "../Render/RenderGraph/AliasPacking.h"
@@ -577,6 +578,8 @@ GraphHost::~GraphHost() {
 	// What the submission thread still holds is finished first: it submits on the async state that StopAsync ends.
 	StopSubmitThread();
 	StopAsync();
+	// The mover's worker makes backings on the device: it stops first. A batch it published and no commit took goes with it.
+	relocation::Mover::Get().Stop();
 	// Memory kept for the relocation poison goes while the device is alive. Its fills are waited for.
 	relocation::Service::Get().ReleasePoisoned();
 	DestroyGraph();
@@ -2125,7 +2128,7 @@ size_t GraphHost::CommitRelocationsNow(bool gpuIdle) {
 		relocation::CommitContext context;
 		context.gpuIdle = gpuIdle;
 		const auto& queues = graph->GetQueueRegistry();
-		context.client = &graph->GetExternalClient();
+		context.client = &graph->GetRelocationClient();
 		context.copySlot = static_cast<uint32_t>(ToUnderlying(queues.FindGraphicsSlot()));
 		for (size_t index = 0; index < queues.SlotCount(); ++index)
 			context.queues.push_back(queues.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(index))));

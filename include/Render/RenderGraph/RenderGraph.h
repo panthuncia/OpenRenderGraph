@@ -854,8 +854,14 @@ public:
 	/// executions in submission order. The graph's own uploads go through it too.
 	/// Created on first use. Call it after Setup. Any thread.
 	ExternalClient& GetExternalClient();
+	/// The client the relocation batch submits through (relocation::CommitContext::client): the same queue slots, with room for
+	/// 256 submissions of its own, so a commit never waits for the room other external work takes. Created on first use. Call it
+	/// after Setup. Any thread.
+	ExternalClient& GetRelocationClient();
 
 private:
+	// An external client on this graph's queue slots and queue boundary. Under m_externalClientMutex.
+	std::unique_ptr<ExternalClient> MakeExternalClient(const char* name, size_t capacity) const;
 	// Driving the graph is GraphHost's: its declared-graph calls (Build, PrepareFrame, ExecuteFrame)
 	// or its own frames.
 	friend class GraphHost;
@@ -1100,6 +1106,7 @@ private:
 	// Declared after the queue registry, so it is destroyed before the queues it submits to.
 	std::mutex m_externalClientMutex;
 	std::unique_ptr<ExternalClient> m_externalClient;
+	std::unique_ptr<ExternalClient> m_relocationClient;
 	std::shared_ptr<rhi::TimelinePtr> m_frameWaitTimeline;  // SetFrameWaitTimeline
 	std::vector<SharedQueueTimeline> m_sharedQueueTimelines;  // SetSharedQueueTimelines
 	uint32_t m_passEpochFilter = UINT32_MAX;  // SetPassEpochFilter (persistent::AllEpochs)

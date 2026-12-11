@@ -311,6 +311,7 @@ uint32_t RenderGraph::FrameProductionBusy() const noexcept {
 void RenderGraph::ShutdownTaskWorkers() {
     StopFrameProduction();
 	if (m_externalClient) m_externalClient->ShutdownTaskWorkers();
+	if (m_relocationClient) m_relocationClient->ShutdownTaskWorkers();
 	m_queueRegistry.ShutdownTaskWorkers();
 	m_taskService.reset();
 }
@@ -351,29 +352,44 @@ void RenderGraph::SetSwapchainResource(std::shared_ptr<Resource> resource) {
 	m_swapchain = std::move(resource);
 }
 
+std::unique_ptr<ExternalClient> RenderGraph::MakeExternalClient(const char* name, size_t capacity) const {
+	ExternalClient::Desc desc;
+	desc.runtime = m_runtime;
+	desc.name = name;
+	desc.capacity = capacity;
+	desc.entryFullBarrier = m_externalQueueBoundary.entry;
+	for (size_t slot = 0; slot < m_queueRegistry.SlotCount(); ++slot) {
+		const auto index = static_cast<QueueSlotIndex>(static_cast<uint32_t>(slot));
+		const auto kind = m_queueRegistry.GetKind(index);
+		desc.queues.push_back({m_queueRegistry.GetQueue(index), kind == QueueKind::Graphics ? rhi::QueueKind::Graphics
+			: kind == QueueKind::Compute ? rhi::QueueKind::Compute : rhi::QueueKind::Copy});
+	}
+	return std::make_unique<ExternalClient>(std::move(desc));
+}
+
 ExternalClient& RenderGraph::GetExternalClient() {
 	std::lock_guard lock(m_externalClientMutex);
 	if (!m_externalClient) {
 		if (!m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetExternalClient called before Setup");
-		ExternalClient::Desc desc;
-		desc.runtime = m_runtime;
-		desc.name = "ORG.External";
-		desc.entryFullBarrier = m_externalQueueBoundary.entry;
-		for (size_t slot = 0; slot < m_queueRegistry.SlotCount(); ++slot) {
-			const auto index = static_cast<QueueSlotIndex>(static_cast<uint32_t>(slot));
-			const auto kind = m_queueRegistry.GetKind(index);
-			desc.queues.push_back({m_queueRegistry.GetQueue(index), kind == QueueKind::Graphics ? rhi::QueueKind::Graphics
-				: kind == QueueKind::Compute ? rhi::QueueKind::Compute : rhi::QueueKind::Copy});
-		}
-		m_externalClient = std::make_unique<ExternalClient>(std::move(desc));
+		m_externalClient = MakeExternalClient("ORG.External", 64);
 	}
 	return *m_externalClient;
+}
+
+ExternalClient& RenderGraph::GetRelocationClient() {
+	std::lock_guard lock(m_externalClientMutex);
+	if (!m_relocationClient) {
+		if (!m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetRelocationClient called before Setup");
+		m_relocationClient = MakeExternalClient("ORG.Relocation", 256);
+	}
+	return *m_relocationClient;
 }
 
 void RenderGraph::ShutdownOwnedState() {
 	ShutdownTaskWorkers();
 	// It waits for its submissions and retires its timelines.
 	m_externalClient.reset();
+	m_relocationClient.reset();
     m_resolverCaptureContext.reset();
 	m_masterPassList.clear();
 	renderPassesByName.clear();

@@ -66,6 +66,7 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     case IgnoreReason::Stale: return "Stale";
     case IgnoreReason::Unsupported: return "Unsupported";
     case IgnoreReason::Failed: return "Failed";
+    case IgnoreReason::Uploading: return "Uploading";
     default: return "Unknown";
     }
 }
@@ -97,6 +98,11 @@ void RelocationRecord::SetClass(Class value) noexcept {
 std::shared_ptr<Resource> RelocationRecord::Owner() const {
     std::scoped_lock lock(m_ownerMutex);
     return m_owner.lock();
+}
+
+std::weak_ptr<Resource> RelocationRecord::OwnerWeak() const {
+    std::scoped_lock lock(m_ownerMutex);
+    return m_owner;
 }
 
 void RelocationRecord::SetOwner(std::weak_ptr<Resource> owner) {

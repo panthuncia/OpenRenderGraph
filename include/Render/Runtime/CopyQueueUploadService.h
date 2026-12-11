@@ -18,6 +18,7 @@
 
 #include "Render/Runtime/EventQueue.h"
 #include "Render/Runtime/StreamingUploadTypes.h"
+#include "Resources/UploadHold.h"
 
 namespace org { class Resource; }
 
@@ -195,6 +196,9 @@ private:
         std::shared_ptr<const ZeroSource> zeroSource;
         uint32_t textureMips = 0;
         uint32_t textureSlices = 0;
+        // The relocation lock-out: neither resource moves from the queueing until the batch finishes (FinishBatch drops the
+        // entry). Enqueue takes them.
+        relocation::UploadHold destinationHold, sourceHold;
     };
 
     // allocator is set only where lists cannot share one (D3D12). Otherwise the list records from m_listAllocator.
@@ -223,6 +227,8 @@ private:
     bool StageChunk(std::span<const StreamingUploadSegment> segments, size_t& segmentIndex, size_t& segmentOffset,
         size_t chunkBytes, std::shared_ptr<StagingPage>& outPage, size_t& outOffset);
     void Wake() noexcept;
+    // Takes the entry's relocation holds (PendingCopy::destinationHold, sourceHold) and pushes it onto the intake.
+    void Enqueue(PendingCopy&& copy);
     void NotifyIdle();
     void SubmitterMain(std::stop_token stopToken);
     bool CollectBatch(Batch& batch);

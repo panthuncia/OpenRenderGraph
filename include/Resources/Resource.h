@@ -7,7 +7,9 @@
 #include <functional>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include <resource_states.h>
 #include <rhi.h>
@@ -443,6 +445,27 @@ public:
 		return m_ecsEntity.ToEntity();
 	}
 
+	// The relocation lock-out (relocation::UploadHold; relocation-design.md 4.2, finding 4). The copy-queue uploader works outside
+	// the ledgers, so a resource it has a copy queued for must not move, and it must not take a resource's native resource while a
+	// commit switches its backing. One atomic: the queued uploads in the low bits, the relocating bit on top. Any thread.
+	void AddUploadHold() noexcept { m_relocationLockout.fetch_add(1, std::memory_order_acq_rel); }
+	void ReleaseUploadHold() noexcept { m_relocationLockout.fetch_sub(1, std::memory_order_acq_rel); }
+	bool HasUploadHolds() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & ~kRelocatingBit) != 0; }
+	bool Relocating() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) != 0; }
+	// relocation::Service::Commit, owner thread: marks the resource relocating when no upload holds it. False when one does: the
+	// move is left for a later commit.
+	bool TryBeginRelocation() noexcept {
+		uint32_t expected = 0;
+		return m_relocationLockout.compare_exchange_strong(expected, kRelocatingBit, std::memory_order_acq_rel, std::memory_order_acquire);
+	}
+	// After the switch.
+	void EndRelocation() noexcept { m_relocationLockout.fetch_and(~kRelocatingBit, std::memory_order_acq_rel); }
+	// The uploader, before it takes the native resource: waits out a commit's switch, which is short. The commit never waits for the
+	// uploader, so this cannot deadlock.
+	void WaitWhileRelocating() const noexcept {
+		while (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) std::this_thread::yield();
+	}
+
 protected:
     virtual void OnSetName() {}
 
@@ -463,6 +486,8 @@ private:
 	std::atomic<uint64_t> m_nextRepresentationGeneration{ 1 };
 	std::atomic<uint64_t> m_publishedRepresentationGeneration{ 0 };
     bool m_uploadInProgress = false;
+	static constexpr uint32_t kRelocatingBit = 0x80000000u;
+	std::atomic<uint32_t> m_relocationLockout{0};
     inline static std::atomic<uint64_t> globalResourceCount;
 	inline static ECSEntityHooks s_ecsEntityHooks{};
     uint64_t m_globalResourceID;
