@@ -227,9 +227,6 @@ public:
 
     // Any thread.
     const RelocationJournal& Journal() const noexcept { return m_journal; }
-    // Any thread: whether the resource's backing of this generation was moved away. A recording that bound that backing is
-    // stale and records again (RenderGraph::PersistentRecordingBackingsCurrent).
-    bool MovedFrom(uint64_t resourceID, uint64_t generation) const;
 
     // The ORG_RELOCATION_STRESS debug switch: each commit makes this many ReadOnly graph backings again at a new
     // allocation, copies them in the relocation batch and commits the moves, as DXVK's stress relocations do. The environment
@@ -261,15 +258,12 @@ private:
     // batch's last signal. Returns false when the submission failed; the relocations are then ignored.
     bool SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
         std::pair<rhi::Timeline, uint64_t>& done);
-    void NoteMovedFrom(uint64_t resourceID, uint64_t generation);
     void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
 
     std::mutex m_sourcesMutex;
     std::vector<std::shared_ptr<IRelocationSource>> m_sources;
     RelocationJournal m_journal;
     mutable std::shared_mutex m_movedMutex;
-    // Per resource, the generations its backing moved away from (the last few).
-    std::unordered_map<uint64_t, std::vector<uint64_t>> m_movedFrom;
     // The overlap check's relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal
     // (invalid until it is submitted). A resource leaves once the GPU reached it.
     struct Relocating {

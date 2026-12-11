@@ -98,9 +98,6 @@ namespace {
 
 // How many relocations one Poll call may return.
 constexpr size_t kPollBatch = 64;
-// How many moved-from generations are kept per resource. A recording older than that many moves of one resource is
-// treated as current. It still holds the backing it bound, so it stays safe to submit.
-constexpr size_t kMovedFromKept = 16;
 
 uint64_t HandleKey(rhi::Resource resource) noexcept {
     const auto handle = resource.GetHandle();
@@ -410,10 +407,10 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
     // What was kept long enough goes, the buffer placed over it first.
     std::erase_if(poison.kept, [](Poison::Kept& kept) {
         ++kept.commits;
-        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
         if (kept.commits <= Poison::kCommits) return false;
         if (kept.timeline.IsValid() && kept.timeline.GetCompletedValue() < kept.value) return false;
         kept.alias.Reset();
+        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
         relocation::ReleasePoisoned(std::move(kept.release));
         return true;
     });
@@ -469,10 +466,10 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
         const auto progress = QueueProgressOf(context);
         for (auto& kept : fills) {
             kept.timeline = progress.timeline;
-            detail::NotePoisonKept(1, static_cast<int64_t>(kept.release.allocation->GetSize()));
             kept.value = progress.submitted;
             ++poison.filled;
             poison.filledBytes += kept.release.allocation->GetSize();
+            detail::NotePoisonKept(1, static_cast<int64_t>(kept.release.allocation->GetSize()));
             poison.kept.push_back(std::move(kept));
         }
         basic_telemetry::AddCounter("ORG.Relocation.Poisoned", static_cast<int64_t>(fills.size()));
@@ -486,10 +483,10 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
 
 void Service::ReleasePoisoned() noexcept {
     auto& poison = *m_poison;
-        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
     for (auto& kept : poison.kept) {
         if (kept.timeline.IsValid()) (void)kept.timeline.HostWait(kept.value);
         kept.alias.Reset();
+        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
         relocation::ReleasePoisoned(std::move(kept.release));
     }
     poison.kept.clear();
@@ -624,19 +621,6 @@ void Service::AddSource(std::shared_ptr<IRelocationSource> source) {
 void Service::RemoveSource(const IRelocationSource* source) {
     std::scoped_lock lock(m_sourcesMutex);
     std::erase_if(m_sources, [&](const auto& entry) { return entry.get() == source; });
-}
-
-bool Service::MovedFrom(uint64_t resourceID, uint64_t generation) const {
-    std::shared_lock lock(m_movedMutex);
-    const auto found = m_movedFrom.find(resourceID);
-    return found != m_movedFrom.end() && std::ranges::find(found->second, generation) != found->second.end();
-}
-
-void Service::NoteMovedFrom(uint64_t resourceID, uint64_t generation) {
-    std::unique_lock lock(m_movedMutex);
-    auto& generations = m_movedFrom[resourceID];
-    generations.push_back(generation);
-    if (generations.size() > kMovedFromKept) generations.erase(generations.begin());
 }
 
 bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
@@ -887,7 +871,6 @@ size_t Service::Commit(const CommitContext& context) {
             continue;
         }
         if (leftRecord) leftRecord->MarkMovedAway();
-        NoteMovedFrom(relocation.resourceID, from);
         m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
         detail::NoteMoved(relocation.sizeBytes);
         Retire(relocation, true);

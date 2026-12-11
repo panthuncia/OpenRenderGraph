@@ -69,7 +69,7 @@ bool ExternalBackingResource::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBac
     if (next) std::swap(m_impl->backing, next);
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_impl->generation;
-    ForgetPublishedAllocation();
+    MoveBackingVersion(fromGeneration);
     return true;
 }
 

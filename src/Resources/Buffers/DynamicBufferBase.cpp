@@ -653,7 +653,7 @@ bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, 
     }
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    MoveBackingVersion(fromGeneration);
     if (next) OnBackingMaterialized();
     return true;
 }

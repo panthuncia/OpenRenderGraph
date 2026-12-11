@@ -74,15 +74,17 @@ PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& r
         // Held until the views are captured: a re-placement between the two would pair this allocation with no views, or
         // with the next backing's.
         if (auto* mutex = backed->BackingMutex()) backingLock = std::unique_lock(*mutex);
-        auto allocation = backed->CapturePublishedBackingAllocation();
-        if (!allocation) return {};
-        result->resource = allocation->resource;
-        result->backingGeneration = allocation->generation;
-        result->aliasHeap = allocation->aliasHeap;
-        result->aliasPoolID = allocation->aliasPoolID;
-        result->aliasOffset = allocation->aliasOffset;
-        result->aliasSize = allocation->aliasSize;
-        result->allocationOwner = std::move(allocation);
+        auto version = backed->CaptureBackingVersion();
+        if (!version) return {};
+        const auto& allocation = version->allocation;
+        result->resource = allocation.resource;
+        result->backingGeneration = allocation.generation;
+        result->aliasHeap = allocation.aliasHeap;
+        result->aliasPoolID = allocation.aliasPoolID;
+        result->aliasOffset = allocation.aliasOffset;
+        result->aliasSize = allocation.aliasSize;
+        result->backingVersion = version;
+        result->allocationOwner = std::move(version);
     } else {
         result->resource = resource.GetAPIResource();
         result->allocationOwner = resource.weak_from_this().lock();

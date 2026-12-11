@@ -268,11 +268,10 @@ std::string RenderGraph::PersistentRecordingStaleVersion(const PersistentRecordi
 }
 
 namespace {
-// The first snapshot the recording bound whose backing moved away since (relocation::Service::MovedFrom), or null.
+// The first snapshot the recording bound whose pinned backing version moved away since (BackingVersion::MovedAway), or null.
 const ResourceBindingSnapshot* FirstMovedBacking(const RenderGraph::PersistentRecording& recording) {
-	const auto& service = relocation::Service::Get();
-	const auto moved = [&](const ResourceBindingSnapshot* snapshot) {
-		return snapshot && service.MovedFrom(snapshot->resourceID, snapshot->backingGeneration);
+	const auto moved = [](const ResourceBindingSnapshot* snapshot) {
+		return snapshot && snapshot->backingVersion && snapshot->backingVersion->MovedAway();
 	};
 	if (recording.publication) {
 		const auto& table = recording.publication->bindings;

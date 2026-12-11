@@ -301,7 +301,7 @@ bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next
     }
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    MoveBackingVersion(fromGeneration);
     return true;
 }
 

@@ -32,6 +32,19 @@ struct BackingAllocationSnapshot {
     explicit operator bool() const noexcept { return resource && lease; }
 };
 
+// One backing of a resource, as its users pin it: the allocation snapshot of one backing generation, immutable once made. A
+// publication or recording holds it (a shared_ptr), which keeps the allocation alive. When a relocation adopts a new backing,
+// the version it leaves is marked moved away, so a recording that pinned it knows it is stale with one load
+// (RenderGraph::PersistentRecordingBackingsCurrent).
+struct BackingVersion {
+    explicit BackingVersion(BackingAllocationSnapshot snapshot) noexcept : allocation(std::move(snapshot)) {}
+    BackingAllocationSnapshot allocation;
+    bool MovedAway() const noexcept { return m_movedAway.load(std::memory_order_acquire); }
+    void MarkMovedAway() const noexcept { m_movedAway.store(true, std::memory_order_release); }
+private:
+    mutable std::atomic<bool> m_movedAway{false};
+};
+
 class BackedResource {
 public:
     virtual ~BackedResource() = default;
@@ -47,23 +60,29 @@ public:
     // The lock that (de)materialization holds. A publication capture holds it across the allocation and the descriptor
     // views, so both come from one backing: another graph of the arena can re-place this resource on its own thread.
     virtual std::recursive_mutex* BackingMutex() noexcept { return nullptr; }
-    // Resource-version publication. A stable backing generation returns the
-    // same immutable token; this is allocation ownership, not graph caching.
-    std::shared_ptr<const BackingAllocationSnapshot> CapturePublishedBackingAllocation() {
+    // The current backing's version (BackingVersion), made at the first capture of its generation. A stable backing generation
+    // returns the same version; this is allocation ownership, not graph caching.
+    std::shared_ptr<const BackingVersion> CaptureBackingVersion() {
         const auto generation = GetBackingGeneration();
         std::scoped_lock lock(m_publicationMutex);
-        if (m_publishedAllocation && m_publishedGeneration == generation)
-            return m_publishedAllocation;
+        if (m_publishedVersion && m_publishedGeneration == generation)
+            return m_publishedVersion;
         auto snapshot = CaptureBackingAllocation(true);
         if (!snapshot) {
-            m_publishedAllocation.reset();
+            m_publishedVersion.reset();
             m_publishedGeneration = generation;
             return {};
         }
-        m_publishedAllocation =
-            std::make_shared<const BackingAllocationSnapshot>(std::move(snapshot));
+        m_publishedVersion = std::make_shared<const BackingVersion>(std::move(snapshot));
         m_publishedGeneration = generation;
-        return m_publishedAllocation;
+        return m_publishedVersion;
+    }
+    // The current version's allocation snapshot, sharing the version's ownership.
+    std::shared_ptr<const BackingAllocationSnapshot> CapturePublishedBackingAllocation() {
+        auto version = CaptureBackingVersion();
+        if (!version) return {};
+        const auto* allocation = &version->allocation;
+        return std::shared_ptr<const BackingAllocationSnapshot>(std::move(version), allocation);
     }
     // The relocation class of this resource's backings (relocation::Class), from now on and for every later backing.
     // An owner marks a resource ReadOnly once nothing writes it any more (a sealed resource or version). Unset, each
@@ -91,7 +110,15 @@ protected:
     // gets. Publications already captured keep their own reference.
     void ForgetPublishedAllocation() {
         std::scoped_lock lock(m_publicationMutex);
-        m_publishedAllocation.reset();
+        m_publishedVersion.reset();
+        m_publishedGeneration = UINT64_MAX;
+    }
+    // A relocation adopted a new backing in place of generation fromGeneration's: that generation's version, if one was made,
+    // is marked moved away, and the next capture makes the new backing's. Each owner calls it from AdoptRelocatedBacking.
+    void MoveBackingVersion(uint64_t fromGeneration) {
+        std::scoped_lock lock(m_publicationMutex);
+        if (m_publishedVersion && m_publishedVersion->allocation.generation == fromGeneration) m_publishedVersion->MarkMovedAway();
+        m_publishedVersion.reset();
         m_publishedGeneration = UINT64_MAX;
     }
 private:
@@ -99,7 +126,7 @@ private:
     std::atomic<uint8_t> m_relocationClass{kNoRelocationClass};
     std::mutex m_publicationMutex;
     uint64_t m_publishedGeneration = UINT64_MAX;
-    std::shared_ptr<const BackingAllocationSnapshot> m_publishedAllocation;
+    std::shared_ptr<const BackingVersion> m_publishedVersion;
 };
 
 
