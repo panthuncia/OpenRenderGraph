@@ -139,9 +139,11 @@ uint64_t DeviceAddressOf(rhi::ResourceHandle buffer) noexcept {
     return DeviceManager::GetInstance().GetDevice().GetBufferDeviceAddress({buffer, 0});
 }
 
-// What a relocation leaves behind: the old backing, the copy target and the source's own retired object. They go together
-// once the GPU reached the frontier taken after the relocation batch.
+// What a relocation leaves behind: the old backing, the copy target, the source's own retired object and leases on the descriptor
+// slots the move rotated away from. They go together once the GPU reached the frontier taken one commit after the relocation batch
+// (Service::m_followHolds).
 struct RetiredParts {
+    std::shared_ptr<const void> descriptors;
     std::unique_ptr<GpuTextureBacking> texture;
     std::unique_ptr<GpuBufferBacking> buffer;
     rhi::ResourcePtr next;
@@ -154,8 +156,11 @@ struct RetiredParts {
     }
 };
 
-void Retire(Relocation& relocation, bool committed) {
+// A committed move's parts go to `hold` (Service::m_followHolds), which retires them at the next commit. Anything else is retired now.
+void Retire(Relocation& relocation, bool committed, std::shared_ptr<const void> descriptors = {},
+    std::vector<std::shared_ptr<const void>>* hold = nullptr) {
     auto parts = std::make_shared<RetiredParts>();
+    parts->descriptors = std::move(descriptors);
     parts->texture = std::move(relocation.nextTexture);
     parts->buffer = std::move(relocation.nextBuffer);
     parts->next = std::move(relocation.next);
@@ -164,7 +169,10 @@ void Retire(Relocation& relocation, bool committed) {
     parts->bytes = relocation.sizeBytes;
     parts->counted = committed;
     if (committed) detail::NoteAwaitingRetirement(parts->bytes);
-    DescriptorHeapManager::GetInstance().RetireRelocated(std::move(parts));
+    if (hold)
+        hold->push_back(std::move(parts));
+    else
+        DescriptorHeapManager::GetInstance().RetireRelocated(std::move(parts));
 }
 
 // Switches the resource to its new backing. `from` is the generation it moved away from. False with why when it did not
@@ -547,6 +555,8 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
 }
 
 void Service::ReleasePoisoned() noexcept {
+    // The GPU is idle: what the last commits held for their followers goes now, while the device is alive.
+    m_followHolds.clear();
     auto& poison = *m_poison;
     for (auto& kept : poison.kept) {
         if (kept.timeline.IsValid()) (void)kept.timeline.HostWait(kept.value);
@@ -735,16 +745,17 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         return false;
     }
     BT_ZONE_SCOPE("ORG.Relocation.SubmitCopies");
-    // The external client works out the barriers from the ledgers:
-    // - each old backing goes from the state its last user left it in to CopySource. The access is exclusive: the batch waits
-    //   for every earlier reader and writer of it on every queue, and every later access waits for the batch,
-    // - each new backing has no ledger entry yet, so it enters from its creation state to CopyDest.
-    // A second submission then takes each new backing from CopyDest to Common and records that, so the next graph that uses a
-    // moved resource starts from Common and waits for this batch. Common is also the state that work outside the ledgers takes
-    // a tracked resource to rest in between graphs (an application's own handle on the native resource): a moved resource
-    // left in CopyDest would be used in the wrong state there.
-    const ResourceState copySource{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
-    const ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
+    // One submission. The external client works out its entry barriers from the ledgers, and records each backing as left in
+    // Common:
+    // - each old backing goes from the state its last user left it in to Common. The access is exclusive: the batch waits for
+    //   every earlier reader and writer of it on every queue, and every later access waits for the batch,
+    // - each new backing has no ledger entry yet, so it enters from its creation state to Common.
+    // Inside the batch, barriers of its own take each pair to CopySource and CopyDest for the copies and back to Common, which
+    // also makes the copies visible to everything after the batch. So the next graph that uses a moved resource starts from
+    // Common and waits for this batch. Common is also the state that work outside the ledgers takes a tracked resource to rest
+    // in between graphs (an application's own handle on the native resource, bindless reads of a sealed texture): a moved
+    // resource left in CopyDest would be used in the wrong state there, and so would a re-version's old resource, which its
+    // readers keep reading until they follow.
     const ResourceState common{rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All};
     struct Copy {
         rhi::ResourceHandle from, to;
@@ -752,10 +763,8 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         uint32_t mips = 1, slices = 1;
     };
     std::vector<ExternalClient::Access> accesses;
-    std::vector<ExternalClient::Access> rest;
     std::vector<Copy> plan;
     accesses.reserve(copies.size() * 2);
-    rest.reserve(copies.size());
     plan.reserve(copies.size());
     for (auto* relocation : copies) {
         auto& resource = *relocation->resource;
@@ -767,21 +776,64 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         copy.mips = (std::max)(1u, resource.GetMipLevels());
         copy.slices = (std::max)(1u, resource.GetArraySize());
         plan.push_back(copy);
-        accesses.push_back({&resource, RangeSpec{}, copySource, true});
-        accesses.push_back({&target, RangeSpec{}, copyDest});
-        rest.push_back({&target, RangeSpec{}, common});
+        accesses.push_back({&resource, RangeSpec{}, common, true});
+        accesses.push_back({&target, RangeSpec{}, common});
     }
+    // The batch's own barriers: Common to the copy states before the copies (toCopy) and back after them.
+    std::vector<rhi::TextureBarrier> textureBarriers;
+    std::vector<rhi::BufferBarrier> bufferBarriers;
+    for (const auto& copy : plan)
+        for (const bool source : {true, false}) {
+            const auto access = source ? rhi::ResourceAccessType::CopySource : rhi::ResourceAccessType::CopyDest;
+            if (copy.bytes) {
+                rhi::BufferBarrier barrier;
+                barrier.buffer = source ? copy.from : copy.to;
+                barrier.beforeSync = rhi::ResourceSyncState::All;
+                barrier.afterSync = rhi::ResourceSyncState::Copy;
+                barrier.beforeAccess = rhi::ResourceAccessType::Common;
+                barrier.afterAccess = access;
+                bufferBarriers.push_back(barrier);
+                continue;
+            }
+            rhi::TextureBarrier barrier;
+            barrier.texture = source ? copy.from : copy.to;
+            barrier.beforeSync = rhi::ResourceSyncState::All;
+            barrier.afterSync = rhi::ResourceSyncState::Copy;
+            barrier.beforeAccess = rhi::ResourceAccessType::Common;
+            barrier.afterAccess = access;
+            barrier.beforeLayout = rhi::ResourceLayout::Common;
+            barrier.afterLayout = source ? rhi::ResourceLayout::CopySource : rhi::ResourceLayout::CopyDest;
+            textureBarriers.push_back(barrier);
+        }
+    const auto barriers = [&](bool toCopy) {
+        if (!toCopy) {
+            for (auto& barrier : textureBarriers) {
+                std::swap(barrier.beforeSync, barrier.afterSync);
+                std::swap(barrier.beforeAccess, barrier.afterAccess);
+                std::swap(barrier.beforeLayout, barrier.afterLayout);
+            }
+            for (auto& barrier : bufferBarriers) {
+                std::swap(barrier.beforeSync, barrier.afterSync);
+                std::swap(barrier.beforeAccess, barrier.afterAccess);
+            }
+        }
+        rhi::BarrierBatch batch{};
+        batch.textures = {textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size())};
+        batch.buffers = {bufferBarriers.data(), static_cast<uint32_t>(bufferBarriers.size())};
+        return batch;
+    };
     // Timestamps around the copies, for CommitTimings. The barriers the client adds run in a list of their own before them.
     auto& timer = *m_gpuTimer;
     const uint32_t timerSlot = timer.Acquire();
     const bool timed = timerSlot < GpuTimer::kSlots;
     try {
         // Not cached: the publication names the old backings, which must go once the GPU is done with this batch.
-        context.client->Submit(context.copySlot, accesses, [&](rhi::CommandList& list) {
+        const auto signal = context.client->Submit(context.copySlot, accesses, [&](rhi::CommandList& list) {
             if (timed) {
                 list.ResetQueries(timer.pool->GetHandle(), timerSlot * 2, 2);
                 list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2, rhi::Stage::Top);
             }
+            list.Barriers(barriers(true));
             for (const auto& copy : plan) {
                 if (copy.bytes) {
                     list.CopyBufferRegion(copy.to, 0, copy.from, 0, copy.bytes);
@@ -797,18 +849,16 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
                         list.CopyTextureRegion(to, from);
                     }
             }
+            list.Barriers(barriers(false));
             if (timed) {
                 list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2 + 1, rhi::Stage::Bottom);
                 list.ResolveQueryData(timer.pool->GetHandle(), timerSlot * 2, 2, timer.readback->GetHandle(), uint64_t{timerSlot} * 2 * sizeof(uint64_t));
-            }
-        }, {}, {}, fence, false);
+            } }, {}, {}, fence, false);
+        done = {signal.timeline, signal.value};
         // Read against the graphics queue's progress, which lives with the device, not the client's timeline.
         if (timed)
             if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid())
                 timer.pending.push_back({timerSlot, progress.timeline, progress.submitted});
-        // Barriers only: the client records CopyDest -> Common for each new backing.
-        const auto signal = context.client->Submit(context.copySlot, rest, [](rhi::CommandList&) {}, {}, {}, {}, false);
-        done = {signal.timeline, signal.value};
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: the relocation batch of {} copies failed: {}", copies.size(), error.what());
         return false;
@@ -843,6 +893,13 @@ void Service::LogVerification() noexcept {
 
 size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
+    // What the previous commit's moves left goes behind a frontier taken now: it covers the frame submitted since, whose work may still
+    // name an old descriptor slot written before its followers caught up (relocation-review-1211 finding 6).
+    if (!m_followHolds.empty()) {
+        auto held = std::make_shared<std::vector<std::shared_ptr<const void>>>(std::move(m_followHolds));
+        m_followHolds.clear();
+        DescriptorHeapManager::GetInstance().RetireRelocated(std::move(held));
+    }
     ProcessPoison(context);
     LogVerification();
     ReadGpuTimes();
@@ -938,6 +995,9 @@ size_t Service::Commit(const CommitContext& context) {
     // Check 4 of relocation-design.md 4.3: no move of a resource outside the ledgers' reach. The sources filter these out.
     if (check)
         for (auto* relocation : copies) {
+            // A re-version switches nothing in place: its old resource keeps its memory for every user outside the ledgers.
+            if (relocation->adopt)
+                continue;
             auto& resource = *relocation->resource;
             const char* outside = nullptr;
             if (resource.GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) outside = "an attached API representation";
@@ -1009,9 +1069,34 @@ size_t Service::Commit(const CommitContext& context) {
             Retire(relocation, false);
             continue;
         }
+        if (relocation.adopt) {
+            // A re-version: the owner makes its users take the new resource. The old one keeps its memory for them meanwhile.
+            bool adopted = false;
+            try {
+                adopted = relocation.adopt();
+            } catch (const std::exception& error) {
+                spdlog::error("ORG relocation: re-versioning '{}' failed: {}", relocation.resource->GetName(), error.what());
+            }
+            if (!adopted) {
+                ignore(i, IgnoreReason::Stale);
+                Retire(relocation, false);
+                continue;
+            }
+            relocation.toGeneration = 1;
+            detail::NoteMoved(relocation.sizeBytes);
+            Retire(relocation, false);
+            ++committed;
+            continue;
+        }
         uint64_t from = 0;
         IgnoreReason why = IgnoreReason::Failed;
         bool adopted = false;
+        // The descriptor slots the move rotates away from stay held until the frame after this one is past (Retire's hold): a
+        // follower that wrote the old index into data before this commit is caught up by then.
+        std::shared_ptr<const void> descriptors;
+        if (!context.gpuIdle)
+            if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
+                descriptors = indexed->CaptureDescriptorOwnership();
         // A buffer's device address before the move. The defragmenter names the old buffer, since its allocation already names
         // the new one.
         uint64_t byteSize = 0;
@@ -1039,7 +1124,7 @@ size_t Service::Commit(const CommitContext& context) {
         if (leftRecord) leftRecord->MarkMovedAway();
         m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
         detail::NoteMoved(relocation.sizeBytes);
-        Retire(relocation, true);
+        Retire(relocation, true, std::move(descriptors), &m_followHolds);
         ++committed;
     }
     // 5. Sources let go of what they held for the switch (a defragmenter's backing locks).

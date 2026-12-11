@@ -110,6 +110,16 @@ void RelocationRecord::SetOwner(std::weak_ptr<Resource> owner) {
     m_owner = std::move(owner);
 }
 
+void RelocationRecord::SetReversion(std::weak_ptr<IReversion> reversion) {
+    std::scoped_lock lock(m_ownerMutex);
+    m_reversion = std::move(reversion);
+}
+
+std::weak_ptr<IReversion> RelocationRecord::ReversionWeak() const {
+    std::scoped_lock lock(m_ownerMutex);
+    return m_reversion;
+}
+
 RelocationRecord* RecordOf(const rhi::ma::Allocation* allocation) noexcept {
     return allocation ? static_cast<RelocationRecord*>(allocation->GetPrivateData()) : nullptr;
 }

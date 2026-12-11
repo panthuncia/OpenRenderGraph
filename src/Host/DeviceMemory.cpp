@@ -6,6 +6,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "Resources/AllocationRelease.h"
 #include "Resources/Defragmenter.h"
+#include "Resources/RelocationRecord.h"
 
 namespace org::memory {
 
@@ -14,9 +15,21 @@ AllocatedResource::AllocatedResource(rhi::ma::AllocationPtr allocation) noexcept
 {
 }
 
+AllocatedResource::AllocatedResource(rhi::ma::AllocationPtr allocation, std::unique_ptr<relocation::RelocationRecord> record) noexcept
+    : m_allocation(std::move(allocation)), m_record(std::move(record)) {
+    if (m_allocation && m_record) {
+        m_allocation->SetPrivateData(m_record.get());
+    }
+}
+
 AllocatedResource::~AllocatedResource()
 {
-    relocation::ReleaseAllocation(std::move(m_allocation));
+    // The record goes after the allocation, so the allocation never names a freed record.
+    relocation::ReleaseAllocation(std::move(m_allocation), std::move(m_record));
+}
+
+rhi::HeapHandle AllocatedResource::Heap() const noexcept {
+    return m_allocation ? m_allocation->GetHeap() : rhi::HeapHandle{};
 }
 
 rhi::Resource& AllocatedResource::Resource() noexcept
@@ -40,8 +53,7 @@ bool AllocatedResource::InDrainingBlock() const noexcept
 }
 
 rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const rhi::ma::AllocationDesc& allocationDesc,
-    std::shared_ptr<AllocatedResource>& out) noexcept
-{
+    std::shared_ptr<AllocatedResource>& out, bool withRecord) noexcept {
     out.reset();
     rhi::ma::AllocationPtr allocation;
     const auto result = DeviceManager::GetInstance().CreateResourceUntracked(allocationDesc, resourceDesc, allocation);
@@ -52,7 +64,13 @@ rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const
         return rhi::Result::Failed;
     }
     try {
-        out = std::make_shared<AllocatedResource>(std::move(allocation));
+        if (withRecord) {
+            const uint64_t size = allocation->GetSize();
+            out = std::make_shared<AllocatedResource>(std::move(allocation),
+                std::make_unique<relocation::RelocationRecord>(relocation::Class::Written, 0, size));
+        } else {
+            out = std::make_shared<AllocatedResource>(std::move(allocation));
+        }
     } catch (...) {
         return rhi::Result::OutOfMemory;
     }

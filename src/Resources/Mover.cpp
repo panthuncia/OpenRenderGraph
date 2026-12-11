@@ -48,11 +48,13 @@ struct Snapshot {
         rhi::HeapHandle heap{};
         uint64_t size = 0;
         uint32_t first = 0, count = 0;  // its allocations in `allocations`
+        bool spillPool = false, draining = false;
     };
     struct Allocation {
         const rhi::ma::Allocation* allocation = nullptr;  // read only while the ReleaseHold lives
         const RelocationRecord* record = nullptr;  // identity only after the ReleaseHold ends
         std::weak_ptr<Resource> owner;
+        std::weak_ptr<IReversion> reversion;  // the owner's re-version, when its record names one
         uint64_t size = 0;
         Class cls = Class::Pinned;
         bool movedAway = false;
@@ -66,7 +68,8 @@ void VisitBlock(void* context, const rhi::ma::BlockVisit& block, const rhi::ma::
     auto& snapshot = *static_cast<Snapshot*>(context);
     if (snapshot.failed) return;
     try {
-        snapshot.blocks.push_back({block.vector, block.heap, block.size, static_cast<uint32_t>(snapshot.allocations.size()), count});
+        snapshot.blocks.push_back({ block.vector, block.heap, block.size, static_cast<uint32_t>(snapshot.allocations.size()), count,
+            block.spillPool, block.draining });
         for (uint32_t i = 0; i < count; ++i) {
             Snapshot::Allocation entry;
             entry.allocation = allocations[i].allocation;
@@ -80,6 +83,8 @@ void VisitBlock(void* context, const rhi::ma::BlockVisit& block, const rhi::ma::
 
 // The heap a new backing's allocation lives in. Invalid for a committed allocation, which is in no block.
 rhi::HeapHandle NewHeapOf(Relocation& relocation) noexcept {
+    if (relocation.nextHeap.valid())
+        return relocation.nextHeap;
     rhi::ma::Allocation* allocation = nullptr;
     if (relocation.nextTexture) allocation = relocation.nextTexture->GetAllocation();
     else if (relocation.nextBuffer) allocation = relocation.nextBuffer->GetAllocation();
@@ -94,6 +99,7 @@ struct Mover::Batch {
     // What the commit drops on the owner thread: references the worker took, and moves it prepared and then dropped. No resource
     // goes on the worker.
     std::vector<std::shared_ptr<Resource>> keep;
+    std::vector<std::shared_ptr<IReversion>> keepReversions;
     std::vector<Relocation> dropped;
     // The plan.
     uint32_t vectors = 0;          // block vectors compacted
@@ -103,6 +109,7 @@ struct Mover::Batch {
     uint32_t sourceBlocks = 0;
     uint64_t sourceLiveBytes = 0;
     uint32_t planned = 0;          // allocations planned
+    uint32_t drainingPlanned = 0;  // of them, from the spill pool's draining blocks
     uint32_t misplaced = 0;        // new backings in a source block or a new block
     std::array<uint32_t, static_cast<size_t>(IgnoreReason::Count)> ignored{};
     uint64_t visitHoldMicros = 0;  // the longest hold of one block vector's read lock
@@ -183,8 +190,13 @@ void Mover::Run(std::stop_token stop) {
         }
         if (!batch) continue;
         if (!batch->moves.empty()) {
-            // Blocks freed since the last batch: the old ranges of the last one are freed once the GPU is past it.
-            if (blocksAtLastBatch && batch->blocks >= blocksAtLastBatch) ++batchesWithoutFreedBlock;
+            // Blocks freed since the last batch: the old ranges of the last one are freed once the GPU is past it. A batch planned
+            // only from the spill pool's draining blocks makes progress whatever the block count does: new allocations avoid those
+            // blocks, so each move brings one nearer to empty, while streaming may add blocks elsewhere meanwhile.
+            if (batch->drainingPlanned == batch->planned)
+                batchesWithoutFreedBlock = 0;
+            else if (blocksAtLastBatch && batch->blocks >= blocksAtLastBatch)
+                ++batchesWithoutFreedBlock;
             else batchesWithoutFreedBlock = 0;
             blocksAtLastBatch = batch->blocks;
             if (batchesWithoutFreedBlock >= m_settings.batchesWithoutFreedBlock) {
@@ -207,6 +219,21 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
     const auto planStart = Clock::now();
     auto batch = std::make_unique<Batch>();
 
+    // 0. The spill pool's plan: the allocator marks its sparsest blocks draining, and new allocations avoid them.
+    if (settings.spillDrain) {
+        rhi::ma::DrainReport d;
+        if (allocator->PlanSpillDrain(*settings.spillDrain, d)) {
+            m_spill.blocks.store(d.blocks, std::memory_order_relaxed);
+            m_spill.blockBytes.store(d.blockBytes, std::memory_order_relaxed);
+            m_spill.usedBytes.store(d.usedBytes, std::memory_order_relaxed);
+            m_spill.draining.store(d.draining, std::memory_order_relaxed);
+            m_spill.drainingUsedBytes.store(d.drainingUsedBytes, std::memory_order_relaxed);
+            m_spill.drainedBlocks.store(d.drainedBlocks, std::memory_order_relaxed);
+            m_spill.drainedBytes.store(d.drainedBytes, std::memory_order_relaxed);
+            m_spill.planned.store(true, std::memory_order_release);
+        }
+    }
+
     // 1. The snapshot. The hold keeps every free waiting, so each allocation and record listed lives through it. A block vector's
     // read lock is held only while one block is listed.
     static thread_local size_t lastBlocks = 64, lastAllocations = 4096;
@@ -226,6 +253,7 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
             entry.cls = record->GetClass();
             entry.movedAway = record->MovedAway();
             entry.owner = record->OwnerWeak();
+            entry.reversion = record->ReversionWeak();
         }
     }
     lastBlocks = snapshot.blocks.size();
@@ -239,16 +267,26 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
         uint32_t liveCount = 0;
         bool movable = true;
     };
+    // A live allocation that may move now.
+    const auto mayMove = [](const Snapshot::Allocation& allocation) {
+        return allocation.record && allocation.cls == Class::ReadOnly && !allocation.owner.expired();
+    };
     std::unordered_map<uint32_t, std::vector<BlockPlan>> byVector;
+    std::unordered_set<uint32_t> spillVectors;
     for (uint32_t b = 0; b < snapshot.blocks.size(); ++b) {
         const auto& block = snapshot.blocks[b];
+        if (block.spillPool)
+            spillVectors.insert(block.vector);
+        else if (settings.spillPoolOnly)
+            continue;
         BlockPlan plan{b};
         for (uint32_t a = block.first; a < block.first + block.count; ++a) {
             const auto& allocation = snapshot.allocations[a];
             if (allocation.record && allocation.movedAway) continue;
             plan.live += allocation.size;
             ++plan.liveCount;
-            if (!allocation.record || allocation.cls != Class::ReadOnly || allocation.owner.expired()) plan.movable = false;
+            if (!mayMove(allocation))
+                plan.movable = false;
         }
         batch->blocks++;
         batch->blockBytes += block.size;
@@ -265,8 +303,46 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
     std::unordered_map<uint32_t, std::unordered_set<uint64_t>> vectorHeaps;
     uint64_t bytes = 0;
     // The vectors with the most free space go first.
+    // The spill pool, planned by the allocator: the sources are its draining blocks, and each of their allocations that may move goes,
+    // whether or not the rest of its block may yet (a window becomes Static once it is shown). The other blocks took the draining
+    // blocks' contents with room to spare when the plan chose them.
+    if (settings.spillDrain)
+        for (const auto vector : spillVectors) {
+            if (bytes >= settings.maxBytesPerBatch || chosen.size() >= settings.maxMovesPerBatch)
+                break;
+            auto& blocks = byVector[vector];
+            auto& heaps = vectorHeaps[vector];
+            for (const auto& plan : blocks) heaps.insert(HeapKey(snapshot.blocks[plan.index].heap));
+            std::vector<const BlockPlan*> sources;
+            for (const auto& plan : blocks)
+                if (snapshot.blocks[plan.index].draining && plan.liveCount)
+                    sources.push_back(&plan);
+            std::sort(sources.begin(), sources.end(), [](const BlockPlan* a, const BlockPlan* b) { return a->live < b->live; });
+            bool any = false;
+            for (const auto* source : sources) {
+                const auto& block = snapshot.blocks[source->index];
+                sourceBlocks.insert(source->index);
+                ++batch->sourceBlocks;
+                batch->sourceLiveBytes += source->live;
+                for (uint32_t a = block.first; a < block.first + block.count; ++a) {
+                    const auto& allocation = snapshot.allocations[a];
+                    if (allocation.movedAway || !mayMove(allocation))
+                        continue;
+                    if (bytes >= settings.maxBytesPerBatch || chosen.size() >= settings.maxMovesPerBatch)
+                        break;
+                    chosen.push_back({a, vector});
+                    ++batch->drainingPlanned;
+                    bytes += allocation.size;
+                    any = true;
+                }
+            }
+            if (any)
+                ++batch->vectors;
+        }
     std::vector<std::pair<uint64_t, uint32_t>> vectors;
     for (const auto& [vector, blocks] : byVector) {
+        if (settings.spillDrain && spillVectors.contains(vector))
+            continue;
         uint64_t size = 0, live = 0;
         for (const auto& plan : blocks) {
             size += snapshot.blocks[plan.index].size;
@@ -337,6 +413,26 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
             continue;
         }
         batch->keep.push_back(owner);
+        // The owner moves it by a re-version: its new resource and the relocation come from it.
+        if (auto reversion = allocation.reversion.lock()) {
+            batch->keepReversions.push_back(reversion);
+            IgnoreReason why = IgnoreReason::Failed;
+            auto relocation = reversion->PrepareReversion(why);
+            if (!relocation) {
+                ++batch->ignored[static_cast<size_t>(why)];
+                continue;
+            }
+            relocation->source = Source::Mover;
+            const auto heap = NewHeapOf(*relocation);
+            const auto& heaps = vectorHeaps[entry.vector];
+            if (!heap.valid() || sourceHeaps.contains(HeapKey(heap)) || !heaps.contains(HeapKey(heap))) {
+                ++batch->misplaced;
+                batch->dropped.push_back(std::move(*relocation));
+                continue;
+            }
+            batch->moves.push_back(std::move(*relocation));
+            continue;
+        }
         auto* backed = dynamic_cast<BackedResource*>(owner.get());
         const bool texture = dynamic_cast<PixelBuffer*>(owner.get()) != nullptr;
         const bool buffer = !texture && dynamic_cast<BufferBase*>(owner.get()) != nullptr;
@@ -416,8 +512,9 @@ size_t Mover::Poll(std::span<Relocation> out) {
                 ignored.empty() ? "" : ", left: ", ignored, batch->visitHoldMicros, batch->planMilliseconds, batch->prepareMilliseconds);
         }
         // Dropped on this thread, the owner's.
-        batch->keep.clear();
         batch->dropped.clear();
+        batch->keep.clear();
+        batch->keepReversions.clear();
         if (batch->moves.empty()) return 0;
         m_taken = std::move(batch);
         m_takenCursor = 0;
@@ -464,6 +561,15 @@ void Mover::LogTotals(bool force) {
             timings.pollMsMax, average(timings.drainMsSum, timings.commits),
             timings.drainMsMax, average(timings.submitMsSum, timings.commits), timings.submitMsMax, average(timings.adoptMsSum, timings.commits),
             timings.adoptMsMax, average(timings.gpuMsSum, timings.gpuSamples), timings.gpuMsMax, timings.gpuSamples);
+    }
+    // The spill pool, as the worker's last plan found it.
+    if (m_spill.planned.load(std::memory_order_acquire) && (totals.batches || timings.commits || force)) {
+        const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+        spdlog::info("ORG relocation: spill pool {} blocks {:.0f} MB, {:.0f} MB used; draining {} blocks holding {:.0f} MB; {} draining blocks freed in all ({:.0f} MB)",
+            m_spill.blocks.load(std::memory_order_relaxed), mb(m_spill.blockBytes.load(std::memory_order_relaxed)),
+            mb(m_spill.usedBytes.load(std::memory_order_relaxed)), m_spill.draining.load(std::memory_order_relaxed),
+            mb(m_spill.drainingUsedBytes.load(std::memory_order_relaxed)), m_spill.drainedBlocks.load(std::memory_order_relaxed),
+            mb(m_spill.drainedBytes.load(std::memory_order_relaxed)));
     }
     const auto logged = totals.batchesLogged;
     totals = Totals{};

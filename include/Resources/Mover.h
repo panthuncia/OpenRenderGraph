@@ -4,8 +4,11 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
+
+#include <rhi_allocator.h>
 
 #include "Resources/Relocation.h"
 
@@ -15,9 +18,13 @@
 // A worker thread looks at the device-local blocks every period. It plans from a snapshot (rhi::ma::Allocator::VisitBlocks, which
 // holds a block vector's read lock only while it lists one block's allocations) and picks the sparsest blocks whose live allocations
 // are all Static (Class::ReadOnly) graph backings. For each of their allocations it prepares a move off the owner thread: a new
-// backing that the allocator places, and the copy target (MakeGraphRelocation). A move whose new backing landed in a block it
-// empties, or in a block the snapshot did not have, is dropped. The worker opens no allocator pass, holds no backing lock across
-// steps, and records and submits nothing.
+// backing that the allocator places, and the copy target (MakeGraphRelocation), or for an allocation whose record names an
+// IReversion (a texture streaming window), the owner's new resource. A move whose new memory landed in a block it empties, or in a
+// block the snapshot did not have, is dropped. The worker opens no allocator pass, holds no backing lock across steps, and records and
+// submits nothing.
+//
+// The spill pool (rhi::ma::AllocationFlagSpillable) is planned by the allocator's own rule (MoverSettings::spillDrain): its sparsest
+// blocks drain, new allocations avoid them, and the mover's sources there are the draining blocks.
 //
 // It publishes one batch at a time. The commit at the frame boundary takes it (Poll), copies each old backing into its new one in
 // the relocation batch (one submission on the graphics queue, the old backings taken exclusively, after the queue fence), and
@@ -40,6 +47,11 @@ struct MoverSettings {
     // After this many batches in a row with no block fewer, the mover rests this long before it looks again.
     uint32_t batchesWithoutFreedBlock = 8;
     uint32_t restSeconds = 30;
+    // The spill pool's plan (rhi::ma::Allocator::PlanSpillDrain), made before each look. Unset: the pool is planned like any other
+    // vector.
+    std::optional<rhi::ma::DrainPolicy> spillDrain;
+    // Only the spill pool is compacted.
+    bool spillPoolOnly = false;
 };
 
 class Mover final : public IRelocationSource {
@@ -80,6 +92,13 @@ private:
     size_t m_takenCursor = 0;        // owner thread
     std::unique_ptr<Totals> m_totals;  // owner thread
     bool m_registered = false;         // owner thread
+    // The spill pool's figures from the worker's last plan (MoverSettings::spillDrain), for the owner thread's log.
+    struct SpillFigures
+    {
+        std::atomic<bool> planned{false};
+        std::atomic<uint32_t> blocks{0}, draining{0};
+        std::atomic<uint64_t> blockBytes{0}, usedBytes{0}, drainingUsedBytes{0}, drainedBlocks{0}, drainedBytes{0};
+    } m_spill;
 };
 
 } // namespace org::relocation

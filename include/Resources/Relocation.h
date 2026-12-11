@@ -58,6 +58,7 @@ const char* SourceName(Source value) noexcept;
 //   backing's Allocation names the new resource.
 // - Graph resources made again (MakeGraphRelocation, the stress switch): resource, fromGeneration, nextTexture or nextBuffer,
 //   copyTarget.
+// - Re-versions (IReversion, the mover): resource, copyTarget (a resource of its own over the new memory), adopt, nextHeap.
 struct Relocation {
     Relocation();
     ~Relocation();
@@ -89,6 +90,13 @@ struct Relocation {
     runtime::SubmittedPoint ready{};
     // The size of the old backing, for the counters. Commit fills it from the owner record when 0.
     uint64_t sizeBytes = 0;
+    // A re-version: nothing switches in place. The relocation batch copies resource into copyTarget, a resource of its own, and leaves
+    // both in Common. Then Commit calls adopt on the owner thread, where the owner makes its users take copyTarget; false calls the
+    // move off. resource keeps its memory and descriptors until its owner and its users let it go, so the commit retires nothing of it
+    // and writes no journal entry: its users find the new resource as they find any new one.
+    std::function<bool()> adopt;
+    // The heap the new memory lives in, for the mover's placement check (re-versions; the mover reads a new backing's itself).
+    rhi::HeapHandle nextHeap{};
     // Buffers: the native buffer the move leaves. Needed when the backing's Allocation already names the new resource at the
     // switch (the defragmenter), so the switch can hand the buffer's view ref pair over and read the old device address. Commit
     // takes the current native buffer when it is not set.
@@ -308,6 +316,9 @@ private:
     std::unique_ptr<Poison> m_poison;  // owner thread
     std::unique_ptr<GpuTimer> m_gpuTimer;  // owner thread
     CommitTimings m_timings;  // owner thread
+    // What the last commit's moves left (old backings and leases on their old descriptor slots). The next commit retires it behind
+    // the frontier it takes, which covers the frame in between. Owner thread.
+    std::vector<std::shared_ptr<const void>> m_followHolds;
 };
 
 inline Service& GetService() { return Service::Get(); }

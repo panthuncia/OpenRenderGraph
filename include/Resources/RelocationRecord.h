@@ -22,6 +22,21 @@ class Resource;
 // sees allocations can find out whether a move is allowed. The record lives as long as the allocation's TrackedHandle.
 namespace org::relocation {
 
+    struct Relocation;
+    enum class IgnoreReason : uint8_t;
+
+    // An owner that moves its resource by making a new one in new memory (a re-version), rather than by switching the resource's backing
+    // in place: an import whose owner made its memory (a texture streaming window). The old resource stays valid, with its memory, until
+    // its owner and its users let it go. Set on the allocation's record (RelocationRecord::SetReversion).
+    class IReversion
+    {
+    public:
+        virtual ~IReversion() = default;
+        // The mover's worker: the new resource, made in new memory, and the relocation that copies the old one into it (Relocation::adopt
+        // and Relocation::nextHeap set). Null, with why, when it should not move now. Any thread: it records and submits nothing.
+        virtual std::unique_ptr<Relocation> PrepareReversion(IgnoreReason& why) = 0;
+    };
+
 // When a backing may move to new memory.
 enum class Class : uint8_t {
     ReadOnly,  // Any time. Nothing writes it any more (a sealed resource or version).
@@ -68,6 +83,9 @@ public:
     void SetOwner(std::weak_ptr<Resource> owner);
     // The owner without taking a reference, for a thread that must not be the one to drop the last (the mover's planner).
     std::weak_ptr<Resource> OwnerWeak() const;
+    // Who moves the resource by a re-version (IReversion), when its owner is not a backed resource the mover can move itself. Any thread.
+    void SetReversion(std::weak_ptr<IReversion> reversion);
+    std::weak_ptr<IReversion> ReversionWeak() const;
     // The allocation is a backing its resource moved away from (Service::Commit marks it at the switch). Its free is poisoned
     // first while ORG_RELOCATION_POISON is on (ReleaseAllocation). Any thread.
     void MarkMovedAway() noexcept { m_movedAway.store(true, std::memory_order_release); }
@@ -80,6 +98,7 @@ private:
     uint64_t m_sizeBytes = 0;
     mutable std::mutex m_ownerMutex;
     std::weak_ptr<Resource> m_owner;
+    std::weak_ptr<IReversion> m_reversion;  // under m_ownerMutex
 };
 
 // The record of an allocation. Null when the allocation has none (untracked allocations, placed resources).

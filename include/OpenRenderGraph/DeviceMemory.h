@@ -9,6 +9,10 @@
 
 #include "Resources/MemoryGroup.h"
 
+namespace org::relocation {
+class RelocationRecord;
+}
+
 // ORG's device allocator for a host: resources the host owns itself, and the allocator's VRAM report.
 namespace org::memory {
 
@@ -17,6 +21,8 @@ namespace org::memory {
 class AllocatedResource {
 public:
     explicit AllocatedResource(rhi::ma::AllocationPtr allocation) noexcept;
+    // With an owner record (relocation::RecordOf), which the allocation names from here on.
+    AllocatedResource(rhi::ma::AllocationPtr allocation, std::unique_ptr<relocation::RelocationRecord> record) noexcept;
     // Frees the memory through ORG's release gate, which holds frees off during a defragmentation pass.
     ~AllocatedResource();
     AllocatedResource(const AllocatedResource&) = delete;
@@ -31,15 +37,22 @@ public:
     // Any thread. Whether its block is draining (PlanSpillDrain), so the owner may make it again elsewhere with
     // rhi::ma::AllocationFlagCompaction and let this one go.
     bool InDrainingBlock() const noexcept;
+    // The heap the memory lives in (rhi::ma::Allocation::GetHeap): invalid for committed memory, which is in no block.
+    rhi::HeapHandle Heap() const noexcept;
+    // The owner record, when it was made with one (CreateAllocatedResource's withRecord), else null. It starts Written, so the mover
+    // leaves the memory alone until its owner names the resource (SetOwner), the re-version (SetReversion) and the class ReadOnly.
+    relocation::RelocationRecord* Record() const noexcept { return m_record.get(); }
 
 private:
     rhi::ma::AllocationPtr m_allocation;
+    std::unique_ptr<relocation::RelocationRecord> m_record;  // goes with the allocation, after it
 };
 
 // Any thread. Creates a resource through ORG's allocator. allocationDesc gives the heap, the flags (AllocationFlagSpillable) and
 // the owner label for the report. InvalidCall before the allocator exists (the device is not initialized yet).
+// withRecord gives the allocation an owner record (AllocatedResource::Record), so the relocation mover sees it.
 rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const rhi::ma::AllocationDesc& allocationDesc,
-    std::shared_ptr<AllocatedResource>& out) noexcept;
+    std::shared_ptr<AllocatedResource>& out, bool withRecord = false) noexcept;
 
 // Any thread. One row per owner label of ORG's allocator (rhi::ma::Allocator::GetOwnerReport). Empty without an allocator.
 // The rows' owner strings stay valid while the allocator lives.

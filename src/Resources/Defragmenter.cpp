@@ -312,7 +312,8 @@ bool Defragmenter::Prepare(uint32_t moveIndex, IgnoreReason& why) {
     auto& pass = *m_pass;
     auto& move = pass.info.pMoves[moveIndex];
     auto* record = move.pSrcAllocation ? move.pSrcAllocation->GetOwnerRecord<RelocationRecord>() : nullptr;
-    // A null record: an allocation ORG does not track (a host's AllocatedResource, such as a streaming window).
+    // A null record: an allocation ORG does not track (a host's AllocatedResource made without one). A re-versioned owner (a streaming
+    // window's import) is not a backed resource, so it stops below as Unsupported: only the mover moves it.
     if (!MayMove(record, m_commitIdle, &why)) return false;
     auto owner = record->Owner();
     if (!owner) {
