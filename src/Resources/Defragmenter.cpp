@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <rhi_allocator.h>
 #include <spdlog/spdlog.h>
@@ -54,6 +56,28 @@ DeviceLocalBlocks MeasureDeviceLocal(rhi::ma::Allocator& allocator) {
     return out;
 }
 
+// The owner a left-in-place allocation is grouped by: its resource's kind and name up to the first digit or bracket (so numbered
+// families group together), else the allocation's owner label.
+std::string StayedOwner(const rhi::ma::Allocation* allocation) {
+    if (!allocation) return "?";
+    auto* record = allocation->GetOwnerRecord<RelocationRecord>();
+    auto owner = record ? record->Owner() : nullptr;
+    std::string name;
+    const char* kind = "untracked";
+    if (owner) {
+        kind = dynamic_cast<BufferBase*>(owner.get()) ? "buffer" : dynamic_cast<PixelBuffer*>(owner.get()) ? "texture" : "resource";
+        name = owner->GetName();
+    } else {
+        if (record) kind = "no owner";
+        name = allocation->GetName() ? allocation->GetName() : "";
+        if (name.empty()) name = allocation->GetOwner();
+    }
+    const auto cut = name.find_first_of("0123456789([#");
+    if (cut != std::string::npos) name.resize(cut);
+    if (name.size() > 40) name.resize(40);
+    return std::string(kind) + (record ? std::string("/") + ClassName(record->GetClass()) : std::string()) + " '" + name + "'";
+}
+
 } // namespace
 
 // An old range a CopyRetain move handed back. Freed through the release gate when the last holder lets go: the descriptor
@@ -88,6 +112,11 @@ struct Defragmenter::Pass {
     uint64_t moves = 0, movedBytes = 0;
     std::array<uint64_t, static_cast<size_t>(IgnoreReason::Count)> ignored{};
     uint64_t ignoredTotal = 0;
+    // What stayed, by reason and owner: the pass log names the largest groups.
+    struct Stayed {
+        uint64_t count = 0, bytes = 0;
+    };
+    std::map<std::string, Stayed> stayed;
 };
 
 Defragmenter& Defragmenter::Get() {
@@ -261,6 +290,10 @@ void Defragmenter::OpenPass() {
         if (Prepare(i, why)) continue;
         ++current.ignored[static_cast<size_t>(why)];
         ++current.ignoredTotal;
+        const auto* source = current.info.pMoves[i].pSrcAllocation;
+        auto& group = current.stayed[std::string(IgnoreReasonName(why)) + " " + StayedOwner(source)];
+        ++group.count;
+        group.bytes += source ? source->GetSize() : 0;
     }
     if (!current.prepared.empty()) return;
     // Nothing may move. The pass ends here with every move left in place, and the commit sees no relocation from this source.
@@ -465,6 +498,15 @@ void Defragmenter::FinishPassAfterWait(double passMilliseconds, DefragmentReport
         ignored(IgnoreReason::NoRecord), ignored(IgnoreReason::Pinned), ignored(IgnoreReason::WrittenNotIdle),
         ignored(IgnoreReason::Unsupported), ignored(IgnoreReason::Stale), ignored(IgnoreReason::Failed), m_blocksAtLastPass,
         m_blocksFreedThisPass);
+    if (!pass.stayed.empty()) {
+        std::vector<std::pair<std::string, Pass::Stayed>> groups(pass.stayed.begin(), pass.stayed.end());
+        std::ranges::sort(groups, [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+        std::string line;
+        for (size_t i = 0; i < groups.size() && i < 10; ++i)
+            line += fmt::format("{}{} x{} {:.1f} MB", i ? "; " : "", groups[i].first, groups[i].second.count,
+                static_cast<double>(groups[i].second.bytes) / kMiB);
+        spdlog::info("ORG defragmenter: pass {} left in place, largest groups: {}", m_passes, line);
+    }
     m_pass.reset();
 }
 
