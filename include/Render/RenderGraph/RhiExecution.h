@@ -701,7 +701,7 @@ private:
     // Logs (and with BASICRHI_LIST_LIFETIME=2 ends the process) when the inline list's last submission is not reached.
     void CheckInlineListIdle(const char* a_use) const noexcept;
     // For RecordInline's zone: "<reason> <first pass> +<other passes> [<pass the reason names>]". The reason is one of
-    // kept, first, was-unkeyed, not-replayable, keeps-off, unstable-run, unkeyed-pass-runs, skips-changed,
+    // kept, first, was-unkeyed, not-replayable, unstable-run, unkeyed-pass-runs, skips-changed,
     // untouched-changed, key-changed.
     // The text is kept per thread until the next call.
     const std::string& InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed, const std::vector<uint64_t>& a_keys) const;
@@ -858,10 +858,9 @@ struct OwnedRecordingList {
     // other lists for the same queue. A replayable packet whose passes are all keyed by their skip answers
     // (PreparedPass::KeyedBySkip) submits its list again, without recording, while the answers are unchanged.
     bool inlineAtExecution = false;
-    // An inline replayable packet may keep its list between submissions (the keyed resubmission above). False on D3D12, where a
-    // kept list submitted again hangs the GPU in its draws and dispatches once the resources around it were replaced (a settings
-    // change, a load); each submission records it there. CS's plans/d3d12hang.md has the evidence.
-    bool keepsList = true;
+    // The group (CommandListPair::group) of the lists an inline batch keeps for its keys: they live with the recording, so
+    // they record apart from the per-frame lists, with the epoch's other kept inline lists (CommandListLifetime::Kept).
+    uint64_t keptGroup = 0;
     // Record for resubmission, when every pass of the packet is replayable (PreparedRhiExecutionBatch's replayable
     // packets). The list then has no profiler GPU zones or ranges, because a resubmission would write their queries
     // again. Nothing a list records may name a resource its recording does not own. Its statistics queries, if any, are
@@ -1438,7 +1437,7 @@ inline PreparedRhiExecutionBatch::PreparedRhiExecutionBatch(uint32_t queueSlot, 
         && std::all_of(m_deferred->passes.begin(), m_deferred->passes.end(), [](const PreparedPass& pass) { return pass.IsReplayable(); });
     if (!m_replayable) m_submissionEffects = m_deferred->passes;
     // Only on a stable run, whose latch regions are pinned: a pass keyed by its skips may record a latch region's address.
-    m_keyedBySkips = m_inline && m_replayable && m_deferred->keepsList && m_deferred->run.Stable();
+    m_keyedBySkips = m_inline && m_replayable && m_deferred->run.Stable();
     for (uint32_t pass = 0; pass < m_deferred->passes.size(); ++pass)
         if (!m_deferred->passes[pass].KeyedBySkip()) m_unkeyedPasses.push_back(pass);
 }
@@ -1517,17 +1516,6 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
             for (auto& kept : m_kept) {
                 if (!usable(kept) || kept.skips != skips || kept.untouched != untouched || kept.keys != keys) continue;
                 CheckInlineListIdle("kept list submitted again");
-                // CS_ORG_KEPT_LIST_DELAY_US: spins this long, standing in for the time a recording would take (temporary, for
-                // the list lifetime diagnosis: does the time, rather than the new list, avoid the D3D12 hang?).
-                static const int64_t delayUs = [] {
-                    char value[16]{};
-                    const DWORD n = GetEnvironmentVariableA("CS_ORG_KEPT_LIST_DELAY_US", value, sizeof(value));
-                    return n && n < sizeof(value) ? static_cast<int64_t>(std::atoll(value)) : int64_t{0};
-                }();
-                if (delayUs > 0) {
-                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delayUs);
-                    while (std::chrono::steady_clock::now() < until) {}
-                }
                 kept.lastUse = ++m_keptClock;
                 // The list resolves its own queries again at this submission, so its frame slot's completion publishes them
                 // (OwnedRecordingStatistics::atCompletion), as after a recording. A keyed batch is replayable, so its queries
@@ -1559,6 +1547,10 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         // A new list at the first submission. A replayable packet records again at each one, into one of its lists: that list's last
         // submission is done by then (a list is never pending twice; GraphHost submits a kept recording's copy only once that copy's
         // last run completed), so Begin resets it.
+        // A list kept for its key is submitted again for many frames: a kept list (CommandListLifetime). A list recorded at
+        // each submission is a per-frame one.
+        allocation.pair.lifetime = keyed && m_deferred->keptGroup ? CommandListLifetime::Kept : CommandListLifetime::Frame;
+        allocation.pair.group = allocation.pair.lifetime == CommandListLifetime::Kept ? m_deferred->keptGroup : 0;
         allocation.pool->Begin(allocation.pair);
         allocation.closed = false;
         // Recorded before: the list's last submission is done (above), so what that recording retained is no longer named
@@ -1609,7 +1601,6 @@ inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vec
         if (!recent || kept.lastUse > recent->lastUse) recent = &kept;
     }
     if (!m_replayable) reason = "not-replayable";
-    else if (!m_deferred->keepsList) reason = "keeps-off";
     else if (!m_deferred->run.Stable()) reason = "unstable-run";
     else if (!a_keyed) {
         reason = "unkeyed-pass-runs";

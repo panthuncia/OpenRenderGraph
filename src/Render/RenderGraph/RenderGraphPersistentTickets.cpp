@@ -820,7 +820,7 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 				}
 				if (leftOut) diagnostics::UntouchedEntryBarriers().fetch_add(leftOut, std::memory_order_relaxed);
 				// The epoch's cached handoff lists go when its entries are replaced.
-				const uint64_t handoffGroup = cache ? KeptListGroup(ticket.epoch, true) : 0;
+				const uint64_t handoffGroup = cache ? KeptListGroup(ticket.epoch, KeptListKind::Handoffs) : 0;
 				for (uint32_t batch = 0; batch < batchCount; ++batch) {
 					const auto& entry = lists[batch];
 					if (entry.Empty()) continue;

@@ -394,8 +394,14 @@ private:
 	bool InHostStream(uint32_t slot) const noexcept;
 	// The secondary lists an external epoch's batches on that slot record into.
 	std::shared_ptr<CommandListPool> ExternalSecondaryPool(uint32_t slot);
-	// The kept-list group (CommandListPair::group) of an epoch's kept recordings, or of its cached ticket handoffs.
-	uint64_t KeptListGroup(uint32_t epoch, bool handoff) const noexcept;
+	// The lists of an epoch that its holders let go together.
+	enum class KeptListKind : uint8_t {
+		Recordings,   // its kept recordings
+		Handoffs,     // its cached ticket handoffs
+		InlineLists,  // the lists its kept recordings' inline late batches keep for their keys
+	};
+	// The kept-list group (CommandListPair::group) of one kind of an epoch's kept lists.
+	uint64_t KeptListGroup(uint32_t epoch, KeptListKind kind) const noexcept;
 	// Owner thread. run: the run it is prepared for (GraphHost's run lease, or a published copy's run). Its lease index is the
 	// frame index of the run's statistics range, upload pages and preparation data, and the run is what its recording's
 	// RecordingContext::Run names. hostFrame numbers the execution (its statistics and lifecycle). hostTag: the host's currency

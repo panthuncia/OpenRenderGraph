@@ -284,14 +284,9 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 		job.recording.external = inStream;
 		// Inline: the packet records the batch when it submits it, from the queue's shared pool (AcquireCommandLists skips it).
 		job.recording.inlineAtExecution = late && !external;
-		// CS_ORG_D3D12_KEEP_LISTS=1 keeps them on D3D12 too: a temporary switch for the list lifetime diagnosis.
-		static const bool d3d12KeepsLists = [] {
-			char value[8]{};
-			const DWORD n = GetEnvironmentVariableA("CS_ORG_D3D12_KEEP_LISTS", value, sizeof(value));
-			return n && n < sizeof(value) && value[0] == '1';
-		}();
-		job.recording.keepsList = m_queueRegistry.GetBackend(index) != rhi::Backend::D3D12 || d3d12KeepsLists;
 		if (job.recording.inlineAtExecution) job.recording.allocation->pool = job.pool;
+		// A keepable recording's inline batch keeps a list per key for as long as the recording lives.
+		if (job.recording.inlineAtExecution && keepable) job.recording.keptGroup = KeptListGroup(ticketTarget->epoch, KeptListKind::InlineLists);
 		job.recording.bindings = segment.bindings;
 		job.recording.run = run.execution.options.run.value_or(RunRef::Unleased(frameIndex));
 		job.recording.tags = m_recordingTags;
@@ -373,7 +368,7 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 			// per-frame ones (CommandListLifetime), with the epoch's other kept recordings, which go when it is
 			// recorded again.
 			auto ready = keepable
-				? pool->AcquireBatch(demand[slot], completed, CommandListLifetime::Kept, KeptListGroup(ticketTarget->epoch, false))
+				? pool->AcquireBatch(demand[slot], completed, CommandListLifetime::Kept, KeptListGroup(ticketTarget->epoch, KeptListKind::Recordings))
 				: pool->AcquireBatch(demand[slot], completed);
 			size_t readyIndex = 0;
 			for (auto& job : jobs) {
@@ -838,11 +833,11 @@ bool RenderGraph::InHostStream(uint32_t slot) const noexcept {
 	return queue.valid() && queue.index == host.index && queue.generation == host.generation;
 }
 
-uint64_t RenderGraph::KeptListGroup(uint32_t epoch, bool handoff) const noexcept {
+uint64_t RenderGraph::KeptListGroup(uint32_t epoch, KeptListKind kind) const noexcept {
 	// Apart from CommandListPool::NewGroup's, which count up from 1: the top bit is set. Another graph's epoch could share
 	// a group, which only makes their lists share shards.
 	const uint64_t graph = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) * 0x9E3779B97F4A7C15ull;
-	return (graph ^ (uint64_t{epoch} << 1) ^ (handoff ? 1u : 0u)) | (uint64_t{1} << 63);
+	return (graph ^ (uint64_t{epoch} << 2) ^ static_cast<uint64_t>(kind)) | (uint64_t{1} << 63);
 }
 
 std::shared_ptr<CommandListPool> RenderGraph::ExternalSecondaryPool(uint32_t slot) {

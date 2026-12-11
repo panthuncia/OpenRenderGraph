@@ -60,7 +60,7 @@ namespace org {
 enum class CommandListLifetime : uint8_t {
     // Back in the pool, or begun again, within a few frames.
     Frame,
-    // Submitted again for many frames: a kept recording, a cached ticket handoff.
+    // Submitted again for many frames: a kept recording, a cached ticket handoff, an inline late batch's list kept for its key.
     Kept,
 };
 
