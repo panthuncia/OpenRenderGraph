@@ -168,7 +168,8 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 		const auto shape = ShapeOf(*access.resource);
 		const auto range = LowerRange(access.range, shape);
 		if (!range) continue;
-		const auto state = LowerState(access.state);
+		auto state = LowerState(access.state);
+		state.write = state.write || access.exclusive;
 		const auto backing = RotationKeyOfResource(*access.resource);
 		key.insert(key.end(), {reinterpret_cast<uintptr_t>(access.resource), backing.concreteID, backing.backingGeneration,
 			reinterpret_cast<uintptr_t>(backing.views), (uint64_t{backing.apiGeneration} << 32) | backing.apiIndex,
@@ -196,7 +197,9 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 			if (!range) continue;
 			auto binding = CaptureSlotBinding(*access.resource, index, shape);
 			if (!binding) throw std::runtime_error("ExternalClient resource has no backing: " + access.resource->GetName());
-			lowered.push_back({std::move(*binding), *range, LowerState(access.state)});
+			auto state = LowerState(access.state);
+			state.write = state.write || access.exclusive;
+			lowered.push_back({std::move(*binding), *range, state});
 		}
 		}
 		publication = persistent::BuildExternalPublication(*m_empty, queues, slotIndex, lowered, *m_workspace);

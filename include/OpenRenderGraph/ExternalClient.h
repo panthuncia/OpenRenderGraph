@@ -56,6 +56,10 @@ public:
 		Resource* resource = nullptr;
 		RangeSpec range{};
 		ResourceState state{};
+		// The access ledger counts it as a write whatever the state says: the submission waits for every earlier reader and
+		// writer on every queue, and every later access on any queue waits for it. A relocation copy reads its source this way,
+		// so no other queue overlaps it.
+		bool exclusive = false;
 	};
 	// The timeline value a submission signals when it finishes. Wait on it or poll it.
 	struct Signal {
