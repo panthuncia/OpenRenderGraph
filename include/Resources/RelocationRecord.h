@@ -104,6 +104,13 @@ struct Stats {
 };
 // Any thread.
 Stats GetStats() noexcept;
+    // The allocator's planning lock (BeginPass's hold of a block vector's write lock), over finished campaigns.
+    uint64_t defragPlanningLockMaxMicros = 0;    // the longest single hold
+    uint64_t defragPlanningLockTotalMicros = 0;  // the sum of the holds
+    uint64_t defragPlanningPasses = 0;           // the BeginPass calls they are over
+    // Poisoning (Service::SetPoison, development builds).
+    uint64_t poisonKept = 0;       // live: freed allocations kept after their fill
+    uint64_t poisonKeptBytes = 0;  // live: their sizes
 
 namespace detail {
 // Counter updates for the relocation service. Any thread.
@@ -120,3 +127,6 @@ void NoteDefragLingering(int64_t count, int64_t bytes) noexcept;
 }
 
 } // namespace org::relocation
+// A finished campaign's planning lock figures (rhi::ma::DefragmentationStats).
+void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept;
+void NotePoisonKept(int64_t count, int64_t bytes) noexcept;

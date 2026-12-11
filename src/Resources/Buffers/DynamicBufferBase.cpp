@@ -590,7 +590,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
             nullptr,
             false,
             BackingResourceFlags(),
-            m_memoryGroup);
+            GetMemoryGroup());
         if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(m_dataBuffer->m_bufferAllocation, *m_residencyPriority);
     }
 
@@ -622,7 +622,7 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
         nullptr,
         false,
         BackingResourceFlags(),
-        m_memoryGroup);
+        GetMemoryGroup());
     if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *m_residencyPriority);
     return backing;
 }
@@ -872,7 +872,7 @@ void BufferBase::CreateAndSetBacking(rhi::HeapType accessType, uint64_t bufferSi
         nullptr,
         false,
         BackingResourceFlags(),
-        m_memoryGroup);
+        GetMemoryGroup());
     SetBacking(std::move(newBacking), bufferSize);
 }
 

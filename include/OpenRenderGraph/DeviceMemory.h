@@ -57,8 +57,7 @@ void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexce
 bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
 
 // Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
-// each pool keeps in reserve included. False, freeing nothing, without an allocator or while a defragmentation campaign holds
-// the allocator's defragmentation context.
+// each pool keeps in reserve included, during a defragmentation campaign too. False, freeing nothing, without an allocator.
 bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
 
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.

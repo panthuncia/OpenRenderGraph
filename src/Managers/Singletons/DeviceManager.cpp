@@ -149,28 +149,49 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 
 namespace {
 
-// The heap types a memory group gets a pool for: the allocator's standard heaps. Others keep the allocator's own blocks.
-const char* PerFramePoolName(rhi::HeapType heapType) noexcept {
-    switch (heapType) {
-    case rhi::HeapType::DeviceLocal: return "ORG PerFrame (DeviceLocal)";
-    case rhi::HeapType::Upload: return "ORG PerFrame (Upload)";
-    case rhi::HeapType::Readback: return "ORG PerFrame (Readback)";
-    case rhi::HeapType::GPUUpload: return "ORG PerFrame (GPUUpload)";
-    default: return nullptr;
+// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped.
+// Others keep the allocator's own blocks.
+const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
+    if (group == MemoryGroup::PerFrame) {
+        switch (heapType) {
+        case rhi::HeapType::DeviceLocal: return "ORG PerFrame (DeviceLocal)";
+        case rhi::HeapType::Upload: return "ORG PerFrame (Upload)";
+        case rhi::HeapType::Readback: return "ORG PerFrame (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG PerFrame (GPUUpload)";
+        default: return nullptr;
+        }
+    }
+    if (group == MemoryGroup::Mapped) {
+        switch (heapType) {
+        case rhi::HeapType::Upload: return "ORG Mapped (Upload)";
+        case rhi::HeapType::Readback: return "ORG Mapped (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG Mapped (GPUUpload)";
+        default: return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// The group's row in the pool arrays, or -1 for a group without pools.
+int PoolRow(MemoryGroup group) noexcept {
+    switch (group) {
+    case MemoryGroup::PerFrame: return 0;
+    case MemoryGroup::Mapped: return 1;
+    default: return -1;
     }
 }
 
 } // namespace
 
 rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept {
-    if (group != MemoryGroup::PerFrame) return nullptr;
-    const char* name = PerFramePoolName(heapType);
+    const int row = PoolRow(group);
+    const char* name = GroupPoolName(group, heapType);
     const auto index = static_cast<size_t>(heapType);
-    if (!name || index >= kPoolHeapTypes) return nullptr;
+    if (row < 0 || !name || index >= kPoolHeapTypes) return nullptr;
     std::scoped_lock lock(m_poolMutex);
     if (!m_allocator) return nullptr;
-    if (auto* pool = m_perFramePools[index]) return pool;
-    if (m_perFramePoolFailed[index]) return nullptr;
+    if (auto* pool = m_groupPools[row][index]) return pool;
+    if (m_groupPoolFailed[row][index]) return nullptr;
     rhi::ma::PoolDesc desc{};
     desc.heapType = heapType;
     desc.blockSize = kPerFrameBlockBytes;
@@ -181,23 +202,23 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     const auto result = m_allocator->CreatePool(&desc, &pool);
     if (!rhi::IsOk(result) || !pool) {
         // Tried once. Its buffers go to the allocator's own blocks.
-        m_perFramePoolFailed[index] = true;
+        m_groupPoolFailed[row][index] = true;
         spdlog::warn("ORG memory: the pool '{}' could not be made ({}); its buffers share the allocator's blocks", name, rhi::ResultName(result));
         return nullptr;
     }
     pool->SetName(name);
-    m_perFramePools[index] = pool;
+    m_groupPools[row][index] = pool;
     spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, kPerFrameBlockBytes >> 20);
     return pool;
 }
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept {
     out = {};
-    if (group != MemoryGroup::PerFrame) return false;
+    const int row = PoolRow(group);
     const auto index = static_cast<size_t>(heapType);
-    if (index >= kPoolHeapTypes) return false;
+    if (row < 0 || index >= kPoolHeapTypes) return false;
     std::scoped_lock lock(m_poolMutex);
-    auto* pool = m_perFramePools[index];
+    auto* pool = m_groupPools[row][index];
     if (!pool) return false;
     pool->GetStatistics(&out);
     return true;
@@ -205,10 +226,11 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapT
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept {
     out = {};
-    if (group != MemoryGroup::PerFrame) return false;
+    const int row = PoolRow(group);
+    if (row < 0) return false;
     std::scoped_lock lock(m_poolMutex);
     bool any = false;
-    for (auto* pool : m_perFramePools) {
+    for (auto* pool : m_groupPools[row]) {
         if (!pool) continue;
         rhi::ma::Statistics stats{};
         pool->GetStatistics(&stats);
@@ -223,11 +245,13 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics
 
 void DeviceManager::ReleasePools() noexcept {
     std::scoped_lock lock(m_poolMutex);
-    for (auto*& pool : m_perFramePools) {
-        if (pool) pool->ReleaseThis();
-        pool = nullptr;
+    for (auto& row : m_groupPools) {
+        for (auto*& pool : row) {
+            if (pool) pool->ReleaseThis();
+            pool = nullptr;
+        }
     }
-    m_perFramePoolFailed = {};
+    m_groupPoolFailed = {};
 }
 
 rhi::Result DeviceManager::CreateResourceUntracked(

@@ -193,8 +193,16 @@ public:
      * Default allocations and never moves in a defragmentation. Alias placements and shared buffers ignore it.
      */
     void SetMemoryGroup(MemoryGroup group) noexcept { m_memoryGroup = group; }
-    /** @brief The group SetMemoryGroup chose. Default unless set. */
-    MemoryGroup GetMemoryGroup() const noexcept { return m_memoryGroup; }
+    /**
+     * @brief The group SetMemoryGroup chose. Unset, it is Mapped for a buffer on a host-visible heap (Upload, Readback, GPUUpload),
+     * which the CPU maps and which therefore never moves, and Default otherwise.
+     */
+    MemoryGroup GetMemoryGroup() const noexcept {
+        if (m_memoryGroup != MemoryGroup::Default) return m_memoryGroup;
+        const bool hostVisible = m_accessType == rhi::HeapType::Upload || m_accessType == rhi::HeapType::Readback
+            || m_accessType == rhi::HeapType::GPUUpload;
+        return hostVisible ? MemoryGroup::Mapped : MemoryGroup::Default;
+    }
 
     void SetDescriptorRequirements(const DescriptorRequirements& requirements);
 

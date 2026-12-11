@@ -209,9 +209,11 @@ void Defragmenter::EndCampaign(const char* why) {
     // Freed no block: the next campaign waits until the slack grew (WantsCall).
     m_futileSlack = m_blocksAtLastPass < m_blocksAtStart ? 0 : m_slackAtStart;
     spdlog::info("ORG defragmenter: campaign ended ({}). {} passes, {} moves, {:.1f} MB moved, {:.1f} ms in passes; blocks {} -> {}; "
-        "free space at the start {:.1f} MB; {} old ranges still held by recordings",
+        "free space at the start {:.1f} MB; {} old ranges still held by recordings; planning lock held {} us at most, {:.1f} us on average",
         why, m_passes, m_campaignMoves, static_cast<double>(m_campaignBytes) / kMiB, m_campaignMilliseconds, m_blocksAtStart,
-        m_blocksAtLastPass, static_cast<double>(m_slackAtStart) / kMiB, m_lingering.size());
+        m_blocksAtLastPass, static_cast<double>(m_slackAtStart) / kMiB, m_lingering.size(), stats.planningLockMaxMicros,
+        stats.planningPasses ? static_cast<double>(stats.planningLockTotalMicros) / stats.planningPasses : 0.0);
+    detail::NoteDefragPlanningLock(stats.planningLockMaxMicros, stats.planningLockTotalMicros, stats.planningPasses);
 }
 
 bool Defragmenter::ArmPass(const DefragmentBudget& budget, rhi::ma::Allocator& allocator) {
@@ -288,6 +290,8 @@ void Defragmenter::OpenPass() {
         current.info.pMoves[i].operation = rhi::ma::DefragmentationMoveOperation::Ignore;
         IgnoreReason why = IgnoreReason::Failed;
         if (Prepare(i, why)) continue;
+        // Finished now: its destination range goes back to the allocator at once instead of at EndPass.
+        (void)m_context->FinishMove(&current.info, i, rhi::ma::DefragmentationMoveOperation::Ignore);
         ++current.ignored[static_cast<size_t>(why)];
         ++current.ignoredTotal;
         const auto* source = current.info.pMoves[i].pSrcAllocation;
@@ -404,10 +408,17 @@ void Defragmenter::BeforeAdopt(std::span<Relocation> polled) {
     BT_ZONE_SCOPE("ORG.Defragmenter.EndPass");
     auto& pass = *m_pass;
     const size_t count = (std::min)(polled.size(), pass.prepared.size());
+    // Each polled move finishes on its own; EndPass then finishes the prepared moves the commit did not poll (left in place).
     for (size_t k = 0; k < count; ++k) {
-        auto& move = pass.info.pMoves[pass.prepared[k].moveIndex];
-        move.operation = polled[k].skipped ? rhi::ma::DefragmentationMoveOperation::Ignore
-                                           : rhi::ma::DefragmentationMoveOperation::CopyRetain;
+        const auto moveIndex = pass.prepared[k].moveIndex;
+        const auto operation = polled[k].skipped ? rhi::ma::DefragmentationMoveOperation::Ignore
+                                                 : rhi::ma::DefragmentationMoveOperation::CopyRetain;
+        const auto finished = m_context->FinishMove(&pass.info, moveIndex, operation, &pass.retained[moveIndex]);
+        if (finished != rhi::Result::Ok && finished != rhi::Result::False) {
+            spdlog::error("ORG defragmenter: finishing the move of '{}' failed: {}. It stays in place",
+                polled[k].resource ? polled[k].resource->GetName() : "?", rhi::ResultName(finished));
+            polled[k].skipped = true;
+        }
     }
     pass.info.pRetained = pass.retained.data();
     const auto result = m_context->EndPass(&pass.info);

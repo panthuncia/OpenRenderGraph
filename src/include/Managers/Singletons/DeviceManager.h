@@ -116,11 +116,12 @@ public:
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
 
 private:
-	// One pool per heap type (indexed by the rhi::HeapType value) for MemoryGroup::PerFrame.
+	// One pool per group with pools (PerFrame, Mapped) and heap type (indexed by the rhi::HeapType value).
 	static constexpr size_t kPoolHeapTypes = 8;
+	static constexpr size_t kPoolGroups = 2;
 	mutable std::mutex m_poolMutex;
-	std::array<rhi::ma::Pool*, kPoolHeapTypes> m_perFramePools{};
-	std::array<bool, kPoolHeapTypes> m_perFramePoolFailed{};
+	std::array<std::array<rhi::ma::Pool*, kPoolHeapTypes>, kPoolGroups> m_groupPools{};
+	std::array<std::array<bool, kPoolHeapTypes>, kPoolGroups> m_groupPoolFailed{};
 	void ReleasePools() noexcept;
 
     DeviceManager() = default;

@@ -54,7 +54,7 @@ bool MayMove(const RelocationRecord* record, bool gpuIdle, IgnoreReason* why) no
 
 bool BufferMayMove(BufferBase& buffer, bool gpuIdle, IgnoreReason* why) {
     IgnoreReason reason = IgnoreReason::Count;
-    if (buffer.GetMemoryGroup() == MemoryGroup::PerFrame) {
+    if (buffer.GetMemoryGroup() == MemoryGroup::PerFrame || buffer.GetMemoryGroup() == MemoryGroup::Mapped) {
         reason = IgnoreReason::Pinned;
     } else if (!gpuIdle) {
         rhi::ResourceHandle handle{};
@@ -410,6 +410,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
     // What was kept long enough goes, the buffer placed over it first.
     std::erase_if(poison.kept, [](Poison::Kept& kept) {
         ++kept.commits;
+        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
         if (kept.commits <= Poison::kCommits) return false;
         if (kept.timeline.IsValid() && kept.timeline.GetCompletedValue() < kept.value) return false;
         kept.alias.Reset();
@@ -468,6 +469,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
         const auto progress = QueueProgressOf(context);
         for (auto& kept : fills) {
             kept.timeline = progress.timeline;
+            detail::NotePoisonKept(1, static_cast<int64_t>(kept.release.allocation->GetSize()));
             kept.value = progress.submitted;
             ++poison.filled;
             poison.filledBytes += kept.release.allocation->GetSize();
@@ -484,6 +486,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
 
 void Service::ReleasePoisoned() noexcept {
     auto& poison = *m_poison;
+        detail::NotePoisonKept(-1, -static_cast<int64_t>(kept.release.allocation ? kept.release.allocation->GetSize() : 0));
     for (auto& kept : poison.kept) {
         if (kept.timeline.IsValid()) (void)kept.timeline.HostWait(kept.value);
         kept.alias.Reset();

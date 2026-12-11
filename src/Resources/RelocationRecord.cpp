@@ -31,6 +31,8 @@ struct Counters {
 };
 
 // Never destroyed: records can outlive static destruction order.
+    std::atomic<uint64_t> planningMax{0}, planningTotal{0}, planningPasses{0};
+    std::atomic<int64_t> poisonKept{0}, poisonKeptBytes{0};
 Counters& TheCounters() noexcept {
     static auto* counters = new Counters();
     return *counters;
@@ -162,6 +164,11 @@ void NoteJournalHead(uint64_t head) noexcept {
     TheCounters().journalHead.store(head, std::memory_order_relaxed);
 }
 
+    stats.defragPlanningLockMaxMicros = counters.planningMax.load(std::memory_order_relaxed);
+    stats.defragPlanningLockTotalMicros = counters.planningTotal.load(std::memory_order_relaxed);
+    stats.defragPlanningPasses = counters.planningPasses.load(std::memory_order_relaxed);
+    stats.poisonKept = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKept.load(std::memory_order_relaxed)));
+    stats.poisonKeptBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKeptBytes.load(std::memory_order_relaxed)));
 void NoteDefragCampaign() noexcept {
     TheCounters().defragCampaigns.fetch_add(1, std::memory_order_relaxed);
 }
@@ -211,6 +218,20 @@ ReleaseGate& Gate() noexcept {
 
 void SetPoison(bool on) noexcept { Gate().poison.store(on, std::memory_order_release); }
 bool PoisonEnabled() noexcept { return Gate().poison.load(std::memory_order_acquire); }
+void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept {
+    auto& counters = TheCounters();
+    uint64_t seen = counters.planningMax.load(std::memory_order_relaxed);
+    while (seen < maxMicros && !counters.planningMax.compare_exchange_weak(seen, maxMicros, std::memory_order_relaxed)) {}
+    counters.planningTotal.fetch_add(totalMicros, std::memory_order_relaxed);
+    counters.planningPasses.fetch_add(passes, std::memory_order_relaxed);
+}
+
+void NotePoisonKept(int64_t count, int64_t bytes) noexcept {
+    auto& counters = TheCounters();
+    counters.poisonKept.fetch_add(count, std::memory_order_relaxed);
+    counters.poisonKeptBytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
 
 std::vector<PoisonedRelease> TakePoisoned() noexcept {
     auto& gate = Gate();

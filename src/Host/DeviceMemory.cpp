@@ -117,9 +117,11 @@ bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedB
 {
     released = {};
     auto* allocator = DeviceManager::GetInstance().GetAllocator();
-    if (!allocator || relocation::DefragmentationOpen()) {
+    if (!allocator) {
         return false;
     }
+    // Safe during a defragmentation campaign: a block with open moves is never empty and never freed, and the campaign's
+    // cursor notices removed blocks (the block-set generation).
     released = allocator->ReleaseEmptyBlocks(segmentGroup);
     return true;
 }

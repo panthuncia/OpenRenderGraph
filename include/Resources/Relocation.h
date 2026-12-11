@@ -126,7 +126,7 @@ public:
 // Whether a backing with this record may move now. When it may not, why says why.
 bool MayMove(const RelocationRecord* record, bool gpuIdle, IgnoreReason* why = nullptr) noexcept;
 
-// The rules a buffer adds to MayMove. A PerFrame buffer (MemoryGroup::PerFrame) never moves (Pinned). A buffer with a buffer view
+// The rules a buffer adds to MayMove. A PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). A buffer with a buffer view
 // ref pair (rhi::Device::HasBufferViewRef) moves only while the GPU is idle (WrittenNotIdle otherwise), because the move rewrites
 // the pair in place. Owner thread.
 bool BufferMayMove(BufferBase& buffer, bool gpuIdle, IgnoreReason* why = nullptr);
