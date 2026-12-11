@@ -370,8 +370,11 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 			const auto completed = m_queueRegistry.GetFence(index).GetCompletedValue();
 			pool->PublishDemand(demand[slot], completed);
 			// A keepable recording may be kept and submitted again for many frames: its lists record apart from the
-			// per-frame ones (CommandListLifetime).
-			auto ready = pool->AcquireBatch(demand[slot], completed, keepable ? CommandListLifetime::Kept : CommandListLifetime::Frame);
+			// per-frame ones (CommandListLifetime), with the epoch's other kept recordings, which go when it is
+			// recorded again.
+			auto ready = keepable
+				? pool->AcquireBatch(demand[slot], completed, CommandListLifetime::Kept, KeptListGroup(ticketTarget->epoch, false))
+				: pool->AcquireBatch(demand[slot], completed);
 			size_t readyIndex = 0;
 			for (auto& job : jobs) {
 				if (job.slot != slot || job.deferred) continue;
@@ -833,6 +836,13 @@ bool RenderGraph::InHostStream(uint32_t slot) const noexcept {
 	const auto queue = m_queueRegistry.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot))).GetQueueHandle();
 	const auto host = m_queueRegistry.GetQueue(graphics).GetQueueHandle();
 	return queue.valid() && queue.index == host.index && queue.generation == host.generation;
+}
+
+uint64_t RenderGraph::KeptListGroup(uint32_t epoch, bool handoff) const noexcept {
+	// Apart from CommandListPool::NewGroup's, which count up from 1: the top bit is set. Another graph's epoch could share
+	// a group, which only makes their lists share shards.
+	const uint64_t graph = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) * 0x9E3779B97F4A7C15ull;
+	return (graph ^ (uint64_t{epoch} << 1) ^ (handoff ? 1u : 0u)) | (uint64_t{1} << 63);
 }
 
 std::shared_ptr<CommandListPool> RenderGraph::ExternalSecondaryPool(uint32_t slot) {

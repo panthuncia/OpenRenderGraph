@@ -45,12 +45,16 @@ namespace org {
 //   is done.
 // - Begin resets the whole allocator when no other list of the shard is live. The lists one acquisition takes from a
 //   shard then share one allocator reset: the first Begin resets it, and the others record onto it.
-// - Otherwise the list is reset onto the allocator, which adds its commands to the allocator's memory. A shard takes at
-//   most kRecordingsPerShard such recordings between allocator resets. So a kept list, which blocks the reset as long
-//   as it lives, holds a bounded amount of memory.
-// - A full shard that cannot be reset takes no more recordings. Its lists move to another shard when begun.
+// - Otherwise a new list is reset onto the allocator, which adds its commands to the allocator's memory, while every
+//   recording since the reset is live and there are fewer than kRecordingsPerShard. Once a list of the shard went idle,
+//   or would be begun again, its dead recording stays until the reset, and the shard takes no more: a live list there
+//   would keep the dead recordings from being freed. So the lists that share a reset were begun together.
+// - A shard that cannot record a list sends it to another shard when it is begun.
 // - A list records only in a shard of its lifetime (CommandListLifetime). Kept lists live for many frames, and one in a
 //   shard would keep the shard from resetting. Apart, the per-frame shards reset once their frames are done.
+// - A kept list records only in a shard of its group (CommandListPair::group): the kept lists its holder lets go together,
+//   such as an epoch's kept recordings. A group's old lists then drain from their shards as its new ones record into
+//   fresh ones, and no other group's list keeps those shards from resetting.
 
 // How long the holder of a list keeps it once it is recorded. D3D12 records the two in separate shards.
 enum class CommandListLifetime : uint8_t {
@@ -96,6 +100,8 @@ public:
     std::atomic<uint32_t> live{0};
     // D3D12: recordings since the allocator's last reset. Only the claimant uses it.
     uint32_t recordings = 0;
+    // D3D12, kept lists: the group of the lists recorded since the last reset. Only the claimant uses it.
+    uint64_t group = 0;
 
     // Unshared (D3D12) allocators alive in the process, and their peak.
     static size_t LiveUnsharedAllocators() noexcept;
@@ -120,6 +126,8 @@ struct CommandListPair {
     std::shared_ptr<CommandAllocatorShard> shard;  // only for a pool's pair
     // What its holder does with the list once it is recorded. Begin records the list in a shard of this lifetime (D3D12).
     CommandListLifetime lifetime = CommandListLifetime::Frame;
+    // A kept list's group: the kept lists its holder lets go together (CommandListPool::NewGroup, or the holder's own key).
+    uint64_t group = 0;
 
     CommandListPair() = default;
     CommandListPair(CommandListPair&& other) noexcept;
@@ -183,12 +191,15 @@ public:
 
     // A pair begun on the calling thread. It holds its shard's claim (see the threading rule above). Call
     // CommandListPair::EndRecording after closing the list.
-    CommandListPair Request(CommandListLifetime lifetime = CommandListLifetime::Frame);
-    // Pairs for one recording generation, not begun, of the given lifetime. The recorder calls Begin on each one, then
-    // EndRecording after closing it. The background worker then tops up the idle lists for the next generation. Lists
-    // are made on the calling thread only at startup, when demand grows, or when no worker is available.
+    CommandListPair Request(CommandListLifetime lifetime = CommandListLifetime::Frame, uint64_t group = 0);
+    // Pairs for one recording generation, not begun, of the given lifetime. Kept pairs share the group, a new one when
+    // group is 0. The recorder calls Begin on each one, then EndRecording after closing it. The background worker then
+    // tops up the idle lists for the next generation. Lists are made on the calling thread only at startup, when demand
+    // grows, or when no worker is available.
     std::vector<CommandListPair> AcquireBatch(size_t count, uint64_t completedFenceValue,
-        CommandListLifetime lifetime = CommandListLifetime::Frame);
+        CommandListLifetime lifetime = CommandListLifetime::Frame, uint64_t group = 0);
+    // A group for kept lists that are acquired apart and let go together.
+    static uint64_t NewGroup() noexcept;
 
     // Resets the pair's list, begins it and takes its shard's claim. A secondary list is reset but not begun. The GPU
     // must be done with the list. A pair that already holds its claim is reset again under it. An empty pair gets a new
@@ -226,7 +237,7 @@ public:
 private:
     // Takes the claim on a free shard that can take a new list of the lifetime, or makes a new claimed shard. Never
     // waits. mayCreate false: returns null when no free shard can take one.
-    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard(CommandListLifetime lifetime, bool mayCreate = true);
+    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard(CommandListLifetime lifetime, uint64_t group, bool mayCreate = true);
     // True when the pair's list may record in the shard: any shard on Vulkan, one of the pair's lifetime on D3D12.
     static bool Fits(const CommandAllocatorShard& shard, const CommandListPair& pair) noexcept {
         return shard.Shared() || shard.Lifetime() == pair.lifetime;
@@ -234,9 +245,9 @@ private:
     // A pair leaves or comes back to the checked-out lists. Under m_mutex.
     void CheckOutLocked(CommandListPair& pair) noexcept;
     void CheckInLocked(CommandListPair& pair) noexcept;
-    // D3D12: true when a claimed shard can record one more list. ownLive: the begun list is one of the shard's live
-    // lists.
-    static bool CanRecord(const CommandAllocatorShard& shard, bool ownLive) noexcept;
+    // D3D12: true when a claimed shard can record one more list of the group. ownLive: the begun list is one of the
+    // shard's live lists.
+    static bool CanRecord(const CommandAllocatorShard& shard, bool ownLive, uint64_t group) noexcept;
     // Idle-set changes, under m_mutex. A list that goes idle is no longer live.
     void PushAvailableLocked(CommandListPair&& pair);
     CommandListPair PopAvailableLocked();

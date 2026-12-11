@@ -672,10 +672,11 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 		uint64_t streamReleasesSignal = 0;
 		auto& streamReleaseConsumers = scratch.streamReleaseConsumers;
 		streamReleaseConsumers.clear();
-		const auto streamSecondary = [&](uint32_t slot, const char* name, CommandListLifetime lifetime = CommandListLifetime::Frame) {
+		const auto streamSecondary = [&](uint32_t slot, const char* name, CommandListLifetime lifetime = CommandListLifetime::Frame,
+										 uint64_t group = 0) {
 			auto allocation = std::make_shared<compiler::FrameCommandAllocation>();
 			allocation->pool = ExternalSecondaryPool(slot);
-			allocation->pair = allocation->pool->Request(lifetime);
+			allocation->pair = allocation->pool->Request(lifetime, group);
 			rhi::SecondaryInheritance outside{};
 			outside.insideRendering = false;
 			outside.debugName = name;
@@ -818,6 +819,8 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 					}
 				}
 				if (leftOut) diagnostics::UntouchedEntryBarriers().fetch_add(leftOut, std::memory_order_relaxed);
+				// The epoch's cached handoff lists go when its entries are replaced.
+				const uint64_t handoffGroup = cache ? KeptListGroup(ticket.epoch, true) : 0;
 				for (uint32_t batch = 0; batch < batchCount; ++batch) {
 					const auto& entry = lists[batch];
 					if (entry.Empty()) continue;
@@ -825,11 +828,11 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 					// A cached handoff list is submitted again by later tickets: it records apart from the per-frame lists.
 					const auto lifetime = cache ? CommandListLifetime::Kept : CommandListLifetime::Frame;
 					if (inStream(batch)) {
-						allocation = streamSecondary(graph.batches[batch].queue, "ORG external ticket handoff", lifetime);
+						allocation = streamSecondary(graph.batches[batch].queue, "ORG external ticket handoff", lifetime, handoffGroup);
 					} else {
 						allocation = std::make_shared<compiler::FrameCommandAllocation>();
 						allocation->pool = m_queueRegistry.GetSharedPool(static_cast<QueueSlotIndex>(static_cast<uint8_t>(graph.batches[batch].queue)));
-						allocation->pair = allocation->pool->Request(lifetime);
+						allocation->pair = allocation->pool->Request(lifetime, handoffGroup);
 					}
 					auto list = allocation->pair.list.Get();
 					// BasicRHI's command census names the list (diagnostics).
