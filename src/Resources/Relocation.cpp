@@ -451,17 +451,23 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
     // The external client works out the barriers from the ledgers:
     // - each old backing goes from the state its last user left it in to CopySource,
     // - each new backing has no ledger entry yet, so it enters from its creation state to CopyDest.
-    // It records the new states, so the next graph that uses a moved resource starts from CopyDest and waits for this batch.
+    // A second submission then takes each new backing from CopyDest to Common and records that, so the next graph that uses a
+    // moved resource starts from Common and waits for this batch. Common is also the state that work outside the ledgers takes
+    // a tracked resource to rest in between graphs (an application's own handle on the native resource): a moved resource
+    // left in CopyDest would be used in the wrong state there.
     const ResourceState copySource{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
     const ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
+    const ResourceState common{rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All};
     struct Copy {
         rhi::ResourceHandle from, to;
         uint64_t bytes = 0;  // a buffer's size; 0 for a texture
         uint32_t mips = 1, slices = 1;
     };
     std::vector<ExternalClient::Access> accesses;
+    std::vector<ExternalClient::Access> rest;
     std::vector<Copy> plan;
     accesses.reserve(copies.size() * 2);
+    rest.reserve(copies.size());
     plan.reserve(copies.size());
     for (auto* relocation : copies) {
         auto& resource = *relocation->resource;
@@ -475,6 +481,7 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         plan.push_back(copy);
         accesses.push_back({&resource, RangeSpec{}, copySource});
         accesses.push_back({&target, RangeSpec{}, copyDest});
+        rest.push_back({&target, RangeSpec{}, common});
     }
     try {
         // Not cached: the publication names the old backings, which must go once the GPU is done with this batch.
@@ -484,12 +491,19 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
                     list.CopyBufferRegion(copy.to, 0, copy.from, 0, copy.bytes);
                     continue;
                 }
-                // A zero extent copies the whole subresource, a 3D texture's every depth slice included.
+                // A zero extent copies the whole subresource, a 3D texture's every depth slice included (depth defaults to 1).
                 for (uint32_t slice = 0; slice < copy.slices; ++slice)
-                    for (uint32_t mip = 0; mip < copy.mips; ++mip)
-                        list.CopyTextureRegion(rhi::TextureCopyRegion{copy.to, mip, slice}, rhi::TextureCopyRegion{copy.from, mip, slice});
+                    for (uint32_t mip = 0; mip < copy.mips; ++mip) {
+                        rhi::TextureCopyRegion to{copy.to, mip, slice};
+                        rhi::TextureCopyRegion from{copy.from, mip, slice};
+                        to.depth = 0;
+                        from.depth = 0;
+                        list.CopyTextureRegion(to, from);
+                    }
             }
         }, {}, {}, {}, false);
+        // Barriers only: the client records CopyDest -> Common for each new backing.
+        context.client->Submit(context.copySlot, rest, [](rhi::CommandList&) {}, {}, {}, {}, false);
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: the relocation batch of {} copies failed: {}", copies.size(), error.what());
         return false;
