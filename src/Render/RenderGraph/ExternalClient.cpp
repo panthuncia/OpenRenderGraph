@@ -287,49 +287,10 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 			m_admission->Readmit(admission);
 		}
 		auto& waits = admission.incomingWaits.at(0);
-		// The exclusive-access check: every earlier access on another queue the ledger holds of an exclusive backing is
-		// reached, or waited for. The ledger only holds submitted work, so an access on this queue runs first anyway.
-		if (!recorded->exclusive.empty()) {
-			const auto& sequencer = *m_admission->Sequencer();
-			std::vector<compiler::ExecutionTimelinePoint> earlier;
-			for (const auto& [handle, name] : recorded->exclusive) {
-				earlier.clear();
-				sequencer.accesses.CollectAccesses(handle, earlier);
-				for (const auto point : earlier) {
-					if (point.timeline == slot.identity || sequencer.Reached(point)) continue;
-					const bool covered = std::ranges::any_of(waits, [&](const auto& wait) {
-						return wait.timeline == point.timeline && wait.value >= point.value;
-					});
-					if (covered) continue;
-					const auto misses = g_exclusiveMisses.fetch_add(1, std::memory_order_acq_rel) + 1;
-					if (misses <= 32)
-						spdlog::error("ORG overlap check: '{}' ({}) takes '{}' exclusively without waiting for its access at timeline {} value {}",
-							m_desc.name, slotIndex, name, point.timeline, point.value);
-				}
-			}
-		}
+		if (!recorded->exclusive.empty()) CheckExclusiveLocked(slotIndex, recorded->exclusive, waits);
 		// A texture last used on another queue must be released on that queue first.
 		// We submit the release there with its own signal, and this submission waits for it.
-		for (const auto& release : admission.barriers.releases) {
-			auto& from = Slot(release.queue);
-			auto pair = from.pool->Request();
-			auto list = pair.list.Get();
-			rhi::BarrierBatch barriers{};
-			barriers.textures = {release.textures.data(), static_cast<uint32_t>(release.textures.size())};
-			list.Barriers(barriers);
-			if (list.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient release list close failed");
-			pair.EndRecording();
-			const auto value = from.next++;
-			const rhi::TimelinePoint signal{from.timeline->GetHandle(), value};
-			rhi::SubmitDesc submit{};
-			submit.signals = {&signal, 1u};
-			if (from.queue.queue.Submit({&list, 1u}, submit) != rhi::Result::Ok)
-				throw std::runtime_error("ExternalClient release submission failed");
-			m_admission->ExtendSubmitted({from.identity, value});
-			from.running.emplace_back(value, std::move(pair));
-			waits.push_back({from.identity, value});
-			basic_telemetry::AddCounter("ORG.ExternalClient.HandoffReleases");
-		}
+		for (const auto& release : admission.barriers.releases) SubmitReleaseLocked(release.queue, release.textures, waits);
 		// Before the caller's commands, record:
 		// - the entry barriers that hand each resource over from its previous user,
 		// - for textures acquired from another queue family, the barriers that move them out of Common,
@@ -376,29 +337,7 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 			exitPair.EndRecording();
 			lists.push_back(list);
 		}
-		std::vector<rhi::TimelinePoint> waitPoints;
-		// A point on another device's timeline (a graph's queue on a peer device) is relayed: the queue's device waits only
-		// on its own timelines.
-		const void* device = slot.timeline->impl;
-		std::vector<std::pair<const void*, std::vector<rhi::TimelinePoint>>> relayed;
-		for (const auto wait : waits) {
-			if (wait.timeline == slot.identity) continue;  // same queue: earlier submissions already run first
-			const auto handle = m_desc.runtime->TimelineHandleOf(wait.timeline);
-			if (!handle.valid()) throw std::runtime_error("ExternalClient waits on an unknown timeline");
-			const auto* owner = m_desc.runtime->TimelineDeviceOf(wait.timeline);
-			if (!owner || owner == device) {
-				waitPoints.push_back({handle, wait.value});
-				continue;
-			}
-			auto group = std::ranges::find_if(relayed, [&](const auto& entry) { return entry.first == owner; });
-			if (group == relayed.end()) group = relayed.insert(relayed.end(), {owner, {}});
-			group->second.push_back({handle, wait.value});
-		}
-		for (const auto& [owner, points] : relayed) {
-			const auto relay = m_desc.runtime->RelayWaits(owner, device, points);
-			waitPoints.push_back(relay.point);
-			basic_telemetry::AddCounter("ORG.ExternalClient.CrossDeviceRelays");
-		}
+		auto waitPoints = WaitPointsLocked(slot, waits);
 		// The caller's own waits, already on this queue's device.
 		waitPoints.insert(waitPoints.end(), extraWaits.begin(), extraWaits.end());
 		const auto value = slot.next++;
@@ -428,6 +367,223 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 	} catch (...) {
 		m_admission->Abandon(admission);
 		slot.pool->Recycle(std::move(body), 0);
+		throw;
+	}
+}
+
+void ExternalClient::CheckExclusiveLocked(uint32_t slotIndex, const std::vector<std::pair<rhi::ResourceHandle, std::string>>& exclusive,
+	const std::vector<compiler::ExecutionTimelinePoint>& waits) {
+	// Every earlier access on another queue the ledger holds of an exclusive backing is reached, or waited for. The ledger only
+	// holds submitted work, so an access on this queue runs first anyway.
+	const auto& sequencer = *m_admission->Sequencer();
+	const auto own = Slot(slotIndex).identity;
+	std::vector<compiler::ExecutionTimelinePoint> earlier;
+	for (const auto& [handle, name] : exclusive) {
+		earlier.clear();
+		sequencer.accesses.CollectAccesses(handle, earlier);
+		for (const auto point : earlier) {
+			if (point.timeline == own || sequencer.Reached(point)) continue;
+			const bool covered = std::ranges::any_of(waits, [&](const auto& wait) {
+				return wait.timeline == point.timeline && wait.value >= point.value;
+			});
+			if (covered) continue;
+			const auto misses = g_exclusiveMisses.fetch_add(1, std::memory_order_acq_rel) + 1;
+			if (misses <= 32)
+				spdlog::error("ORG overlap check: '{}' ({}) takes '{}' exclusively without waiting for its access at timeline {} value {}",
+					m_desc.name, slotIndex, name, point.timeline, point.value);
+		}
+	}
+}
+
+void ExternalClient::SubmitReleaseLocked(uint32_t queue, std::span<const rhi::TextureBarrier> textures,
+	std::vector<compiler::ExecutionTimelinePoint>& waits) {
+	auto& from = Slot(queue);
+	auto pair = from.pool->Request();
+	auto list = pair.list.Get();
+	rhi::BarrierBatch barriers{};
+	barriers.textures = {textures.data(), static_cast<uint32_t>(textures.size())};
+	list.Barriers(barriers);
+	if (list.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient release list close failed");
+	pair.EndRecording();
+	const auto value = from.next++;
+	const rhi::TimelinePoint signal{from.timeline->GetHandle(), value};
+	rhi::SubmitDesc submit{};
+	submit.signals = {&signal, 1u};
+	if (from.queue.queue.Submit({&list, 1u}, submit) != rhi::Result::Ok)
+		throw std::runtime_error("ExternalClient release submission failed");
+	m_admission->ExtendSubmitted({from.identity, value});
+	from.running.emplace_back(value, std::move(pair));
+	waits.push_back({from.identity, value});
+	basic_telemetry::AddCounter("ORG.ExternalClient.HandoffReleases");
+}
+
+std::vector<rhi::TimelinePoint> ExternalClient::WaitPointsLocked(SlotState& slot, const std::vector<compiler::ExecutionTimelinePoint>& waits) {
+	std::vector<rhi::TimelinePoint> waitPoints;
+	// A point on another device's timeline (a graph's queue on a peer device) is relayed: the queue's device waits only
+	// on its own timelines.
+	const void* device = slot.timeline->impl;
+	std::vector<std::pair<const void*, std::vector<rhi::TimelinePoint>>> relayed;
+	for (const auto wait : waits) {
+		if (wait.timeline == slot.identity) continue;  // same queue: earlier submissions already run first
+		const auto handle = m_desc.runtime->TimelineHandleOf(wait.timeline);
+		if (!handle.valid()) throw std::runtime_error("ExternalClient waits on an unknown timeline");
+		const auto* owner = m_desc.runtime->TimelineDeviceOf(wait.timeline);
+		if (!owner || owner == device) {
+			waitPoints.push_back({handle, wait.value});
+			continue;
+		}
+		auto group = std::ranges::find_if(relayed, [&](const auto& entry) { return entry.first == owner; });
+		if (group == relayed.end()) group = relayed.insert(relayed.end(), {owner, {}});
+		group->second.push_back({handle, wait.value});
+	}
+	for (const auto& [owner, points] : relayed) {
+		const auto relay = m_desc.runtime->RelayWaits(owner, device, points);
+		waitPoints.push_back(relay.point);
+		basic_telemetry::AddCounter("ORG.ExternalClient.CrossDeviceRelays");
+	}
+	return waitPoints;
+}
+
+ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::span<const Access> accesses,
+	const std::function<void(rhi::CommandList&)>& record, std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits) {
+	BT_ZONE_SCOPE("ORG.ExternalClient.SubmitExclusive");
+	if (!RenderGraph::FlushRecordingSubmitCarry()) throw std::runtime_error("ExternalClient: a held queue submission was refused");
+	std::lock_guard lock(m_mutex);
+	auto& slot = Slot(slotIndex);
+	RetireLocked();
+	while (m_inFlight.size() >= m_desc.capacity) {
+		BT_ZONE_SCOPE("ORG.ExternalClient.WaitForCapacity");
+		const auto oldest = m_inFlight.front();
+		m_slots[oldest.slot]->timeline->HostWait(oldest.value);
+		RetireLocked();
+	}
+	struct Taken {
+		rhi::ResourceHandle handle;
+		CompileResourceShape shape;
+		std::shared_ptr<const std::vector<PreparedStateRegion>> seed;
+		CompileResourceState state;
+	};
+	std::vector<Taken> taken;
+	taken.reserve(accesses.size());
+	struct Held {
+		std::vector<std::shared_ptr<const void>> objects;
+		std::shared_ptr<const void> keepAlive;
+	};
+	auto held = std::make_shared<Held>();
+	held->objects.reserve(accesses.size() * 2);
+	held->keepAlive = std::move(keepAlive);
+	std::vector<std::pair<rhi::ResourceHandle, std::string>> checked;
+	const bool check = g_exclusiveCheck.load(std::memory_order_acquire);
+	for (const auto& access : accesses) {
+		if (!access.resource) throw std::invalid_argument("ExternalClient access has no resource");
+		auto& resource = *access.resource;
+		const bool immutable = resource.GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource;
+		if (immutable || resource.AcquireAPIRepresentationSet() || UnwrapDynamic(&resource) != &resource)
+			throw std::invalid_argument("ExternalClient cannot take '" + resource.GetName() + "' exclusively");
+		Taken entry;
+		if (auto* backed = dynamic_cast<BackedResource*>(&resource)) {
+			// The handle and the lease that keeps it alive come from one backing.
+			auto version = backed->CaptureBackingVersion();
+			if (!version) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
+			if (version->allocation.aliasSize) throw std::invalid_argument("ExternalClient cannot take aliased '" + resource.GetName() + "' exclusively");
+			entry.handle = version->allocation.resource.GetHandle();
+			held->objects.push_back(std::move(version));
+		} else {
+			entry.handle = resource.GetAPIResource().GetHandle();
+		}
+		if (!entry.handle.valid()) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
+		held->objects.push_back(resource.weak_from_this().lock());
+		entry.shape = ShapeOf(resource);
+		entry.seed = CaptureRegions(resource, entry.shape);
+		entry.state = LowerState(access.state);
+		if (check) checked.emplace_back(entry.handle, resource.GetName());
+		taken.push_back(std::move(entry));
+	}
+	basic_telemetry::AddCounter("ORG.ExternalClient.Accesses", static_cast<int64_t>(accesses.size()));
+
+	// Recorded outside the sequencer's lock, as Record does.
+	CommandListPair body = slot.pool->Request();
+	CommandListPair entry;
+	try {
+		auto bodyList = body.list.Get();
+		{ BT_ZONE_SCOPE("ORG.ExternalClient.Record"); if (record) record(bodyList); }
+		if (bodyList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient command list close failed");
+		body.EndRecording();
+
+		auto hold = m_admission->HoldSequencer();
+		auto& sequencer = *m_admission->Sequencer();
+		compiler::WholeHandoff handoff;
+		std::vector<compiler::ExecutionTimelinePoint> waits;
+		{
+			BT_ZONE_SCOPE("ORG.ExternalClient.ReadLedgers");
+			handoff.textures.reserve(taken.size());
+			for (const auto& resource : taken) {
+				sequencer.states.AppendWholeHandoff(resource.handle, resource.shape, *resource.seed, resource.state, slotIndex,
+					static_cast<uint32_t>(m_slots.size()), handoff);
+				sequencer.accesses.CollectAccesses(resource.handle, waits);
+			}
+			// Points already reached (a retired timeline's among them) need no wait.
+			std::erase_if(waits, [&](compiler::ExecutionTimelinePoint point) { return point.timeline == slot.identity || sequencer.Reached(point); });
+		}
+		if (check) CheckExclusiveLocked(slotIndex, checked, waits);
+		for (const auto& release : handoff.releases) SubmitReleaseLocked(release.queue, release.textures, waits);
+
+		entry = slot.pool->Request();
+		auto entryList = entry.list.Get();
+		// Another API's earlier work on a shared queue comes first: the transitions below are ordered after it.
+		if (m_desc.entryFullBarrier) {
+			const auto full = rhi::FullMemoryBarrier();
+			rhi::BarrierBatch barriers{};
+			barriers.globals = {&full, 1u};
+			entryList.Barriers(barriers);
+		}
+		if (!handoff.acquires.empty()) {
+			rhi::BarrierBatch barriers{};
+			barriers.textures = {handoff.acquires.data(), static_cast<uint32_t>(handoff.acquires.size())};
+			entryList.Barriers(barriers);
+		}
+		if (!handoff.textures.empty() || !handoff.buffers.empty()) {
+			rhi::BarrierBatch barriers{};
+			barriers.textures = {handoff.textures.data(), static_cast<uint32_t>(handoff.textures.size())};
+			barriers.buffers = {handoff.buffers.data(), static_cast<uint32_t>(handoff.buffers.size())};
+			entryList.Barriers(barriers);
+		}
+		if (entryList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient entry list close failed");
+		entry.EndRecording();
+
+		auto waitPoints = WaitPointsLocked(slot, waits);
+		waitPoints.insert(waitPoints.end(), extraWaits.begin(), extraWaits.end());
+		const std::array<rhi::CommandList, 2> lists{entryList, bodyList};
+		const auto value = slot.next++;
+		const rhi::TimelinePoint signal{slot.timeline->GetHandle(), value};
+		rhi::SubmitDesc submit{};
+		submit.waits = {waitPoints.data(), static_cast<uint32_t>(waitPoints.size())};
+		submit.signals = {&signal, 1u};
+		{
+			BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit");
+			if (const auto submitted = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, submit); submitted != rhi::Result::Ok) {
+				--slot.next;  // Nothing will signal this value, and shutdown waits for the last one taken.
+				throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(submitted));
+			}
+		}
+		{
+			BT_ZONE_SCOPE("ORG.ExternalClient.Commit");
+			const auto common = LowerState({rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All});
+			m_admission->ExtendSubmitted({slot.identity, value});
+			for (const auto& resource : taken) {
+				sequencer.states.CommitWhole(resource.handle, resource.shape, common, slotIndex);
+				sequencer.accesses.CommitWholeWrite(resource.handle, resource.shape, {slot.identity, value});
+			}
+		}
+		slot.running.emplace_back(value, std::move(entry));
+		slot.running.emplace_back(value, std::move(body));
+		slot.held.emplace_back(value, std::move(held));
+		m_inFlight.push_back({slotIndex, value});
+		basic_telemetry::AddCounter("ORG.ExternalClient.Submissions");
+		return {slot.timeline.Get(), value};
+	} catch (...) {
+		if (entry.list) slot.pool->Recycle(std::move(entry), 0);
+		if (body.list) slot.pool->Recycle(std::move(body), 0);
 		throw;
 	}
 }

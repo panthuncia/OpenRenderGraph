@@ -964,6 +964,88 @@ void BackingStateAdmissionLedger::SeedUniform(rhi::ResourceHandle resource, cons
     grid.fingerprint = Fingerprint(grid);
 }
 
+void BackingStateAdmissionLedger::AppendWholeHandoff(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    std::span<const PreparedStateRegion> seed, const CompileResourceState& after, uint32_t queue, uint32_t queueCount,
+    WholeHandoff& out) const {
+    const auto* grid = m_states.Find(Key(resource));
+    if (grid && grid->shape != shape) throw std::invalid_argument("Backing shape changed without a new backing identity");
+    const auto afterAccess = static_cast<rhi::ResourceAccessType>(after.access);
+    const auto afterLayout = static_cast<rhi::ResourceLayout>(after.layout);
+    const auto afterSync = static_cast<rhi::ResourceSyncState>(after.sync);
+    const auto add = [&](const CompileRange& range, const CompileResourceState& before, uint32_t previousQueue) {
+        const auto beforeAccess = static_cast<rhi::ResourceAccessType>(before.access);
+        const bool otherQueue = previousQueue != queue && previousQueue < queueCount;
+        if (!shape.hasLayout) {
+            // Work on another queue is ordered by its timeline wait, and a buffer nothing used yet has nothing to wait for: both
+            // come from Common. A buffer barrier cannot name no access (D3D12).
+            const bool known = !otherQueue && beforeAccess != rhi::ResourceAccessType::None;
+            out.buffers.push_back(MakeWholeBufferBarrier(resource, known ? beforeAccess : rhi::ResourceAccessType::Common, afterAccess,
+                rhi::ResourceSyncState::All, afterSync));
+            return;
+        }
+        rhi::TextureBarrier barrier{};
+        barrier.texture = resource;
+        barrier.range = {range.mip, range.mips, range.slice, range.slices};
+        barrier.beforeAccess = beforeAccess;
+        barrier.afterAccess = afterAccess;
+        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(before.layout);
+        barrier.afterLayout = afterLayout;
+        barrier.beforeSync = rhi::ResourceSyncState::All;
+        barrier.afterSync = afterSync;
+        barrier.discard = barrier.beforeLayout == rhi::ResourceLayout::Undefined;
+        if (otherQueue && !barrier.discard) {
+            // Released there to Common and acquired here, repeating it (Vulkan pairs them exactly), then taken on from Common.
+            auto release = barrier;
+            release.afterAccess = rhi::ResourceAccessType::Common;
+            release.afterLayout = rhi::ResourceLayout::Common;
+            release.beforeSync = static_cast<rhi::ResourceSyncState>(before.sync);
+            release.afterSync = rhi::ResourceSyncState::All;
+            release.queueOwnership = rhi::QueueOwnership::Release;
+            release.ownershipPeer = OwnershipPeerForQueue(queue);
+            auto acquire = release;
+            acquire.queueOwnership = rhi::QueueOwnership::Acquire;
+            acquire.ownershipPeer = OwnershipPeerForQueue(previousQueue);
+            auto found = std::ranges::find(out.releases, previousQueue, &WholeHandoff::Release::queue);
+            if (found == out.releases.end()) found = out.releases.insert(found, {previousQueue, {}});
+            found->textures.push_back(release);
+            out.acquires.push_back(acquire);
+            barrier.beforeAccess = rhi::ResourceAccessType::Common;
+            barrier.beforeLayout = rhi::ResourceLayout::Common;
+        }
+        out.textures.push_back(barrier);
+    };
+    if (!grid) {
+        for (const auto& region : seed) add(region.range, region.state, UINT32_MAX);
+        return;
+    }
+    const auto same = [&](size_t a, size_t b) { return grid->cells[a] == grid->cells[b] && grid->queues[a] == grid->queues[b]; };
+    bool uniform = true;
+    for (size_t cell = 1; uniform && cell < grid->cells.size(); ++cell) uniform = same(0, cell);
+    if (uniform) {
+        add({0, shape.mips, 0, shape.slices}, grid->cells[0], grid->queues[0]);
+        return;
+    }
+    // Runs of mips in one state, slice by slice.
+    for (uint32_t slice = 0; slice < shape.slices; ++slice)
+        for (uint32_t mip = 0; mip < shape.mips;) {
+            const auto first = CellIndex(shape, mip, slice);
+            uint32_t count = 1;
+            while (mip + count < shape.mips && same(first, first + count)) ++count;
+            add({mip, count, slice, 1}, grid->cells[first], grid->queues[first]);
+            mip += count;
+        }
+}
+
+void BackingStateAdmissionLedger::CommitWhole(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    const CompileResourceState& state, uint32_t queue) {
+    auto* grid = m_states.Find(Key(resource));
+    if (!grid) {
+        SeedUniform(resource, shape, state, queue);
+        return;
+    }
+    if (CommitCells(*grid, {{0, shape.mips, 0, shape.slices}, state}, queue)) grid->changedIn = ++m_changes;
+}
+
 void BackingStateAdmissionLedger::CommitBatch(const PreparedBatchBarriers& batch) {
     if (batch.committedResources.size() != batch.committedStates.size()
         || batch.committedQueues.size() != batch.committedStates.size())
@@ -1264,6 +1346,22 @@ bool AddAccess(std::vector<AccessRef>& refs, const AccessRef& ref) {
     found->point = ref.point;
     return true;
 }
+}
+
+void BackingAccessAdmissionLedger::CommitWholeWrite(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    ExecutionTimelinePoint point) {
+    if (!point.timeline || !point.value) throw std::invalid_argument("Unsubmitted hazard point");
+    bool inserted = false;
+    auto& grid = m_accesses.Emplace(Key(resource), &inserted);
+    if (inserted) {
+        grid.shape = shape;
+        grid.cells.resize(size_t{shape.mips} * shape.slices);
+    } else if (grid.shape != shape) {
+        throw std::invalid_argument("Backing access shape changed without identity change");
+    }
+    for (auto& cell : grid.cells)
+        if (AddAccess(cell.writers, {0, point})) FoldClosed(cell.writers);
+    grid.changedIn = grid.writersChangedIn = ++m_changes;
 }
 
 void BackingAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,

@@ -745,21 +745,22 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         return false;
     }
     BT_ZONE_SCOPE("ORG.Relocation.SubmitCopies");
-    // One submission. The external client works out its entry barriers from the ledgers, and records each backing as left in
-    // Common:
-    // - each old backing goes from the state its last user left it in to Common. The access is exclusive: the batch waits for
-    //   every earlier reader and writer of it on every queue, and every later access waits for the batch,
-    // - each new backing has no ledger entry yet, so it enters from its creation state to Common.
-    // Inside the batch, barriers of its own take each pair to CopySource and CopyDest for the copies and back to Common, and a
-    // full memory barrier (all commands, all memory) ends it. Common carries no access on Vulkan, so the per-resource barriers
-    // only make the copies available; the full barrier makes them visible to every later command on this queue, in this
-    // submission or a later one, whether or not it declares the resource (a bindless read of a material texture, DXVK's draws
-    // on a shared queue). Readers on other queues are ordered by the fence-after in Commit. So the next graph that uses a moved
-    // resource starts from Common and waits for this batch. Common is also the state that work outside the ledgers takes a
-    // tracked resource to rest in between graphs (an application's own handle on the native resource, bindless reads of a
-    // sealed texture): a moved resource left in CopyDest would be used in the wrong state there, and so would a re-version's old
-    // resource, which its readers keep reading until they follow.
-    const ResourceState common{rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All};
+    // One submission that takes every backing whole and exclusively (ExternalClient::SubmitExclusive). Its barriers and waits are read
+    // from the ledgers' cells of the batch's backings, so the cost is per resource and nothing is compiled:
+    // - each old backing goes from the state its last user left it in to CopySource, after every earlier reader and writer of it on
+    //   every queue. Every later access waits for the batch,
+    // - each new backing has no ledger entry yet, so it enters from its creation state to CopyDest.
+    // The batch's own barriers after the copies take every backing to Common, as the ledgers record it, and a full memory barrier
+    // (all commands, all memory) ends it. Common carries no access on Vulkan, so the per-resource barriers only make the copies
+    // available; the full barrier makes them visible to every later command on this queue, in this submission or a later one,
+    // whether or not it declares the resource (a bindless read of a material texture, DXVK's draws on a shared queue). Readers on
+    // other queues are ordered by the fence-after in Commit. So the next graph that uses a moved resource starts from Common and
+    // waits for this batch. Common is also the state that work outside the ledgers takes a tracked resource to rest in between
+    // graphs (an application's own handle on the native resource, bindless reads of a sealed texture): a moved resource left in
+    // CopyDest would be used in the wrong state there, and so would a re-version's old resource, which its readers keep reading
+    // until they follow.
+    const ResourceState copySource{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
+    const ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
     struct Copy {
         rhi::ResourceHandle from, to;
         uint64_t bytes = 0;  // a buffer's size; 0 for a texture
@@ -779,10 +780,10 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         copy.mips = (std::max)(1u, resource.GetMipLevels());
         copy.slices = (std::max)(1u, resource.GetArraySize());
         plan.push_back(copy);
-        accesses.push_back({&resource, RangeSpec{}, common, true});
-        accesses.push_back({&target, RangeSpec{}, common});
+        accesses.push_back({&resource, RangeSpec{}, copySource, true});
+        accesses.push_back({&target, RangeSpec{}, copyDest, true});
     }
-    // The batch's own barriers: Common to the copy states before the copies (toCopy) and back after them.
+    // After the copies: every backing to Common, and the full memory barrier.
     std::vector<rhi::TextureBarrier> textureBarriers;
     std::vector<rhi::BufferBarrier> bufferBarriers;
     for (const auto& copy : plan)
@@ -791,54 +792,38 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
             if (copy.bytes) {
                 rhi::BufferBarrier barrier;
                 barrier.buffer = source ? copy.from : copy.to;
-                barrier.beforeSync = rhi::ResourceSyncState::All;
-                barrier.afterSync = rhi::ResourceSyncState::Copy;
-                barrier.beforeAccess = rhi::ResourceAccessType::Common;
-                barrier.afterAccess = access;
+                barrier.beforeSync = rhi::ResourceSyncState::Copy;
+                barrier.afterSync = rhi::ResourceSyncState::All;
+                barrier.beforeAccess = access;
+                barrier.afterAccess = rhi::ResourceAccessType::Common;
                 bufferBarriers.push_back(barrier);
                 continue;
             }
             rhi::TextureBarrier barrier;
             barrier.texture = source ? copy.from : copy.to;
-            barrier.beforeSync = rhi::ResourceSyncState::All;
-            barrier.afterSync = rhi::ResourceSyncState::Copy;
-            barrier.beforeAccess = rhi::ResourceAccessType::Common;
-            barrier.afterAccess = access;
-            barrier.beforeLayout = rhi::ResourceLayout::Common;
-            barrier.afterLayout = source ? rhi::ResourceLayout::CopySource : rhi::ResourceLayout::CopyDest;
+            barrier.beforeSync = rhi::ResourceSyncState::Copy;
+            barrier.afterSync = rhi::ResourceSyncState::All;
+            barrier.beforeAccess = access;
+            barrier.afterAccess = rhi::ResourceAccessType::Common;
+            barrier.beforeLayout = source ? rhi::ResourceLayout::CopySource : rhi::ResourceLayout::CopyDest;
+            barrier.afterLayout = rhi::ResourceLayout::Common;
             textureBarriers.push_back(barrier);
         }
     const rhi::GlobalBarrier fullBarrier = rhi::FullMemoryBarrier();
-    const auto barriers = [&](bool toCopy) {
-        if (!toCopy) {
-            for (auto& barrier : textureBarriers) {
-                std::swap(barrier.beforeSync, barrier.afterSync);
-                std::swap(barrier.beforeAccess, barrier.afterAccess);
-                std::swap(barrier.beforeLayout, barrier.afterLayout);
-            }
-            for (auto& barrier : bufferBarriers) {
-                std::swap(barrier.beforeSync, barrier.afterSync);
-                std::swap(barrier.beforeAccess, barrier.afterAccess);
-            }
-        }
-        rhi::BarrierBatch batch{};
-        batch.textures = {textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size())};
-        batch.buffers = {bufferBarriers.data(), static_cast<uint32_t>(bufferBarriers.size())};
-        if (!toCopy) batch.globals = {&fullBarrier, 1u};
-        return batch;
-    };
+    rhi::BarrierBatch exitBarriers{};
+    exitBarriers.textures = {textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size())};
+    exitBarriers.buffers = {bufferBarriers.data(), static_cast<uint32_t>(bufferBarriers.size())};
+    exitBarriers.globals = {&fullBarrier, 1u};
     // Timestamps around the copies, for CommitTimings. The barriers the client adds run in a list of their own before them.
     auto& timer = *m_gpuTimer;
     const uint32_t timerSlot = timer.Acquire();
     const bool timed = timerSlot < GpuTimer::kSlots;
     try {
-        // Not cached: the publication names the old backings, which must go once the GPU is done with this batch.
-        const auto signal = context.client->Submit(context.copySlot, accesses, [&](rhi::CommandList& list) {
+        const auto signal = context.client->SubmitExclusive(context.copySlot, accesses, [&](rhi::CommandList& list) {
             if (timed) {
                 list.ResetQueries(timer.pool->GetHandle(), timerSlot * 2, 2);
                 list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2, rhi::Stage::Top);
             }
-            list.Barriers(barriers(true));
             for (const auto& copy : plan) {
                 if (copy.bytes) {
                     list.CopyBufferRegion(copy.to, 0, copy.from, 0, copy.bytes);
@@ -854,11 +839,11 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
                         list.CopyTextureRegion(to, from);
                     }
             }
-            list.Barriers(barriers(false));
+            list.Barriers(exitBarriers);
             if (timed) {
                 list.WriteTimestamp(timer.pool->GetHandle(), timerSlot * 2 + 1, rhi::Stage::Bottom);
                 list.ResolveQueryData(timer.pool->GetHandle(), timerSlot * 2, 2, timer.readback->GetHandle(), uint64_t{timerSlot} * 2 * sizeof(uint64_t));
-            } }, {}, {}, fence, false);
+            } }, {}, fence);
         done = {signal.timeline, signal.value};
         // Read against the graphics queue's progress, which lives with the device, not the client's timeline.
         if (timed)
@@ -905,6 +890,8 @@ size_t Service::Commit(const CommitContext& context) {
         m_followHolds.clear();
         DescriptorHeapManager::GetInstance().RetireRelocated(std::move(held));
     }
+    // What earlier batches held for the GPU goes now: the next batch may be a long time away.
+    if (context.client) context.client->Retire();
     ProcessPoison(context);
     LogVerification();
     ReadGpuTimes();

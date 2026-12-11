@@ -14,7 +14,7 @@
 #include "Render/ResourceRequirements.h"
 
 namespace org::persistent { class GraphProgram; class SynchronousAdmission; }
-namespace org::compiler { class CompileWorkspace; }
+namespace org::compiler { class CompileWorkspace; struct ExecutionTimelinePoint; }
 
 namespace org {
 
@@ -88,6 +88,17 @@ public:
 		std::span<const rhi::TimelinePoint> signals = {}, std::shared_ptr<const void> keepAlive = {},
 		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true);
 
+	// Submits work that takes every resource it lists whole and exclusively (Access::exclusive), and leaves them all in Common. The
+	// barriers and waits come straight from the runtime's ledgers, cell by cell, and no publication is built: its cost is per
+	// resource. For the relocation batch, whose resources are new ones every time.
+	// Each access's state is the one `record` finds the resource in. `record` ends with barriers of its own that take every resource
+	// from there to Common. The submission's barriers wait for every stage, whatever the last use the ledgers know.
+	// List each resource once, with the whole range. Throws, with nothing submitted or recorded, for an aliased, externally immutable
+	// or multi-device resource.
+	// The resources and their current backings are held until the submission finishes. keepAlive and waits: as for Submit.
+	Signal SubmitExclusive(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
+		std::shared_ptr<const void> keepAlive = {}, std::span<const rhi::TimelinePoint> waits = {});
+
 	// Work recorded by Record and not yet submitted. Dropping it unsubmitted drops its commands.
 	struct Recorded;
 	// Submit in two steps, for a caller that records on one thread and submits on another. Record runs `record` now, as Submit
@@ -116,6 +127,13 @@ private:
 	struct PublicationCache;
 	void RetireLocked();
 	SlotState& Slot(uint32_t slot);
+	// Submits a list of a texture's releases on `queue` with a signal of its own, which is added to `waits`.
+	void SubmitReleaseLocked(uint32_t queue, std::span<const rhi::TextureBarrier> textures, std::vector<compiler::ExecutionTimelinePoint>& waits);
+	// The points a submission on `slot` gives its queue to wait for: those on another device relayed, those on its own timeline left out.
+	std::vector<rhi::TimelinePoint> WaitPointsLocked(SlotState& slot, const std::vector<compiler::ExecutionTimelinePoint>& waits);
+	// The exclusive-access check (SetExclusiveCheck). Caller holds the sequencer.
+	void CheckExclusiveLocked(uint32_t slot, const std::vector<std::pair<rhi::ResourceHandle, std::string>>& exclusive,
+		const std::vector<compiler::ExecutionTimelinePoint>& waits);
 
 	Desc m_desc;
 	std::mutex m_mutex;

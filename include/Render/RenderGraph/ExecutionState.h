@@ -120,6 +120,20 @@ struct PreparedExecutionBarrierPlan {
     } homeAcquires;
 };
 
+// The handoff of whole backings to one submission that is no compiled graph (BackingStateAdmissionLedger::AppendWholeHandoff), in
+// the order its barriers run: the releases on other queues (each submitted there ahead, with a signal the submission waits for),
+// then the acquires, then the transitions.
+struct WholeHandoff {
+    struct Release {
+        uint32_t queue = 0;
+        std::vector<rhi::TextureBarrier> textures;
+    };
+    std::vector<Release> releases;
+    std::vector<rhi::TextureBarrier> acquires;
+    std::vector<rhi::TextureBarrier> textures;
+    std::vector<rhi::BufferBarrier> buffers;
+};
+
 // An entry-only plan (BackingStateAdmissionLedger::Prepare's entryOnly) and what the ledger held of each resource its entry steps
 // name when it was made: per resource, whether it had an entry and its fingerprint (its cells and queues). While the ledger holds
 // the same (BackingStateAdmissionLedger::Predicts), Prepare would make this plan again: a frame repeats, so an execution mostly
@@ -312,6 +326,14 @@ public:
     // Seeds a backing the ledger does not hold yet: every cell in `state`, last committed on `queue`. For a texture's first
     // contents, written outside the graphs before its first execution.
     void SeedUniform(rhi::ResourceHandle resource, const CompileResourceShape& shape, const CompileResourceState& state, uint32_t queue);
+    // Adds the barriers that take a whole backing to `after` on queue slot `queue` (of queueCount), read straight from its cells.
+    // For a submission that takes whole backings and is no compiled graph (ExternalClient::SubmitExclusive). seed: the backing's
+    // states while the ledger holds none. Each barrier waits for every stage, not only the last use the ledger knows: a texture may
+    // have readers that do not declare it. Not for aliased, externally immutable or multi-device backings.
+    void AppendWholeHandoff(rhi::ResourceHandle resource, const CompileResourceShape& shape, std::span<const PreparedStateRegion> seed,
+        const CompileResourceState& after, uint32_t queue, uint32_t queueCount, WholeHandoff& out) const;
+    // Every cell of the backing is in `state`, left there by `queue`. Makes its grid when the ledger holds none.
+    void CommitWhole(rhi::ResourceHandle resource, const CompileResourceShape& shape, const CompileResourceState& state, uint32_t queue);
     // The prediction's entries taken anew: what the ledger holds now of each resource the graph's entry steps name.
     void Capture(StatePrediction& prediction, const Schedule& graph, std::span<const PreparedBackingState> initial,
         uint64_t backingSet = 0) const;
@@ -384,8 +406,11 @@ public:
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX, uint64_t backingSet = 0, uint64_t stream = 0);
     bool RetireCompleted(rhi::ResourceHandle resource, const std::map<uint64_t, uint64_t>& completed);
     // Every access the ledger holds of the backing, its writers and readers in every cell, at their points now. Appended to out,
-    // each timeline once at its latest value. For the relocation overlap check (ExternalClient's exclusive accesses).
+    // each timeline once at its latest value. What an exclusive access waits for (ExternalClient::SubmitExclusive and the overlap check).
     void CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const;
+    // The submission at `point` wrote every cell of the backing: every later access on any queue waits for it. With the waits
+    // CollectAccesses gives, the two sides of an exclusive access to a whole backing by a submission that is no compiled graph.
+    void CommitWholeWrite(rhi::ResourceHandle resource, const CompileResourceShape& shape, ExecutionTimelinePoint point);
     size_t BackingCount() const noexcept { return m_accesses.Size(); }
     // Changes to the grids so far (a grid made, grown or gone, closed producers fixed). Steady frames leave it alone.
     uint64_t Changes() const noexcept { return m_changes; }
