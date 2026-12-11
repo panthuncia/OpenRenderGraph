@@ -5,6 +5,7 @@
 
 #include "Managers/Singletons/DeviceManager.h"
 #include "Resources/AllocationRelease.h"
+#include "Resources/Defragmenter.h"
 
 namespace org::memory {
 
@@ -86,6 +87,41 @@ bool AllocatorBudget(rhi::ma::Budget& local, rhi::ma::Budget& nonLocal) noexcept
 bool MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept
 {
     return DeviceManager::GetInstance().MemoryGroupStatistics(group, out);
+}
+
+void RefreshBudget() noexcept
+{
+    if (auto* allocator = DeviceManager::GetInstance().GetAllocator()) {
+        allocator->RefreshBudget();
+    }
+}
+
+void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept
+{
+    if (auto* allocator = DeviceManager::GetInstance().GetAllocator()) {
+        allocator->SetBudgetLimit(segmentGroup, bytes);
+    }
+}
+
+bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept
+{
+    auto* allocator = DeviceManager::GetInstance().GetAllocator();
+    if (!allocator) {
+        return false;
+    }
+    allocator->GetBlockCensus(census);
+    return true;
+}
+
+bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept
+{
+    released = {};
+    auto* allocator = DeviceManager::GetInstance().GetAllocator();
+    if (!allocator || relocation::DefragmentationOpen()) {
+        return false;
+    }
+    released = allocator->ReleaseEmptyBlocks(segmentGroup);
+    return true;
 }
 
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept

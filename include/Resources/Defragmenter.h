@@ -54,6 +54,10 @@ struct DefragmentBudget {
     bool moveBuffers = false;
 };
 
+// Whether a defragmentation campaign holds an allocator defragmentation context. Any thread. Its passes keep block indices, so
+// nothing may free the allocator's empty blocks meanwhile (memory::ReleaseEmptyBlocks checks this).
+bool DefragmentationOpen() noexcept;
+
 // What one DefragmentAtIdle call did.
 struct DefragmentReport {
     uint32_t passes = 0;

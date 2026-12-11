@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -22,6 +23,9 @@ namespace org::relocation {
 namespace {
 
 constexpr double kMiB = 1024.0 * 1024.0;
+
+// Set while the defragmenter holds a defragmentation context (StartCampaign to EndCampaign).
+std::atomic<bool> g_contextOpen{false};
 
 // The device-local block vectors' figures. Committed allocations count as blocks with no free space in them. The PerFrame pool's
 // blocks are left out: the defragmenter never moves into or out of them.
@@ -96,6 +100,10 @@ Defragmenter& Defragmenter::Get() {
     return **instance;
 }
 
+bool DefragmentationOpen() noexcept {
+    return g_contextOpen.load(std::memory_order_seq_cst);
+}
+
 Defragmenter::Defragmenter() = default;
 Defragmenter::~Defragmenter() = default;
 
@@ -136,8 +144,11 @@ void Defragmenter::StartCampaign(rhi::ma::Allocator& allocator, uint64_t slack, 
     desc.flags = rhi::ma::DefragmentationFlagsAlgorithmFull;
     desc.maxBytesPerPass = m_budget.maxBytesPerPass;
     desc.maxAllocationsPerPass = m_budget.maxMovesPerPass;
+    // Set first, so a release of empty blocks on another thread cannot overlap the context's start.
+    g_contextOpen.store(true, std::memory_order_seq_cst);
     allocator.BeginDefragmentation(&desc, &m_context);
     if (!m_context) {
+        g_contextOpen.store(false, std::memory_order_seq_cst);
         spdlog::error("ORG defragmenter: the allocator did not start a defragmentation");
         return;
     }
@@ -163,6 +174,7 @@ void Defragmenter::EndCampaign(const char* why) {
     m_context->GetStats(&stats);
     m_context->ReleaseThis();
     m_context = nullptr;
+    g_contextOpen.store(false, std::memory_order_seq_cst);
     m_armed = false;
     m_nextCheck = m_calls + (std::max)(m_budget.recheckCalls, 1u);
     // Freed no block: the next campaign waits until the slack grew (WantsCall).

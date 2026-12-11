@@ -45,6 +45,22 @@ std::vector<rhi::ma::OwnerMemoryReport> OwnerReport();
 // Any thread. The allocator's figures for video (local) and system (nonLocal) memory. False without an allocator.
 bool AllocatorBudget(rhi::ma::Budget& local, rhi::ma::Budget& nonLocal) noexcept;
 
+// Any thread. Fetches the device's usage and budget for the allocator now (rhi::ma::Allocator::RefreshBudget), so AllocatorBudget
+// sees a budget that changed while nothing allocated.
+void RefreshBudget() noexcept;
+
+// Any thread. For tests: caps the budget the allocator reports for a segment group (rhi::ma::Allocator::SetBudgetLimit; 0 removes
+// the cap), as on a card with less memory or with another application holding some.
+void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept;
+
+// Any thread. The allocator's blocks per segment group (index 0 video memory, 1 system memory). False without an allocator.
+bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
+
+// Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
+// each pool keeps in reserve included. False, freeing nothing, without an allocator or while a defragmentation campaign holds
+// the allocator's defragmentation context.
+bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
+
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept;
 
