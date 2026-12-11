@@ -21,6 +21,8 @@ public:
         m_hasLayout = true;
         m_mipLevels = 1;
         m_arraySize = 1;
+        // An import's contents are owned outside the graph and outlive any frame.
+        SetContentLifetime(rhi::ContentLifetime::Persistent);
         m_description.format = format;
         m_description.imageDimensions.push_back({ width, height, 0, 0 });
         ResetToUndefined();

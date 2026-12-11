@@ -13,6 +13,8 @@ ExternalBufferResource::ExternalBufferResource(
 	m_hasLayout = false;
 	m_mipLevels = 1;
 	m_arraySize = 1;
+	// An import's contents are owned outside the graph and outlive any frame.
+	SetContentLifetime(rhi::ContentLifetime::Persistent);
 }
 
 std::shared_ptr<ExternalBufferResource> ExternalBufferResource::CreateShared(

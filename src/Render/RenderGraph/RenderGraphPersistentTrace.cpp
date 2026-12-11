@@ -186,6 +186,9 @@ std::shared_ptr<const ScheduleTrace> RenderGraph::TraceSelectedSchedule(uint32_t
 		if (!concrete) return facts;
 		facts.objectId = concrete->GetGlobalResourceID();
 		facts.aliasCandidate = IsPersistentAliasCandidate(concrete);
+		const auto lifetime = concrete->GetContentLifetime();
+		facts.acrossFrames = lifetime == rhi::ContentLifetime::History || lifetime == rhi::ContentLifetime::Persistent ||
+			lifetime == rhi::ContentLifetime::Static;
 		uint64_t bytes = 0;
 		if (concrete->TryGetBufferByteSize(bytes)) {
 			facts.bytes = bytes;

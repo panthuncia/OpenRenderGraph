@@ -16,7 +16,8 @@ struct ScheduleTrace;
 //
 // Each epoch's graph orders its own passes, so a read inside one epoch always follows its writer. Between epochs nothing
 // orders them but the epoch order itself. The check lists every epoch's passes in that order and reports:
-// - a read whose first writer is a later epoch, unless the resource is the previous frame's;
+// - a read whose first writer is a later epoch, unless the resource's contents outlive the frame (its content lifetime is
+//   History, Persistent or Static), so the read sees the previous frame's write;
 // - a transient read with no writer in its own epoch, in the epochs that require one, since a writer absent from the
 //   build leaves the reader with whatever the memory held;
 // - a use of a frame transient outside its derived span, or a first use that reads it, since its bytes hold another
@@ -28,6 +29,9 @@ struct ReadOrderPass {
 	uint32_t position = 0;  // the epoch's index in the epoch order
 	std::string name;
 	std::vector<std::string> reads, writes;  // resource names, each once, in access order
+	// The resources it uses whose contents outlive the frame (ScheduleTrace::Resource::acrossFrames). A read of one may come
+	// before its writer, since it reads the previous frame's contents.
+	std::vector<std::string> acrossFrames;
 };
 
 // Appends trace's passes in plan order (by batch, then position), at `position` in the epoch order. A resource
@@ -53,10 +57,10 @@ struct ReadOrderInputs {
 	// Whether reads at this position may name resources only later positions write, such as outputs an epoch declares
 	// for later epochs to fill. They are counted, not reported.
 	std::function<bool(uint32_t position)> allowsLaterWriter;
-	// Whether a resource is read from the previous frame, so a later writer is expected.
-	std::function<bool(std::string_view name)> previousFrame;
 	// Whether a resource is transient within a frame.
 	std::function<bool(std::string_view name)> transient;
+	// The lifetime check: list the resources kept across frames that the frame writes before reading (ReadOrderReport::writtenFirst).
+	bool lifetimeCheck = false;
 	// A frame transient's group and span, or none for any other resource.
 	std::function<std::optional<ReadOrderTransient>(std::string_view name)> frameTransient;
 };
@@ -77,9 +81,12 @@ struct ReadOrderFinding {
 
 struct ReadOrderReport {
 	std::vector<ReadOrderFinding> findings;  // unwritten transients, then later writers, then frame transients, each in pass order
-	uint32_t previousInputs = 0;  // distinct resources read from the previous frame
+	uint32_t previousInputs = 0;  // distinct resources read from the previous frame (acrossFrames reads a later pass writes)
 	uint32_t outsideInputs = 0;   // distinct resources read that no pass writes
-	uint32_t laterDeclared = 0;   // distinct resources read where allowsLaterWriter holds and only later positions write
+	uint32_t laterDeclared = 0;
+	// With ReadOrderInputs::lifetimeCheck: the resources kept across frames whose first use in the frame is a pass that writes
+	// without reading them, in pass order. They never read the previous frame's contents, so a Transient lifetime would do.
+	std::vector<std::string> writtenFirst;   // distinct resources read where allowsLaterWriter holds and only later positions write
 };
 
 // Checks passes, listed in epoch order. Each finding is reported once: per resource for unwritten transients, later

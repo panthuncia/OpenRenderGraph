@@ -33,7 +33,11 @@ void AppendReadOrderPasses(uint32_t position, const ScheduleTrace& trace, std::v
 		for (const auto& access : pass->accesses) {
 			auto name = ResourceName(trace, access.resource);
 			auto& list = access.write ? entry.writes : entry.reads;
-			if (std::ranges::find(list, name) == list.end()) list.push_back(std::move(name));
+			if (std::ranges::find(list, name) != list.end()) continue;
+			if (access.resource < trace.resources.size() && trace.resources[access.resource].acrossFrames &&
+				std::ranges::find(entry.acrossFrames, name) == entry.acrossFrames.end())
+				entry.acrossFrames.push_back(name);
+			list.push_back(std::move(name));
 		}
 		out.push_back(std::move(entry));
 	}
@@ -68,7 +72,7 @@ ReadOrderReport CheckReadOrder(std::span<const ReadOrderPass> passes, const Read
 				continue;
 			}
 			if (passes[writer->second].position <= passes[i].position) continue;
-			if (Holds(inputs.previousFrame, name)) {
+			if (std::ranges::find(passes[i].acrossFrames, name) != passes[i].acrossFrames.end()) {
 				previous.insert(name);
 				continue;
 			}
@@ -96,6 +100,19 @@ ReadOrderReport CheckReadOrder(std::span<const ReadOrderPass> passes, const Read
 		};
 		for (const auto& name : pass.writes) check(name, true);
 		for (const auto& name : pass.reads) check(name, std::ranges::find(pass.writes, name) != pass.writes.end());
+	}
+	// The lifetime check: a resource kept across frames whose first use in the frame is a pass that writes it without reading it
+	// never reads the previous frame's contents, so it need not keep them.
+	if (inputs.lifetimeCheck) {
+		std::set<std::string, std::less<>> used;
+		for (const auto& pass : passes) {
+			for (const auto& name : pass.reads) used.insert(name);
+			for (const auto& name : pass.writes) {
+				if (!used.insert(name).second) continue;
+				if (std::ranges::find(pass.acrossFrames, name) != pass.acrossFrames.end() && std::ranges::find(pass.reads, name) == pass.reads.end())
+					report.writtenFirst.push_back(name);
+			}
+		}
 	}
 	report.previousInputs = static_cast<uint32_t>(previous.size());
 	report.outsideInputs = static_cast<uint32_t>(outside.size());

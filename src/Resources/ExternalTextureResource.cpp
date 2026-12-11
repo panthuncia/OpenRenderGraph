@@ -72,6 +72,9 @@ std::shared_ptr<ExternalTextureResource> ExternalTextureResource::CreateShared(
         resource.Get().GetHandle(), description.imageDimensions[0].width, description.imageDimensions[0].height));
     result->m_resource = std::move(resource);
 	result->m_description = description;
+	// The importer may state the lifetime; otherwise an import's contents are owned outside the graph and persist.
+	if (description.contentLifetime != rhi::ContentLifetime::Unspecified)
+		result->SetContentLifetime(description.contentLifetime);
     result->m_mipLevels = static_cast<uint16_t>((std::max)(size_t{ 1 }, description.imageDimensions.size()));
     result->m_arraySize = static_cast<uint16_t>(description.isCubemap ? 6u * description.arraySize :
         (description.isArray ? description.arraySize : 1u));

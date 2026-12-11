@@ -23,6 +23,7 @@ struct ScheduleTraceNames {
         uint64_t objectId = 0;
         bool aliasCandidate = false;
         uint64_t bytes = 0;
+        bool acrossFrames = false;  // ScheduleTrace::Resource::acrossFrames
     };
     std::function<ResourceFacts(uint32_t slotIndex)> resourceFacts;
 };

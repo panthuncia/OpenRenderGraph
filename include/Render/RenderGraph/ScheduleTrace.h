@@ -81,6 +81,9 @@ struct ScheduleTrace {
         uint64_t objectId = 0;
         bool aliasCandidate = false;
         uint64_t bytes = 0;
+        // Whether the concrete resource's contents outlive the frame: its content lifetime (Resource::GetContentLifetime)
+        // is History, Persistent or Static. Filled by RenderGraph::TraceSelectedSchedule only.
+        bool acrossFrames = false;
     };
 
     std::string label;           // the executable's: "frame" or "epoch <n>"

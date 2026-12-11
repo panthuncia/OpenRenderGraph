@@ -102,6 +102,8 @@ ExternalBackingResource::ExternalBackingResource(std::unique_ptr<GpuBufferBackin
     m_hasLayout = false;
     m_mipLevels = 1;
     m_arraySize = 1;
+    // An adopted backing's contents are owned outside the graph and outlive any frame.
+    SetContentLifetime(rhi::ContentLifetime::Persistent);
 }
 
 ExternalBackingResource::~ExternalBackingResource() = default;
