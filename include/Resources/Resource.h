@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <memory>
@@ -398,6 +399,13 @@ public:
 	void SetContentAcrossRuns(bool keep) noexcept { m_contentAcrossRuns = keep; }
 	/** @brief Whether the resource keeps its contents between the runs of a repeated epoch (SetContentAcrossRuns). */
 	bool ContentAcrossRuns() const noexcept { return m_contentAcrossRuns; }
+	/**
+	 * @brief How long the resource's contents live (rhi::ContentLifetime). Every created resource states one: a texture in its
+	 * TextureDescription, a buffer in its factory. Relocation reads it: what a move copies, and when the switch may happen.
+	 * Sealing a resource (BackedResource::SetRelocationClass(ReadOnly)) sets Static.
+	 */
+	rhi::ContentLifetime GetContentLifetime() const noexcept { return m_contentLifetime.load(std::memory_order_acquire); }
+	void SetContentLifetime(rhi::ContentLifetime lifetime) noexcept { m_contentLifetime.store(lifetime, std::memory_order_release); }
 	void AddAliasedResource(Resource* resource) {
 		m_aliasedResources.push_back(resource);
 	}
@@ -461,6 +469,7 @@ private:
 	GraphOwnership m_graphOwnership = GraphOwnership::GraphManaged;
 	bool m_hostHome = false;
 	bool m_contentAcrossRuns = false;
+	std::atomic<rhi::ContentLifetime> m_contentLifetime{rhi::ContentLifetime::Unspecified};
 	ECSEntityHandle m_ecsEntity; // For access through ECS queries without dereferencing Flecs during teardown
 
     //friend class RenderGraph;

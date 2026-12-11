@@ -422,7 +422,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
     auto device = DeviceManager::GetInstance().GetDevice();
     try {
         if (!poison.pattern) {
-            auto desc = rhi::helpers::ResourceDesc::Buffer(Poison::kPatternBytes, rhi::HeapType::Upload, {}, "ORG relocation poison pattern");
+            auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, Poison::kPatternBytes, rhi::HeapType::Upload, {}, "ORG relocation poison pattern");
             if (rhi::Failed(device.CreateCommittedResource(desc, poison.pattern)) || !poison.pattern)
                 throw std::runtime_error("the pattern buffer could not be made");
             void* data = nullptr;
@@ -439,7 +439,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
             const auto* allocation = release.allocation.Get();
             const auto heap = allocation ? allocation->GetHeap() : rhi::HeapHandle{};
             if (heap.valid()) {
-                auto desc = rhi::helpers::ResourceDesc::Buffer(allocation->GetSize(), rhi::HeapType::DeviceLocal, {}, "ORG relocation poison");
+                auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, allocation->GetSize(), rhi::HeapType::DeviceLocal, {}, "ORG relocation poison");
                 if (rhi::Failed(device.CreatePlacedResource(heap, allocation->GetOffset(), desc, kept.alias))) kept.alias.Reset();
             }
             kept.release = std::move(release);

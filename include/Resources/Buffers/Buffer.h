@@ -26,17 +26,19 @@ public:
         bool createNonShaderVisibleUAV = false;
     };
 
-    static std::shared_ptr<Buffer> CreateShared(rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess = false) {
-        auto buffer = std::shared_ptr<Buffer>(new Buffer(accessType, bufferSize, unorderedAccess, true));
+    // Each factory takes the buffer's content lifetime first (Resource::GetContentLifetime): how long its contents live.
+    static std::shared_ptr<Buffer> CreateShared(rhi::ContentLifetime lifetime, rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess = false) {
+        auto buffer = std::shared_ptr<Buffer>(new Buffer(lifetime, accessType, bufferSize, unorderedAccess, true));
         buffer->NoteRelocationOwner();
         return buffer;
     }
 
-    static std::shared_ptr<Buffer> CreateSharedUnmaterialized(rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess = false) {
-        return std::shared_ptr<Buffer>(new Buffer(accessType, bufferSize, unorderedAccess, false));
+    static std::shared_ptr<Buffer> CreateSharedUnmaterialized(rhi::ContentLifetime lifetime, rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess = false) {
+        return std::shared_ptr<Buffer>(new Buffer(lifetime, accessType, bufferSize, unorderedAccess, false));
     }
 
     static std::shared_ptr<Buffer> CreateUnmaterializedStructuredBuffer(
+        rhi::ContentLifetime lifetime,
         uint32_t numElements,
         uint32_t elementSize,
         bool unorderedAccess,
@@ -52,7 +54,7 @@ public:
         uint64_t bufferSize = layout.bufferSize;
         uint64_t counterOffset = layout.counterOffset;
 
-        auto buffer = CreateSharedUnmaterialized(accessType, bufferSize, unorderedAccess);
+        auto buffer = CreateSharedUnmaterialized(lifetime, accessType, bufferSize, unorderedAccess);
 
         buffer->m_structuredParams = StructuredBufferParams{
             .numElements = numElements,
@@ -100,7 +102,7 @@ public:
     // name, but without a backing. Once resized and materialized, it is the next version of a growing buffer (VersionedBuffer).
     // This way nothing changes in place.
     std::shared_ptr<Buffer> UnmaterializedLike() const {
-        auto buffer = CreateSharedUnmaterialized(m_accessType, m_bufferSize, m_unorderedAccess);
+        auto buffer = CreateSharedUnmaterialized(GetContentLifetime(), m_accessType, m_bufferSize, m_unorderedAccess);
         buffer->m_structuredParams = m_structuredParams;
         buffer->SetMemoryGroup(GetMemoryGroup());
         if (m_descriptorRequirements) buffer->SetDescriptorRequirements(*m_descriptorRequirements);
@@ -179,8 +181,8 @@ private:
         uint64_t counterOffset = 0;
     };
 
-    Buffer(rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess, bool materialize)
-        : BufferBase(accessType, bufferSize, unorderedAccess, materialize) {
+    Buffer(rhi::ContentLifetime lifetime, rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess, bool materialize)
+        : BufferBase(lifetime, accessType, bufferSize, unorderedAccess, materialize) {
     }
 
     static uint32_t ClampToUint32(uint64_t value, const char* what) {

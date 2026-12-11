@@ -85,7 +85,7 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	// 32-bit words, read as a ByteAddressBuffer. The host writes it and never reads it back, because device-local
 	// host-visible memory is write-combined.
 	const bool host = chunk->memory == OversizeMemory::Host;
-	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
+	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
 	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
 	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
 	chunk->buffer->Materialize();

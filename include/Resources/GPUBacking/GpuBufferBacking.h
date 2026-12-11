@@ -21,7 +21,9 @@ namespace org {
 
 class GpuBufferBacking {
 public:
+	// lifetime: how long the buffer's contents live (rhi::ResourceDesc::contentLifetime). BasicRHI refuses Unspecified.
 	static std::unique_ptr<GpuBufferBacking> CreateUnique(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,
@@ -30,11 +32,12 @@ public:
 		bool shared = false,
 		rhi::ResourceFlags extraFlags = rhi::RF_None,
 		MemoryGroup group = MemoryGroup::Default) {
-		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group));
+		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group));
 		return sp;
 	}
 
 	static std::unique_ptr<GpuBufferBacking> CreateUnique(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,
@@ -42,7 +45,7 @@ public:
 		bool unorderedAccess = false,
 		const char* name = nullptr,
 		rhi::ResourceFlags extraFlags = rhi::RF_None) {
-		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(accessType, bufferSize, owningResourceID, unorderedAccess, name, &placement, false, extraFlags));
+		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, &placement, false, extraFlags));
 		return sp;
 	}
 
@@ -99,6 +102,7 @@ public:
 private:
 
 	GpuBufferBacking(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,

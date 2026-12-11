@@ -35,8 +35,9 @@ void CountAdoption(const org::VersionedResource&, const org::ResourceVersion& ve
 }
 
 int TestAdoptionObserver() {
-    const auto makeBuffer = [] { return org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes); };
+    const auto makeBuffer = [] { return org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes); };
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.imageDimensions = {{kCount, 1, 0, 0}};
     description.format = rhi::Format::R32_UInt;
     description.channels = 1;

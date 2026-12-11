@@ -141,8 +141,8 @@ struct Run {
 // immutable resource. Needs live descriptor heaps (a graph).
 // withViews: capture a real view of an externally immutable buffer too (Vulkan run; the D3D12 run checks the refusals).
 int TestUndeclaredReads(bool withViews) {
-    auto buffer = withViews ? org::Buffer::CreateUnmaterializedStructuredBuffer(kCount, sizeof(uint32_t), false)
-        : org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
+    auto buffer = withViews ? org::Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, kCount, sizeof(uint32_t), false)
+        : org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
     buffer->SetName("share.bindless");
     if (withViews) buffer->Materialize();
     auto& descriptors = org::DescriptorHeapManager::GetInstance();
@@ -168,12 +168,12 @@ int TestUndeclaredReads(bool withViews) {
 int RunScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, org::RenderGraph::SharingChangePolicy policy) {
     using Policy = org::RenderGraph::SharingChangePolicy;
     Buffers buffers;
-    buffers.value = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    buffers.fill = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    buffers.x = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    buffers.x2 = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    buffers.y = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    buffers.readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    buffers.value = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    buffers.fill = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    buffers.x = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    buffers.x2 = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    buffers.y = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    buffers.readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     buffers.value->SetName("share.value"); buffers.fill->SetName("share.fill-source");
     buffers.x->SetName("share.x"); buffers.x2->SetName("share.x2"); buffers.y->SetName("share.y");
     buffers.readback->SetName("share.readback");
@@ -324,8 +324,8 @@ int RunRelowerScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& 
     const auto makeJob = [&] {
         auto job = std::make_shared<Job>();
         job->value = ++next;
-        job->source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-        job->destination = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+        job->source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+        job->destination = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
         job->source->SetName("relower.source"); job->destination->SetName("relower.destination");
         ENSURE(Write(*job->source, job->value));
         return job;
@@ -405,9 +405,9 @@ private:
 
 int RunRedeclareScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     auto pass = std::make_shared<RedeclarePass>();
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto first = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
-    auto second = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto first = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
+    auto second = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     source->SetName("redeclare.source"); first->SetName("redeclare.first"); second->SetName("redeclare.second");
     pass->source = source;
     pass->destination = first;
@@ -498,11 +498,11 @@ private:
 int RunRebindSlotScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     org::RenderGraph::SharingChangePolicy policy) {
     using Policy = org::RenderGraph::SharingChangePolicy;
-    auto value = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto privateA = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
-    auto privateB = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
-    auto shared = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    auto value = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto privateA = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
+    auto privateB = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
+    auto shared = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     value->SetName("rebind.value"); privateA->SetName("rebind.private-a"); privateB->SetName("rebind.private-b");
     shared->SetName("rebind.shared"); readback->SetName("rebind.readback");
     auto write = std::make_shared<RebindCopyPass>(value, privateA);
@@ -632,12 +632,12 @@ private:
 };
 
 int RunRemapScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
     source->SetName("remap.source");
     ListResolver resolver;
     std::vector<std::shared_ptr<org::Buffer>> members;
     const auto addMember = [&] {
-        members.push_back(org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes));
+        members.push_back(org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes));
         members.back()->SetName("remap.member");
         resolver.state->members.push_back(members.back());
         ++resolver.state->version;
@@ -749,12 +749,13 @@ private:
 int RunVersionedScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     const auto valueOf = [](uint32_t frame) { return 0x9100u + frame; };
     const auto makeSource = [](uint32_t value) {
-        auto buffer = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
+        auto buffer = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
         buffer->SetName("versioned.source");
         ENSURE(Write(*buffer, value));
         return buffer;
     };
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.imageDimensions = {{kCount, 1, 0, 0}};
     description.format = rhi::Format::R32_UInt;
     description.channels = 1;
@@ -762,10 +763,10 @@ int RunVersionedScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
     {
         auto source = org::VersionedBuffer::Create(makeSource(valueOf(0)));
         firstVersion = source->Current();
-        auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+        auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
         auto texture = org::VersionedTexture::Create(org::PixelBuffer::CreateShared(description));
-        auto upload = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-        auto textureReadback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+        auto upload = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+        auto textureReadback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
         readback->SetName("versioned.readback"); upload->SetName("versioned.upload"); textureReadback->SetName("versioned.texture-readback");
         org::GraphHost host({.runtime = runtime});
         host.AddExtension("test.versioned", [&] {
@@ -846,6 +847,7 @@ private:
 // with the version at one boundary. From then the copies cover the new slices and the read sees the last of them.
 int RunArraySizeScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.imageDimensions = {{kCount, 1, 0, 0}};
     description.format = rhi::Format::R32_UInt;
     description.channels = 1;
@@ -853,8 +855,8 @@ int RunArraySizeScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
     description.arraySize = 2;
     {
         auto texture = org::VersionedTexture::Create(org::PixelBuffer::CreateShared(description));
-        auto upload = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-        auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+        auto upload = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+        auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
         upload->SetName("array.upload"); readback->SetName("array.readback");
         org::GraphHost host({.runtime = runtime});
         host.AddExtension("test.array-size", [&] {
@@ -911,8 +913,8 @@ int RunArraySizeScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
 
 // Both opt-ins at once is refused: rebinding applies new backings at once, while declared-work passes keep old work.
 int TestRebindOptInsExclusive(const std::shared_ptr<org::Runtime>& runtime) {
-    auto value = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto target = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    auto value = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto target = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     auto write = std::make_shared<RebindCopyPass>(value, target, true);
     bool refused = false;
     try {
@@ -929,8 +931,8 @@ int TestRebindOptInsExclusive(const std::shared_ptr<org::Runtime>& runtime) {
 // retires it after the GPU finished. A callback added after that runs at once.
 int RunExecutionHandleScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     auto pass = std::make_shared<RedeclarePass>();
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto destination = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto destination = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     source->SetName("handle.source"); destination->SetName("handle.destination");
     pass->source = source;
     pass->destination = destination;
@@ -964,10 +966,10 @@ int RunExecutionHandleScenario(rhi::Device device, const std::shared_ptr<org::Ru
 // with no CPU wait between them, so the runtime must order the consumer after the producer across graphs and queues.
 // Binding other buffers of the same shape builds nothing. The cache returns the compiled graph for a known key.
 int RunGraphDescScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
-    auto first = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    auto second = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
+    auto first = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    auto second = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
     source->SetName("desc.source"); readback->SetName("desc.readback"); first->SetName("desc.first"); second->SetName("desc.second");
     const auto revision = [](org::JobGraph& graph) -> uint64_t {
         const auto snapshot = graph.Graph() ? graph.Graph()->GetPersistentScheduleSnapshot() : nullptr;
@@ -1026,10 +1028,10 @@ int RunGraphDescScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
 // rebinding keeps the compiled graph, a second Prepare before Submit is refused, and with two slots a third execution
 // reuses the first slot once the GPU has finished it (no device wait between executions).
 int RunGraphInstanceScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
-    auto first = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    auto second = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
+    auto first = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    auto second = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
     source->SetName("instance.source"); readback->SetName("instance.readback");
     first->SetName("instance.first"); second->SetName("instance.second");
     {
@@ -1084,6 +1086,7 @@ int RunGraphInstanceScenario(rhi::Device device, const std::shared_ptr<org::Runt
 // descriptor snapshot").
 int RunCaptureDuringReplacementScenario() {
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.imageDimensions = {{64, 64, 0, 0}};
     description.format = rhi::Format::R8G8B8A8_UNorm;
     description.channels = 4;

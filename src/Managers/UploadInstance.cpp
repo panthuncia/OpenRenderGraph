@@ -148,7 +148,7 @@ UploadInstance::UploadPagePtr UploadInstance::CreatePage(size_t size, bool dedic
 	page->capacity = (std::max)(size, m_pageSize);
 	page->dedicated = dedicated;
 	page->index = m_nextPageIndex++;
-	page->buffer = Buffer::CreateShared(rhi::HeapType::Upload, page->capacity, false);
+	page->buffer = Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, page->capacity, false);
 	page->buffer->SetName(m_debugName + " page");
 	{
 		std::lock_guard lock(m_pageLifetimeTraceMutex);

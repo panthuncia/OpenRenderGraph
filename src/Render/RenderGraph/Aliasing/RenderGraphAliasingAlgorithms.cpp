@@ -179,7 +179,7 @@ void RenderGraph::BuildMemoryIntrospectionFrameGraphSnapshot(
 
 namespace {
 	rhi::ResourceDesc BuildAliasBufferResourceDesc(uint64_t sizeBytes, bool unorderedAccess, rhi::HeapType heapType) {
-		auto desc = rhi::helpers::ResourceDesc::Buffer(sizeBytes);
+		auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, sizeBytes);
 		desc.heapType = heapType;
 		if (unorderedAccess) {
 			desc.resourceFlags |= rhi::ResourceFlags::RF_AllowUnorderedAccess;

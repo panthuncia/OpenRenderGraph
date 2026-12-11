@@ -41,7 +41,7 @@ struct Harness {
 };
 
 std::shared_ptr<org::ExternalBufferResource> MakeDeviceBuffer(rhi::Device& device, uint64_t bytes, const char* name) {
-    auto desc = rhi::helpers::ResourceDesc::Buffer(bytes, rhi::HeapType::DeviceLocal, {}, name);
+    auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, rhi::HeapType::DeviceLocal, {}, name);
     desc.queueSharing = rhi::QueueSharing::Concurrent;
     rhi::ResourcePtr resource;
     if (rhi::Failed(device.CreateCommittedResource(desc, resource)) || !resource) return {};
@@ -53,7 +53,7 @@ int ReadBack(Harness& h, const std::shared_ptr<org::ExternalBufferResource>& sou
     const org::TrackedUploadTicket& ticket, std::vector<uint8_t>& out) {
     rhi::ResourcePtr readback;
     CHECK(!rhi::Failed(h.device->CreateCommittedResource(
-        rhi::helpers::ResourceDesc::Buffer(bytes, rhi::HeapType::Readback, {}, "CopyQueueUploadReadback"), readback)));
+        rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, rhi::HeapType::Readback, {}, "CopyQueueUploadReadback"), readback)));
     rhi::CommandAllocatorPtr allocator;
     rhi::CommandListPtr list;
     CHECK(!rhi::Failed(h.device->CreateCommandAllocator(rhi::QueueKind::Graphics, allocator)));
@@ -203,7 +203,7 @@ int TestSignalEntries(Harness& h) {
     CHECK(!rhi::Failed(h.device->CreateTimeline(*timeline, 0, "CopyQueueUploadFrameValues")) && *timeline);
     rhi::ResourcePtr readback;
     CHECK(!rhi::Failed(h.device->CreateCommittedResource(
-        rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::Readback, {}, "CopyQueueUploadSignalReadback"), readback)));
+        rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Readback, {}, "CopyQueueUploadSignalReadback"), readback)));
     rhi::CommandAllocatorPtr allocator;
     rhi::CommandListPtr list;
     CHECK(!rhi::Failed(h.device->CreateCommandAllocator(rhi::QueueKind::Graphics, allocator)));
@@ -248,12 +248,13 @@ int TestSignalEntries(Harness& h) {
 
 std::shared_ptr<org::ExternalTextureResource> MakeTexture(rhi::Device& device, uint32_t width, uint32_t height, uint16_t mips,
     rhi::QueueSharing sharing, const char* name) {
-    auto desc = rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R32G32B32A32_Float, rhi::HeapType::DeviceLocal, width, height, mips, 1, 1,
+    auto desc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32G32B32A32_Float, rhi::HeapType::DeviceLocal, width, height, mips, 1, 1,
         rhi::ResourceLayout::Undefined, nullptr, {}, name);
     desc.queueSharing = sharing;
     rhi::ResourcePtr resource;
     if (rhi::Failed(device.CreateCommittedResource(desc, resource)) || !resource) return {};
     org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Transient;
     description.format = rhi::Format::R32G32B32A32_Float;
     description.queueSharing = sharing;
     for (uint32_t mip = 0; mip < mips; ++mip) description.imageDimensions.push_back({ (std::max)(1u, width >> mip), (std::max)(1u, height >> mip), 0, 0 });
@@ -271,7 +272,7 @@ int ReadTexture(Harness& h, org::Resource& texture, uint32_t mips, rhi::Resource
     const auto info = h.device->GetCopyableFootprints(range, footprints.data(), mips);
     CHECK(info.count == mips);
     rhi::ResourcePtr staging;
-    CHECK(!rhi::Failed(h.device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(info.totalBytes,
+    CHECK(!rhi::Failed(h.device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, info.totalBytes,
         fill ? rhi::HeapType::Upload : rhi::HeapType::Readback, {}, "CopyQueueTextureStaging"), staging)));
     void* mapped = nullptr;
     if (fill) {

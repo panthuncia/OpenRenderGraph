@@ -82,6 +82,12 @@ PixelBuffer::PixelBuffer(const TextureDescription& desc, bool materialize)
     m_mipLevels = ResolveTextureMipLevels(BackingDescription());
     m_arraySize = desc.isCubemap ? 6u * desc.arraySize : (desc.isArray ? desc.arraySize : 1u);
     RequireValidMultisampling(desc, m_mipLevels);
+    // Every texture states how long its contents live; BasicRHI would refuse its backing later, far from here.
+    if (desc.contentLifetime == rhi::ContentLifetime::Unspecified)
+        throw std::invalid_argument(fmt::format("A {}x{} texture of format {} was described without a content lifetime "
+            "(TextureDescription::contentLifetime)", desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].width,
+            desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].height, static_cast<uint32_t>(desc.format)));
+    SetContentLifetime(desc.contentLifetime);
     if (materialize) {
         Materialize();
     }
@@ -176,6 +182,7 @@ bool PixelBuffer::TryGetRHIResourceDesc(rhi::ResourceDesc& outDesc) const {
 	}
 	outDesc = {};
 	outDesc.type = rhi::ResourceType::Texture2D;
+	outDesc.contentLifetime = m_desc.contentLifetime;
 	outDesc.heapType = rhi::HeapType::DeviceLocal;
 	outDesc.texture.format = m_desc.format;
 	outDesc.texture.width = width;

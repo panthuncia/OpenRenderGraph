@@ -1892,6 +1892,7 @@ int main() {
         auto invalid = native.BeginEdit(); contract.minimumBufferBytes = 1024;
         CHECK(Rejects([&] { invalid.SetNativeBindingContract(slot,contract); }));
         rhi::ResourceDesc texture{};
+        texture.contentLifetime = rhi::ContentLifetime::Transient;
         texture.type = rhi::ResourceType::Texture2D;
         texture.texture = {rhi::Format::R32_Float,64,32,3,2,1};
         const rhi::Format formats[]{rhi::Format::R32_Float,rhi::Format::R32_UInt};
@@ -1953,6 +1954,7 @@ int main() {
             if (!graph.Install(ready)) throw std::logic_error("Failed native view test installation");
         };
         rhi::ResourceDesc buffer{};
+        buffer.contentLifetime = rhi::ContentLifetime::Transient;
         buffer.type = rhi::ResourceType::Buffer; buffer.buffer.sizeBytes = 4096;
         publish(buffer,org::BindlessViewKind::ConstantBuffer);
         publish(buffer,org::BindlessViewKind::ShaderResource);
@@ -1967,6 +1969,7 @@ int main() {
         buffer.resourceFlags = rhi::ResourceFlags::RF_DenyShaderResource;
         CHECK(Rejects([&] { publish(buffer,org::BindlessViewKind::ShaderResource); }));
         rhi::ResourceDesc texture{};
+        texture.contentLifetime = rhi::ContentLifetime::Transient;
         texture.type = rhi::ResourceType::Texture2D; texture.texture = {rhi::Format::R32_Float,16,16,1,1,1};
         publish(texture,org::BindlessViewKind::ShaderResource);
         CHECK(Rejects([&] { publish(texture,org::BindlessViewKind::ConstantBuffer); }));

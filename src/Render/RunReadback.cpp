@@ -292,7 +292,7 @@ private:
 
 // Null, after the error, when it cannot be made.
 std::shared_ptr<Buffer> MakeReadbackBuffer(const RunReadback::State& state, uint64_t bytes) {
-	auto buffer = Buffer::CreateShared(rhi::HeapType::Readback, bytes);
+	auto buffer = Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, bytes);
 	if (!buffer) {
 		state.Fail(std::format("the buffer {} ({} bytes) could not be made", state.name, bytes));
 		return nullptr;

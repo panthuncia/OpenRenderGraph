@@ -14,6 +14,7 @@
 namespace org {
 
 GpuBufferBacking::GpuBufferBacking(
+	const rhi::ContentLifetime lifetime,
 	const rhi::HeapType accessType,
 	const uint64_t bufferSize,
 	uint64_t owningResourceID,
@@ -26,7 +27,7 @@ GpuBufferBacking::GpuBufferBacking(
     m_accessType = accessType;
     if (aliasPlacement && !aliasPlacement->heap) throw std::invalid_argument("Missing alias heap owner");
 
-    rhi::ResourceDesc desc = rhi::helpers::ResourceDesc::Buffer(bufferSize);
+    rhi::ResourceDesc desc = rhi::helpers::ResourceDesc::Buffer(lifetime, bufferSize);
     // Buffers are often used from more than one queue, for example by frame
     // uploads, copy-queue streaming and readbacks. They carry no compression
     // metadata that concurrent sharing could cost. So every graph buffer is

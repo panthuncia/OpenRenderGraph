@@ -772,7 +772,7 @@ static int Run(int argc, char** argv) {
 					.destroyRetiredGraphsDetached = true});
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -781,7 +781,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetName("test.scratch");
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -834,7 +834,7 @@ static int Run(int argc, char** argv) {
 				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1}});
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -843,7 +843,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetName("test.scratch");
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -957,7 +957,7 @@ static int Run(int argc, char** argv) {
 				host.SetExplicitBuilds(true);
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -966,7 +966,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetName("test.scratch");
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1142,7 +1142,7 @@ static int Run(int argc, char** argv) {
 					REQUIRE(stageBoth("test: a set one change spoils"), "both epochs staged again");
 					const auto kept0 = host.StagedGeneration(0), kept1 = host.StagedGeneration(1);
 					const auto running0 = host.BuildGeneration(0), running1 = host.BuildGeneration(1);
-					auto target = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+					auto target = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 					org::BufferBase::DescriptorRequirements targetViews{};
 					targetViews.createUAV = true;
 					targetViews.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1151,8 +1151,8 @@ static int Run(int argc, char** argv) {
 					target->SetName("test.versioned.target");
 					target->Materialize();
 					auto versioned = org::VersionedBuffer::Create(target);
-					auto unrelated = org::VersionedBuffer::Create(org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes));
-					auto versionedInput = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+					auto unrelated = org::VersionedBuffer::Create(org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes));
+					auto versionedInput = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 					org::BufferBase::DescriptorRequirements versionedInputViews{};
 					versionedInputViews.createSRV = true;
 					versionedInputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1288,7 +1288,7 @@ static int Run(int argc, char** argv) {
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
 				const auto makeScratch = [&](uint32_t epoch, uint64_t bytes) {
-					auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, bytes, true);
+					auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, bytes, true);
 					org::BufferBase::DescriptorRequirements requirements{};
 					requirements.createUAV = true;
 					requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1305,7 +1305,7 @@ static int Run(int argc, char** argv) {
 					auto& entry = epochs.emplace_back();
 					entry.epoch = epoch;
 					entry.scratch = makeScratch(epoch, kBytes);
-					entry.input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+					entry.input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 					org::BufferBase::DescriptorRequirements inputViews{};
 					inputViews.createSRV = true;
 					inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1381,7 +1381,7 @@ static int Run(int argc, char** argv) {
 				host.SetFramePlacement(settings);
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1396,7 +1396,7 @@ static int Run(int argc, char** argv) {
 				const auto makePairs = [&](uint64_t bytes) {
 					pairs.clear();
 					for (const auto& output : outputs) {
-						auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, bytes, true);
+						auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, bytes, true);
 						org::BufferBase::DescriptorRequirements requirements{};
 						requirements.createUAV = true;
 						requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1512,7 +1512,7 @@ static int Run(int argc, char** argv) {
 				REQUIRE(program, "compute program");
 				constexpr uint64_t kMB = 1024ull * 1024ull;
 				const auto scratch = [&](const char* name) {
-					auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kMB, true);
+					auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kMB, true);
 					org::BufferBase::DescriptorRequirements requirements{};
 					requirements.createUAV = true;
 					requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1528,7 +1528,7 @@ static int Run(int argc, char** argv) {
 				SeveralEpochsExtension::Resources resources;
 				for (uint32_t epoch = 0; epoch < 2; ++epoch) {
 					auto& input = resources.inputs[epoch];
-					input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+					input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 					org::BufferBase::DescriptorRequirements inputViews{};
 					inputViews.createSRV = true;
 					inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1605,7 +1605,7 @@ static int Run(int argc, char** argv) {
 					auto& entry = epochs.emplace_back();
 					entry.epoch = epoch;
 					entry.writeQueue = epoch == 1 ? writeQueue : org::QueueKind::Graphics;
-					entry.scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+					entry.scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 					org::BufferBase::DescriptorRequirements requirements{};
 					requirements.createUAV = true;
 					requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1615,7 +1615,7 @@ static int Run(int argc, char** argv) {
 					// A manual pool: placed whatever the auto-aliasing mode. The first use is the write.
 					entry.scratch->SetAllowAlias(true);
 					entry.scratch->SetAliasingPool(0xA5);
-					entry.input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+					entry.input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 					org::BufferBase::DescriptorRequirements inputViews{};
 					inputViews.createSRV = true;
 					inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1686,6 +1686,7 @@ static int Run(int argc, char** argv) {
 				std::shared_ptr<org::ExternalTextureResource> hostTexture;
 				if (home) {
 					rhi::ResourceDesc desc{};
+					desc.contentLifetime = rhi::ContentLifetime::Transient;
 					desc.type = rhi::ResourceType::Texture2D;
 					desc.debugName = "test.host-texture";
 					desc.texture.format = rhi::Format::R8G8B8A8_UNorm;
@@ -1696,6 +1697,7 @@ static int Run(int argc, char** argv) {
 					rhi::ResourcePtr texture;
 					REQUIRE(device->CreateCommittedResource(desc, texture) == rhi::Result::Ok, "host texture");
 					org::TextureDescription description{};
+					description.contentLifetime = rhi::ContentLifetime::Transient;
 					description.imageDimensions = {{16, 16}};
 					description.channels = 4;
 					description.format = rhi::Format::R8G8B8A8_UNorm;
@@ -1706,7 +1708,7 @@ static int Run(int argc, char** argv) {
 					REQUIRE(hostTexture, "host texture resource");
 					hostTexture->SetName("test.host-texture");
 				}
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1715,7 +1717,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetName("test.scratch");
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1789,6 +1791,7 @@ static int Run(int argc, char** argv) {
 				// A texture the host owns, exclusive (as DXVK's images are), home on the graphics queue in RenderTarget: a layout the write's read
 				// is not in, as DXVK rests a render target. Each block takes it out of its home state and must give it back.
 				rhi::ResourceDesc textureDesc{};
+				textureDesc.contentLifetime = rhi::ContentLifetime::Transient;
 				textureDesc.type = rhi::ResourceType::Texture2D;
 				textureDesc.debugName = "test.host-texture";
 				textureDesc.texture.format = rhi::Format::R8G8B8A8_UNorm;
@@ -1799,6 +1802,7 @@ static int Run(int argc, char** argv) {
 				REQUIRE(device->CreateCommittedResource(textureDesc, texture) == rhi::Result::Ok, "host texture");
 				const auto textureHandle = texture->GetHandle();
 				org::TextureDescription description{};
+				description.contentLifetime = rhi::ContentLifetime::Transient;
 				description.imageDimensions = {{16, 16}};
 				description.channels = 4;
 				description.format = rhi::Format::R8G8B8A8_UNorm;
@@ -1809,7 +1813,7 @@ static int Run(int argc, char** argv) {
 				REQUIRE(hostTexture, "host texture resource");
 				hostTexture->SetName("test.host-texture");
 				// The transient the write fills and the copy reads: placed in an alias pool, which SetPrivateAliasEpochs keeps the graph's own.
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -1820,7 +1824,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetAliasingPool(0xB7);
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -2046,7 +2050,7 @@ static int Run(int argc, char** argv) {
 				}
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
-				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+				auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 				org::BufferBase::DescriptorRequirements requirements{};
 				requirements.createUAV = true;
 				requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -2055,7 +2059,7 @@ static int Run(int argc, char** argv) {
 				scratch->SetName("test.scratch");
 				auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 				REQUIRE(output, "import host buffer");
-				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+				auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 				org::BufferBase::DescriptorRequirements inputViews{};
 				inputViews.createSRV = true;
 				inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -2186,7 +2190,7 @@ static int Run(int argc, char** argv) {
 		{
 			auto program = CreateProgram(device.Get());
 			REQUIRE(program, "compute program");
-			auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, kBytes, true);
+			auto scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
 			org::BufferBase::DescriptorRequirements requirements{};
 			requirements.createUAV = true;
 			requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -2195,7 +2199,7 @@ static int Run(int argc, char** argv) {
 			scratch->SetName("test.scratch");
 			auto output = ImportHostBuffer(device.Get(), first, "test.host-output.first");
 			REQUIRE(output, "import host buffer");
-			auto input = org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 16, false);
+			auto input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
 			org::BufferBase::DescriptorRequirements inputViews{};
 			inputViews.createSRV = true;
 			inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
@@ -2496,7 +2500,7 @@ static int Run(int argc, char** argv) {
 				// the worker upload path. It runs on the spare queue the device offered, when it has one. The version is ready once
 				// its copy completes. No queue uses it before then, and its owner adopts it after.
 				{
-					auto readable = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+					auto readable = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
 					auto growing = org::VersionedBuffer::Create(readable);
 					std::vector<uint32_t> contents(kCount * 2);
 					for (uint32_t i = 0; i < contents.size(); ++i)

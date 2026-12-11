@@ -30,7 +30,7 @@ std::byte* StagedUploadBatch::Allocate(size_t size, size_t alignment, std::share
     if (m_current == m_pages.size()) {
         Page page;
         page.capacity = (std::max)(m_pageSize, size);
-        page.buffer = Buffer::CreateShared(rhi::HeapType::Upload, page.capacity, false);
+        page.buffer = Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, page.capacity, false);
         page.buffer->SetName("org.staged-uploads");
         void* mapped = nullptr;
         page.buffer->GetAPIResource().Map(&mapped, 0, page.capacity);

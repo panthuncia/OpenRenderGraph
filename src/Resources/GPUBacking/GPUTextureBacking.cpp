@@ -54,6 +54,7 @@ rhi::ResourceDesc TextureResourceDesc(const TextureDescription& desc)
 	rhi::ResourceDesc textureDesc{
 		.type = desc.type,
 		.queueSharing = desc.queueSharing,
+		.contentLifetime = desc.contentLifetime,
 		.texture = {
 			.format = desc.format,
 			.width = static_cast<uint32_t>(width),

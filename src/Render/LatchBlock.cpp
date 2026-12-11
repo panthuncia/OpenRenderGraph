@@ -265,7 +265,7 @@ LatchBlock::LatchBlock(DedicatedTag, std::string name, uint32_t bytes)
 	// No ECS entity: the block is not a graph resource, and a producer's thread may make it. Its last reference may drop on any
 	// thread, and its buffer then goes through ORG's deletion path like any other.
 	Resource::ScopedECSRegistrationSuppression suppressECS;
-	m_buffer = Buffer::CreateUnmaterializedStructuredBuffer(m_stride / 4, 4, false, false, false, FrameArena::DeviceUploadHeap());
+	m_buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Persistent, m_stride / 4, 4, false, false, false, FrameArena::DeviceUploadHeap());
 	m_buffer->SetName(m_name);
 	m_buffer->Materialize();
 	void* mapped = nullptr;

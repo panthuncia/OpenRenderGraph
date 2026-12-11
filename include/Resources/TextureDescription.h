@@ -16,6 +16,8 @@ struct ImageDimensions {
 };
 
 struct TextureDescription {
+	// Required: how long the texture's contents live. Creation refuses Unspecified (rhi::ResourceDesc::contentLifetime).
+	rhi::ContentLifetime contentLifetime = rhi::ContentLifetime::Unspecified;
 	rhi::ResourceType type = rhi::ResourceType::Texture2D;
     // If you only have base level dimensions/pitches, you may provide a single entry
     // If you provide per-subresource dimensions/pitches, order is [slice0 mip0..mipN-1, slice1 ...]

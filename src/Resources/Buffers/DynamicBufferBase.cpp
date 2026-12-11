@@ -255,6 +255,7 @@ void AsyncBufferBackingResizeState::Schedule(
                 request.byteSize,
                 token);
             result.backing = GpuBufferBacking::CreateUnique(
+                request.contentLifetime,
                 request.heapType,
                 request.byteSize,
                 request.resourceID,
@@ -422,6 +423,7 @@ void BufferBase::RequireBackingMutationAllowed(const char* operation, uint64_t n
 }
 
 BufferBase::BufferBase(
+    rhi::ContentLifetime lifetime,
     rhi::HeapType accessType,
     uint64_t bufferSize,
     bool unorderedAccess,
@@ -430,6 +432,7 @@ BufferBase::BufferBase(
     , m_bufferSize(bufferSize)
     , m_unorderedAccess(unorderedAccess)
 {
+    SetContentLifetime(lifetime);
     if (materialize && bufferSize > 0) {
         Materialize();
     }
@@ -491,7 +494,7 @@ bool BufferBase::TryGetBufferByteSize(uint64_t& outByteSize) const {
 }
 
 bool BufferBase::TryGetRHIResourceDesc(rhi::ResourceDesc& outDesc) const {
-	outDesc = rhi::helpers::ResourceDesc::Buffer(m_bufferSize, m_accessType);
+	outDesc = rhi::helpers::ResourceDesc::Buffer(GetContentLifetime(), m_bufferSize, m_accessType);
 	// Match how GpuBufferBacking creates the buffer. Every graph buffer is shared concurrently by all queue families.
 	outDesc.queueSharing = rhi::QueueSharing::Concurrent;
 	// Some dynamic-buffer implementations install a pre-created backing through SetBacking instead of
@@ -568,6 +571,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
 
     if (options && options->aliasPlacement.has_value()) {
         m_dataBuffer = GpuBufferBacking::CreateUnique(
+            RequiredContentLifetime(),
             m_accessType,
             m_bufferSize,
             GetGlobalResourceID(),
@@ -578,6 +582,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
     }
     else {
         m_dataBuffer = GpuBufferBacking::CreateUnique(
+            RequiredContentLifetime(),
             m_accessType,
             m_bufferSize,
             GetGlobalResourceID(),
@@ -598,10 +603,18 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
     OnBackingMaterialized();
 }
 
+rhi::ContentLifetime BufferBase::RequiredContentLifetime() const {
+    const auto lifetime = GetContentLifetime();
+    if (lifetime == rhi::ContentLifetime::Unspecified)
+        throw std::invalid_argument("Buffer '" + GetName() + "' has no content lifetime (Resource::SetContentLifetime, or its factory)");
+    return lifetime;
+}
+
 std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
     std::scoped_lock lock(m_materializationMutex);
     if (!m_dataBuffer || m_dataBuffer->GetAliasHeap()) return {};
     auto backing = GpuBufferBacking::CreateUnique(
+        RequiredContentLifetime(),
         m_accessType,
         m_bufferSize,
         GetGlobalResourceID(),
@@ -851,6 +864,7 @@ void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t 
 
 void BufferBase::CreateAndSetBacking(rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess) {
     auto newBacking = GpuBufferBacking::CreateUnique(
+        RequiredContentLifetime(),
         accessType,
         bufferSize,
         GetGlobalResourceID(),

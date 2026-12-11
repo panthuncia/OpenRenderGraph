@@ -28,6 +28,7 @@ class BufferView;
 
 struct AsyncBufferBackingResizeRequest {
     uint64_t resourceID = 0;
+    rhi::ContentLifetime contentLifetime = rhi::ContentLifetime::Unspecified;
     rhi::HeapType heapType = rhi::HeapType::DeviceLocal;
     uint64_t byteSize = 0;
     bool unorderedAccess = false;
@@ -119,7 +120,9 @@ public:
 
     BufferBase();
 
+    // lifetime: how long the buffer's contents live (Resource::GetContentLifetime). Required: a backing refuses Unspecified.
     BufferBase(
+        rhi::ContentLifetime lifetime,
         rhi::HeapType accessType,
         uint64_t bufferSize,
         bool unorderedAccess = false,
@@ -167,6 +170,8 @@ public:
     // Relocation (relocation::Service). A standalone backing like the current one, for the current backing to move into.
     // Null without a backing of its own.
     std::unique_ptr<GpuBufferBacking> MakeRelocationBacking();
+    // The buffer's content lifetime, for a new backing. Throws, naming the buffer, when it has none.
+    rhi::ContentLifetime RequiredContentLifetime() const;
     // Relocation. Switches to a new backing of the same size while the buffer keeps its identity, as
     // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing (or stays null when it
     // was null: the allocation already names the new resource). False when nothing changed.

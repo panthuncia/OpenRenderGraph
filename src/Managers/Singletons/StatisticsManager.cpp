@@ -265,12 +265,12 @@ void StatisticsManager::EnsureQueueBuffers(rhi::QueueKind queueKind) {
 
     auto device = DeviceManager::GetInstance().GetDevice();
 
-    rhi::ResourceDesc tsRb = rhi::helpers::ResourceDesc::Buffer(
+    rhi::ResourceDesc tsRb = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient,
         static_cast<uint64_t>(m_timestampQueryInfo.elementSize) * m_timestampQueryInfo.count,
         rhi::HeapType::Readback);
     auto result = device.CreateCommittedResource(tsRb, m_timestampBuffers[queueKind]);
     if (m_pipelineStatsPool) {
-        rhi::ResourceDesc psRb = rhi::helpers::ResourceDesc::Buffer(
+        rhi::ResourceDesc psRb = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient,
             static_cast<uint64_t>(m_pipelineStatsQueryInfo.elementSize) * m_pipelineStatsQueryInfo.count,
             rhi::HeapType::Readback);
         result = device.CreateCommittedResource(psRb, m_meshStatsBuffers[queueKind]);
@@ -845,7 +845,7 @@ std::shared_ptr<OwnedTimestampQueries> StatisticsManager::CreateOwnedTimestamps(
         return nullptr;
     }
     owned->stride = owned->pool->GetQueryResultInfo().elementSize;
-    const auto readback = rhi::helpers::ResourceDesc::Buffer(owned->stride * desc.count, rhi::HeapType::Readback);
+    const auto readback = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, owned->stride * desc.count, rhi::HeapType::Readback);
     if (owned->stride == 0 || device.CreateCommittedResource(readback, owned->readback) != rhi::Result::Ok || !owned->readback)
         return nullptr;
     const auto ticksPerSecond = device.GetTimestampCalibration(queueKind).ticksPerSecond;

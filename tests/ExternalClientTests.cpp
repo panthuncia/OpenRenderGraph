@@ -13,9 +13,9 @@ int TestExternalClient(rhi::Device device) {
     auto* runtime = org::Runtime::Current();
     CHECK(runtime);
     constexpr uint64_t kBytes = 256;
-    auto source = org::Buffer::CreateShared(rhi::HeapType::Upload, kBytes);
-    auto target = org::Buffer::CreateShared(rhi::HeapType::DeviceLocal, kBytes);
-    auto readback = org::Buffer::CreateShared(rhi::HeapType::Readback, kBytes);
+    auto source = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, kBytes);
+    auto target = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+    auto readback = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, kBytes);
     {
         auto allocation = source->CaptureBackingAllocation();
         CHECK(allocation);

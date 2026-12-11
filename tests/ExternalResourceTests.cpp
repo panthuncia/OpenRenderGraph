@@ -108,6 +108,7 @@ int TestUnifiedDeclarations(rhi::Device device, const std::shared_ptr<org::Resou
     // Declaration does not touch descriptors: this fixture has no published SRV/UAV views.
     CHECK(builder.ResourceUses()->uses.size() == 3);
     org::TextureDescription textureDesc{};
+    textureDesc.contentLifetime = rhi::ContentLifetime::Transient;
     textureDesc.imageDimensions.push_back({64, 64, 0, 0});
     textureDesc.format = rhi::Format::R16G16B16A16_Float;
     textureDesc.generateMipMaps = true;
@@ -399,7 +400,7 @@ int TestDeclarationCapturesOneSet(rhi::Device device) {
 	org::RenderGraph graph(org::Runtime::Current()->shared_from_this());
 	auto resolver = std::make_shared<RacingResolver>();
 	for (int i = 0; i < 4; ++i)
-		resolver->identity->pool.push_back(org::Buffer::CreateSharedUnmaterialized(rhi::HeapType::DeviceLocal, 256, true));
+		resolver->identity->pool.push_back(org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 256, true));
 	auto& pass = graph.BuildRenderPass<DeclarationTestPass>("Racing");
 	{
 		const org::RenderGraph::ResolverCaptureScope captures;
@@ -871,7 +872,7 @@ int TestOwnedDescriptorGpuExecution(const rhi::DeviceCreateInfo& create) {
         auto backing = std::make_shared<Backing>(); backing->runtime = runtime;
         for (unsigned i = 0; i != 2; ++i) {
             if (i == 0) {
-                auto desc = rhi::helpers::ResourceDesc::Buffer(4096);
+                auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 4096);
                 desc.resourceFlags |= rhi::ResourceFlags::RF_AllowUnorderedAccess;
                 rhi::ResourceAllocationInfo info{}; device.GetResourceAllocationInfo(&desc,1,&info);
                 backing->aliasSize = info.sizeInBytes;
@@ -950,7 +951,7 @@ int TestOwnedDescriptorGpuExecution(const rhi::DeviceCreateInfo& create) {
                 snapshot->backingGeneration = 1;
                 snapshot->resource = backing->resource[resource].Get();
                 snapshot->allocationOwner = backing;
-                snapshot->description = rhi::helpers::ResourceDesc::Buffer(4096,initial[resource].heapType,
+                snapshot->description = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 4096,initial[resource].heapType,
                     resource == 0 ? rhi::ResourceFlags::RF_AllowUnorderedAccess : rhi::ResourceFlags{});
                 if (resource == 0) {
                     snapshot->descriptorOwner = descriptorOwner;
@@ -1097,7 +1098,7 @@ int TestAliasHeapOwnership(const rhi::DeviceCreateInfo& create) {
     CHECK(rhi::CreateD3D12Device(create,runtime->device) == rhi::Result::Ok);
     rhi::ma::AllocatorDesc allocatorDesc{}; allocatorDesc.device = runtime->device.Get();
     CHECK(rhi::ma::CreateAllocator(&allocatorDesc,&runtime->allocator) == rhi::Result::Ok);
-    auto desc = rhi::helpers::ResourceDesc::Buffer(4096);
+    auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 4096);
     rhi::ResourceAllocationInfo info{};
     runtime->device.Get().GetResourceAllocationInfo(&desc,1,&info);
     rhi::ma::AllocationDesc allocationDesc{};
@@ -1381,7 +1382,7 @@ int main(int argc, char** argv) {
 	}
 	if (const auto failure = TestUnifiedDeclarations(device.Get(), buffer)) return failure;
 
-	org::TextureDescription description{}; description.imageDimensions = { { 64, 64 } };
+	org::TextureDescription description{}; description.contentLifetime = rhi::ContentLifetime::Transient; description.imageDimensions = { { 64, 64 } };
 	description.channels = 4; description.format = rhi::Format::R8G8B8A8_UNorm; description.hasSRV = true;
 	description.initialLayout = rhi::ResourceLayout::Common;
 	auto textureA = MakeResource(nativeDevice, true, 0), textureB = MakeResource(nativeDevice, true, 0);
