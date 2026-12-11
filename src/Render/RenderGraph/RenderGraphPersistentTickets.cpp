@@ -672,10 +672,10 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 		uint64_t streamReleasesSignal = 0;
 		auto& streamReleaseConsumers = scratch.streamReleaseConsumers;
 		streamReleaseConsumers.clear();
-		const auto streamSecondary = [&](uint32_t slot, const char* name) {
+		const auto streamSecondary = [&](uint32_t slot, const char* name, CommandListLifetime lifetime = CommandListLifetime::Frame) {
 			auto allocation = std::make_shared<compiler::FrameCommandAllocation>();
 			allocation->pool = ExternalSecondaryPool(slot);
-			allocation->pair = allocation->pool->Request();
+			allocation->pair = allocation->pool->Request(lifetime);
 			rhi::SecondaryInheritance outside{};
 			outside.insideRendering = false;
 			outside.debugName = name;
@@ -822,12 +822,14 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 					const auto& entry = lists[batch];
 					if (entry.Empty()) continue;
 					std::shared_ptr<compiler::FrameCommandAllocation> allocation;
+					// A cached handoff list is submitted again by later tickets: it records apart from the per-frame lists.
+					const auto lifetime = cache ? CommandListLifetime::Kept : CommandListLifetime::Frame;
 					if (inStream(batch)) {
-						allocation = streamSecondary(graph.batches[batch].queue, "ORG external ticket handoff");
+						allocation = streamSecondary(graph.batches[batch].queue, "ORG external ticket handoff", lifetime);
 					} else {
 						allocation = std::make_shared<compiler::FrameCommandAllocation>();
 						allocation->pool = m_queueRegistry.GetSharedPool(static_cast<QueueSlotIndex>(static_cast<uint8_t>(graph.batches[batch].queue)));
-						allocation->pair = allocation->pool->Request();
+						allocation->pair = allocation->pool->Request(lifetime);
 					}
 					auto list = allocation->pair.list.Get();
 					// BasicRHI's command census names the list (diagnostics).

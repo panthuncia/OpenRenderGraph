@@ -42,8 +42,9 @@ namespace {
 // ---------------------------------------------------------------------------
 // Shards and pairs
 
-CommandAllocatorShard::CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared) noexcept
-    : m_allocator(std::move(allocator)), m_shared(shared) {
+CommandAllocatorShard::CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared,
+    CommandListLifetime lifetime) noexcept
+    : m_allocator(std::move(allocator)), m_shared(shared), m_lifetime(lifetime) {
     if (m_shared) return;
     const size_t live = g_liveUnshared.fetch_add(1, std::memory_order_relaxed) + 1;
     size_t peak = g_peakUnshared.load(std::memory_order_relaxed);
@@ -102,7 +103,8 @@ void CommandAllocatorShard::DestroyOrphans() noexcept {
 
 CommandListPair::CommandListPair(CommandListPair&& other) noexcept
     : allocator(std::move(other.allocator)), list(std::move(other.list)), shard(std::move(other.shard)),
-      m_claimed(std::exchange(other.m_claimed, false)) {
+      lifetime(other.lifetime), m_claimed(std::exchange(other.m_claimed, false)), m_live(std::exchange(other.m_live, false)),
+      m_checkedOut(std::exchange(other.m_checkedOut, false)) {
 }
 
 CommandListPair& CommandListPair::operator=(CommandListPair&& other) noexcept {
@@ -111,12 +113,16 @@ CommandListPair& CommandListPair::operator=(CommandListPair&& other) noexcept {
     allocator = std::move(other.allocator);
     list = std::move(other.list);
     shard = std::move(other.shard);
+    lifetime = other.lifetime;
     m_claimed = std::exchange(other.m_claimed, false);
+    m_live = std::exchange(other.m_live, false);
+    m_checkedOut = std::exchange(other.m_checkedOut, false);
     return *this;
 }
 
 void CommandListPair::ReleaseList() noexcept {
     EndRecording();
+    EndLive();
     if (shard) {
         // The list is freed under its shard's claim (now, or by the shard's next claimant).
         shard->Orphan(std::move(list));
@@ -153,24 +159,33 @@ void CommandListPool::ShutdownBackgroundReset() {
     m_taskService.reset();
 }
 
+void CommandListPool::CheckOutLocked(CommandListPair& pair) noexcept {
+    if (pair.m_checkedOut || !pair.list) return;
+    pair.m_checkedOut = true;
+    ++m_checkedOutCount;
+}
+
+void CommandListPool::CheckInLocked(CommandListPair& pair) noexcept {
+    if (!pair.m_checkedOut) return;
+    pair.m_checkedOut = false;
+    --m_checkedOutCount;
+}
+
 void CommandListPool::PushAvailableLocked(CommandListPair&& pair) {
-    if (pair.shard) pair.shard->idle.fetch_add(1, std::memory_order_release);
+    pair.EndLive();
     m_available.emplace_back(std::move(pair));
 }
 
 CommandListPair CommandListPool::PopAvailableLocked() {
     CommandListPair pair = std::move(m_available.back());
     m_available.pop_back();
-    if (pair.shard) pair.shard->idle.fetch_sub(1, std::memory_order_release);
     return pair;
 }
 
-bool CommandListPool::CanRecord(const CommandAllocatorShard& shard, bool ownIdle) noexcept {
+bool CommandListPool::CanRecord(const CommandAllocatorShard& shard, bool ownLive) noexcept {
     if (shard.Shared()) return true;
-    // The allocator can be reset when every list but the begun one is idle. The begun list is busy in the counts unless
-    // ownIdle: it is still in the idle set, or not made yet.
-    const uint32_t idle = shard.idle.load(std::memory_order_acquire) + (ownIdle ? 0u : 1u);
-    if (idle == shard.lists.load(std::memory_order_acquire)) return true;  // the allocator can be reset
+    // The allocator can be reset when no list but the begun one is live.
+    if (shard.live.load(std::memory_order_acquire) == (ownLive ? 1u : 0u)) return true;
     return shard.recordings < kRecordingsPerShard;
 }
 
@@ -192,7 +207,7 @@ void CommandListPool::UpdateDiagnosticsCountsLocked() {
         ? m_readyTargetCount - readyOrPreparing : 0;
 }
 
-std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard() {
+std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard(CommandListLifetime lifetime) {
     BT_ZONE_SCOPE("CommandListPool::CreateShard");
     if (!m_device) throw std::runtime_error("CommandListPool lost its RHI device");
     rhi::CommandAllocatorPtr allocator;
@@ -201,7 +216,7 @@ std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard() {
         throw std::runtime_error(std::string("Failed to create ORG command allocator: ") + rhi::ResultName(result));
     }
     const bool shared = allocator->SupportsSharedLists();
-    auto shard = std::make_shared<CommandAllocatorShard>(std::move(allocator), shared);
+    auto shard = std::make_shared<CommandAllocatorShard>(std::move(allocator), shared, lifetime);
     shard->TryClaim();  // a new shard is free, so this always succeeds
     size_t count = 0;
     {
@@ -216,20 +231,21 @@ std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard() {
     return shard;
 }
 
-std::shared_ptr<CommandAllocatorShard> CommandListPool::ClaimAnyShard(bool mayCreate) {
+std::shared_ptr<CommandAllocatorShard> CommandListPool::ClaimAnyShard(CommandListLifetime lifetime, bool mayCreate) {
     {
         std::lock_guard lock(m_mutex);
         for (const auto& shard : m_shards) {
             if (!shard->TryClaim()) continue;
-            // D3D12: each shard gets a few lists only, so that most lists record in their own shard. A new list is in
-            // neither count yet.
+            // D3D12: each shard gets a few lists only, so that most lists record in their own shard. A new list is not
+            // live.
             if (shard->Shared()
-                || (shard->lists.load(std::memory_order_acquire) < kRecordingsPerShard && CanRecord(*shard, true)))
+                || (shard->Lifetime() == lifetime && shard->lists.load(std::memory_order_acquire) < kRecordingsPerShard
+                    && CanRecord(*shard, false)))
                 return shard;
             shard->Release();
         }
     }
-    return mayCreate ? CreateShard() : nullptr;
+    return mayCreate ? CreateShard(lifetime) : nullptr;
 }
 
 rhi::CommandListPtr CommandListPool::CreateList(CommandAllocatorShard& shard) {
@@ -258,14 +274,18 @@ void CommandListPool::ResetClaimed(CommandListPair& pair) {
     BT_ZONE_SCOPE("CommandListPool::ResetClaimed");
     auto& shard = *pair.shard;
     if (shard.HasOrphans()) shard.DestroyOrphans();
-    // D3D12: the whole allocator is reset when every other list of the shard is idle. Otherwise the list's reset adds to
+    // D3D12: the whole allocator is reset when no other list of the shard is live. Otherwise the list's reset adds to
     // the allocator's memory (CanRecord bounds how often). Vulkan resets only this list.
     if (!shard.Shared()) {
-        if (shard.idle.load(std::memory_order_acquire) + 1 == shard.lists.load(std::memory_order_acquire)) {
+        if (shard.live.load(std::memory_order_acquire) == (pair.m_live ? 1u : 0u)) {
             shard.Allocator().Recycle();
             shard.recordings = 0;
         }
         ++shard.recordings;
+        if (!pair.m_live) {
+            shard.live.fetch_add(1, std::memory_order_acq_rel);
+            pair.m_live = true;
+        }
     }
     pair.list->Recycle(shard.Allocator());
 }
@@ -277,30 +297,31 @@ void CommandListPool::Begin(CommandListPair& pair) {
         ResetClaimed(pair);
         return;
     }
-    // The list's own shard, when nobody holds it and it can record the list.
-    if (pair.list && pair.shard && pair.shard->TryClaim()) {
-        if (CanRecord(*pair.shard, false)) {
+    // The list's own shard, when it fits the pair's lifetime, nobody holds it and it can record the list.
+    if (pair.list && pair.shard && Fits(*pair.shard, pair) && pair.shard->TryClaim()) {
+        if (CanRecord(*pair.shard, pair.m_live)) {
             pair.m_claimed = true;
             ResetClaimed(pair);
             return;
         }
         pair.shard->Release();
     }
-    // Otherwise trade the list for an idle one of a free shard. The traded list is idle too: the GPU is done with it.
+    // Otherwise trade the list for an idle one of a free shard that fits. The traded list is idle too: the GPU is done
+    // with it.
+    pair.EndLive();
     {
         std::lock_guard lock(m_mutex);
         for (auto it = m_available.rbegin(); it != m_available.rend(); ++it) {
-            if (!it->list || !it->shard || !it->shard->TryClaim()) continue;
-            if (!CanRecord(*it->shard, true)) {
+            if (!it->list || !it->shard || !Fits(*it->shard, pair) || !it->shard->TryClaim()) continue;
+            if (!CanRecord(*it->shard, false)) {
                 it->shard->Release();
                 continue;
             }
-            it->shard->idle.fetch_sub(1, std::memory_order_release);
             std::swap(pair.list, it->list);
             std::swap(pair.shard, it->shard);
-            if (it->list && it->shard) it->shard->idle.fetch_add(1, std::memory_order_release);
             if (!it->list) m_available.erase(std::next(it).base());
             pair.m_claimed = true;
+            CheckOutLocked(pair);
             UpdateDiagnosticsCountsLocked();
             break;
         }
@@ -310,7 +331,7 @@ void CommandListPool::Begin(CommandListPair& pair) {
         return;
     }
     // No free shard has an idle list. Make a list in a free or new shard. The old list goes back to the idle ones.
-    auto shard = ClaimAnyShard();
+    auto shard = ClaimAnyShard(pair.lifetime);
     rhi::CommandListPtr list;
     try {
         list = CreateList(*shard);
@@ -318,16 +339,19 @@ void CommandListPool::Begin(CommandListPair& pair) {
         shard->Release();
         throw;
     }
-    if (pair.list) {
-        CommandListPair old;
-        old.list = std::move(pair.list);
-        old.shard = std::move(pair.shard);
+    {
         std::lock_guard lock(m_mutex);
-        PushAvailableLocked(std::move(old));
+        if (pair.list) {
+            CommandListPair old;
+            old.list = std::move(pair.list);
+            old.shard = std::move(pair.shard);
+            PushAvailableLocked(std::move(old));
+        }
+        pair.list = std::move(list);
+        pair.shard = std::move(shard);
+        CheckOutLocked(pair);
         UpdateDiagnosticsCountsLocked();
     }
-    pair.list = std::move(list);
-    pair.shard = std::move(shard);
     pair.m_claimed = true;
     basic_telemetry::AddCounter(m_telemetryPrefix + "BeginCreated");
     ResetClaimed(pair);
@@ -351,7 +375,7 @@ void CommandListPool::BeginGroup(std::span<CommandListPair* const> pairs) {
         shard = pair->shard;
         break;
     }
-    if (!shard) shard = ClaimAnyShard();
+    if (!shard) shard = ClaimAnyShard(CommandListLifetime::Frame);
     // The first pair that joins takes the claim made above. Each later one adds a claim.
     bool claimUsed = false;
     for (auto* pairPointer : pairs) {
@@ -371,28 +395,28 @@ void CommandListPool::BeginGroup(std::span<CommandListPair* const> pairs) {
                     std::lock_guard lock(m_mutex);
                     for (auto it = m_available.rbegin(); it != m_available.rend(); ++it) {
                         if (!it->list || it->shard != shard) continue;
-                        it->shard->idle.fetch_sub(1, std::memory_order_release);
                         std::swap(pair.list, it->list);
                         std::swap(pair.shard, it->shard);
-                        if (it->list && it->shard) it->shard->idle.fetch_add(1, std::memory_order_release);
                         if (!it->list) m_available.erase(std::next(it).base());
                         traded = true;
+                        CheckOutLocked(pair);
                         UpdateDiagnosticsCountsLocked();
                         break;
                     }
                 }
                 if (!traded) {
                     auto list = CreateList(*shard);
+                    std::lock_guard lock(m_mutex);
                     if (pair.list) {
                         CommandListPair old;
                         old.list = std::move(pair.list);
                         old.shard = std::move(pair.shard);
-                        std::lock_guard lock(m_mutex);
                         PushAvailableLocked(std::move(old));
-                        UpdateDiagnosticsCountsLocked();
                     }
                     pair.list = std::move(list);
                     pair.shard = shard;
+                    CheckOutLocked(pair);
+                    UpdateDiagnosticsCountsLocked();
                 }
             }
         } catch (...) {
@@ -426,7 +450,7 @@ std::vector<CommandListPair> CommandListPool::CreateIdlePairs(size_t count, bool
                 shard->Release();
                 shard.reset();
             }
-            if (!shard) shard = ClaimAnyShard(mayCreate);
+            if (!shard) shard = ClaimAnyShard(CommandListLifetime::Frame, mayCreate);
             if (!shard) break;
             CommandListPair pair;
             pair.list = CreateList(*shard);
@@ -441,8 +465,8 @@ std::vector<CommandListPair> CommandListPool::CreateIdlePairs(size_t count, bool
     return created;
 }
 
-CommandListPair CommandListPool::Request() {
-    auto batch = AcquireBatch(1, 0);
+CommandListPair CommandListPool::Request(CommandListLifetime lifetime) {
+    auto batch = AcquireBatch(1, 0, lifetime);
     CommandListPair pair = std::move(batch.front());
     try {
         Begin(pair);
@@ -479,7 +503,8 @@ void CommandListPool::PublishDemand(size_t requiredCount, uint64_t completedFenc
     ScheduleBackgroundReset();
 }
 
-std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_t completedFenceValue) {
+std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_t completedFenceValue,
+    CommandListLifetime lifetime) {
     BT_ZONE_SCOPE("CommandListPool::AcquireBatch");
     if (!count) return {};
     const auto acquireBegin = std::chrono::steady_clock::now();
@@ -579,8 +604,11 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
     }
     std::vector<CommandListPair> result;
     result.reserve(count);
-    for (size_t index = 0; index < count; ++index) result.emplace_back(PopAvailableLocked());
-    m_checkedOutCount += count;
+    for (size_t index = 0; index < count; ++index) {
+        auto& pair = result.emplace_back(PopAvailableLocked());
+        pair.lifetime = lifetime;
+        CheckOutLocked(pair);
+    }
     m_diagnostics.acquiredCount += count;
     basic_telemetry::AddCounter(m_telemetryPrefix + "Acquired", static_cast<int64_t>(count));
     UpdateDiagnosticsCountsLocked();
@@ -597,7 +625,7 @@ void CommandListPool::RecycleForNextRequest(CommandListPair&& pair) {
     pair.EndRecording();
     {
         std::lock_guard lock(m_mutex);
-        if (m_checkedOutCount != 0) --m_checkedOutCount;
+        CheckInLocked(pair);
         if (pair.list && pair.shard) {
             PushAvailableLocked(std::move(pair));
             ++m_diagnostics.recycleQueuedCount;
@@ -610,7 +638,7 @@ void CommandListPool::RecycleForNextRequest(CommandListPair&& pair) {
 void CommandListPool::Discard(CommandListPair&& pair) noexcept {
     {
         std::lock_guard lock(m_mutex);
-        if (m_checkedOutCount != 0) --m_checkedOutCount;
+        CheckInLocked(pair);
         UpdateDiagnosticsCountsLocked();
     }
     // Releases the claim, then frees the list under its shard's claim.
@@ -625,7 +653,7 @@ void CommandListPool::Recycle(CommandListPair&& pair, uint64_t fenceValue) {
     }
     pair.EndRecording();
     std::lock_guard lock(m_mutex);
-    if (m_checkedOutCount != 0) --m_checkedOutCount;
+    CheckInLocked(pair);
     if (pair.list && pair.shard) m_inFlight.emplace_back(fenceValue, std::move(pair));
     UpdateDiagnosticsCountsLocked();
 }
@@ -706,10 +734,7 @@ void CommandListPool::ShedIdle() {
             const size_t excess = (std::min)(m_available.size() - m_readyTargetCount,
                 TotalOwnedLocked() - m_capacityTargetCount);
             shed.reserve(excess);
-            for (size_t i = 0; i < excess; ++i) {
-                if (m_available[i].shard) m_available[i].shard->idle.fetch_sub(1, std::memory_order_release);
-                shed.emplace_back(std::move(m_available[i]));
-            }
+            for (size_t i = 0; i < excess; ++i) shed.emplace_back(std::move(m_available[i]));
             m_available.erase(m_available.begin(), m_available.begin() + static_cast<std::ptrdiff_t>(excess));
             m_diagnostics.backgroundResetCount += excess;
             UpdateDiagnosticsCountsLocked();

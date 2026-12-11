@@ -40,15 +40,29 @@ namespace org {
 // D3D12 allocators cannot reset one list alone (rhi::CommandAllocator::SupportsSharedLists): a list's reset adds to its
 // allocator's memory, and only the allocator's reset frees it. Lists still share shards there, because the AMD driver
 // removes the device once about 2048 allocators hold command memory. The D3D12 rules:
-// - Begin resets the whole allocator when every other list of the shard is idle (in the pool's idle set). The GPU is
-//   then done with all of them, and none is kept for a later submission.
+// - A list is live from its Begin until it is back in the pool's idle set or freed: until then the GPU may run its
+//   recording, or its holder may submit it again. A list acquired but not begun yet is not live. Its last recording
+//   is done.
+// - Begin resets the whole allocator when no other list of the shard is live. The lists one acquisition takes from a
+//   shard then share one allocator reset: the first Begin resets it, and the others record onto it.
 // - Otherwise the list is reset onto the allocator, which adds its commands to the allocator's memory. A shard takes at
 //   most kRecordingsPerShard such recordings between allocator resets. So a kept list, which blocks the reset as long
 //   as it lives, holds a bounded amount of memory.
 // - A full shard that cannot be reset takes no more recordings. Its lists move to another shard when begun.
+// - A list records only in a shard of its lifetime (CommandListLifetime). Kept lists live for many frames, and one in a
+//   shard would keep the shard from resetting. Apart, the per-frame shards reset once their frames are done.
+
+// How long the holder of a list keeps it once it is recorded. D3D12 records the two in separate shards.
+enum class CommandListLifetime : uint8_t {
+    // Back in the pool, or begun again, within a few frames.
+    Frame,
+    // Submitted again for many frames: a kept recording, a cached ticket handoff.
+    Kept,
+};
+
 class CommandAllocatorShard {
 public:
-    CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared) noexcept;
+    CommandAllocatorShard(rhi::CommandAllocatorPtr allocator, bool shared, CommandListLifetime lifetime) noexcept;
     ~CommandAllocatorShard();
     CommandAllocatorShard(const CommandAllocatorShard&) = delete;
     CommandAllocatorShard& operator=(const CommandAllocatorShard&) = delete;
@@ -58,6 +72,8 @@ public:
     rhi::CommandAllocator& Allocator() noexcept { return m_allocator.Get(); }
     // True when one list of the allocator can be reset alone (Vulkan). False on D3D12 (see the rules above).
     bool Shared() const noexcept { return m_shared; }
+    // D3D12: the lifetime of the lists that record in this shard.
+    CommandListLifetime Lifetime() const noexcept { return m_lifetime; }
 
     bool TryClaim() noexcept {
         uint32_t expected = 0;
@@ -76,8 +92,8 @@ public:
 
     // Lists alive in this shard, orphans included. A shard with none can be dropped.
     std::atomic<uint32_t> lists{0};
-    // Lists of this shard in the pool's idle set. Changed under the pool's lock.
-    std::atomic<uint32_t> idle{0};
+    // D3D12: live lists of this shard (see the rules above). Only a claimant adds to it.
+    std::atomic<uint32_t> live{0};
     // D3D12: recordings since the allocator's last reset. Only the claimant uses it.
     uint32_t recordings = 0;
 
@@ -88,6 +104,7 @@ public:
 private:
     rhi::CommandAllocatorPtr m_allocator;
     bool m_shared = false;
+    CommandListLifetime m_lifetime = CommandListLifetime::Frame;
     // Claims held, all by one thread (TryClaim takes a free shard only).
     std::atomic<uint32_t> m_claims{0};
     std::mutex m_orphanMutex;
@@ -101,6 +118,8 @@ struct CommandListPair {
     rhi::CommandAllocatorPtr allocator;  // only for a pair made outside a pool
     rhi::CommandListPtr list;
     std::shared_ptr<CommandAllocatorShard> shard;  // only for a pool's pair
+    // What its holder does with the list once it is recorded. Begin records the list in a shard of this lifetime (D3D12).
+    CommandListLifetime lifetime = CommandListLifetime::Frame;
 
     CommandListPair() = default;
     CommandListPair(CommandListPair&& other) noexcept;
@@ -120,7 +139,14 @@ struct CommandListPair {
 private:
     friend class CommandListPool;
     void ReleaseList() noexcept;
+    // D3D12: the list stops counting in its shard's live lists.
+    void EndLive() noexcept {
+        if (m_live && shard) shard->live.fetch_sub(1, std::memory_order_release);
+        m_live = false;
+    }
     bool m_claimed = false;
+    bool m_live = false;  // D3D12: the list counts in its shard's live lists
+    bool m_checkedOut = false;  // the list counts in its pool's checked-out lists
 };
 
 class CommandListPool {
@@ -157,15 +183,17 @@ public:
 
     // A pair begun on the calling thread. It holds its shard's claim (see the threading rule above). Call
     // CommandListPair::EndRecording after closing the list.
-    CommandListPair Request();
-    // Pairs for one recording generation, not begun. The recorder calls Begin on each one, then EndRecording after
-    // closing it. The background worker then tops up the idle lists for the next generation. Lists are made on the
-    // calling thread only at startup, when demand grows, or when no worker is available.
-    std::vector<CommandListPair> AcquireBatch(size_t count, uint64_t completedFenceValue);
+    CommandListPair Request(CommandListLifetime lifetime = CommandListLifetime::Frame);
+    // Pairs for one recording generation, not begun, of the given lifetime. The recorder calls Begin on each one, then
+    // EndRecording after closing it. The background worker then tops up the idle lists for the next generation. Lists
+    // are made on the calling thread only at startup, when demand grows, or when no worker is available.
+    std::vector<CommandListPair> AcquireBatch(size_t count, uint64_t completedFenceValue,
+        CommandListLifetime lifetime = CommandListLifetime::Frame);
 
     // Resets the pair's list, begins it and takes its shard's claim. A secondary list is reset but not begun. The GPU
     // must be done with the list. A pair that already holds its claim is reset again under it. An empty pair gets a new
-    // list. The pair's list may be swapped for another idle list of the pool, so read pair.list only after this call.
+    // list, which then counts as checked out until the pair goes back. The pair's list may be swapped for another idle
+    // list of the pool, so read pair.list only after this call.
     void Begin(CommandListPair& pair);
     // Begin for pairs that the calling thread records one after another: they share one shard's claim where allocators
     // share lists, so a batch takes one command pool instead of one each. Each pair still calls EndRecording.
@@ -196,16 +224,23 @@ public:
     }
 
 private:
-    // Takes the claim on a free shard that can take a new list, or makes a new claimed shard. Never waits.
-    // mayCreate false: returns null when no free shard can take one.
-    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard(bool mayCreate = true);
-    // D3D12: true when a claimed shard can record one more list. ownIdle: the begun list is not counted as busy (it is
-    // in the idle set, or not made yet).
-    static bool CanRecord(const CommandAllocatorShard& shard, bool ownIdle) noexcept;
-    // Idle-set changes, under m_mutex. They keep each shard's idle count.
+    // Takes the claim on a free shard that can take a new list of the lifetime, or makes a new claimed shard. Never
+    // waits. mayCreate false: returns null when no free shard can take one.
+    std::shared_ptr<CommandAllocatorShard> ClaimAnyShard(CommandListLifetime lifetime, bool mayCreate = true);
+    // True when the pair's list may record in the shard: any shard on Vulkan, one of the pair's lifetime on D3D12.
+    static bool Fits(const CommandAllocatorShard& shard, const CommandListPair& pair) noexcept {
+        return shard.Shared() || shard.Lifetime() == pair.lifetime;
+    }
+    // A pair leaves or comes back to the checked-out lists. Under m_mutex.
+    void CheckOutLocked(CommandListPair& pair) noexcept;
+    void CheckInLocked(CommandListPair& pair) noexcept;
+    // D3D12: true when a claimed shard can record one more list. ownLive: the begun list is one of the shard's live
+    // lists.
+    static bool CanRecord(const CommandAllocatorShard& shard, bool ownLive) noexcept;
+    // Idle-set changes, under m_mutex. A list that goes idle is no longer live.
     void PushAvailableLocked(CommandListPair&& pair);
     CommandListPair PopAvailableLocked();
-    std::shared_ptr<CommandAllocatorShard> CreateShard();
+    std::shared_ptr<CommandAllocatorShard> CreateShard(CommandListLifetime lifetime);
     // Makes a list in a shard the caller has claimed. A primary list is closed, so Begin can reset it.
     rhi::CommandListPtr CreateList(CommandAllocatorShard& shard);
     // Resets the pair's list under the claim the pair holds.

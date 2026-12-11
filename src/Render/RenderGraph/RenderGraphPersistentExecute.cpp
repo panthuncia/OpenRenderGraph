@@ -369,7 +369,9 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 				: m_queueRegistry.GetSharedPool(index);
 			const auto completed = m_queueRegistry.GetFence(index).GetCompletedValue();
 			pool->PublishDemand(demand[slot], completed);
-			auto ready = pool->AcquireBatch(demand[slot], completed);
+			// A keepable recording may be kept and submitted again for many frames: its lists record apart from the
+			// per-frame ones (CommandListLifetime).
+			auto ready = pool->AcquireBatch(demand[slot], completed, keepable ? CommandListLifetime::Kept : CommandListLifetime::Frame);
 			size_t readyIndex = 0;
 			for (auto& job : jobs) {
 				if (job.slot != slot || job.deferred) continue;
