@@ -577,6 +577,8 @@ GraphHost::~GraphHost() {
 	// What the submission thread still holds is finished first: it submits on the async state that StopAsync ends.
 	StopSubmitThread();
 	StopAsync();
+	// Memory kept for the relocation poison goes while the device is alive. Its fills are waited for.
+	relocation::Service::Get().ReleasePoisoned();
 	DestroyGraph();
 	// Its steps stop here. Graphs still alive hold it weakly and publish nothing more.
 	m_framePlacement.reset();
@@ -2127,6 +2129,30 @@ size_t GraphHost::CommitRelocationsNow(bool gpuIdle) {
 		context.copySlot = static_cast<uint32_t>(ToUnderlying(queues.FindGraphicsSlot()));
 		for (size_t index = 0; index < queues.SlotCount(); ++index)
 			context.queues.push_back(queues.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(index))));
+		context.beforeSubmit = [this] { DrainSubmissions("relocation commit"); };
+		context.submissionsAhead = [this]() -> size_t {
+			auto* queue = m_submitQueue.get();
+			if (!queue) return 0;
+			std::scoped_lock lock(queue->mutex);
+			return static_cast<size_t>(queue->pushed - queue->passed);
+		};
+		if (m_desc.relocationFence) {
+			// Every registered queue's latest submission (the uploader's queue included, which no graph slot names), but not the
+			// graphics queue's own: the batch runs after it anyway. Only queue progress: a host timeline's value may not be
+			// submitted yet.
+			const auto graphics = queues.GetQueue(queues.FindGraphicsSlot()).Progress().timeline;
+			context.fencePoints = [this, graphics] {
+				std::vector<rhi::TimelinePoint> points;
+				for (const auto& point : m_desc.runtime->Frontier()) {
+					if (!point.source || std::string_view(point.source) != "queue" || !point.timeline.IsValid()) continue;
+					const auto handle = point.timeline.GetHandle();
+					if (graphics.IsValid() && handle.index == graphics.GetHandle().index && handle.generation == graphics.GetHandle().generation)
+						continue;
+					points.push_back({handle, point.value});
+				}
+				return points;
+			};
+		}
 		return relocation::Service::Get().Commit(context);
 	} catch (const std::exception& error) {
 		spdlog::error("GraphHost: committing relocations failed: {}", error.what());

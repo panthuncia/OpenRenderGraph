@@ -383,6 +383,9 @@ public:
         std::span<const PreparedBackingState> resources,
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX, uint64_t backingSet = 0, uint64_t stream = 0);
     bool RetireCompleted(rhi::ResourceHandle resource, const std::map<uint64_t, uint64_t>& completed);
+    // Every access the ledger holds of the backing, its writers and readers in every cell, at their points now. Appended to out,
+    // each timeline once at its latest value. For the relocation overlap check (ExternalClient's exclusive accesses).
+    void CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const;
     size_t BackingCount() const noexcept { return m_accesses.Size(); }
     // Changes to the grids so far (a grid made, grown or gone, closed producers fixed). Steady frames leave it alone.
     uint64_t Changes() const noexcept { return m_changes; }

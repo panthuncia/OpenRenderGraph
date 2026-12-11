@@ -5,6 +5,14 @@
 
 namespace org {
 
+namespace {
+std::atomic<bool> g_exclusiveCheck{false};
+std::atomic<uint64_t> g_exclusiveMisses{0};
+}
+
+void ExternalClient::SetExclusiveCheck(bool on) noexcept { g_exclusiveCheck.store(on, std::memory_order_release); }
+uint64_t ExternalClient::ExclusiveCheckMisses() noexcept { return g_exclusiveMisses.load(std::memory_order_acquire); }
+
 struct ExternalClient::SlotState {
 	Queue queue;
 	rhi::TimelinePtr timeline;
@@ -143,6 +151,8 @@ struct ExternalClient::Recorded {
 	std::vector<rhi::TimelinePoint> signals;
 	std::vector<rhi::TimelinePoint> waits;
 	std::shared_ptr<const void> keepAlive;
+	// The exclusive accesses' backings and names, for the exclusive-access check. Empty while it is off.
+	std::vector<std::pair<rhi::ResourceHandle, std::string>> exclusive;
 };
 
 ExternalClient::Signal ExternalClient::Submit(uint32_t slotIndex, std::span<const Access> accesses,
@@ -235,6 +245,9 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	recorded->signals.assign(signals.begin(), signals.end());
 	recorded->waits.assign(extraWaits.begin(), extraWaits.end());
 	recorded->keepAlive = std::move(keepAlive);
+	if (g_exclusiveCheck.load(std::memory_order_acquire))
+		for (const auto& access : accesses)
+			if (access.exclusive) recorded->exclusive.emplace_back(access.resource->GetAPIResource().GetHandle(), access.resource->GetName());
 	return recorded;
 }
 
@@ -274,6 +287,27 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 			m_admission->Readmit(admission);
 		}
 		auto& waits = admission.incomingWaits.at(0);
+		// The exclusive-access check: every earlier access on another queue the ledger holds of an exclusive backing is
+		// reached, or waited for. The ledger only holds submitted work, so an access on this queue runs first anyway.
+		if (!recorded->exclusive.empty()) {
+			const auto& sequencer = *m_admission->Sequencer();
+			std::vector<compiler::ExecutionTimelinePoint> earlier;
+			for (const auto& [handle, name] : recorded->exclusive) {
+				earlier.clear();
+				sequencer.accesses.CollectAccesses(handle, earlier);
+				for (const auto point : earlier) {
+					if (point.timeline == slot.identity || sequencer.Reached(point)) continue;
+					const bool covered = std::ranges::any_of(waits, [&](const auto& wait) {
+						return wait.timeline == point.timeline && wait.value >= point.value;
+					});
+					if (covered) continue;
+					const auto misses = g_exclusiveMisses.fetch_add(1, std::memory_order_acq_rel) + 1;
+					if (misses <= 32)
+						spdlog::error("ORG overlap check: '{}' ({}) takes '{}' exclusively without waiting for its access at timeline {} value {}",
+							m_desc.name, slotIndex, name, point.timeline, point.value);
+				}
+			}
+		}
 		// A texture last used on another queue must be released on that queue first.
 		// We submit the release there with its own signal, and this submission waits for it.
 		for (const auto& release : admission.barriers.releases) {

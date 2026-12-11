@@ -144,6 +144,11 @@ public:
 		// the alias placements (it places transients itself) and hands the graph to the deleter thread, which shuts down its task
 		// workers. The owner thread does none of it.
 		bool destroyRetiredGraphsDetached = false;
+		// The relocation batch's queue fence (relocation::CommitContext::fencePoints): it waits for every registered queue's
+		// latest submission, and each of those queues waits for it before its next work. A host whose queues may wait for work
+		// it has not submitted yet (a guest's off-stream queues waiting for stream points) turns it off: there the batch could
+		// wait on itself.
+		bool relocationFence = true;
 	};
 
 	using ExtensionFactory = std::function<std::unique_ptr<RenderGraph::IRenderGraphExtension>()>;
@@ -1032,9 +1037,11 @@ public:
 	 * @brief Owner thread, at a frame boundary before any preparation: commits the relocations the sources have ready
 	 * (relocation::Service::Commit). SealSubmitted calls it; a host that never seals calls it between frames itself.
 	 *
-	 * The copies go through the first graph's external client on the graphics queue, so they come before the next frame's
-	 * graph work, and the ledgers carry their states and waits to that work. Every queue the graphs use waits for the ready
-	 * points of data another API copied.
+	 * When there are relocations, the submission thread is drained first (DrainSubmissions), so the batch is admitted after
+	 * every epoch already queued, in the order the GPU runs them. The copies go through the first graph's external client on
+	 * the graphics queue, so they come before the next frame's graph work, and the ledgers carry their states and waits to that
+	 * work. With Desc::relocationFence the batch waits for every registered queue's latest submission, and each queue waits for
+	 * it. Every queue the graphs use waits for the ready points of data another API copied.
 	 * @param gpuIdle The GPU has no work in flight (a loading screen after a wait): descriptors are rewritten in place, so
 	 * bindless indices stay, and Written backings may move.
 	 * @return How many relocations were committed. 0 before the first graph is built.

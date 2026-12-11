@@ -14,6 +14,7 @@
 
 #include "OpenRenderGraph/Runtime.h"
 #include "Resources/PixelBuffer.h"
+#include "Resources/Relocation.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
 #include "OpenRenderGraph/ThreadIdentity.h"
@@ -800,6 +801,17 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		list.Barriers({ .textures = { textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size()) },
 			.buffers = { barriers.data(), static_cast<uint32_t>(barriers.size()) } });
 	}
+	// The relocation overlap check: the uploader works outside the ledgers, so a copy of a resource that is moving is caught
+	// here. Each resource is noted as its native resource is taken, and checked again just before the submission.
+	std::vector<std::pair<Resource*, uint64_t>> relocationNotes;
+	if (auto& relocations = relocation::Service::Get(); relocations.OverlapCheck()) {
+		for (const auto& copy : batch.copies) {
+			if (!copy.destination) continue;
+			if (const auto noted = relocations.NoteUploadRecorded(*copy.destination, "a copy into it")) relocationNotes.emplace_back(copy.destination.get(), noted);
+			if (copy.source)
+				if (const auto noted = relocations.NoteUploadRecorded(*copy.source, "a copy from it")) relocationNotes.emplace_back(copy.source.get(), noted);
+		}
+	}
 	size_t regions = 0;
 	for (const auto& copy : batch.copies) {
 		if (!copy.destination) continue;
@@ -912,6 +924,7 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 			}
 		}
 	}
+	for (const auto& [resource, noted] : relocationNotes) relocation::Service::Get().NoteUploadSubmitted(*resource, noted, "a copy");
 	if (rhi::Failed(m_copyQueue.Submit(lists, { .waits = { waits.data(), static_cast<uint32_t>(waits.size()) },
 			.signals = { signals.data(), static_cast<uint32_t>(signals.size()) } }))) {
 		spdlog::error("CopyQueueUploadService '{}': copy queue submission failed{}", m_config.debugName,

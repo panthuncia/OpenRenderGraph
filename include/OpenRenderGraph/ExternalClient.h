@@ -99,6 +99,13 @@ public:
 	// Throws if the submission fails, as Submit does.
 	Signal SubmitRecorded(std::shared_ptr<Recorded> recorded);
 
+	// The exclusive-access check (relocation's overlap check, ORG_RELOCATION_OVERLAP_CHECK). While it is on, a submission with
+	// exclusive accesses checks, holding the sequencer, that its waits cover every earlier access the access ledger holds of each
+	// such backing on another queue. A miss is logged as an error and counted. Any thread.
+	static void SetExclusiveCheck(bool on) noexcept;
+	// Misses the check found since the process started. Any thread.
+	static uint64_t ExclusiveCheckMisses() noexcept;
+
 	// Frees what finished submissions held. Submit also does this.
 	void Retire();
 	// Stops the background work of its command-list pools. Call it before the task service shuts down.

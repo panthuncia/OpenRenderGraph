@@ -196,6 +196,9 @@ struct ReleaseGate {
     std::mutex parkedMutex;
     std::vector<std::pair<rhi::ma::AllocationPtr, std::unique_ptr<RelocationRecord>>> parked;
     uint64_t parkedBytes = 0;
+    // Poisoning (SetPoison): moved-away allocations waiting for the owner thread's pattern fill. Under parkedMutex.
+    std::atomic<bool> poison{false};
+    std::vector<PoisonedRelease> poisoned;
 };
 
 // Never destroyed: allocations can be freed during static destruction.
@@ -206,7 +209,42 @@ ReleaseGate& Gate() noexcept {
 
 } // namespace
 
+void SetPoison(bool on) noexcept { Gate().poison.store(on, std::memory_order_release); }
+bool PoisonEnabled() noexcept { return Gate().poison.load(std::memory_order_acquire); }
+
+std::vector<PoisonedRelease> TakePoisoned() noexcept {
+    auto& gate = Gate();
+    std::vector<PoisonedRelease> taken;
+    std::scoped_lock lock(gate.parkedMutex);
+    taken.swap(gate.poisoned);
+    return taken;
+}
+
+namespace {
+void ReleaseThroughHolds(rhi::ma::AllocationPtr allocation, std::unique_ptr<RelocationRecord> record) noexcept;
+}
+
+void ReleasePoisoned(PoisonedRelease release) noexcept {
+    ReleaseThroughHolds(std::move(release.allocation), std::move(release.record));
+}
+
 void ReleaseAllocation(rhi::ma::AllocationPtr allocation, std::unique_ptr<RelocationRecord> record) noexcept {
+    auto& gate = Gate();
+    if (allocation && record && record->MovedAway() && gate.poison.load(std::memory_order_acquire)) {
+        try {
+            std::scoped_lock lock(gate.parkedMutex);
+            gate.poisoned.reserve(gate.poisoned.size() + 1);  // may throw; the push below then cannot
+            gate.poisoned.push_back({std::move(record), std::move(allocation)});
+            return;
+        } catch (...) {
+            // Out of memory for the list: freed below without the pattern.
+        }
+    }
+    ReleaseThroughHolds(std::move(allocation), std::move(record));
+}
+
+namespace {
+void ReleaseThroughHolds(rhi::ma::AllocationPtr allocation, std::unique_ptr<RelocationRecord> record) noexcept {
     auto& gate = Gate();
     // The two counters work like a two-flag lock. A free announces itself, then checks the holds. A hold counts itself, then
     // waits until no free is announced. So either the free sees the hold and parks, or the hold waits for the free to finish.
@@ -230,6 +268,8 @@ void ReleaseAllocation(rhi::ma::AllocationPtr allocation, std::unique_ptr<Reloca
         record.reset();
     }
 }
+
+} // namespace
 
 ReleaseHold::ReleaseHold() {
     auto& gate = Gate();

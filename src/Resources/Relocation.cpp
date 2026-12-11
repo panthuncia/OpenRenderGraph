@@ -1,14 +1,18 @@
 #include "Resources/Relocation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <unordered_set>
+
+#include <rhi_helpers.h>
 
 #include <spdlog/spdlog.h>
 #include <BasicTelemetry/Tracy.h>
 
 #include "Managers/Singletons/DescriptorHeapManager.h"
+#include "Resources/AllocationRelease.h"
 #include "Managers/Singletons/DeviceManager.h"
 #include "OpenRenderGraph/ExternalClient.h"
 #include "Resources/Buffers/DynamicBufferBase.h"
@@ -349,21 +353,196 @@ struct Service::Candidates {
     std::vector<std::weak_ptr<Resource>> resources;
     std::unordered_set<uint64_t> ids;
     size_t next = 0;
+    bool seeded = false;
 };
 
-Service::Service() : m_candidates(std::make_unique<Candidates>()) {
+// Poisoning (SetPoison). Owner thread.
+struct Service::Poison {
+    // How many commits a filled allocation is kept after its fill is done.
+    static constexpr uint32_t kCommits = 8;
+    static constexpr uint64_t kPatternBytes = 4ull << 20;
+    struct Kept {
+        PoisonedRelease release;
+        rhi::ResourcePtr alias;  // the buffer placed over the allocation's memory, which the fill writes
+        rhi::Timeline timeline;
+        uint64_t value = 0;
+        uint32_t commits = 0;
+    };
+    std::vector<Kept> kept;
+    rhi::ResourcePtr pattern;  // upload memory holding the pattern
+    uint64_t filled = 0, filledBytes = 0, unfilled = 0;
+};
+
+Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std::make_unique<Poison>()) {
     // A debug switch, read once from the environment like ORG's other ones. SetStress overrides it.
     if (const auto* value = std::getenv("ORG_RELOCATION_STRESS")) {
         const auto parsed = (std::min)(std::strtoul(value, nullptr, 10), 4096ul);
         m_stress.store(static_cast<uint32_t>(parsed), std::memory_order_release);
         if (parsed) spdlog::info("ORG relocation: ORG_RELOCATION_STRESS moves {} ReadOnly backings at each commit", parsed);
     }
+    // The seed sets where the stress switch's turn through the candidates starts, so a failing run can be repeated.
+    if (const auto* value = std::getenv("ORG_RELOCATION_STRESS_SEED"); value && *value)
+        m_stressSeed = std::strtoull(value, nullptr, 10);
+    else
+        m_stressSeed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    if (m_stress.load(std::memory_order_acquire))
+        spdlog::info("ORG relocation: stress seed {} (ORG_RELOCATION_STRESS_SEED repeats it)", m_stressSeed);
+    if (const auto* value = std::getenv("ORG_RELOCATION_OVERLAP_CHECK"); value && *value && *value != '0') SetOverlapCheck(true);
+    if (const auto* value = std::getenv("ORG_RELOCATION_POISON"); value && *value && *value != '0') SetPoison(true);
+}
+
+void Service::SetPoison(bool on) noexcept {
+    if (on && !PoisonEnabled())
+        spdlog::info("ORG relocation: poisoning is on: memory a move leaves is filled with 0x7FC00000 when freed, and kept {} commits",
+            Poison::kCommits);
+    relocation::SetPoison(on);
+}
+
+void Service::ProcessPoison(const CommitContext& context) noexcept {
+    auto& poison = *m_poison;
+    // What was kept long enough goes, the buffer placed over it first.
+    std::erase_if(poison.kept, [](Poison::Kept& kept) {
+        ++kept.commits;
+        if (kept.commits <= Poison::kCommits) return false;
+        if (kept.timeline.IsValid() && kept.timeline.GetCompletedValue() < kept.value) return false;
+        kept.alias.Reset();
+        relocation::ReleasePoisoned(std::move(kept.release));
+        return true;
+    });
+    auto taken = TakePoisoned();
+    if (taken.empty()) return;
+    BT_ZONE_SCOPE("ORG.Relocation.Poison");
+    auto device = DeviceManager::GetInstance().GetDevice();
+    try {
+        if (!poison.pattern) {
+            auto desc = rhi::helpers::ResourceDesc::Buffer(Poison::kPatternBytes, rhi::HeapType::Upload, {}, "ORG relocation poison pattern");
+            if (rhi::Failed(device.CreateCommittedResource(desc, poison.pattern)) || !poison.pattern)
+                throw std::runtime_error("the pattern buffer could not be made");
+            void* data = nullptr;
+            poison.pattern->Map(&data);
+            if (!data) throw std::runtime_error("the pattern buffer could not be mapped");
+            auto* words = static_cast<uint32_t*>(data);
+            std::fill(words, words + Poison::kPatternBytes / sizeof(uint32_t), 0x7FC00000u);
+            poison.pattern->Unmap(0, Poison::kPatternBytes);
+        }
+        std::vector<Poison::Kept> fills;
+        fills.reserve(taken.size());
+        for (auto& release : taken) {
+            Poison::Kept kept;
+            const auto* allocation = release.allocation.Get();
+            const auto heap = allocation ? allocation->GetHeap() : rhi::HeapHandle{};
+            if (heap.valid()) {
+                auto desc = rhi::helpers::ResourceDesc::Buffer(allocation->GetSize(), rhi::HeapType::DeviceLocal, {}, "ORG relocation poison");
+                if (rhi::Failed(device.CreatePlacedResource(heap, allocation->GetOffset(), desc, kept.alias))) kept.alias.Reset();
+            }
+            kept.release = std::move(release);
+            if (!kept.alias) {
+                ++poison.unfilled;
+                basic_telemetry::AddCounter("ORG.Relocation.PoisonUnfilled");
+                relocation::ReleasePoisoned(std::move(kept.release));
+                continue;
+            }
+            fills.push_back(std::move(kept));
+        }
+        if (fills.empty()) return;
+        if (!context.client) throw std::runtime_error("the commit has no external client to fill on");
+        const auto pattern = poison.pattern->GetHandle();
+        const auto signal = context.client->Submit(context.copySlot, {}, [&](rhi::CommandList& list) {
+            for (const auto& kept : fills) {
+                const auto to = kept.alias->GetHandle();
+                const uint64_t bytes = kept.release.allocation->GetSize();
+                for (uint64_t offset = 0; offset < bytes; offset += Poison::kPatternBytes)
+                    list.CopyBufferRegion(to, offset, pattern, 0, (std::min)(Poison::kPatternBytes, bytes - offset));
+            }
+        }, {}, {}, {}, false);
+        for (auto& kept : fills) {
+            kept.timeline = signal.timeline;
+            kept.value = signal.value;
+            ++poison.filled;
+            poison.filledBytes += kept.release.allocation->GetSize();
+            poison.kept.push_back(std::move(kept));
+        }
+        basic_telemetry::AddCounter("ORG.Relocation.Poisoned", static_cast<int64_t>(fills.size()));
+    } catch (const std::exception& error) {
+        // Whatever was not handed to the GPU is freed unfilled. Kept entries already filled stay.
+        spdlog::error("ORG relocation: poisoning {} freed allocations failed: {}", taken.size(), error.what());
+        for (auto& release : taken)
+            if (release.allocation) relocation::ReleasePoisoned(std::move(release));
+    }
+}
+
+void Service::ReleasePoisoned() noexcept {
+    auto& poison = *m_poison;
+    for (auto& kept : poison.kept) {
+        if (kept.timeline.IsValid()) (void)kept.timeline.HostWait(kept.value);
+        kept.alias.Reset();
+        relocation::ReleasePoisoned(std::move(kept.release));
+    }
+    poison.kept.clear();
+    for (auto& release : TakePoisoned()) relocation::ReleasePoisoned(std::move(release));
+    poison.pattern.Reset();
+    if (poison.filled || poison.unfilled)
+        spdlog::info("ORG relocation: poisoned {} freed allocations ({} MB), {} could not be filled", poison.filled,
+            poison.filledBytes >> 20, poison.unfilled);
 }
 
 Service::~Service() = default;
 
 void Service::SetStress(uint32_t perCommit) noexcept {
+    if (perCommit && !m_stress.exchange(perCommit, std::memory_order_acq_rel))
+        spdlog::info("ORG relocation: stress moves {} ReadOnly backings at each commit, seed {} (ORG_RELOCATION_STRESS_SEED repeats it)",
+            perCommit, m_stressSeed);
     m_stress.store(perCommit, std::memory_order_release);
+}
+
+void Service::SetStressSeed(uint64_t seed) noexcept {
+    m_stressSeed = seed;
+    if (Stress()) spdlog::info("ORG relocation: stress seed {}", seed);
+}
+
+void Service::SetOverlapCheck(bool on) noexcept {
+    if (on && !m_overlapCheck.load(std::memory_order_acquire))
+        spdlog::info("ORG relocation: the overlap check is on (admission order, exclusive waits, uploader accesses)");
+    m_overlapCheck.store(on, std::memory_order_release);
+    ExternalClient::SetExclusiveCheck(on);
+}
+
+uint64_t Service::OverlapMisses() const noexcept {
+    return m_overlapMisses.load(std::memory_order_acquire) + ExternalClient::ExclusiveCheckMisses();
+}
+
+void Service::NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail) noexcept {
+    const auto misses = m_overlapMisses.fetch_add(1, std::memory_order_acq_rel) + 1;
+    basic_telemetry::AddCounter("ORG.Relocation.OverlapMisses");
+    if (misses > 32) return;
+    try {
+        spdlog::error(fmt::runtime(std::string("ORG overlap check: ") + format), name, detail);
+    } catch (...) {
+    }
+}
+
+uint64_t Service::NoteUploadRecorded(Resource& resource, const char* what) noexcept {
+    if (!OverlapCheck()) return 0;
+    auto* backed = dynamic_cast<BackedResource*>(&resource);
+    const uint64_t generation = backed ? backed->GetBackingGeneration() : 0;
+    bool relocating = false;
+    {
+        std::shared_lock lock(m_movedMutex);
+        if (const auto found = m_relocating.find(resource.GetGlobalResourceID()); found != m_relocating.end())
+            relocating = !found->second.timeline.IsValid() || found->second.timeline.GetCompletedValue() < found->second.value;
+    }
+    if (relocating)
+        NoteOverlapMiss("the uploader records {} for '{}' while its move is not done on the GPU", what ? what : "a copy", resource.GetName());
+    // Never 0 while the check is on, so NoteUploadSubmitted tells a recorded generation from none.
+    return generation + 1;
+}
+
+void Service::NoteUploadSubmitted(Resource& resource, uint64_t recorded, const char* what) noexcept {
+    if (!recorded || !OverlapCheck()) return;
+    auto* backed = dynamic_cast<BackedResource*>(&resource);
+    const uint64_t generation = backed ? backed->GetBackingGeneration() : 0;
+    if (generation + 1 != recorded)
+        NoteOverlapMiss("the uploader submits {} for '{}' recorded against a backing that moved since", what ? what : "a copy", resource.GetName());
 }
 
 void Service::NoteReadOnly(const std::shared_ptr<Resource>& resource) {
@@ -381,6 +560,11 @@ void Service::MakeStressRelocations(uint32_t count, std::vector<Relocation>& out
         auto& candidates = *m_candidates;
         // One pass over the list at most, from where the last commit stopped. Gone resources leave the list.
         const size_t size = candidates.resources.size();
+        // The first turn starts where the seed says.
+        if (!candidates.seeded && size) {
+            candidates.next = static_cast<size_t>(m_stressSeed % size);
+            candidates.seeded = true;
+        }
         for (size_t seen = 0; seen < size && picked.size() < count && !candidates.resources.empty(); ++seen) {
             if (candidates.next >= candidates.resources.size()) candidates.next = 0;
             auto resource = candidates.resources[candidates.next].lock();
@@ -441,7 +625,8 @@ void Service::NoteMovedFrom(uint64_t resourceID, uint64_t generation) {
     if (generations.size() > kMovedFromKept) generations.erase(generations.begin());
 }
 
-bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> copies) {
+bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
+    std::pair<rhi::Timeline, uint64_t>& done) {
     if (copies.empty()) return true;
     if (!context.client) {
         spdlog::error("ORG relocation: {} moves need a copy, and the commit has no external client to submit it", copies.size());
@@ -449,7 +634,8 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
     }
     BT_ZONE_SCOPE("ORG.Relocation.SubmitCopies");
     // The external client works out the barriers from the ledgers:
-    // - each old backing goes from the state its last user left it in to CopySource,
+    // - each old backing goes from the state its last user left it in to CopySource. The access is exclusive: the batch waits
+    //   for every earlier reader and writer of it on every queue, and every later access waits for the batch,
     // - each new backing has no ledger entry yet, so it enters from its creation state to CopyDest.
     // A second submission then takes each new backing from CopyDest to Common and records that, so the next graph that uses a
     // moved resource starts from Common and waits for this batch. Common is also the state that work outside the ledgers takes
@@ -479,7 +665,7 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         copy.mips = (std::max)(1u, resource.GetMipLevels());
         copy.slices = (std::max)(1u, resource.GetArraySize());
         plan.push_back(copy);
-        accesses.push_back({&resource, RangeSpec{}, copySource});
+        accesses.push_back({&resource, RangeSpec{}, copySource, true});
         accesses.push_back({&target, RangeSpec{}, copyDest});
         rest.push_back({&target, RangeSpec{}, common});
     }
@@ -501,9 +687,10 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
                         list.CopyTextureRegion(to, from);
                     }
             }
-        }, {}, {}, {}, false);
+        }, {}, {}, fence, false);
         // Barriers only: the client records CopyDest -> Common for each new backing.
-        context.client->Submit(context.copySlot, rest, [](rhi::CommandList&) {}, {}, {}, {}, false);
+        const auto signal = context.client->Submit(context.copySlot, rest, [](rhi::CommandList&) {}, {}, {}, {}, false);
+        done = {signal.timeline, signal.value};
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: the relocation batch of {} copies failed: {}", copies.size(), error.what());
         return false;
@@ -512,8 +699,34 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
     return true;
 }
 
+void Service::LogVerification() noexcept {
+    constexpr uint64_t kVerificationLogCommits = 600;
+    if (++m_commits % kVerificationLogCommits != 0) return;
+    if (!Stress() && !OverlapCheck() && !PoisonEnabled()) return;
+    try {
+        const auto stats = GetStats();
+        std::string ignored;
+        for (size_t i = 0; i < stats.ignored.size(); ++i)
+            if (stats.ignored[i])
+                ignored += fmt::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), stats.ignored[i]);
+        size_t candidates = 0;
+        {
+            std::scoped_lock lock(m_candidates->mutex);
+            candidates = m_candidates->resources.size();
+        }
+        const auto& poison = *m_poison;
+        spdlog::info("ORG relocation: after {} commits: {} moved ({} MB), {} retired, {} awaiting retirement; left: {}; stress candidates {}; "
+                     "overlap misses {}; poisoned {} ({} MB), {} kept, {} unfilled",
+            m_commits, stats.moved, stats.movedBytes >> 20, stats.retired, stats.awaitingRetirement, ignored.empty() ? "none" : ignored,
+            candidates, OverlapMisses(), poison.filled, poison.filledBytes >> 20, poison.kept.size(), poison.unfilled);
+    } catch (...) {
+    }
+}
+
 size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
+    ProcessPoison(context);
+    LogVerification();
     std::vector<std::shared_ptr<IRelocationSource>> sources;
     {
         std::scoped_lock lock(m_sourcesMutex);
@@ -540,6 +753,15 @@ size_t Service::Commit(const CommitContext& context) {
     }
     if (const auto stress = Stress()) MakeStressRelocations(stress, pending);
     if (pending.empty()) return 0;
+
+    // The relocation batch goes behind everything the host still holds, so the ledgers see it in GPU order.
+    if (context.beforeSubmit) context.beforeSubmit();
+    const bool check = OverlapCheck();
+    if (check && context.submissionsAhead)
+        if (const auto ahead = context.submissionsAhead())
+            NoteOverlapMiss("a commit runs with {} submissions held ahead of it{}", std::to_string(ahead));
+    // The queue fence: the batch waits for every queue's latest submission.
+    const auto fence = context.fencePoints ? context.fencePoints() : std::vector<rhi::TimelinePoint>{};
 
     // Moves whose resource is gone, or whose backing changed since they were made, are skipped.
     std::vector<uint8_t> live(pending.size(), 1);
@@ -570,14 +792,33 @@ size_t Service::Commit(const CommitContext& context) {
             copies.push_back(&pending[i]);
             copyIndices.push_back(i);
         }
-    if (!copies.empty() && !SubmitCopies(context, copies))
+    // The overlap check's relocating set: the uploader must not touch these until the GPU is past the batch.
+    if (check && !copies.empty()) {
+        std::unique_lock lock(m_movedMutex);
+        std::erase_if(m_relocating, [](const auto& entry) {
+            auto timeline = entry.second.timeline;  // a handle; its queries are not const
+            return timeline.IsValid() && timeline.GetCompletedValue() >= entry.second.value;
+        });
+        for (auto* relocation : copies) m_relocating[relocation->resourceID] = {};
+    }
+    std::pair<rhi::Timeline, uint64_t> done{};
+    if (!copies.empty() && !SubmitCopies(context, copies, fence, done))
         for (const auto index : copyIndices) ignore(index, IgnoreReason::Failed);
+    if (check && !copies.empty()) {
+        std::unique_lock lock(m_movedMutex);
+        for (auto* relocation : copies) {
+            if (done.first.IsValid()) m_relocating[relocation->resourceID] = {done.first, done.second};
+            else m_relocating.erase(relocation->resourceID);
+        }
+    }
 
     // 2. Data another queue or API copied: every queue the graphs use waits for it before their next work.
     std::vector<rhi::TimelinePoint> waits;
     for (size_t i = 0; i < pending.size(); ++i)
         if (live[i] && pending[i].ready.timeline.IsValid() && pending[i].ready.value)
             waits.push_back({pending[i].ready.timeline.GetHandle(), pending[i].ready.value});
+    // The fence's other half: each queue waits for the batch before its next work, whatever the ledgers know.
+    if (context.fencePoints && done.first.IsValid()) waits.push_back({done.first.GetHandle(), done.second});
     if (!waits.empty())
         for (auto queue : context.queues) {
             if (!queue) continue;
@@ -611,6 +852,10 @@ size_t Service::Commit(const CommitContext& context) {
         const bool isBuffer = relocation.resource->TryGetBufferByteSize(byteSize);
         if (isBuffer && !relocation.fromBuffer.valid()) relocation.fromBuffer = CurrentHandle(*relocation.resource);
         const uint64_t oldAddress = isBuffer ? DeviceAddressOf(relocation.fromBuffer) : 0;
+        // The record of the backing the move leaves, marked once the move is adopted so its free is poisoned. A defragmenter's
+        // record moved with its allocation at EndPass and names the new memory, so it is left alone.
+        auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
+        auto* leftRecord = backed && relocation.source != Source::Defragmenter ? backed->CurrentRelocationRecord() : nullptr;
         try {
             adopted = Adopt(relocation, context.gpuIdle, from, why);
         } catch (const std::exception& error) {
@@ -625,6 +870,7 @@ size_t Service::Commit(const CommitContext& context) {
             Retire(relocation, false);
             continue;
         }
+        if (leftRecord) leftRecord->MarkMovedAway();
         NoteMovedFrom(relocation.resourceID, from);
         m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
         detail::NoteMoved(relocation.sizeBytes);

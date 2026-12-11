@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include <rhi_allocator.h>
 
@@ -15,7 +16,24 @@
 namespace org::relocation {
 
 // Any thread. Frees the allocation, then its owner record. While a hold is alive, both wait until the last hold ends.
+// While poisoning is on (SetPoison), an allocation whose record a move left (RelocationRecord::MovedAway) is not freed: it waits
+// for the owner thread to fill it with a pattern and keep it a while (TakePoisoned), so a late reader of the old memory reads
+// the pattern instead of data that still looks right.
 void ReleaseAllocation(rhi::ma::AllocationPtr allocation, std::unique_ptr<RelocationRecord> record = {}) noexcept;
+
+// ORG_RELOCATION_POISON, a development switch (Service reads it). Any thread.
+void SetPoison(bool on) noexcept;
+bool PoisonEnabled() noexcept;
+// Owner thread: the allocations parked for poisoning since the last call. The caller frees each one in the end
+// (destroying a PoisonedRelease frees its allocation, then its record).
+struct PoisonedRelease {
+    // In this order, so the allocation is destroyed before its record.
+    std::unique_ptr<RelocationRecord> record;
+    rhi::ma::AllocationPtr allocation;
+};
+std::vector<PoisonedRelease> TakePoisoned() noexcept;
+// Any thread: frees what TakePoisoned handed out, through the holds as ReleaseAllocation does, without parking it for poison again.
+void ReleasePoisoned(PoisonedRelease release) noexcept;
 
 // Holds frees off while it lives. Its constructor waits for frees that already started to finish, so no free runs while a hold is
 // alive. Holds may nest. Do not take one inside a free.

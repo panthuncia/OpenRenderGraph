@@ -61,6 +61,21 @@ bool BackingAccessAdmissionLedger::RetireCompleted(rhi::ResourceHandle resource,
     ++m_changes;
     return true;
 }
+void BackingAccessAdmissionLedger::CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const {
+    const auto* grid = m_accesses.Find((uint64_t{resource.generation} << 32) | resource.index);
+    if (!grid) return;
+    const auto note = [&](const AccessRef& ref) {
+        const auto point = PointOf(ref);
+        if (!point.timeline) return;
+        const auto found = std::ranges::find(out, point.timeline, &ExecutionTimelinePoint::timeline);
+        if (found == out.end()) out.push_back(point);
+        else found->value = (std::max)(found->value, point.value);
+    };
+    for (const auto& cell : grid->cells) {
+        for (const auto& writer : cell.writers) note(writer);
+        for (const auto& reader : cell.readers) note(reader);
+    }
+}
 bool AliasAccessAdmissionLedger::RetireCompleted(const AliasHeapGeneration* heap,
     const std::weak_ptr<const AliasHeapGeneration>& owner, const std::map<uint64_t, uint64_t>& completed) {
     const auto found = m_heaps.find(heap);

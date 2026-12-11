@@ -3,10 +3,12 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -171,6 +173,18 @@ struct CommitContext {
     std::vector<rhi::Queue> queues;
     // The GPU is idle: descriptors are rewritten in place (bindless indices stay), and Written backings may move.
     bool gpuIdle = false;
+    // Called once per commit that has relocations, after the sources were polled and before anything is recorded. The host
+    // puts every submission it still holds on the device's queues here (GraphHost::DrainSubmissions), so the relocation batch
+    // is admitted to the ledgers in the order the GPU runs it: after the frame's epochs, whose barriers would otherwise start
+    // from states the batch already changed.
+    std::function<void()> beforeSubmit;
+    // For the overlap check: how many submissions the host still holds ahead of the commit after beforeSubmit. Must be 0.
+    std::function<size_t()> submissionsAhead;
+    // The queue fence: the points the relocation batch waits for (every queue's latest submitted value, the uploader's
+    // included), read after beforeSubmit. Each queue it names then waits for the batch before its next work. Null: no fence.
+    // Guest mode passes null: work on its off-stream queues may wait for stream points DXVK has not submitted yet, so a
+    // batch in the stream that waited for them could wait on itself.
+    std::function<std::vector<rhi::TimelinePoint>()> fencePoints;
 };
 
 class Service {
@@ -185,6 +199,32 @@ public:
     // GraphHost::CommitRelocations). Returns how many relocations were committed. Never runs inside a preparation.
     size_t Commit(const CommitContext& context);
 
+    // The overlap check (ORG_RELOCATION_OVERLAP_CHECK, a development switch read once; SetOverlapCheck overrides it). While it
+    // is on, each of these is logged as an error and counted (OverlapMisses):
+    // - a commit with submissions still held ahead of it (CommitContext::submissionsAhead),
+    // - a relocation batch that takes an old backing without waiting for an earlier access to it on another queue
+    //   (ExternalClient::SetExclusiveCheck),
+    // - an uploader copy recorded for a resource whose move is not done on the GPU yet, or recorded before a move and
+    //   submitted after it (NoteUploadRecorded, NoteUploadSubmitted).
+    // Any thread.
+    void SetOverlapCheck(bool on) noexcept;
+    bool OverlapCheck() const noexcept { return m_overlapCheck.load(std::memory_order_acquire); }
+    uint64_t OverlapMisses() const noexcept;
+
+    // ORG_RELOCATION_POISON, a development switch read once (SetPoison overrides it): the memory a move leaves is filled with a
+    // pattern (0x7FC00000, a quiet NaN as a float) once its retirement frees it, and kept for kPoisonCommits commits after the
+    // fill is done before it is freed. A late reader of the old backing then reads the pattern. Memory that cannot take a buffer
+    // placed over it (a committed allocation) is freed unfilled and counted. Any thread.
+    void SetPoison(bool on) noexcept;
+    // Owner thread, after the GPU is idle (host shutdown): frees everything poisoned and kept.
+    void ReleasePoisoned() noexcept;
+
+    // The uploader, as it records a copy that names the resource (its native resource taken now). Returns what
+    // NoteUploadSubmitted takes. Any thread; nothing while the overlap check is off.
+    uint64_t NoteUploadRecorded(Resource& resource, const char* what) noexcept;
+    // The uploader, just before it submits the copy NoteUploadRecorded saw. Any thread.
+    void NoteUploadSubmitted(Resource& resource, uint64_t recorded, const char* what) noexcept;
+
     // Any thread.
     const RelocationJournal& Journal() const noexcept { return m_journal; }
     // Any thread: whether the resource's backing of this generation was moved away. A recording that bound that backing is
@@ -195,6 +235,9 @@ public:
     // allocation, copies them in the relocation batch and commits the moves, as DXVK's stress relocations do. The environment
     // variable is read once; SetStress overrides it. 0 is off. Any thread.
     void SetStress(uint32_t perCommit) noexcept;
+    // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, read once; the clock without it): where its turn through the
+    // candidates starts. Logged when stress is on, so a run can be repeated. Set it before the first commit. Owner thread.
+    void SetStressSeed(uint64_t seed) noexcept;
     uint32_t Stress() const noexcept { return m_stress.load(std::memory_order_acquire); }
 
     // A resource was marked ReadOnly (BackedResource::SetRelocationClass). The stress switch picks from these. Any thread.
@@ -205,12 +248,21 @@ public:
 private:
     Service();
     struct Candidates;
+    struct Poison;
+    // Owner thread, at each commit: fills what was parked for poisoning since, and frees what has been kept long enough.
+    void ProcessPoison(const CommitContext& context) noexcept;
+    // Owner thread, at each commit: while a development switch is on (stress, the overlap check, poison), every
+    // kVerificationLogCommits commits, a line with what moved, why moves were left, the misses and the poison counts.
+    void LogVerification() noexcept;
+    uint64_t m_commits = 0;  // owner thread
     // Appends up to `count` relocations of resources marked ReadOnly, taken in turn (the stress switch).
     void MakeStressRelocations(uint32_t count, std::vector<Relocation>& out);
-    // Records and submits the relocation batch: one copy per relocation that has a copyTarget. Returns false when the
-    // submission failed; the relocations are then ignored.
-    bool SubmitCopies(const CommitContext& context, std::span<Relocation*> copies);
+    // Records and submits the relocation batch: one copy per relocation that has a copyTarget, after `fence`. done: the
+    // batch's last signal. Returns false when the submission failed; the relocations are then ignored.
+    bool SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
+        std::pair<rhi::Timeline, uint64_t>& done);
     void NoteMovedFrom(uint64_t resourceID, uint64_t generation);
+    void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
 
     std::mutex m_sourcesMutex;
     std::vector<std::shared_ptr<IRelocationSource>> m_sources;
@@ -218,8 +270,20 @@ private:
     mutable std::shared_mutex m_movedMutex;
     // Per resource, the generations its backing moved away from (the last few).
     std::unordered_map<uint64_t, std::vector<uint64_t>> m_movedFrom;
+    // The overlap check's relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal
+    // (invalid until it is submitted). A resource leaves once the GPU reached it.
+    struct Relocating {
+        rhi::Timeline timeline;
+        uint64_t value = 0;
+    };
+    std::unordered_map<uint64_t, Relocating> m_relocating;
+    std::atomic<bool> m_overlapCheck{false};
+    std::atomic<uint64_t> m_overlapMisses{0};
+    // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, or the clock): where its turn through the candidates starts.
+    uint64_t m_stressSeed = 0;
     std::atomic<uint32_t> m_stress{0};
     std::unique_ptr<Candidates> m_candidates;
+    std::unique_ptr<Poison> m_poison;  // owner thread
 };
 
 inline Service& GetService() { return Service::Get(); }

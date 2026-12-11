@@ -62,8 +62,13 @@ public:
     // allocation, or when the resource is gone.
     std::shared_ptr<Resource> Owner() const;
     void SetOwner(std::weak_ptr<Resource> owner);
+    // The allocation is a backing its resource moved away from (Service::Commit marks it at the switch). Its free is poisoned
+    // first while ORG_RELOCATION_POISON is on (ReleaseAllocation). Any thread.
+    void MarkMovedAway() noexcept { m_movedAway.store(true, std::memory_order_release); }
+    bool MovedAway() const noexcept { return m_movedAway.load(std::memory_order_acquire); }
 
 private:
+    std::atomic<bool> m_movedAway{false};
     std::atomic<Class> m_class;
     std::atomic<uint64_t> m_resourceID;
     uint64_t m_sizeBytes = 0;
