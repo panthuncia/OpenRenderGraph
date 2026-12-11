@@ -356,6 +356,13 @@ struct Service::Candidates {
     bool seeded = false;
 };
 
+// The progress (everything submitted so far) of the queue the relocation submission runs on (copySlot, the graphics queue),
+// from the commit's queues, which are in slot order. It lives with the device, unlike the client's timeline.
+static rhi::QueueProgress QueueProgressOf(const CommitContext& context) noexcept {
+    if (context.copySlot >= context.queues.size() || !context.queues[context.copySlot]) return {};
+    return context.queues[context.copySlot].Progress();
+}
+
 // Poisoning (SetPoison). Owner thread.
 struct Service::Poison {
     // How many commits a filled allocation is kept after its fill is done.
@@ -455,9 +462,13 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
                     list.CopyBufferRegion(to, offset, pattern, 0, (std::min)(Poison::kPatternBytes, bytes - offset));
             }
         }, {}, {}, {}, false);
+        // Kept against the graphics queue's progress, which lives with the device. The client's own timeline goes with its graph,
+        // which a rebuild may replace while the fill is kept.
+        (void)signal;
+        const auto progress = QueueProgressOf(context);
         for (auto& kept : fills) {
-            kept.timeline = signal.timeline;
-            kept.value = signal.value;
+            kept.timeline = progress.timeline;
+            kept.value = progress.submitted;
             ++poison.filled;
             poison.filledBytes += kept.release.allocation->GetSize();
             poison.kept.push_back(std::move(kept));
@@ -805,9 +816,11 @@ size_t Service::Commit(const CommitContext& context) {
     if (!copies.empty() && !SubmitCopies(context, copies, fence, done))
         for (const auto index : copyIndices) ignore(index, IgnoreReason::Failed);
     if (check && !copies.empty()) {
+        // The graphics queue's progress, not the client's timeline, which goes with its graph.
+        const auto progress = QueueProgressOf(context);
         std::unique_lock lock(m_movedMutex);
         for (auto* relocation : copies) {
-            if (done.first.IsValid()) m_relocating[relocation->resourceID] = {done.first, done.second};
+            if (done.first.IsValid() && progress.timeline.IsValid()) m_relocating[relocation->resourceID] = {progress.timeline, progress.submitted};
             else m_relocating.erase(relocation->resourceID);
         }
     }
