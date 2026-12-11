@@ -3,8 +3,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 namespace rhi::ma {
 class Allocation;
@@ -101,9 +104,6 @@ struct Stats {
     uint64_t defragMicroseconds = 0;   // time in passes, without the waits for the GPU
     uint64_t defragLingering = 0;      // live: old ranges kept until no recording names them
     uint64_t defragLingeringBytes = 0; // live: their sizes
-};
-// Any thread.
-Stats GetStats() noexcept;
     // The allocator's planning lock (BeginPass's hold of a block vector's write lock), over finished campaigns.
     uint64_t defragPlanningLockMaxMicros = 0;    // the longest single hold
     uint64_t defragPlanningLockTotalMicros = 0;  // the sum of the holds
@@ -111,6 +111,20 @@ Stats GetStats() noexcept;
     // Poisoning (Service::SetPoison, development builds).
     uint64_t poisonKept = 0;       // live: freed allocations kept after their fill
     uint64_t poisonKeptBytes = 0;  // live: their sizes
+};
+// Any thread.
+Stats GetStats() noexcept;
+
+// The sealed-write check. A Static (sealed) resource is never written, so it may move at any time. Reported here:
+// - a pass that writes one, at its graph's plan (RenderGraph::CheckSealedWrites);
+// - a writable view (UAV, RTV or DSV) made on one (GloballyIndexedResource).
+// Each resource is reported once. The handler decides what follows (a host ends the process in development builds); without
+// one the report is logged as an error. Not covered: a write through a buffer's device address, and a copy recorded outside
+// the graphs. Any thread.
+using SealedWriteHandler = std::function<void(std::string_view message)>;
+// Before the first frame.
+void SetSealedWriteHandler(SealedWriteHandler handler);
+void ReportSealedWrite(const Resource& resource, std::string_view what);
 
 namespace detail {
 // Counter updates for the relocation service. Any thread.
@@ -124,9 +138,9 @@ void NoteDefragCampaign() noexcept;
 // and the pass's time.
 void NoteDefragPass(uint64_t moves, uint64_t bytes, uint64_t ignored, uint64_t blocksFreed, uint64_t microseconds) noexcept;
 void NoteDefragLingering(int64_t count, int64_t bytes) noexcept;
-}
-
-} // namespace org::relocation
 // A finished campaign's planning lock figures (rhi::ma::DefragmentationStats).
 void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept;
 void NotePoisonKept(int64_t count, int64_t bytes) noexcept;
+}
+
+} // namespace org::relocation

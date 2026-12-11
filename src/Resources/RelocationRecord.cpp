@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <spdlog/spdlog.h>
 
 #include <rhi_allocator.h>
 
@@ -28,11 +31,11 @@ struct Counters {
     std::atomic<uint64_t> defragCampaigns{0}, defragPasses{0}, defragMoves{0}, defragMovedBytes{0}, defragIgnored{0};
     std::atomic<uint64_t> defragBlocksFreed{0}, defragMicroseconds{0};
     std::atomic<int64_t> defragLingering{0}, defragLingeringBytes{0};
+    std::atomic<uint64_t> planningMax{0}, planningTotal{0}, planningPasses{0};
+    std::atomic<int64_t> poisonKept{0}, poisonKeptBytes{0};
 };
 
 // Never destroyed: records can outlive static destruction order.
-    std::atomic<uint64_t> planningMax{0}, planningTotal{0}, planningPasses{0};
-    std::atomic<int64_t> poisonKept{0}, poisonKeptBytes{0};
 Counters& TheCounters() noexcept {
     static auto* counters = new Counters();
     return *counters;
@@ -105,6 +108,38 @@ RelocationRecord* RecordOf(const rhi::ma::Allocation* allocation) noexcept {
     return allocation ? static_cast<RelocationRecord*>(allocation->GetPrivateData()) : nullptr;
 }
 
+namespace {
+struct SealedWrites {
+    std::mutex mutex;
+    SealedWriteHandler handler;
+    std::unordered_set<uint64_t> reported;  // global resource IDs
+};
+SealedWrites& TheSealedWrites() {
+    static SealedWrites sealed;
+    return sealed;
+}
+}  // namespace
+
+void SetSealedWriteHandler(SealedWriteHandler handler) {
+    auto& sealed = TheSealedWrites();
+    std::scoped_lock lock(sealed.mutex);
+    sealed.handler = std::move(handler);
+}
+
+void ReportSealedWrite(const Resource& resource, std::string_view what) {
+    auto& sealed = TheSealedWrites();
+    SealedWriteHandler handler;
+    {
+        std::scoped_lock lock(sealed.mutex);
+        if (!sealed.reported.insert(resource.GetGlobalResourceID()).second) return;
+        handler = sealed.handler;
+    }
+    const auto message = "ORG relocation: '" + resource.GetName() + "' is sealed (Static), but " + std::string(what) +
+        ". A sealed resource may move at any time, so a write to it can land in memory it has left";
+    if (handler) handler(message);
+    else spdlog::error("{}", message);
+}
+
 Stats GetStats() noexcept {
     auto& counters = TheCounters();
     Stats stats;
@@ -129,6 +164,11 @@ Stats GetStats() noexcept {
     stats.defragMicroseconds = counters.defragMicroseconds.load(std::memory_order_relaxed);
     stats.defragLingering = static_cast<uint64_t>((std::max)(int64_t{0}, counters.defragLingering.load(std::memory_order_relaxed)));
     stats.defragLingeringBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.defragLingeringBytes.load(std::memory_order_relaxed)));
+    stats.defragPlanningLockMaxMicros = counters.planningMax.load(std::memory_order_relaxed);
+    stats.defragPlanningLockTotalMicros = counters.planningTotal.load(std::memory_order_relaxed);
+    stats.defragPlanningPasses = counters.planningPasses.load(std::memory_order_relaxed);
+    stats.poisonKept = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKept.load(std::memory_order_relaxed)));
+    stats.poisonKeptBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKeptBytes.load(std::memory_order_relaxed)));
     return stats;
 }
 
@@ -164,11 +204,6 @@ void NoteJournalHead(uint64_t head) noexcept {
     TheCounters().journalHead.store(head, std::memory_order_relaxed);
 }
 
-    stats.defragPlanningLockMaxMicros = counters.planningMax.load(std::memory_order_relaxed);
-    stats.defragPlanningLockTotalMicros = counters.planningTotal.load(std::memory_order_relaxed);
-    stats.defragPlanningPasses = counters.planningPasses.load(std::memory_order_relaxed);
-    stats.poisonKept = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKept.load(std::memory_order_relaxed)));
-    stats.poisonKeptBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKeptBytes.load(std::memory_order_relaxed)));
 void NoteDefragCampaign() noexcept {
     TheCounters().defragCampaigns.fetch_add(1, std::memory_order_relaxed);
 }
@@ -181,6 +216,20 @@ void NoteDefragPass(uint64_t moves, uint64_t bytes, uint64_t ignored, uint64_t b
     counters.defragIgnored.fetch_add(ignored, std::memory_order_relaxed);
     counters.defragBlocksFreed.fetch_add(blocksFreed, std::memory_order_relaxed);
     counters.defragMicroseconds.fetch_add(microseconds, std::memory_order_relaxed);
+}
+
+void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept {
+    auto& counters = TheCounters();
+    uint64_t seen = counters.planningMax.load(std::memory_order_relaxed);
+    while (seen < maxMicros && !counters.planningMax.compare_exchange_weak(seen, maxMicros, std::memory_order_relaxed)) {}
+    counters.planningTotal.fetch_add(totalMicros, std::memory_order_relaxed);
+    counters.planningPasses.fetch_add(passes, std::memory_order_relaxed);
+}
+
+void NotePoisonKept(int64_t count, int64_t bytes) noexcept {
+    auto& counters = TheCounters();
+    counters.poisonKept.fetch_add(count, std::memory_order_relaxed);
+    counters.poisonKeptBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 void NoteDefragLingering(int64_t count, int64_t bytes) noexcept {
@@ -218,20 +267,6 @@ ReleaseGate& Gate() noexcept {
 
 void SetPoison(bool on) noexcept { Gate().poison.store(on, std::memory_order_release); }
 bool PoisonEnabled() noexcept { return Gate().poison.load(std::memory_order_acquire); }
-void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept {
-    auto& counters = TheCounters();
-    uint64_t seen = counters.planningMax.load(std::memory_order_relaxed);
-    while (seen < maxMicros && !counters.planningMax.compare_exchange_weak(seen, maxMicros, std::memory_order_relaxed)) {}
-    counters.planningTotal.fetch_add(totalMicros, std::memory_order_relaxed);
-    counters.planningPasses.fetch_add(passes, std::memory_order_relaxed);
-}
-
-void NotePoisonKept(int64_t count, int64_t bytes) noexcept {
-    auto& counters = TheCounters();
-    counters.poisonKept.fetch_add(count, std::memory_order_relaxed);
-    counters.poisonKeptBytes.fetch_add(bytes, std::memory_order_relaxed);
-}
-
 
 std::vector<PoisonedRelease> TakePoisoned() noexcept {
     auto& gate = Gate();

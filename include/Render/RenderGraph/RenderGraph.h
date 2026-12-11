@@ -986,6 +986,9 @@ private:
 	bool PlanPersistentAliasPlacement(persistent::GraphEditTransaction& edit, const persistent::SelectedPublication& scheduled);
 	// Gives the frame transient observer (SetFrameTransientObserver) every resource the schedule's passes use.
 	void ReportFrameTransientUses(const persistent::SelectedPublication& scheduled);
+	// The sealed-write check at a graph's plan: a pass that writes a Static (sealed) resource is reported
+	// (relocation::ReportSealedWrite).
+	void CheckSealedWrites(const persistent::SelectedPublication& scheduled);
 	// The first preparation of a graph PrepareFirstPersistentBuild built: its alias placement, planned against the installed
 	// schedule, built and installed (a structural edit). Nothing otherwise.
 	void PlaceDeferredPersistentAliases();

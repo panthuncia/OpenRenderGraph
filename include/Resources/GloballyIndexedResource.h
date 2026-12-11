@@ -5,6 +5,7 @@
 #include "spdlog/spdlog.h"
 #include "Resources/HeapIndexInfo.h"
 #include "Render/BindlessResourceViews.h"
+#include "Resources/RelocationRecord.h"
 
 
 // Implemented by DescriptorHeapManager.cpp. Keeping this small bridge here
@@ -86,12 +87,14 @@ public:
 		std::vector<std::vector<ShaderVisibleIndexInfo>> const& infos
 	) {
 		InvalidateDescriptorCapture();
+		if (heap) NoteWritableView("a UAV");
 		m_UAVViews[static_cast<unsigned int>(type)] = { heap, infos };
 		m_pUAVShaderVisibleHeap = heap;
 	}
 
 	void SetUAVCPUDescriptors(std::shared_ptr<DescriptorHeap> pUAVHeap, const std::vector<std::vector<NonShaderVisibleIndexInfo>>& uavInfos) {
 		InvalidateDescriptorCapture();
+		if (pUAVHeap) NoteWritableView("a UAV");
 		m_pUAVNonShaderVisibleHeap = pUAVHeap;
 		m_UAVNonShaderVisibleInfos = uavInfos;
 	}
@@ -104,12 +107,14 @@ public:
 
 	void SetRTVDescriptors(std::shared_ptr<DescriptorHeap> pRTVHeap, const std::vector<std::vector<NonShaderVisibleIndexInfo>>& rtvInfos) {
 		InvalidateDescriptorCapture();
+		if (pRTVHeap) NoteWritableView("an RTV");
 		m_pRTVHeap = pRTVHeap;
 		m_RTVInfos = rtvInfos;
 	}
 
 	void SetDSVDescriptors(std::shared_ptr<DescriptorHeap> pDSVHeap, const std::vector<std::vector<NonShaderVisibleIndexInfo>>& dsvInfos) {
 		InvalidateDescriptorCapture();
+		if (pDSVHeap) NoteWritableView("a DSV");
 		m_pDSVHeap = pDSVHeap;
 		m_DSVInfos = dsvInfos;
 	}
@@ -258,6 +263,11 @@ public:
         RetireDescriptorSlotsForDeferredRelease(DetachDescriptorSlotsForDeferredRelease());
     }
 protected:
+	// The sealed-write check: a writable view made on a Static (sealed) resource (relocation::ReportSealedWrite).
+	void NoteWritableView(const char* kind) const {
+		if (GetContentLifetime() == rhi::ContentLifetime::Static)
+			relocation::ReportSealedWrite(*this, std::string("it was given ") + kind);
+	}
 	virtual bool TryGetPublishedClearValue(rhi::ClearValue&) const { return false; }
 	virtual void OnSetName() override {}
 

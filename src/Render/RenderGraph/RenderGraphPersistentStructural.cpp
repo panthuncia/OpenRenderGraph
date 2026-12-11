@@ -1,5 +1,6 @@
 // Persistent execution, structural builds: representations, inline and worker-side builds, and alias placement.
 #include "RenderGraphPersistentState.h"
+#include "Resources/RelocationRecord.h"
 #include <rhi_interop_dx12.h>
 #include <array>
 #include <bit>
@@ -761,6 +762,28 @@ void RenderGraph::ReportFrameTransientUses(const persistent::SelectedPublication
 	m_frameTransientObserver(used);
 }
 
+void RenderGraph::CheckSealedWrites(const persistent::SelectedPublication& scheduled) {
+	if (!scheduled.executable) return;
+	const auto& state = *m_compilerState->persistent;
+	const auto& executable = *scheduled.executable;
+	const auto& structure = *executable.graph->structure;
+	const auto* logical = scheduled.logical.get();
+	for (const auto& pass : structure.passes)
+		for (const auto& access : pass.accesses) {
+			if (!access.write || access.resourceIndex >= executable.resourceSlots.size()) continue;
+			const auto slot = executable.resourceSlots[access.resourceIndex];
+			if (slot.index >= state.entries.size() || state.entries[slot.index].versioned || !state.entries[slot.index].resource) continue;
+			auto* concrete = UnwrapDynamic(state.entries[slot.index].resource);
+			if (!concrete || concrete->GetContentLifetime() != rhi::ContentLifetime::Static) continue;
+			std::string name;
+			const auto prepared = pass.preparedPassIndex;
+			if (logical && prepared < logical->passSlots.size()) name = logical->passSlots[prepared].debugName;
+			for (const auto& main : state.mainPasses)
+				if (name.empty() && main.id.index == prepared) name = main.name;
+			relocation::ReportSealedWrite(*concrete, "the pass '" + name + "' writes it");
+		}
+}
+
 bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction& edit, const persistent::SelectedPublication& scheduled) {
 	BT_ZONE_SCOPE("ORG.Persistent.PlanAliases");
 	auto& state = *m_compilerState->persistent;
@@ -790,6 +813,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 
 	// The host's frame transients: their spans grow to this graph's position before it runs. A throw fails the plan.
 	ReportFrameTransientUses(scheduled);
+	CheckSealedWrites(scheduled);
 
 	struct Candidate {
 		Resource* concrete = nullptr;
