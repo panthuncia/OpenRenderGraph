@@ -180,7 +180,8 @@ struct CommitContext {
     ExternalClient* client = nullptr;
     // The client's graphics queue slot.
     uint32_t copySlot = 0;
-    // Every queue the graphs run on. Each waits for the relocations' ready points.
+    // Every queue the graphs run on. Each waits for the relocations' ready points and for the relocation batch (the fence-after,
+    // in every mode) before its next work, and only then are the moves adopted.
     std::vector<rhi::Queue> queues;
     // The GPU is idle: descriptors are rewritten in place (bindless indices stay), and Written backings may move.
     bool gpuIdle = false;
@@ -191,10 +192,10 @@ struct CommitContext {
     std::function<void()> beforeSubmit;
     // For the overlap check: how many submissions the host still holds ahead of the commit after beforeSubmit. Must be 0.
     std::function<size_t()> submissionsAhead;
-    // The queue fence: the points the relocation batch waits for (every queue's latest submitted value, the uploader's
-    // included), read after beforeSubmit. Each queue it names then waits for the batch before its next work. Null: no fence.
-    // Guest mode passes null: work on its off-stream queues may wait for stream points DXVK has not submitted yet, so a
-    // batch in the stream that waited for them could wait on itself.
+    // The queue fence's first half: the points the relocation batch waits for (every queue's latest submitted value, the
+    // uploader's included), read after beforeSubmit. Null: none. Guest mode passes null: work on its off-stream queues may wait
+    // for stream points DXVK has not submitted yet, so a batch in the stream that waited for them could wait on itself. The
+    // second half (each queue in `queues` waits for the batch) does not depend on it.
     std::function<std::vector<rhi::TimelinePoint>()> fencePoints;
 };
 

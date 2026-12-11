@@ -144,10 +144,10 @@ public:
 		// the alias placements (it places transients itself) and hands the graph to the deleter thread, which shuts down its task
 		// workers. The owner thread does none of it.
 		bool destroyRetiredGraphsDetached = false;
-		// The relocation batch's queue fence (relocation::CommitContext::fencePoints): it waits for every registered queue's
-		// latest submission, and each of those queues waits for it before its next work. A host whose queues may wait for work
-		// it has not submitted yet (a guest's off-stream queues waiting for stream points) turns it off: there the batch could
-		// wait on itself.
+		// The first half of the relocation batch's queue fence (relocation::CommitContext::fencePoints): it waits for every
+		// registered queue's latest submission. A host whose queues may wait for work it has not submitted yet (a guest's
+		// off-stream queues waiting for stream points) turns it off: there the batch could wait on itself. The second half, each
+		// graph queue waiting for the batch before its next work, is always on.
 		bool relocationFence = true;
 	};
 
@@ -1040,8 +1040,9 @@ public:
 	 * When there are relocations, the submission thread is drained first (DrainSubmissions), so the batch is admitted after
 	 * every epoch already queued, in the order the GPU runs them. The copies go through the first graph's external client on
 	 * the graphics queue, so they come before the next frame's graph work, and the ledgers carry their states and waits to that
-	 * work. With Desc::relocationFence the batch waits for every registered queue's latest submission, and each queue waits for
-	 * it. Every queue the graphs use waits for the ready points of data another API copied.
+	 * work. With Desc::relocationFence the batch waits for every registered queue's latest submission. In every mode each queue
+	 * the graphs use waits for the batch, and for the ready points of data another API copied, before its next work; the moves
+	 * are adopted after that.
 	 * @param gpuIdle The GPU has no work in flight (a loading screen after a wait): descriptors are rewritten in place, so
 	 * bindless indices stay, and Written backings may move.
 	 * @return How many relocations were committed. 0 before the first graph is built.

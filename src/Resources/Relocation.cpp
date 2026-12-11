@@ -750,12 +750,15 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
     // - each old backing goes from the state its last user left it in to Common. The access is exclusive: the batch waits for
     //   every earlier reader and writer of it on every queue, and every later access waits for the batch,
     // - each new backing has no ledger entry yet, so it enters from its creation state to Common.
-    // Inside the batch, barriers of its own take each pair to CopySource and CopyDest for the copies and back to Common, which
-    // also makes the copies visible to everything after the batch. So the next graph that uses a moved resource starts from
-    // Common and waits for this batch. Common is also the state that work outside the ledgers takes a tracked resource to rest
-    // in between graphs (an application's own handle on the native resource, bindless reads of a sealed texture): a moved
-    // resource left in CopyDest would be used in the wrong state there, and so would a re-version's old resource, which its
-    // readers keep reading until they follow.
+    // Inside the batch, barriers of its own take each pair to CopySource and CopyDest for the copies and back to Common, and a
+    // full memory barrier (all commands, all memory) ends it. Common carries no access on Vulkan, so the per-resource barriers
+    // only make the copies available; the full barrier makes them visible to every later command on this queue, in this
+    // submission or a later one, whether or not it declares the resource (a bindless read of a material texture, DXVK's draws
+    // on a shared queue). Readers on other queues are ordered by the fence-after in Commit. So the next graph that uses a moved
+    // resource starts from Common and waits for this batch. Common is also the state that work outside the ledgers takes a
+    // tracked resource to rest in between graphs (an application's own handle on the native resource, bindless reads of a
+    // sealed texture): a moved resource left in CopyDest would be used in the wrong state there, and so would a re-version's old
+    // resource, which its readers keep reading until they follow.
     const ResourceState common{rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All};
     struct Copy {
         rhi::ResourceHandle from, to;
@@ -805,6 +808,7 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
             barrier.afterLayout = source ? rhi::ResourceLayout::CopySource : rhi::ResourceLayout::CopyDest;
             textureBarriers.push_back(barrier);
         }
+    const rhi::GlobalBarrier fullBarrier = rhi::FullMemoryBarrier();
     const auto barriers = [&](bool toCopy) {
         if (!toCopy) {
             for (auto& barrier : textureBarriers) {
@@ -820,6 +824,7 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
         rhi::BarrierBatch batch{};
         batch.textures = {textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size())};
         batch.buffers = {bufferBarriers.data(), static_cast<uint32_t>(bufferBarriers.size())};
+        if (!toCopy) batch.globals = {&fullBarrier, 1u};
         return batch;
     };
     // Timestamps around the copies, for CommitTimings. The barriers the client adds run in a list of their own before them.
@@ -1037,20 +1042,34 @@ size_t Service::Commit(const CommitContext& context) {
     for (size_t i = 0; i < pending.size(); ++i)
         if (live[i] && pending[i].ready.timeline.IsValid() && pending[i].ready.value)
             waits.push_back({pending[i].ready.timeline.GetHandle(), pending[i].ready.value});
-    // The fence's other half: each queue waits for the batch before its next work, whatever the ledgers know. The graphics queue's
-    // progress names the batch, and lives with the device: the client's timeline goes with its graph, and on Vulkan the wait is
-    // carried into each queue's next submission, which may come after a rebuild.
-    if (context.fencePoints && done.first.IsValid())
-        if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid())
+    // The fence-after, in every mode (window-relocation.md, "Ordering against undeclared readers"): each queue waits for the batch
+    // before its next work, whatever the ledgers know. The adoptions below publish the moved resources' new indices only after
+    // this, so a reader on another queue that could have learnt one is submitted behind the wait. It makes the batch wait for
+    // nothing, so it cannot cycle in guest either. The graphics queue's progress names the batch, and lives with the device: the
+    // client's timeline goes with its graph, and on Vulkan the wait is carried into each queue's next submission, which may come
+    // after a rebuild.
+    bool batchWait = false;
+    if (done.first.IsValid())
+        if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid()) {
             waits.push_back({progress.timeline.GetHandle(), progress.submitted});
+            batchWait = true;
+        }
+    // Without a batch (no copies, or a failed one) there is nothing to wait for.
+    bool fencedAfter = !done.first.IsValid() || batchWait;
     if (!waits.empty())
         for (auto queue : context.queues) {
             if (!queue) continue;
             rhi::SubmitDesc submit{};
             submit.waits = {waits.data(), static_cast<uint32_t>(waits.size())};
-            if (const auto result = queue.Submit({}, submit); result != rhi::Result::Ok)
+            if (const auto result = queue.Submit({}, submit); result != rhi::Result::Ok) {
+                fencedAfter = false;
                 spdlog::error("ORG relocation: a queue's wait for {} moved resources failed: {}", waits.size(), rhi::ResultName(result));
+            }
         }
+    // The development check of the publication rule: no moved resource is adopted (its new index published) unless every graph
+    // queue was given the batch's wait.
+    if (check && !fencedAfter)
+        NoteOverlapMiss("a commit adopts {} moves before every graph queue waits for the relocation batch", std::to_string(copies.size()));
 
     const double submitMs = msSince(submitStart);
     const auto adoptStart = Clock::now();
