@@ -28,6 +28,9 @@ public:
     rhi::ma::AllocationPlacement Placement() const noexcept;
     // The allocation's size in bytes.
     uint64_t Size() const noexcept;
+    // Any thread. Whether its block is draining (PlanSpillDrain), so the owner may make it again elsewhere with
+    // rhi::ma::AllocationFlagCompaction and let this one go.
+    bool InDrainingBlock() const noexcept;
 
 private:
     rhi::ma::AllocationPtr m_allocation;
@@ -59,6 +62,11 @@ bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
 // Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
 // each pool keeps in reserve included, during a defragmentation campaign too. False, freeing nothing, without an allocator.
 bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
+
+// Any thread. Chooses the spill pool's blocks to empty (rhi::ma::Allocator::PlanSpillDrain): new spillable allocations avoid
+// them, owners move theirs out, and each is freed once empty. False, with an empty report, without an allocator or before
+// the first spillable allocation.
+bool PlanSpillDrain(const rhi::ma::DrainPolicy& policy, rhi::ma::DrainReport& report) noexcept;
 
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept;

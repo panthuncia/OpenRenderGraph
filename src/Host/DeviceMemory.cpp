@@ -34,6 +34,11 @@ uint64_t AllocatedResource::Size() const noexcept
     return m_allocation->GetSize();
 }
 
+bool AllocatedResource::InDrainingBlock() const noexcept
+{
+    return m_allocation && m_allocation->InDrainingBlock();
+}
+
 rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const rhi::ma::AllocationDesc& allocationDesc,
     std::shared_ptr<AllocatedResource>& out) noexcept
 {
@@ -124,6 +129,13 @@ bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedB
     // cursor notices removed blocks (the block-set generation).
     released = allocator->ReleaseEmptyBlocks(segmentGroup);
     return true;
+}
+
+bool PlanSpillDrain(const rhi::ma::DrainPolicy& policy, rhi::ma::DrainReport& report) noexcept
+{
+    report = {};
+    auto* allocator = DeviceManager::GetInstance().GetAllocator();
+    return allocator && allocator->PlanSpillDrain(policy, report);
 }
 
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept
