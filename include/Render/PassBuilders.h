@@ -242,6 +242,8 @@ class RenderGraph;
 struct BuilderGraphAccess {
     static ResourceRegistry::RegistryHandle RequestResourceHandle(RenderGraph* graph, Resource* resource, bool allowFailure = false);
     static std::shared_ptr<IResourceResolver> RequestResolver(RenderGraph* graph, ResourceIdentifier const& id, bool allowFailure = false);
+    // Whether the graph has a resource by this name (RenderGraph::RequestResourcePtr, allowing failure).
+    static bool HasResource(RenderGraph* graph, ResourceIdentifier const& id);
     static std::shared_ptr<const ResolverDeclarationState> CaptureResolverDeclarationState(RenderGraph* graph, const IResourceResolver& resolver);
     static std::shared_ptr<const std::vector<ResourceHandleAndRange>> RequestResolverResourceHandles(RenderGraph* graph,
         const ResolverDeclarationState& state);
@@ -1253,6 +1255,9 @@ public:
 	RenderPassBuilder WithExternalWaitBindingBeforeTransitions(ExternalTimelineBinding binding) && { params.externalWaitBindingsBeforeTransitions.push_back(binding); return std::move(*this); }
 
     auto const& DeclaredResourceIds() const { return _declaredIds; }
+    // Whether the graph the pass is declared in has a resource by this name, for a use declared only when it does (an optional
+    // shader interface resource).
+    bool HasResource(ResourceIdentifier const& id) const { return graph && BuilderGraphAccess::HasResource(graph, id); }
 
 private:
     std::shared_ptr<ResourceUseLayout> resourceUses_ = std::make_shared<ResourceUseLayout>();

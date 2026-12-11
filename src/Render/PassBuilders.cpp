@@ -26,6 +26,10 @@ std::shared_ptr<IResourceResolver> BuilderGraphAccess::RequestResolver(RenderGra
     return graph->RequestResolver(id, allowFailure);
 }
 
+bool BuilderGraphAccess::HasResource(RenderGraph* graph, ResourceIdentifier const& id) {
+    return static_cast<bool>(graph->RequestResourcePtr(id, true));
+}
+
 std::shared_ptr<const ResolverDeclarationState> BuilderGraphAccess::CaptureResolverDeclarationState(RenderGraph* graph,
     const IResourceResolver& resolver) {
     return graph->CaptureResolverDeclarationState(resolver);

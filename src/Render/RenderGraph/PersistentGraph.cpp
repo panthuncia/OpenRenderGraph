@@ -893,8 +893,13 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
     for (auto [pass,ordinal] : logical.bindingSubscribers.at(slot.index)) {
         const auto& entry = logical.passSlots.at(pass).bindingSlots.at(ordinal);
         if (entry.requiredViews.empty() || placeholder) continue;
-        Require(binding.recording && binding.recording->views && binding.recording->descriptorOwner,
-            "Replacement lost a required descriptor snapshot");
+        if (!binding.recording || !binding.recording->views || !binding.recording->descriptorOwner) {
+            const auto& names = logical.declarations.diagnosticResourceNames;
+            throw std::invalid_argument("Replacement lost a required descriptor snapshot: slot " + std::to_string(slot.index)
+                + (slot.index < names.size() ? " (" + names[slot.index] + ")" : std::string{}) + " read by pass '"
+                + logical.passSlots.at(pass).debugName + "' ("
+                + (!binding.recording ? "no recording" : !binding.recording->views ? "no views" : "no descriptor owner") + ")");
+        }
         if (!descriptors) descriptors = std::make_shared<BindingVersion::DescriptorTable>();
         auto& prepared = (*descriptors)[entry.declarationId];
         for (const auto& view : entry.requiredViews) {
