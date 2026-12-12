@@ -734,6 +734,9 @@ static int Run(int argc, char** argv) {
 	// "arena": two epochs whose transient scratch buffers share the host's alias arena (the second's write on the compute queue
 	// when the family has a second queue), against two of their own.
 	const bool arena = argc > 1 && std::strcmp(argv[1], "arena") == 0;
+	// "hold": the submission thread keeps a group of tickets open while the GPU has work ahead (Desc::holdTicketSubmissions). A
+	// closure ends the group, and so does the GPU when it catches up.
+	const bool hold = argc > 1 && std::strcmp(argv[1], "hold") == 0;
 	// "several": one auto-aliased transient the graphs of two epochs use, which each would pack at another offset
 	// (SeveralEpochsExtension). Each epoch reads what it wrote, through first builds, rebuilds of one epoch and async epochs, and
 	// no epoch fails on a binding that moved under it.
@@ -1663,6 +1666,114 @@ static int Run(int argc, char** argv) {
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
 				std::puts("several: one transient the graphs of two epochs use keeps a backing both admit");
+			}
+			runtime.reset();
+		} else if (hold) {
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 8,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			const auto writeQueue = org::QueueKind::Graphics;
+			{
+				org::GraphHost host({.runtime = runtime, .framesInFlight = 4, .epochOrder = {0, 1}, .submissionThread = true,
+					.mergeTicketSubmissions = true, .holdTicketSubmissions = true});
+				auto program = CreateProgram(device.Get());
+				REQUIRE(program, "compute program");
+				std::vector<ArenaExtension::Epoch> epochs;
+				std::array<uint32_t, 2> values{};
+				for (uint32_t epoch = 0; epoch < 2; ++epoch) {
+					auto& entry = epochs.emplace_back();
+					entry.epoch = epoch;
+					entry.writeQueue = epoch == 1 ? writeQueue : org::QueueKind::Graphics;
+					entry.scratch = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes, true);
+					org::BufferBase::DescriptorRequirements requirements{};
+					requirements.createUAV = true;
+					requirements.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					entry.scratch->SetDescriptorRequirements(requirements);
+					entry.scratch->SetName("test.arena.scratch." + std::to_string(epoch));
+					// A manual pool: placed whatever the auto-aliasing mode. The first use is the write.
+					entry.scratch->SetAllowAlias(true);
+					entry.scratch->SetAliasingPool(0xA5);
+					entry.input = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 16, false);
+					org::BufferBase::DescriptorRequirements inputViews{};
+					inputViews.createSRV = true;
+					inputViews.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = 4}};
+					entry.input->SetDescriptorRequirements(inputViews);
+					entry.input->SetName("test.arena.input." + std::to_string(epoch));
+					entry.output = ImportHostBuffer(device.Get(), epoch == 0 ? first : second, epoch == 0 ? "test.arena.output.0" : "test.arena.output.1");
+					REQUIRE(entry.output, "import host buffer");
+				}
+				const auto upload = [&](uint32_t epoch) {
+					return [&, epoch](org::RenderGraph&) {
+						BUFFER_UPLOAD(&values[epoch], sizeof(uint32_t), org::runtime::UploadTarget::FromShared(epochs[epoch].input), 0);
+					};
+				};
+				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
+				host.AddExtension("test.arena", [&] { return std::make_unique<ArenaExtension>(epochs, program, outputRevision); });
+				host.SetAsyncEpochs({0, 1});
+				const auto submit = [&](uint32_t epoch, uint32_t value) {
+					values[epoch] = value;
+					host.SubmitEpoch(epoch, upload(epoch));
+				};
+				org::GraphHost::SubmitThreadStats total{};
+				const auto counted = [&]() -> const org::GraphHost::SubmitThreadStats& {
+					const auto taken = host.TakeSubmitThreadStats();
+					total.groups += taken.groups;
+					total.tickets += taken.tickets;
+					total.holds += taken.holds;
+					total.holdsCaughtUp += taken.holdsCaughtUp;
+					return total;
+				};
+				const auto until = [](auto&& done) {
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (!done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					return done();
+				};
+				rhi::TimelinePtr gate;
+				REQUIRE(device->CreateTimeline(gate, 0, "test.hold.gate") == rhi::Result::Ok, "gate");
+				// The queue stands still behind the gate, with two submissions of the host's after it: work ahead for what follows.
+				const auto fill = [&](uint64_t gateValue, uint32_t value) -> int {
+					rhi::TimelinePoint wait{gate->GetHandle(), gateValue};
+					REQUIRE(device->GetQueue(rhi::QueueKind::Graphics).Submit({}, {{&wait, 1u}, {}}) == rhi::Result::Ok, "the gate's wait");
+					submit(0, value);
+					host.DrainSubmissions("test: first");
+					submit(1, value + 1);
+					host.DrainSubmissions("test: second");
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the next tickets are ready: no wait for one ends a hold
+					(void)counted();
+					total = {};
+					return 0;
+				};
+				submit(0, 1);
+				submit(1, 2);
+				host.DrainSubmissions("test: warm");
+				REQUIRE(device->WaitIdle() == rhi::Result::Ok, "idle");
+				// A closure ends the group: both tickets before it go in one, and they go before it.
+				if (const int failed = fill(1, 100)) return failed;
+				submit(1, 200);
+				REQUIRE(until([&] { return counted().holds == 1; }), "the thread keeps the group open behind queued work");
+				submit(0, 201);
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				REQUIRE(counted().tickets == 0, "nothing is submitted while the group is open");
+				uint64_t before = 0;
+				host.EnqueueOnSubmitThread([&] { before = 1; });
+				host.DrainSubmissions("test: closure");
+				REQUIRE(before == 1 && counted().tickets == 2 && total.groups == 1 && total.holdsCaughtUp == 0, "one group, ended by the closure");
+				REQUIRE(gate->HostSignal(1) == rhi::Result::Ok && device->WaitIdle() == rhi::Result::Ok, "the gate opens");
+				REQUIRE(Matches(first, 201) && Matches(second, 200), "the group's tickets ran, in order");
+				// The GPU ends the group: nothing else is queued behind the ticket.
+				if (const int failed = fill(2, 300)) return failed;
+				submit(1, 400);
+				const auto point = host.SubmittedPoint();
+				REQUIRE(until([&] { return counted().holds == 1; }) && !point.Passed(), "kept open, its marker with it");
+				REQUIRE(gate->HostSignal(2) == rhi::Result::Ok, "the gate opens");
+				REQUIRE(point.Wait(5000) && Matches(second, 400), "the ticket goes to the queue once the GPU has caught up");
+				REQUIRE(until([&] { return counted().holdsCaughtUp == 1; }), "the GPU ended the group");
+				host.DrainSubmissions("test: end");
+				REQUIRE(device->WaitIdle() == rhi::Result::Ok, "idle");
+				host.SetAsyncEpochs({});
+				host.DestroyGraph();
+				std::puts("hold: tickets wait for each other only behind queued work");
 			}
 			runtime.reset();
 		} else if (arena) {

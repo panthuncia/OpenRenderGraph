@@ -30,6 +30,7 @@
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
 #include "OpenRenderGraph/ThreadIdentity.h"
+#include "SubmitHold.h"
 #include "Render/Runtime/RuntimeDevice.h"
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "Resources/VersionedResource.h"
@@ -481,12 +482,15 @@ struct GraphHost::SubmitQueue {
 		std::optional<TicketCommit> commit;
 		std::function<void()> closure;
 		std::shared_ptr<GpuPoint::Pending> marker;  // SubmittedPoint's pending part, filled in when the thread gets here
+		uint64_t queues = 0;                        // a ticket's: the queues it submits to, one bit each (SubmitHold)
+		// Part of a group of tickets. A marker is too: whoever waits for its point waits for the tickets before it anyway.
+		bool Groups() const noexcept { return kind == Kind::Ticket || kind == Kind::Marker; }
 	};
 	// The most entries queued at once. A full queue makes the render thread wait for room (backpressure), so the render thread
 	// never runs further ahead of the queue than this.
 	static constexpr size_t kCapacity = 64;
-	// The most tickets the thread finishes as one group (RunSubmitThread).
-	static constexpr size_t kMostGrouped = 16;
+	// The most entries the thread finishes as one group (RunSubmitThread).
+	static constexpr size_t kMostGrouped = 32;
 	std::mutex mutex;
 	std::condition_variable work;      // the thread waits here for entries
 	std::condition_variable progress;  // a full push waits here for room, a drain for the thread to pass its entries
@@ -501,10 +505,97 @@ struct GraphHost::SubmitQueue {
 	std::thread::id holder;
 	uint32_t holdDepth = 0;
 	std::vector<Entry> held;
+	// Desc::holdTicketSubmissions. While the thread keeps a group open it sleeps on holdWake, not on `work`. Under the mutex:
+	// - keeping: it does, with a group of keptEntries entries that submits to keptQueues,
+	// - waiters: threads that wait for something the thread's progress gives them. It keeps no group open meanwhile.
+	std::unique_ptr<rhi::CompletionWait> holdWake;
+	bool keeping = false;
+	uint64_t keptQueues = 0;
+	size_t keptEntries = 0;
+	uint32_t waiters = 0;
+	// Whether what is queued now ends the open group. Under the mutex.
+	bool EndsHold() const noexcept {
+		if (!keeping) return false;
+		if (waiters || keptEntries + entries.size() >= kMostGrouped) return true;
+		return std::ranges::any_of(entries, [&](const Entry& entry) { return !entry.Groups() || (entry.queues & ~keptQueues); });
+	}
+	// After a push, without the mutex: wakes the thread. a_keeping, a_ends: `keeping` and EndsHold as read under it. A ticket that
+	// only joins the open group wakes nobody.
+	void Wake(bool a_keeping, bool a_ends) noexcept {
+		if (!a_keeping) work.notify_one();
+		else if (a_ends) (void)holdWake->Notify();
+	}
+	// For as long as it lives, the thread keeps no group open: the caller waits for something it does.
+	struct Waiting {
+		SubmitQueue* queue;
+		explicit Waiting(SubmitQueue* a_queue) : queue(a_queue && a_queue->holdWake ? a_queue : nullptr) {
+			if (!queue) return;
+			bool wake = false;
+			{
+				std::scoped_lock lock(queue->mutex);
+				++queue->waiters;
+				wake = queue->keeping;
+			}
+			if (wake) (void)queue->holdWake->Notify();
+		}
+		~Waiting() {
+			if (!queue) return;
+			std::scoped_lock lock(queue->mutex);
+			--queue->waiters;
+		}
+		Waiting(const Waiting&) = delete;
+		Waiting& operator=(const Waiting&) = delete;
+	};
+	// Submission thread: adds the tickets and markers queued behind the group's first. Keeps the group open for more while `hold`
+	// lets it. Returns how long it slept.
+	std::chrono::steady_clock::duration Collect(const SubmitHold& hold, std::span<const SharedQueueTimeline> timelines, std::vector<Entry>& group);
 	// Statistics, under the mutex.
 	GraphHost::SubmitThreadStats stats;
 	std::map<std::string, std::pair<uint64_t, double>> drains;  // by caller
 };
+
+std::chrono::steady_clock::duration GraphHost::SubmitQueue::Collect(const SubmitHold& hold, std::span<const SharedQueueTimeline> timelines,
+	std::vector<Entry>& group) {
+	std::chrono::steady_clock::duration asleep{};
+	uint64_t queues = group.front().queues;
+	bool kept = false;
+	std::unique_lock lock(mutex);
+	for (;;) {
+		bool took = false;
+		while (!entries.empty() && entries.front().Groups() && group.size() < kMostGrouped) {
+			queues |= entries.front().queues;
+			group.push_back(std::move(entries.front()));
+			entries.pop_front();
+			took = true;
+		}
+		if (took) progress.notify_all();
+		if (!holdWake || !entries.empty() || waiters || group.size() >= kMostGrouped || failed.load(std::memory_order_acquire)) return asleep;
+		if (!hold.HasWorkAhead(queues, [&](size_t index) { return (*timelines[index].fence)->GetCompletedValue(); })) {
+			if (kept) ++stats.holdsCaughtUp;
+			return asleep;
+		}
+		if (!std::exchange(kept, true)) ++stats.holds;
+		std::array<rhi::TimelinePoint, SubmitHold::kMostQueues> points{};
+		uint32_t count = 0;
+		for (size_t index = 0; index < timelines.size() && index < points.size(); ++index)
+			if (queues >> index & 1) points[count++] = {(*timelines[index].fence)->GetHandle(), hold.Until(index)};
+		keeping = true;
+		keptQueues = queues;
+		keptEntries = group.size();
+		const auto seen = holdWake->WakeVersion();
+		lock.unlock();
+		const auto start = std::chrono::steady_clock::now();
+		rhi::Result waited;
+		{
+			BT_ZONE_SCOPE("ORG.Host.KeepSubmitGroup");
+			waited = holdWake->Wait({points.data(), count}, seen);
+		}
+		asleep += std::chrono::steady_clock::now() - start;
+		lock.lock();
+		keeping = false;
+		if (waited != rhi::Result::Ok) return asleep;
+	}
+}
 
 // The host's recording requests (RequestEpochRecording): any thread pushes onto a Treiber stack, the host's thread takes it whole
 // and reverses it into posting order. It and the wake live as long as the host, so a request never meets a build's teardown.
@@ -566,6 +657,8 @@ GraphHost::GraphHost(Desc desc)
 	if (m_desc.submissionThread) {
 		if (m_desc.mergeTicketSubmissions) m_submitCarry = RenderGraph::MakeSubmitCarry();
 		m_submitQueue = std::make_unique<SubmitQueue>();
+		if (m_desc.holdTicketSubmissions && m_submitCarry && m_device.CreateCompletionWait(m_submitQueue->holdWake) != rhi::Result::Ok)
+			throw std::runtime_error("GraphHost could not create the submission thread's completion wait");
 		m_submitQueue->thread = std::thread([this] { RunSubmitThread(); });
 	}
 }
@@ -1988,8 +2081,9 @@ void PushSubmitEntries(Queue& queue, std::unique_lock<std::mutex>& a_lock, Entri
 	for (auto& entry : a_entries) queue.entries.push_back(std::move(entry));
 	queue.pushed += a_entries.size();
 	queue.stats.peakDepth = (std::max)(queue.stats.peakDepth, queue.pushed - queue.passed);
+	const bool keeping = queue.keeping, ends = queue.EndsHold();
 	a_lock.unlock();
-	queue.work.notify_one();
+	queue.Wake(keeping, ends);
 }
 
 // Pushes a_entry, or keeps it with the held ones when the calling thread holds (GraphHost::HoldSubmissions).
@@ -2033,8 +2127,9 @@ GraphHost::GpuPoint GraphHost::SubmittedPoint() const {
 				entry.marker = marker;
 				queue->entries.push_back(std::move(entry));
 				++queue->pushed;
+				const bool keeping = queue->keeping, ends = queue->EndsHold();
 				lock.unlock();
-				queue->work.notify_one();
+				queue->Wake(keeping, ends);
 			}
 			GpuPoint point;
 			point.pending = std::move(marker);
@@ -3880,6 +3975,8 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 	auto ticket = async.TakeReady(index);
 	if (!ticket) {
 		++m_asyncStats.waited;
+		// The ticket may only be prepared once an earlier one is submitted.
+		SubmitQueue::Waiting waiting(m_submitQueue.get());
 		ticket = async.WaitTicket(index);
 	}
 	// A pinned epoch (SetEpochCopy): a ticket of another copy goes back, and one for the named copy takes its place. Then the
@@ -3895,6 +3992,7 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 				discard.epochIndex = index;
 				discard.ticket = std::move(ticket);
 				if (!async.Post(discard)) async.ThrowIfFailed();
+				SubmitQueue::Waiting waiting(m_submitQueue.get());
 				ticket = async.WaitTicket(index);
 			}
 			const uint32_t last = std::exchange(async.lastPinned[index], pinned);
@@ -3918,7 +4016,7 @@ void GraphHost::RunSubmitThread() {
 	// Above normal: it submits and presents every frame, and mostly waits in the driver.
 	SetCurrentThreadPriority(ThreadPriority::AboveNormal);
 	auto& queue = *m_submitQueue;
-	constexpr size_t kMostGrouped = SubmitQueue::kMostGrouped;
+	SubmitHold hold;
 	{
 		std::scoped_lock lock(queue.mutex);
 		queue.threadId = std::this_thread::get_id();
@@ -3942,26 +4040,19 @@ void GraphHost::RunSubmitThread() {
 			queue.progress.notify_all();
 			return;
 		}
-		const auto start = std::chrono::steady_clock::now();
+		auto start = std::chrono::steady_clock::now();
 		uint64_t discarded = 0, finished = 0, joined = 0, entries = 1;
 		if (kind == SubmitQueue::Entry::Kind::Ticket) {
 			BT_ZONE_SCOPE("ORG.Host.SubmitThread.Ticket");
 			// The tickets queued right behind it go with it, as one group: their queue submissions may share a vkQueueSubmit
-			// (RenderGraph::SubmitCarry). Only what is queued now: the thread never waits for more.
+			// (RenderGraph::SubmitCarry). Only what is queued now, unless the group may be kept open (Desc::holdTicketSubmissions).
 			std::vector<SubmitQueue::Entry> group;
 			group.push_back(std::move(entry));
-			if (m_submitCarry) {
-				{
-					std::scoped_lock lock(queue.mutex);
-					while (!queue.entries.empty() && queue.entries.front().kind == SubmitQueue::Entry::Kind::Ticket && group.size() < kMostGrouped) {
-						group.push_back(std::move(queue.entries.front()));
-						queue.entries.pop_front();
-					}
-				}
-				queue.progress.notify_all();
-			}
+			if (m_submitCarry) start += queue.Collect(hold, m_timelines, group);
 			entries = group.size();
-			const bool merge = group.size() > 1;
+			const auto isTicket = [](const SubmitQueue::Entry& member) { return member.kind == SubmitQueue::Entry::Kind::Ticket; };
+			const auto tickets = static_cast<size_t>(std::ranges::count_if(group, isTicket));
+			const bool merge = tickets > 1;
 			// The sequencer stays held across the group: no other submitter's work comes between a held submission and the ticket
 			// that joins it (a wait on a value the held one signals would then never end).
 			std::unique_lock<std::recursive_mutex> sequencer;
@@ -3971,9 +4062,16 @@ void GraphHost::RunSubmitThread() {
 			}
 			DeferredPosts posts;
 			AsyncStats stats{};
-			for (size_t i = 0; i < group.size(); ++i) {
-				auto& async = *group[i].async;
-				auto& commit = *group[i].commit;
+			size_t seen = 0;
+			for (auto& member : group) {
+				if (!isTicket(member)) {
+					// Its point: the tickets before it, whose values are given out now. It passes once the group is submitted.
+					member.marker->points = SubmittedPointNow().points;
+					continue;
+				}
+				++seen;
+				auto& async = *member.async;
+				auto& commit = *member.commit;
 				if (queue.failed.load(std::memory_order_acquire)) {
 					// After a failure nothing more is submitted. The ticket goes back to the host's thread unadmitted, which frees its lease.
 					// Its execution's reader stops waiting for it.
@@ -3989,7 +4087,7 @@ void GraphHost::RunSubmitThread() {
 					continue;
 				}
 				FrameTimings timings{};
-				const bool carryOut = merge && i + 1 < group.size();
+				const bool carryOut = merge && seen < tickets;
 				try {
 					FinishTicket(async, commit, timings, stats, merge ? m_submitCarry.get() : nullptr, carryOut, merge ? &posts : nullptr);
 					++finished;
@@ -4004,12 +4102,20 @@ void GraphHost::RunSubmitThread() {
 				// takes it to retire runs).
 				uint32_t held = 0;
 				if (!RenderGraph::FlushSubmitCarry(*m_submitCarry, &held))
-					FailSubmitThread(*group.back().async, group.back().commit->index, "a held queue submission was refused");
+					FailSubmitThread(*group.front().async, group.front().commit->index, "a held queue submission was refused");
 				if (sequencer.owns_lock()) sequencer.unlock();
 				for (auto& message : posts.messages)
 					(void)group.front().async->Post(message, message.kind == Async::Message::Kind::Submitted);
 				joined = RenderGraph::TakeSubmitCarryJoins(*m_submitCarry);
 			}
+			for (auto& member : group) {
+				if (isTicket(member)) continue;
+				member.marker->passed.store(true, std::memory_order_release);
+				member.marker->passed.notify_all();
+			}
+			if (queue.holdWake)
+				for (size_t i = 0; i < m_timelines.size() && i < SubmitHold::kMostQueues; ++i)
+					hold.NoteSubmitted(i, m_timelines[i].nextValue->load(std::memory_order_acquire) - 1);
 			std::scoped_lock lock(m_threadStatsMutex);
 			m_threadStats.submitted += stats.submitted;
 			m_threadStats.uploads += stats.uploads;
@@ -4086,6 +4192,16 @@ void GraphHost::EnqueueTicket(Async& async, TicketCommit commit) {
 	SubmitQueue::Entry entry;
 	entry.kind = SubmitQueue::Entry::Kind::Ticket;
 	entry.async = &async;
+	if (m_submitQueue->holdWake) {
+		const auto& queues = m_instances[async.instanceOf[commit.index]].graph->GetQueueRegistry();
+		for (size_t slot = 0; slot < queues.SlotCount(); ++slot) {
+			if (!RenderGraph::PersistentTicketUsesQueue(*commit.ticket, static_cast<uint32_t>(slot))) continue;
+			const auto fence = queues.GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot)));
+			const auto found = std::ranges::find_if(m_timelines, [&](const auto& timeline) { return timeline.fence == fence; });
+			const auto index = static_cast<size_t>(found - m_timelines.begin());
+			entry.queues |= found != m_timelines.end() && index < SubmitHold::kMostQueues ? uint64_t{1} << index : SubmitHold::kOtherQueue;
+		}
+	}
 	entry.commit.emplace(std::move(commit));
 	PushOrHold(*m_submitQueue, std::move(entry));
 }
@@ -4123,7 +4239,10 @@ void GraphHost::DrainSubmissions(const char* why) {
 	if (queue->passed >= target) return;
 	BT_ZONE_SCOPE("ORG.Host.DrainSubmissions");
 	const auto start = std::chrono::steady_clock::now();
+	++queue->waiters;
+	if (queue->keeping) (void)queue->holdWake->Notify();
 	queue->progress.wait(lock, [&] { return queue->passed >= target; });
+	--queue->waiters;
 	const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
 	++queue->stats.drains;
 	queue->stats.drainUs += us;
@@ -4283,6 +4402,7 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		// can prepare the epoch's next ticket into another (the Discard handler).
 		discard.reprepare = true;
 		postDiscard(discard);
+		SubmitQueue::Waiting waiting(m_submitQueue.get());
 		ticket = async.WaitTicket(index, true);
 		if (!(RenderGraph::PersistentTicketRun(*ticket) == run))
 			throw std::logic_error("A reprepared async epoch ticket is not for the run whose upload list the render thread records");

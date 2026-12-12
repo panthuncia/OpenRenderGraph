@@ -128,6 +128,11 @@ public:
 		// ticket's first queue submission joins the one the ticket before it left held, when both are on one queue and it waits
 		// for nothing new (RenderGraph::SubmitCarry). Only what is already queued is grouped: the thread never waits for more.
 		bool mergeTicketSubmissions = false;
+		// With mergeTicketSubmissions: the thread keeps a group open for further tickets while every queue the group submits to still
+		// has work ahead on the GPU, so no queue runs dry for it. The group also ends when anything else is queued behind the
+		// tickets (a present, a seal, a closure), and when a thread waits for the submission thread or for a ticket. A few long
+		// submissions cost the GPU less than many short ones.
+		bool holdTicketSubmissions = false;
 		// With a submission thread: SealSubmitted does not drain the thread. It queues the seal behind the tickets queued so far,
 		// and the thread passes it in order. Until then SealedPoint has a pending part (GpuPoint::Pending), and Seals counts the
 		// seal already. Off: SealSubmitted drains the thread first.
@@ -1130,6 +1135,8 @@ public:
 		uint64_t tickets = 0;             // tickets the thread finished
 		uint64_t groups = 0;              // groups of tickets finished together (those queued at once)
 		uint64_t joined = 0;              // tickets whose last queue submission the next ticket's first joined
+		uint64_t holds = 0;               // groups kept open for further tickets (holdTicketSubmissions)
+		uint64_t holdsCaughtUp = 0;       // those the GPU ended: a queue had no more work ahead
 		uint64_t discarded = 0;           // tickets it gave back unsubmitted after a failure
 		uint64_t peakDepth = 0;           // the most entries queued or in progress at once
 		uint64_t backpressureWaits = 0;   // pushes that waited for room
