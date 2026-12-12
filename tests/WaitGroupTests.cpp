@@ -2,6 +2,7 @@
 // their order when the others are shuffled, and a check of the barriers the admission plans against a model of what each use needs.
 #include "ScheduleChecks.h"
 #include "Render/RenderGraph/ExecutionState.h"
+#include "Render/RenderGraph/RhiExecution.h"
 
 #include <cstdio>
 #include <random>
@@ -87,8 +88,9 @@ struct Cell {
 };
 
 // Runs a one-queue schedule's passes with the barriers the admission plans for them. False when a use finds a layout it did not ask
-// for, reads what it cannot see, or overtakes a use it has to wait for.
-bool BarriersCover(const Schedule& graph, size_t& barrierBatches) {
+// for, reads what it cannot see, or overtakes a use it has to wait for. skips: the passes that do not run, whose barriers go to the
+// next pass that does. Empty: every pass runs.
+bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vector<uint8_t>& skips = {}) {
 	const auto& structure = *graph.structure;
 	std::vector<PreparedBackingState> backings;
 	for (uint32_t resource = 0; resource < structure.resourceIDs.size(); ++resource) {
@@ -141,12 +143,24 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches) {
 				static_cast<uint64_t>(barrier.afterSync), barrier.afterAccess, 0, 0, false);
 	};
 	for (uint32_t batch = 0; batch < graph.batches.size(); ++batch) {
-		const auto& planned = plan.batches[batch];
+		auto planned = plan.batches[batch];
+		if (!skips.empty()) {
+			std::vector<uint8_t> skipped;
+			for (const auto pass : graph.batches[batch].passes) skipped.push_back(skips[pass]);
+			decltype(planned.beforePass) before, after;
+			size_t removed = 0;
+			if (FoldBarriersOfSkipped(planned.beforePass, planned.afterPass, skipped, before, after, removed)) {
+				planned.beforePass = std::move(before);
+				planned.afterPass = std::move(after);
+			}
+		}
 		barriers(planned.textures, planned.buffers);
 		barriers(planned.acquired, {});
 		for (uint32_t position = 0; position < graph.batches[batch].passes.size(); ++position) {
 			barriers(planned.beforePass[position].textures, planned.beforePass[position].buffers);
-			for (const auto& use : structure.passes[graph.batches[batch].passes[position]].entryStates) {
+			const auto pass = graph.batches[batch].passes[position];
+			static const std::vector<CompileStateUse> none;
+			for (const auto& use : skips.empty() || !skips[pass] ? structure.passes[pass].entryStates : none) {
 				const auto& shape = structure.resourceShapes[use.resource];
 				for (uint32_t slice = use.range.slice; slice < use.range.slice + use.range.slices; ++slice)
 					for (uint32_t mip = use.range.mip; mip < use.range.mip + use.range.mips; ++mip) {
@@ -280,7 +294,12 @@ void RandomGraphs() {
 		for (const auto& step : schedule.states.steps) shared += step.lastPass != step.pass;
 		for (uint32_t pass = 0; pass < schedule.positionByPass.size(); ++pass) hoisted += schedule.barrierPositionByPass[pass] != schedule.positionByPass[pass];
 		size_t batches = 0;
-		if (!queues) CHECK(BarriersCover(schedule, batches));
+		if (!queues) {
+			CHECK(BarriersCover(schedule, batches));
+			std::vector<uint8_t> skips(schedule.positionByPass.size());
+			for (auto& skip : skips) skip = random() % 3 == 0;
+			CHECK(BarriersCover(schedule, batches, skips));
+		}
 		if (failures) { std::printf("iteration %u\n", iteration); return; }
 	}
 	CHECK(shared > 100 && hoisted > 100);
