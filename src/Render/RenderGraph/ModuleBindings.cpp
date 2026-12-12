@@ -22,14 +22,27 @@ bool IsValidModuleLogicalName(std::string_view name) noexcept {
 
 void ValidateModuleManifest(const ModuleManifest& manifest) {
 	std::unordered_set<std::string_view> seen;
-	for (const auto& import : manifest.imports) {
-		if (!IsValidModuleLogicalName(import.logical)) {
-			throw std::invalid_argument("Module '" + manifest.module + "': import '" + import.logical
+	const auto check = [&](const std::string& logical, const char* what) {
+		if (!IsValidModuleLogicalName(logical)) {
+			throw std::invalid_argument("Module '" + manifest.module + "': " + what + " '" + logical
 				+ "' is not a valid logical name. Logical names are \"::\"-segmented, with no empty segment and no dots.");
 		}
-		if (!seen.insert(import.logical).second) {
-			throw std::invalid_argument("Module '" + manifest.module + "': import '" + import.logical + "' is listed twice");
+		if (!seen.insert(logical).second) {
+			throw std::invalid_argument("Module '" + manifest.module + "': " + what + " '" + logical
+				+ "' is listed twice, or is both imported and exported");
 		}
+	};
+	for (const auto& import : manifest.imports) check(import.logical, "import");
+	for (const auto& entry : manifest.exports) check(entry.logical, "export");
+}
+
+void ValidateSuppliedExports(const ModuleManifest* manifest, const ModuleBindings& bindings, std::string_view extensionId) {
+	for (const auto& logical : bindings.supplied) {
+		const bool exported = manifest && std::ranges::any_of(manifest->exports, [&](const ModuleExport& entry) { return entry.logical == logical; });
+		if (exported) continue;
+		const std::string module = manifest && !manifest->module.empty() ? manifest->module : std::string(extensionId);
+		throw std::invalid_argument("Module '" + module + "' (extension '" + std::string(extensionId) + "'): the bindings supply '"
+			+ logical + "', which is not one of the module's exports");
 	}
 }
 
@@ -97,6 +110,22 @@ std::optional<uint32_t> ModuleBindingScope::ResolveEpoch(std::string_view symbol
 	const auto found = m_bindings.epochs.find(std::string(symbolic));
 	if (found == m_bindings.epochs.end()) return std::nullopt;
 	return found->second;
+}
+
+const ModuleExport* ModuleBindingScope::FindExport(std::string_view logical) const noexcept {
+	if (!m_manifest) return nullptr;
+	for (const auto& entry : m_manifest->exports)
+		if (entry.logical == logical) return &entry;
+	return nullptr;
+}
+
+std::string ModuleBindingScope::ExportHostName(const ModuleExport& entry) const {
+	if (const auto mapped = MappedHostName(entry.logical)) return std::string(*mapped);
+	return entry.logical;
+}
+
+std::string ModuleBindingScope::Describe() const {
+	return "Module '" + ModuleName() + "' (extension '" + m_extensionId + "')";
 }
 
 namespace detail {

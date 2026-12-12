@@ -49,6 +49,7 @@
 #include "Interfaces/IResourceResolver.h"
 #include "Render/RenderGraph/RenderGraphExtension.h"
 #include "Render/RenderGraph/ModuleBindings.h"
+#include "Render/RenderGraph/KeptStateStore.h"
 
 namespace org::compiler { struct ExecutionTimelinePoint; struct PreparedTimelineBinding; }
 
@@ -806,6 +807,19 @@ public:
 	std::shared_ptr<Resource> GetResourceByID(const uint64_t id);
 	std::shared_ptr<RenderPass> GetRenderPassByName(const std::string& name);
 
+	// Kept state (KeptStateStore.h): what an extension keeps across graph builds, keyed by its registration id. Made with T's
+	// default constructor the first time the id asks. Throws for an extension this graph does not hold, or when the id's state
+	// has another type. GraphHost's graphs share the host's store (GraphHost::KeptState, DropKeptState).
+	template<class T>
+	std::shared_ptr<T> KeptState(const IRenderGraphExtension& extension) {
+		return m_keptState->Get<T>(ExtensionRegistrationId(extension));
+	}
+	// The store this graph's KeptState reads. GraphHost sets its own before it registers the extensions.
+	void SetKeptStateStore(std::shared_ptr<KeptStateStore> store) { if (store) m_keptState = std::move(store); }
+	const std::shared_ptr<KeptStateStore>& GetKeptStateStore() const noexcept { return m_keptState; }
+	// The id the extension was registered under (RegisterExtension). For an extension a host wraps, the id of the binding scope
+	// applied on this thread. Throws when the graph does not hold it.
+	const std::string& ExtensionRegistrationId(const IRenderGraphExtension& extension) const;
 	void RegisterProvider(IResourceProvider* prov);
 	void EnsureProviderRegistered(IResourceProvider* prov);
 	void RegisterResource(ResourceIdentifier id, std::shared_ptr<Resource> resource, IResourceProvider* provider = nullptr);
@@ -1306,6 +1320,16 @@ private:
 	// Provider keys registered under a host name other than the provider's own key: host name -> the provider's key, which
 	// ProvideResource and ProvideResolver are asked with. Empty unless module bindings remap a provider's keys.
 	std::unordered_map<ResourceIdentifier, ResourceIdentifier, ResourceIdentifier::Hasher> m_providerKeysByHostName;
+	// Module exports by host name (ModuleManifest::exports): the module that makes each one, and whether the host supplies it.
+	struct ExportOwner {
+		std::shared_ptr<const ModuleBindingScope> scope;
+		std::string logical;
+		bool supplied = false;
+	};
+	// Module exports by host name (NoteModuleExports). Empty when no registered extension exports anything.
+	std::unordered_map<ResourceIdentifier, ExportOwner, ResourceIdentifier::Hasher> m_exportOwners;
+	// Kept state across builds (KeptState). GraphHost hands every graph it builds its own store; a graph made alone keeps one.
+	std::shared_ptr<KeptStateStore> m_keptState = std::make_shared<KeptStateStore>();
 
 	UINT64 GetNextQueueFenceValue(size_t queueSlotIndex) {
 		return m_queueRegistry.GetNextFenceValue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queueSlotIndex)));
@@ -1412,6 +1436,15 @@ private:
 	}
 	// A registered resource, a provider key or a resolver answers the host name.
 	bool HostNameAvailable(ResourceIdentifier const& hostId) const;
+	// Notes the exports of an extension being registered. Throws when another extension exports the same host name.
+	void NoteModuleExports(const std::shared_ptr<const ModuleBindingScope>& scope);
+	// Throws, naming both owners, when someone other than its owner registers an export's host name: the host or another
+	// module for an export the module makes, or the module for an export the host supplies.
+	void CheckExportRegistrant(ResourceIdentifier const& hostId) const;
+	// The error for a lookup of an export nobody registered. Empty when hostId is no export.
+	std::string MissingExportMessage(ResourceIdentifier const& hostId) const;
+	// Throws when an export the module makes was not registered by the time every extension has gathered its passes.
+	void ValidateModuleExports() const;
 	// Throws when a required import of the scope's manifest does not resolve, or a bound import's shape does not match.
 	void ValidateModuleImports(const ModuleBindingScope& scope, std::string_view passName) const;
 	void RegisterHostResource(ResourceIdentifier const& id, std::shared_ptr<Resource> resource, IResourceProvider* provider);

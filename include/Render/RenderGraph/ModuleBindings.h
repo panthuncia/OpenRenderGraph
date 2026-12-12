@@ -22,6 +22,15 @@
 // So host-written shader text (a host's implementation of a module's shader interface) and host shaders that include a
 // module's headers bind either way.
 //
+// Resource ownership. A manifest's exports are the resources the module makes. The graph registers the extension as the
+// provider of each export (when the extension is an IResourceProvider), under the export's host name, unless the host supplies
+// it (ModuleBindings::supplied). So:
+// - a host that binds nothing reads the module's resources by their logical names;
+// - a host that binds an export to a name of its own reads the module's resource under that name;
+// - a host that supplies an export registers it itself, and the module's provider is not asked for it.
+// A build that needs an export nobody registered fails naming the module and the export. An export that someone other than its
+// owner registers (the host, for one it does not supply, or the module, for one the host supplies) fails naming both.
+//
 // Logical names in a manifest are "::"-segmented and contain no dots, for example "HairIn::Camera". ResourceIdentifier splits
 // names on "::" only, and prefix checks (ownedPrefix, PipelineBindOptions::absentPrefixes, feature domains) compare
 // segments or raw text. A dotted name would be one segment to one check and several words to a reader, so manifests are
@@ -32,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rhi.h>
@@ -45,6 +55,15 @@ class RenderGraph;
 // The kind of resource a module import expects, for the shape check at build.
 enum class ResourceKind : uint8_t { Buffer, Texture };
 
+// How long a module's resource lives, and who changes its size (Module_Resource_Ownership.md, section 2).
+// - Frame: sized from the build's inputs (render extent, settings). Only a new graph changes it.
+// - Persistent: kept across builds (RenderGraph::KeptState). Its contents change by the module's own passes; it is never resized
+//   while graphs run.
+// - Published: sized by content, which changes while frames run. New versions are built off the frame thread and published, and
+//   each frame binds the version it accepted (ORGModuleServices' IModulePublicationService).
+// The fourth class, Imported, is the host's: a module's imports (ModuleImport).
+enum class ResourceLifetime : uint8_t { Frame, Persistent, Published };
+
 // One resource a module needs from its host, as its manifest declares it.
 struct ModuleImport {
 	// The module's own name, "::"-segmented, no dots, for example "HairIn::Camera".
@@ -57,10 +76,19 @@ struct ModuleImport {
 	std::optional<rhi::Format> format;
 };
 
+// One resource a module makes, as its manifest declares it.
+struct ModuleExport {
+	// The module's own name, "::"-segmented, no dots, for example "Oit::Accumulation". A binding may map it to a host name.
+	std::string logical;
+	ResourceKind kind = ResourceKind::Buffer;
+	ResourceLifetime lifetime = ResourceLifetime::Frame;
+};
+
 // What a module declares about itself. IRenderGraphExtension::GetManifest returns it.
 struct ModuleManifest {
 	std::string module;                       // for example "Hair"
 	std::vector<ModuleImport> imports;
+	std::vector<ModuleExport> exports;        // the resources the module makes
 	std::vector<std::string> anchorsUsed;     // symbolic anchors the module places passes against
 	std::vector<std::string> anchorsExported; // symbolic anchors the module defines (pass names it guarantees)
 	std::vector<std::string> epochsUsed;
@@ -73,14 +101,21 @@ struct ModuleBindings {
 	std::unordered_map<std::string, uint32_t> epochs;       // symbolic epoch -> host epoch index
 	bool strict = false;     // true: a name absent from the maps is an error, unless the module owns it
 	std::string ownedPrefix; // in strict mode, names starting with this (for example "Hair::") are module-owned and pass through
+	// Exports, by logical name, that the host registers itself (under the bound name). The module's provider is not asked for
+	// them. Each must be an export of the module's manifest.
+	std::unordered_set<std::string> supplied;
 
-	bool Empty() const noexcept { return resources.empty() && anchors.empty() && epochs.empty() && !strict; }
+	bool Empty() const noexcept { return resources.empty() && anchors.empty() && epochs.empty() && !strict && supplied.empty(); }
 };
 
 // Whether name is a valid logical name for a manifest: not empty, "::"-segmented with no empty segment, and no dots.
 bool IsValidModuleLogicalName(std::string_view name) noexcept;
-// Throws std::invalid_argument, naming the module and the import, when an import's logical name is not valid or is listed twice.
+// Throws std::invalid_argument, naming the module and the name, when an import's or an export's logical name is not valid, is
+// listed twice, or is both imported and exported.
 void ValidateModuleManifest(const ModuleManifest& manifest);
+// Throws std::invalid_argument, naming the module, when bindings supply a name that is not one of the manifest's exports. Without
+// a manifest, any supplied name is an error.
+void ValidateSuppliedExports(const ModuleManifest* manifest, const ModuleBindings& bindings, std::string_view extensionId);
 
 // One extension instance's bindings and manifest, as the graph applies them. The graph makes one per extension that has
 // bindings or a manifest. The passes of that extension keep a shared pointer to it (PassParameters::moduleBindings), so
@@ -110,6 +145,14 @@ public:
 	std::optional<std::string> ResolveAnchor(const std::string& anchor) const;
 	// The host epoch bound to a symbolic epoch, or nullopt when the table does not map it.
 	std::optional<uint32_t> ResolveEpoch(std::string_view symbolic) const noexcept;
+	// The manifest's export with this logical name, or null.
+	const ModuleExport* FindExport(std::string_view logical) const noexcept;
+	// Whether the host supplies this export (ModuleBindings::supplied).
+	bool IsSupplied(std::string_view logical) const noexcept { return m_bindings.supplied.contains(std::string(logical)); }
+	// The host name an export is registered under: the bound name, or the logical one. Empty when it is bound to nothing.
+	std::string ExportHostName(const ModuleExport& entry) const;
+	// "Module 'M' (extension 'id')", for messages.
+	std::string Describe() const;
 
 private:
 	std::string m_extensionId;

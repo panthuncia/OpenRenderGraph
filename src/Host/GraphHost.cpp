@@ -1331,6 +1331,8 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 		if (uploads) *uploads = hostUploads.get();
 		if (detached) graph->DeferSharedSetup({detail::kUploadPassName});
 		graph->RegisterExtension(std::move(hostUploads), "org.host.io");
+		// The extensions' kept state outlives the graph: it is the host's.
+		graph->SetKeptStateStore(m_keptState);
 		// The factories run here, on the building thread.
 		for (const auto& [id, factory, bindings] : inputs.factories)
 			if (auto extension = factory()) graph->RegisterExtension(std::move(extension), id, bindings ? *bindings : ModuleBindings{});

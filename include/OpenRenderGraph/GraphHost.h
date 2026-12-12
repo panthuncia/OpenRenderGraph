@@ -171,6 +171,13 @@ public:
 	// adding the extension again, which rebuilds its graphs.
 	void AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs = {}, ModuleBindings bindings = {});
 	void RemoveExtension(const std::string& id);
+	// Kept state (KeptStateStore.h): what an extension keeps across the graphs the host builds, keyed by its id. An extension asks
+	// for its own with RenderGraph::KeptState(*this); every graph the host builds shares the host's store. A host may read or
+	// seed an entry here. RemoveExtension keeps it: a host that removes and adds its extensions again to change the set keeps
+	// their state. DropKeptState drops it, on device loss or when the module goes for good. Any thread.
+	template<class T>
+	std::shared_ptr<T> KeptState(std::string_view id) { return m_keptState->Get<T>(id); }
+	void DropKeptState(std::string_view id) { m_keptState->Drop(id); }
 	/** @brief Whether an extension is registered under id (AddExtension). Owner thread. */
 	bool HasExtension(std::string_view id) const noexcept {
 		CheckOwner("HasExtension");
@@ -1437,6 +1444,8 @@ private:
 	std::atomic<uint64_t> m_hostConfiguration{0};  // host-wide changes that a graph is built with (EpochGraph)
 	std::atomic<uint64_t> m_buildSerial{0};        // every build of any instance takes the next
 	std::vector<Registered> m_extensions;
+	// Kept state of the extensions, shared by every graph the host builds (KeptState).
+	std::shared_ptr<KeptStateStore> m_keptState = std::make_shared<KeptStateStore>();
 	std::vector<Instance> m_instances;  // by Desc::epochOrder (one without epochs)
 	std::vector<RetiredGraph> m_retiredGraphs;
 	std::vector<SharedQueueTimeline> m_timelines;  // EnsureTimelines

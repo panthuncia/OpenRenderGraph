@@ -19,6 +19,7 @@ class RenderPass;
 class ResourceRegistry;
 struct ModuleManifest;
 class ModuleBindingScope;
+class IResourceProvider;
 
 enum class ExternalInsertKind : uint8_t { Begin, End, Before, After };
 
@@ -246,6 +247,9 @@ struct IRenderGraphExtension {
 	// when the extension is registered, validates it, and checks the imports when the extension's passes are declared.
 	// Null: the extension is no module, and nothing is checked.
 	virtual const ModuleManifest* GetManifest() const { return nullptr; }
+	// The provider of the module's exports, which the graph registers after PrepareForBuild. Null: the extension itself, if
+	// it is an IResourceProvider. A host's wrapper around a module's extension forwards it.
+	virtual IResourceProvider* GetExportProvider() { return nullptr; }
 	virtual void PrepareForBuild(RenderGraph& rg) { (void)rg; }
 	// Called on the building thread when the build that PrepareForBuild began has ended, built or failed. State an extension
 	// keeps for the build's thread (such as a snapshot its lookups read) ends here.

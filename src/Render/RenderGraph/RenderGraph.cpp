@@ -575,10 +575,12 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
 	std::shared_ptr<const ModuleBindingScope> scope;
 	const ModuleManifest* manifest = ext->GetManifest();
 	if (manifest) ValidateModuleManifest(*manifest);
+	ValidateSuppliedExports(manifest, bindings, registrationId);
 	if (manifest || !bindings.Empty()) {
 		scope = std::make_shared<const ModuleBindingScope>(registrationId, std::move(bindings),
 			manifest ? std::optional<ModuleManifest>(*manifest) : std::nullopt);
 	}
+	if (scope) NoteModuleExports(scope);
 
 	// Let the extension see the current registry immediately.
 	ext->OnRegistryReset(&_registry);
@@ -601,6 +603,73 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
 		m_moduleBindingsActive = true;
 		AddShaderSlotAliases(scope->Bindings());
 	}
+	// A module with exports needs its scope applied while it registers, so the graph knows who registers an export.
+	if (scope && scope->Manifest() && !scope->Manifest()->exports.empty()) m_moduleBindingsActive = true;
+}
+
+void RenderGraph::NoteModuleExports(const std::shared_ptr<const ModuleBindingScope>& scope) {
+	const auto* manifest = scope->Manifest();
+	if (!manifest) return;
+	for (const auto& entry : manifest->exports) {
+		const std::string hostName = scope->ExportHostName(entry);
+		// Bound to nothing: the host does not want it under any name.
+		if (hostName.empty()) continue;
+		const ResourceIdentifier hostId{ hostName };
+		if (const auto found = m_exportOwners.find(hostId); found != m_exportOwners.end()) {
+			const std::string message = scope->Describe() + ": export '" + entry.logical + "' is host resource '" + hostName
+				+ "', which " + found->second.scope->Describe() + " exports too (as '" + found->second.logical
+				+ "'). Bind one of them to another host name.";
+			spdlog::error("{}", message);
+			throw std::runtime_error(message);
+		}
+		m_exportOwners.emplace(hostId, ExportOwner{ scope, entry.logical, scope->IsSupplied(entry.logical) });
+	}
+}
+
+void RenderGraph::CheckExportRegistrant(ResourceIdentifier const& hostId) const {
+	if (m_exportOwners.empty()) return;
+	const auto found = m_exportOwners.find(hostId);
+	if (found == m_exportOwners.end()) return;
+	const auto& owner = found->second;
+	const auto* active = detail::ActiveModuleBindingScope(this);
+	const bool byOwner = active && active->ExtensionId() == owner.scope->ExtensionId();
+	if (owner.supplied == !byOwner) return;
+	const std::string registrant = active ? active->Describe() : std::string("the host (no module scope applied)");
+	const std::string message = owner.supplied
+		? owner.scope->Describe() + " registers its export '" + owner.logical + "' (host resource '" + hostId.ToString()
+			+ "'), but the host supplies it (ModuleBindings::supplied). Only the host registers a supplied export."
+		: registrant + " registers host resource '" + hostId.ToString() + "', which is export '" + owner.logical + "' of "
+			+ owner.scope->Describe() + ". The module makes it. To make it in the host instead, list it in the module's "
+			+ "ModuleBindings::supplied.";
+	spdlog::error("{}", message);
+	throw std::runtime_error(message);
+}
+
+std::string RenderGraph::MissingExportMessage(ResourceIdentifier const& hostId) const {
+	if (m_exportOwners.empty()) return {};
+	const auto found = m_exportOwners.find(hostId);
+	if (found == m_exportOwners.end()) return {};
+	const auto& owner = found->second;
+	return owner.scope->Describe() + ": export '" + owner.logical + "' (host resource '" + hostId.ToString() + "') is not registered. "
+		+ (owner.supplied ? "The host supplies it (ModuleBindings::supplied), so the host must register it."
+			: "The module makes it: the extension provides it as an IResourceProvider, or registers it itself.");
+}
+
+void RenderGraph::ValidateModuleExports() const {
+	for (const auto& [hostId, owner] : m_exportOwners) {
+		if (owner.supplied || HostNameAvailable(hostId)) continue;
+		const std::string message = MissingExportMessage(hostId);
+		spdlog::error("{}", message);
+		throw std::runtime_error(message);
+	}
+}
+
+const std::string& RenderGraph::ExtensionRegistrationId(const IRenderGraphExtension& extension) const {
+	for (size_t index = 0; index < m_extensions.size(); ++index)
+		if (m_extensions[index].get() == &extension && index < m_extensionRegistrationIds.size()) return m_extensionRegistrationIds[index];
+	// An extension a host wraps asks from inside a call the graph makes into the wrapper.
+	if (const auto* active = detail::ActiveModuleBindingScope(this)) return active->ExtensionId();
+	throw std::logic_error("RenderGraph::ExtensionRegistrationId: the graph does not hold this extension");
 }
 
 void RenderGraph::AddShaderSlotAliases(const ModuleBindings& bindings) {
@@ -727,8 +796,14 @@ void RenderGraph::ValidateModuleImports(const ModuleBindingScope& scope, std::st
 void RenderGraph::PrepareExtensionsForBuild() {
 	for (size_t index = 0; index < m_extensions.size(); ++index) {
 		if (auto& ext = m_extensions[index]) {
-			const auto bindingScope = ApplyBindingScope(ExtensionBindingScope(index));
+			const auto* scope = ExtensionBindingScope(index);
+			const auto bindingScope = ApplyBindingScope(scope);
 			ext->PrepareForBuild(*this);
+			// The module provides its exports: the graph registers it as their provider, under their host names. Its supplied
+			// exports are skipped (EnsureProviderRegistered). A module that registered itself as provider already is left as is.
+			if (scope && scope->Manifest() && !scope->Manifest()->exports.empty())
+				if (auto* provider = ext->GetExportProvider() ? ext->GetExportProvider() : dynamic_cast<IResourceProvider*>(ext.get()))
+					EnsureProviderRegistered(provider);
 		}
 	}
 }
@@ -1359,9 +1434,16 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 		return host;
 	};
 
+	// A module's provider is not asked for the exports its host supplies.
+	const auto* activeScope = m_exportOwners.empty() ? nullptr : detail::ActiveModuleBindingScope(this);
+	const auto suppliedByHost = [&](const ResourceIdentifier& key) {
+		return activeScope && activeScope->IsSupplied(key.name.empty() ? key.ToString() : key.name);
+	};
 	auto keys = prov->GetSupportedKeys();
+	std::erase_if(keys, suppliedByHost);
 	for (const auto& key : keys) {
 		const auto& hostKey = hostKeyFor(key);
+		CheckExportRegistrant(hostKey);
 		auto existing = _providerMap.find(hostKey);
 		if (existing != _providerMap.end()) {
 			if (existing->second == prov) {
@@ -1376,7 +1458,7 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 		_providers.push_back(prov);
 	}
 
-	for (const auto& key : prov->GetSupportedKeys()) {
+	for (const auto& key : keys) {
 		const auto& hostKey = hostKeyFor(key);
 		if (_registry.GetHandleFor(hostKey).has_value()) {
 			continue;
@@ -1392,7 +1474,9 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 	}
 
 	// Register resolvers from this provider
-	for (const auto& key : prov->GetSupportedResolverKeys()) {
+	auto resolverKeys = prov->GetSupportedResolverKeys();
+	std::erase_if(resolverKeys, suppliedByHost);
+	for (const auto& key : resolverKeys) {
 		const auto& hostKey = hostKeyFor(key);
 		if (_resolverMap.contains(hostKey)) {
 			continue;
@@ -1412,6 +1496,7 @@ void RenderGraph::RegisterResolver(ResourceIdentifier id, const std::shared_ptr<
 }
 
 void RenderGraph::RegisterHostResolver(ResourceIdentifier const& id, const std::shared_ptr<IResourceResolver>& resolver) {
+	CheckExportRegistrant(id);
 	if (_resolverMap.contains(id)) {
 		throw std::runtime_error("Resolver already registered for key: " + id.ToString());
 	}
@@ -1467,6 +1552,7 @@ void RenderGraph::RegisterHostResource(ResourceIdentifier const& id, std::shared
 			static_cast<const void*>(provider));
 	}
 
+	CheckExportRegistrant(id);
 	auto key = _registry.RegisterOrUpdate(id, resource);
 	AddResource(resource);
 	if (provider) {
@@ -1543,6 +1629,7 @@ std::shared_ptr<Resource> RenderGraph::RequestHostResourcePtr(ResourceIdentifier
 		// If we are allowed to fail, return nullptr
 		return nullptr;
 	}
+	if (auto message = MissingExportMessage(rid); !message.empty()) throw std::runtime_error(message);
 	throw std::runtime_error("No resource provider registered for key: " + rid.ToString());
 }
 
@@ -1582,6 +1669,7 @@ ResourceRegistry::RegistryHandle RenderGraph::RequestHostResourceHandle(Resource
 		// If we are allowed to fail, return nullptr
 		return {};
 	}
+	if (auto message = MissingExportMessage(rid); !message.empty()) throw std::runtime_error(message);
 	throw std::runtime_error("No resource provider registered for key: " + rid.ToString());
 }
 

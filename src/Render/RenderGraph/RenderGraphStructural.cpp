@@ -362,6 +362,9 @@ void RenderGraph::CompileStructural() {
 			prevKey = extItems.back().key;
 		}
 	}
+	// Every export a module makes is registered by now: by the module's provider after its PrepareForBuild, or by the module
+	// itself while it prepared or gathered.
+	ValidateModuleExports();
 	}
 
 	BT_ZONE_SCOPE("RenderGraph::CompileStructural::OrderPasses");
