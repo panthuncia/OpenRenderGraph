@@ -928,13 +928,11 @@ bool UploadInstance::TakeStagedUploadsForSubmission(std::vector<std::shared_ptr<
 
 void UploadInstance::DrainPostedUploads() {
 	DrainProducerBatch();
-	PostedBufferUpload buffer;
-	while (m_postedBufferUploads.Pop(buffer)) {
+	m_postedBufferUploads.Drain([&](PostedBufferUpload&& buffer) {
 		UploadData(buffer.bytes.data(), buffer.bytes.size(), buffer.target, buffer.dstOffset, buffer.file, buffer.line);
-	}
-	PostedTextureUpload texture;
-	while (m_postedTextureUploads.Pop(texture)) {
-		if (!texture.page || !texture.page->buffer) continue;
+	});
+	m_postedTextureUploads.Drain([&](PostedTextureUpload&& texture) {
+		if (!texture.page || !texture.page->buffer) return;
 		// Bookkeeping only: adopt the page into this frame's ring and queue the
 		// already-staged copy records.
 		TagPage(texture.page);
@@ -951,7 +949,7 @@ void UploadInstance::DrainPostedUploads() {
 			m_textureUpdates.push_back(std::move(update));
 		}
 		MarkPendingWorkChangedLocked();
-	}
+	});
 }
 
 void UploadInstance::DrainReadyPageInbox() {
@@ -1453,10 +1451,8 @@ void UploadInstance::Cleanup() {
 	{
 		UploadPagePtr page;
 		while (m_readyPageInbox.Pop(page)) {}
-		PostedBufferUpload buffer;
-		while (m_postedBufferUploads.Pop(buffer)) {}
-		PostedTextureUpload texture;
-		while (m_postedTextureUploads.Pop(texture)) {}
+		m_postedBufferUploads.Drain([](PostedBufferUpload&&) {});
+		m_postedTextureUploads.Drain([](PostedTextureUpload&&) {});
 		std::lock_guard lock(m_producerMutex);
 		m_producerBatch.reset();
 		m_producerPool.clear();

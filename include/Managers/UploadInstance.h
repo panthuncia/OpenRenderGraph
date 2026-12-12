@@ -21,6 +21,7 @@
 #include "Render/Runtime/UploadTypes.h"
 #include "Render/Runtime/ITaskService.h"
 #include "Render/Runtime/EventQueue.h"
+#include "Render/Runtime/PushStack.h"
 
 namespace org::imm { class ImmediateCommandList; }
 namespace org::runtime { class StagedUploadBatch; }
@@ -67,6 +68,10 @@ class Buffer;
 // ticket host) takes texture uploads only into textures no queue has used yet.
 class UploadInstance {
 public:
+	// What other threads post for the owner. A thread may publish something that reads the target as soon as its post returns, so the
+	// owner's next drain has to find the post.
+	template <class T>
+	using PostQueue = org::runtime::PushStack<T>;
 	using UploadTarget        = org::runtime::UploadTarget;
 	using UploadResolveContext = org::runtime::UploadResolveContext;
 
@@ -361,7 +366,7 @@ private:
 		const char* file = nullptr;
 		int line = 0;
 	};
-	org::runtime::EventQueue<PostedTextureUpload, 1024> m_postedTextureUploads;
+	PostQueue<PostedTextureUpload> m_postedTextureUploads;
 	// Producer staging for buffer uploads to pointer targets. The open batch takes every producer's uploads until the owner
 	// drains it. The pool keeps the batches for reuse; one is free again once the service released it (use_count() == 1).
 	std::mutex m_producerMutex;
@@ -372,7 +377,7 @@ private:
 	void StageProducer(const std::function<void(org::runtime::StagedUploadBatch&)>& stage);
 	// Owner thread: submits the open batch, if it holds anything.
 	void DrainProducerBatch();
-	org::runtime::EventQueue<PostedBufferUpload, 1024> m_postedBufferUploads;
+	PostQueue<PostedBufferUpload> m_postedBufferUploads;
 	org::runtime::EventQueue<UploadPagePtr, 256> m_readyPageInbox;
 
 	std::mutex m_workerMutex; // page-preparation task lifetime only (start/stop)
