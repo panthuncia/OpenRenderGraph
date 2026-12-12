@@ -801,6 +801,8 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
             }
             rhi::TextureBarrier barrier;
             barrier.texture = source ? copy.from : copy.to;
+            // Every subresource copied. The default range is the first mip of the first slice.
+            barrier.range = {.baseMip = 0, .mipCount = copy.mips, .baseLayer = 0, .layerCount = copy.slices};
             barrier.beforeSync = rhi::ResourceSyncState::Copy;
             barrier.afterSync = rhi::ResourceSyncState::All;
             barrier.beforeAccess = access;
