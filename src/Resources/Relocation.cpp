@@ -133,40 +133,24 @@ uint64_t DeviceAddressOf(rhi::ResourceHandle buffer) noexcept {
     return DeviceManager::GetInstance().GetDevice().GetBufferDeviceAddress({buffer, 0});
 }
 
-// What a relocation leaves behind: the old backing, the copy target, the source's own retired object and leases on the descriptor
-// slots the move rotated away from. They go together once the GPU reached the frontier taken one commit after the relocation batch
-// (Service::m_followHolds).
+// What a relocation is done with: the old backing's object or a new one nobody took, the copy target, and what the source lent. They
+// go once the GPU reached the frontier taken now. The memory a move left stays with its version.
 struct RetiredParts {
-    std::shared_ptr<const void> descriptors;
     std::unique_ptr<GpuTextureBacking> texture;
     std::unique_ptr<GpuBufferBacking> buffer;
     rhi::ResourcePtr next;
     std::shared_ptr<Resource> copyTarget;
     std::shared_ptr<const void> retired;
-    uint64_t bytes = 0;
-    bool counted = false;  // a committed move's old backing, counted as awaiting retirement
-    ~RetiredParts() {
-        if (counted) detail::NoteRetired(bytes);
-    }
 };
 
-// A committed move's parts go to `hold` (Service::m_followHolds), which retires them at the next commit. Anything else is retired now.
-void Retire(Relocation& relocation, bool committed, std::shared_ptr<const void> descriptors = {},
-    std::vector<std::shared_ptr<const void>>* hold = nullptr) {
+void Retire(Relocation& relocation) {
     auto parts = std::make_shared<RetiredParts>();
-    parts->descriptors = std::move(descriptors);
     parts->texture = std::move(relocation.nextTexture);
     parts->buffer = std::move(relocation.nextBuffer);
     parts->next = std::move(relocation.next);
     parts->copyTarget = std::move(relocation.copyTarget);
     parts->retired = std::move(relocation.retired);
-    parts->bytes = relocation.sizeBytes;
-    parts->counted = committed;
-    if (committed) detail::NoteAwaitingRetirement(parts->bytes);
-    if (hold)
-        hold->push_back(std::move(parts));
-    else
-        DescriptorHeapManager::GetInstance().RetireRelocated(std::move(parts));
+    DescriptorHeapManager::GetInstance().RetireRelocated(std::move(parts));
 }
 
 // Switches the resource to its new backing. `from` is the generation it moved away from. False with why when it did not
@@ -461,6 +445,20 @@ struct Service::GpuTimer {
     }
 };
 
+// Counted as awaiting retirement until the service lets go of it.
+struct Service::LeftVersion {
+    LeftVersion(std::shared_ptr<const BackingVersion> left, uint64_t size) noexcept : version(std::move(left)), bytes(size) {
+        detail::NoteAwaitingRetirement(bytes);
+    }
+    LeftVersion(LeftVersion&& other) noexcept : version(std::move(other.version)), bytes(other.bytes) {}
+    LeftVersion& operator=(LeftVersion&&) = delete;
+    ~LeftVersion() {
+        if (version) detail::NoteRetired(bytes);
+    }
+    std::shared_ptr<const BackingVersion> version;
+    uint64_t bytes = 0;
+};
+
 Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std::make_unique<Poison>()), m_gpuTimer(std::make_unique<GpuTimer>()) {
     // A debug switch, read once from the environment like ORG's other ones. SetStress overrides it.
     if (const auto* value = std::getenv("ORG_RELOCATION_STRESS")) {
@@ -567,7 +565,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
 
 void Service::ReleasePoisoned() noexcept {
     // The GPU is idle: what the last commits held for their followers goes now, while the device is alive.
-    m_followHolds.clear();
+    m_left.clear();
     m_foreignWaiting.clear();
     auto& poison = *m_poison;
     for (auto& kept : poison.kept) {
@@ -898,11 +896,9 @@ void Service::LogVerification() noexcept {
 bool Service::SwitchInPlace(Relocation& relocation, IgnoreReason& why) {
     uint64_t from = 0;
     bool adopted = false;
-    // The descriptor slots the move rotates away from stay held until the frame after this one is past (Retire's hold): a
-    // follower that wrote the old index into data before this commit is caught up by then.
-    std::shared_ptr<const void> descriptors;
-    if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
-        descriptors = indexed->CaptureDescriptorOwnership();
+    // Made now if nobody captured it, so it owns what the switch takes away from the resource.
+    auto* owner = dynamic_cast<BackingVersionOwner*>(relocation.resource.get());
+    std::shared_ptr<const BackingVersion> left;
     uint64_t byteSize = 0;
     const bool isBuffer = relocation.resource->TryGetBufferByteSize(byteSize);
     const uint64_t oldAddress = isBuffer ? DeviceAddressOf(CurrentHandle(*relocation.resource)) : 0;
@@ -910,26 +906,29 @@ bool Service::SwitchInPlace(Relocation& relocation, IgnoreReason& why) {
     auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
     auto* leftRecord = backed ? backed->CurrentRelocationRecord() : nullptr;
     try {
-        adopted = Adopt(relocation, from, why);
+        left = owner ? owner->CaptureBackingVersion() : nullptr;
+        if (left) adopted = Adopt(relocation, from, why);
+        else why = IgnoreReason::Unsupported;
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
     }
     if (!adopted) {
-        Retire(relocation, false);
+        Retire(relocation);
         return false;
     }
+    if (relocation.retired) left->HoldLentStorage(std::move(relocation.retired));
     if (isBuffer) {
         relocation.oldAddress = oldAddress;
         relocation.newAddress = DeviceAddressOf(CurrentHandle(*relocation.resource));
     }
     if (leftRecord) leftRecord->MarkMovedAway();
-    auto* owner = dynamic_cast<BackingVersionOwner*>(relocation.resource.get());
-    const uint64_t compatibility = owner ? owner->CompatibilityNumber() : 0;
+    const uint64_t compatibility = owner->CompatibilityNumber();
     m_journal.Append({.resourceID = relocation.resourceID, .fromGeneration = from, .toGeneration = relocation.toGeneration,
         .fromCompatibility = compatibility, .toCompatibility = compatibility, .reason = relocation.source,
         .oldAddress = relocation.oldAddress, .newAddress = relocation.newAddress});
     detail::NoteMoved(relocation.sizeBytes);
-    Retire(relocation, true, std::move(descriptors), &m_followHolds);
+    Retire(relocation);
+    m_left.emplace_back(std::move(left), relocation.sizeBytes);
     return true;
 }
 
@@ -971,13 +970,7 @@ size_t Service::AdoptForeignWaiting(const CommitContext& context) {
 
 size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
-    // What the previous commit's moves left goes behind a frontier taken now: it covers the frame submitted since, whose work may still
-    // name an old descriptor slot written before its followers caught up.
-    if (!m_followHolds.empty()) {
-        auto held = std::make_shared<std::vector<std::shared_ptr<const void>>>(std::move(m_followHolds));
-        m_followHolds.clear();
-        DescriptorHeapManager::GetInstance().RetireRelocated(std::move(held));
-    }
+    if (!m_left.empty()) DescriptorHeapManager::GetInstance().RetireRelocated(std::make_shared<std::vector<LeftVersion>>(std::exchange(m_left, {})));
     // What earlier batches held for the GPU goes now: the next batch may be a long time away.
     if (context.client) context.client->Retire();
     ProcessPoison(context);
@@ -1194,7 +1187,7 @@ size_t Service::Commit(const CommitContext& context) {
             if (relocation.strict && relocation.copyTarget)
                 if (const auto to = VersionOf(relocation.copyTarget)) (void)to->Advance(VersionState::Abandoned);
             // A new backing a failed batch may name: it goes behind the frontier too.
-            Retire(relocation, false);
+            Retire(relocation);
             continue;
         }
         if (relocation.adopt) {
@@ -1229,12 +1222,12 @@ size_t Service::Commit(const CommitContext& context) {
             if (!adopted) {
                 if (const auto destination = VersionOf(relocation.copyTarget)) (void)destination->Advance(VersionState::Abandoned);
                 ignore(i, IgnoreReason::Stale);
-                Retire(relocation, false);
+                Retire(relocation);
                 continue;
             }
             relocation.toGeneration = 1;
             detail::NoteMoved(relocation.sizeBytes);
-            Retire(relocation, false);
+            Retire(relocation);
             ++committed;
             continue;
         }

@@ -33,7 +33,9 @@ class GpuBufferBacking;
 // 1. copies the old backing into the new one, when the relocation asks for it (the relocation batch),
 // 2. swaps the backing under BackedResource::BackingMutex, which bumps the backing generation,
 // 3. writes the descriptors of the new backing to new slots, while frames in flight keep the old ones,
-// 4. retires the old backing behind the descriptor manager's frontier (DescriptorHeapManager::RetireRelocated),
+// 4. lets go of the version it left (BackingVersion), behind the descriptor manager's frontier one commit later. The version owns the
+//    old memory, its descriptor slots and its view ref pair, so they go with its last holder: a recording, a run, or that frontier.
+//    Nothing that can name a slot outlives them, except readers that kept a raw index, which must follow within that frame,
 // 5. appends an entry to the journal, which clients that cache bindless indices read once a frame.
 namespace org::relocation {
 
@@ -78,7 +80,7 @@ struct Relocation {
     // When set, Commit copies the resource's current backing into this resource in the relocation batch, before the switch.
     // It names the new storage.
     std::shared_ptr<Resource> copyTarget;
-    // Keeps the old backing (resource and memory) alive until the GPU is done with it.
+    // Keeps memory that another API lent for the old backing. The version the move leaves holds it.
     std::shared_ptr<const void> retired;
     // The GPU point after which the new storage holds the data, when another queue or API copied it. Every queue the
     // graphs use waits for it before their next work. Invalid when nothing needs waiting for. Source::External cannot call its move
@@ -336,9 +338,10 @@ private:
     std::unique_ptr<Poison> m_poison;  // owner thread
     std::unique_ptr<GpuTimer> m_gpuTimer;  // owner thread
     CommitTimings m_timings;  // owner thread
-    // What the last commit's moves left (old backings and leases on their old descriptor slots). The next commit retires it behind
-    // the frontier it takes, which covers the frame in between. Owner thread.
-    std::vector<std::shared_ptr<const void>> m_followHolds;
+    // The versions the last commit's moves left. A reader that pins no version and wrote an old index into data catches up by the next
+    // commit, which retires them behind the frontier it takes. That covers the frame in between. Owner thread.
+    struct LeftVersion;
+    std::vector<LeftVersion> m_left;
     // Foreign moves whose wait could not be submitted, or whose resource an upload held. At most one per resource. Owner thread.
     std::vector<Relocation> m_foreignWaiting;
 };

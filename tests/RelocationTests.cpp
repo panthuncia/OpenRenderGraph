@@ -977,6 +977,54 @@ int RunImportVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     return 0;
 }
 
+// The storage another API lends with a move stays lent while work may still read it. A recording of the old memory runs on as a replica
+// for as long as its owner keeps it, so the version it pins holds the storage, and the last holder of the version gives it back.
+int RunLentStorage(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    const auto make = [&](const char* name) {
+        rhi::ResourcePtr resource;
+        const auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, name);
+        ENSURE(device.CreateCommittedResource(desc, resource) == rhi::Result::Ok);
+        return resource;
+    };
+    const auto settle = [&] {
+        for (int i = 0; i < 8; ++i) {
+            ENSURE(scene.Run().ran);
+            scene.Seal();
+            LetGo(*runtime);
+        }
+    };
+    auto imported = org::ExternalBufferResource::CreateShared(make("lent.a"), kBytes);
+    std::vector<std::weak_ptr<int>> lent;
+    const auto offer = [&](const char* name) {
+        auto storage = std::make_shared<int>(0);
+        lent.push_back(storage);
+        org::relocation::Relocation move;
+        move.resource = imported;
+        move.source = org::relocation::Source::External;
+        move.next = make(name);
+        move.retired = std::move(storage);
+        source->offers.push_back(std::move(move));
+        scene.Seal();
+        const bool moved = source->results.size() == 1 && !source->results[0].skipped;
+        source->results.clear();
+        return moved;
+    };
+    auto pinned = imported->CaptureBackingVersion();
+    CHECK(offer("lent.b"));
+    CHECK(offer("lent.c"));
+    settle();
+    CHECK(pinned->MaySubmit() && !lent[0].expired());
+    // Nobody captured the one between, so nothing keeps it longer than the GPU does.
+    CHECK(lent[1].expired());
+    pinned.reset();
+    settle();
+    CHECK(lent[0].expired());
+    return 0;
+}
+
 // Every committed move is in the journal, a re-version with the resource that took the place. An entry only tells: a relaxed one leaves
 // every check that passed alone, and only a move in place makes the holders of indices look again.
 int RunJournal(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
@@ -1190,6 +1238,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
     run("a strict move ends a chain of moves in place", [&] { return RunChain(device, runtime, true); });
+    run("a version keeps the storage another API lent", [&] { return RunLentStorage(device, runtime); });
     run("every move is in the journal", [&] { return RunJournal(device, runtime); });
     for (const bool revisions : {false, true})
         for (const bool inPlace : {false, true})

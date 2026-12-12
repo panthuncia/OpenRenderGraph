@@ -65,6 +65,9 @@ struct BackingViews {
 // which keeps all of them alive. Holding it is no permission to submit: the state says whether work that bound it may still run
 // (RenderGraph::PersistentTicketEligible).
 struct BackingVersion {
+private:
+    mutable std::shared_ptr<const void> m_lentStorage;  // before the allocation, so it goes after it
+public:
     explicit BackingVersion(BackingAllocationSnapshot snapshot, VersionState state = VersionState::Current) noexcept
         : allocation(std::move(snapshot)), m_state(state) {}
     BackingAllocationSnapshot allocation;
@@ -84,6 +87,9 @@ struct BackingVersion {
     // the pair on the first call and frees it with the native buffer. 0 and null for a texture. Any thread.
     uint64_t DeviceAddress() const noexcept;
     rhi::BufferViewRef ViewRef(uint64_t byteOffset = 0) const noexcept;
+    // The memory below a backing that another API made is lent: the native object doesn't keep it. A move of that API's hands over what
+    // does, and this version holds it as it holds everything else its users read. Owner thread, once, after the move left it behind.
+    void HoldLentStorage(std::shared_ptr<const void> storage) const noexcept { m_lentStorage = std::move(storage); }
     // The number of its compatibility generation.
     uint64_t Compatibility() const noexcept {
         const auto* compatibility = m_compatibility.load(std::memory_order_acquire);
