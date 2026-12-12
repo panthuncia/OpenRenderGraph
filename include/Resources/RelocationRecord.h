@@ -50,7 +50,6 @@ enum class IgnoreReason : uint8_t {
     NoRecord,        // The backing has no owner record, so nothing says it may move.
     Pinned,          // Its class is Pinned.
     Written,         // Its class is Written.
-    ViewRef,         // A buffer with a buffer view ref pair: refs handed out would go on naming the old buffer.
     Expired,         // The resource is gone.
     Stale,           // Its backing changed between the move's preparation and its commit.
     Unsupported,     // A kind of resource the follow path cannot move (multisampled, depth-stencil, exempt, ...).

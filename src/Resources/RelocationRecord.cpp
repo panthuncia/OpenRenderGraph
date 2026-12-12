@@ -60,7 +60,6 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     case IgnoreReason::NoRecord: return "NoRecord";
     case IgnoreReason::Pinned: return "Pinned";
     case IgnoreReason::Written: return "Written";
-    case IgnoreReason::ViewRef: return "ViewRef";
     case IgnoreReason::Expired: return "Expired";
     case IgnoreReason::Stale: return "Stale";
     case IgnoreReason::Unsupported: return "Unsupported";

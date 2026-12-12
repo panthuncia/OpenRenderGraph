@@ -76,15 +76,8 @@ bool BufferMayMove(BufferBase& buffer, IgnoreReason* why) {
     IgnoreReason reason = IgnoreReason::Count;
     if (buffer.GetMemoryGroup() == MemoryGroup::PerFrame || buffer.GetMemoryGroup() == MemoryGroup::Mapped) {
         reason = IgnoreReason::Pinned;
-    } else {
-        rhi::ResourceHandle handle{};
-        try {
-            handle = buffer.GetAPIResource().GetHandle();
-        } catch (const std::exception&) {
-            // Not materialized: nothing to move.
-            reason = IgnoreReason::Unsupported;
-        }
-        if (handle.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(handle)) reason = IgnoreReason::ViewRef;
+    } else if (!buffer.IsMaterialized()) {
+        reason = IgnoreReason::Unsupported;
     }
     if (reason == IgnoreReason::Count) return true;
     if (why) *why = reason;
@@ -190,8 +183,8 @@ bool Adopt(Relocation& relocation, uint64_t& from, IgnoreReason& why) {
         if (!relocation.nextBuffer || relocation.nextTexture || relocation.next) { why = IgnoreReason::Unsupported; return false; }
         from = relocation.fromGeneration ? relocation.fromGeneration : buffer->GetBackingGeneration();
         if (!buffer->AdoptRelocatedBacking(relocation.nextBuffer, from)) {
-            // Refused for a view ref pair made since the move was prepared, or because the backing changed.
-            if (BufferMayMove(*buffer, &why)) why = IgnoreReason::Stale;
+            // The backing changed, or the new one could not have a view ref pair.
+            why = buffer->GetBackingGeneration() == from ? IgnoreReason::Failed : IgnoreReason::Stale;
             return false;
         }
         relocation.toGeneration = buffer->GetBackingGeneration();

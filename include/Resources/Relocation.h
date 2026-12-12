@@ -128,8 +128,8 @@ public:
 // Whether a backing with this record may move now. When it may not, why says why.
 bool MayMove(const RelocationRecord* record, IgnoreReason* why = nullptr) noexcept;
 
-// The rules a buffer adds to MayMove. A PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). Nor does a buffer with a
-// buffer view ref pair (rhi::Device::HasBufferViewRef, ViewRef): refs handed out name the pair's slot, which names one native buffer.
+// The rule a buffer adds to MayMove: a PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). Whoever keeps a buffer's
+// address or view ref without following its moves must say so with the buffer's class: a ref names the memory it was taken from.
 bool BufferMayMove(BufferBase& buffer, IgnoreReason* why = nullptr);
 
 // The journal of committed relocations: what moved, and to which backing generation. Clients that cache a resource's bindless

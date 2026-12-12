@@ -635,8 +635,11 @@ bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, 
     if (!next || !m_dataBuffer || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
         return false;
     if (next->GetSize() != m_dataBuffer->GetSize()) return false;
-    const auto current = m_dataBuffer->GetAPIResource().GetHandle();
-    if (current.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(current)) return false;
+    // A pair stays with the memory it was made for, so a buffer that has one needs one of its own for the new memory. Made here,
+    // because the old one may be younger than the move's preparation.
+    auto device = DeviceManager::GetInstance().GetDevice();
+    if (device.HasBufferViewRef(m_dataBuffer->GetAPIResource().GetHandle()) && !device.GetBufferViewRef({next->GetAPIResource().GetHandle(), 0}))
+        return false;
     RotateDescriptorSlotsForPublication();
     std::swap(m_dataBuffer, next);
     RefreshDescriptorContents();

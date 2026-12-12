@@ -11,6 +11,7 @@
 #include "OpenRenderGraph/ExternalClient.h"
 #include "OpenRenderGraph/GraphHost.h"
 #include "OpenRenderGraph/Runtime.h"
+#include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Render/PassBuilders.h"
 #include "Render/PublicationBindingBundle.h"
 #include "Render/RenderGraph/RenderGraph.h"
@@ -636,8 +637,8 @@ int RunFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
     return 0;
 }
 
-// Refs to a buffer's view pair name the pair's slot, and the slot goes on naming the buffer it was made for. So a buffer that has a
-// pair stays where it is, also when the pair is made between the move's preparation and its commit.
+// Refs name a pair's slot, and the pair stays with the memory it was made for. So a moved buffer gets a pair of its own, refs taken
+// before the move go on reading the old memory, and the old pair goes with the last holder of the old version.
 int RunViewRef(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     SourceScope source;
     Scene scene(device, runtime, {});
@@ -645,21 +646,59 @@ int RunViewRef(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime)
     FaultyCommit commit(scene.host);
     auto sealed = MakeBuffer(rhi::HeapType::DeviceLocal, "sealed");
     Backed(sealed).SetRelocationClass(org::relocation::Class::ReadOnly);
-    const auto handle = [&] { return sealed->GetAPIResource().GetHandle(); };
+    auto before = Backed(sealed).CaptureBackingVersion();
+    const auto original = before->allocation.resource.GetHandle();
     auto move = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner);
     CHECK(move);
-    const auto original = handle();
-    const auto ref = device.GetBufferViewRef({original, 0});
-    CHECK(device.HasBufferViewRef(original));
+    // Made after the move was prepared, and before it commits.
+    const auto ref = before->ViewRef();
+    CHECK(ref && device.HasBufferViewRef(original));
     source->offers.push_back(std::move(*move));
-    CHECK(commit() == 0);
-    CHECK(source->results.size() == 1 && source->results[0].skipped);
-    CHECK(handle().index == original.index && handle().generation == original.generation);
-    const auto again = device.GetBufferViewRef({original, 0});
-    CHECK(again.viewSlot == ref.viewSlot && again.byteOffset == ref.byteOffset);
-    auto why = org::relocation::IgnoreReason::Count;
-    CHECK(!org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner, &why));
-    CHECK(why == org::relocation::IgnoreReason::ViewRef);
+    CHECK(commit() == 1);
+    auto after = Backed(sealed).CaptureBackingVersion();
+    CHECK(after != before && device.HasBufferViewRef(after->allocation.resource.GetHandle()));
+    CHECK(after->ViewRef() && after->ViewRef().viewSlot != ref.viewSlot && after->DeviceAddress() != before->DeviceAddress());
+    const auto settle = [&] {
+        for (int i = 0; i < 8; ++i) {
+            ENSURE(scene.Run().ran);
+            (void)commit();
+            LetGo(*runtime);
+        }
+    };
+    settle();
+    CHECK(device.HasBufferViewRef(original) && before->ViewRef() == ref && before->ViewRef(16).byteOffset == ref.byteOffset + 16);
+    before.reset();
+    settle();
+    CHECK(!device.HasBufferViewRef(original));
+    // It has a pair now, and moves again.
+    CHECK(org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner));
+
+    // A heap with room for one pair: a move that could not give the buffer a new pair is refused.
+    auto heap = org::DescriptorHeapManager::GetInstance().GetCBVSRVUAVHeap();
+    struct OnePair {
+        std::shared_ptr<org::DescriptorHeap> heap;
+        int left = 1;
+    } one{heap};
+    rhi::BufferViewRefSlotSource source1{};
+    source1.user = &one;
+    source1.allocatePair = [](void* user) noexcept -> uint32_t {
+        auto& pairs = *static_cast<OnePair*>(user);
+        return pairs.left-- > 0 ? pairs.heap->AllocateDescriptorPair() : 0;
+    };
+    source1.releasePair = [](void* user, uint32_t first) noexcept { static_cast<OnePair*>(user)->heap->ReleaseDescriptorPair(first); };
+    CHECK(device.SetBufferViewRefSlots(heap->GetHeap().GetHandle(), source1) == rhi::Result::Ok);
+    const auto line = [&]() -> int {
+        const auto held = after->ViewRef();
+        CHECK(held);
+        auto another = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner);
+        CHECK(another);
+        source->offers.push_back(std::move(*another));
+        CHECK(commit() == 0 && source->results.size() == 1 && source->results[0].skipped);
+        CHECK(Backed(sealed).CaptureBackingVersion() == after && after->State() == org::VersionState::Current && after->ViewRef() == held);
+        return 0;
+    }();
+    heap->ServeBufferViewRefs(device);
+    if (line) return line;
     CHECK(scene.Run().Exact());
     return 0;
 }
@@ -910,7 +949,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
-    run("a buffer with view refs stays", [&] { return RunViewRef(device, runtime); });
+    run("a moved buffer gets a pair of its own", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
     run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });
     run("failed wait, foreign move", [&] { return RunForeignFailedWait(device, runtime, false); });

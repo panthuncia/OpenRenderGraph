@@ -175,8 +175,8 @@ public:
     rhi::ContentLifetime RequiredContentLifetime() const;
     // Relocation. Switches to a new backing of the same size while the buffer keeps its identity, as
     // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing. False when nothing changed.
-    // A buffer with a buffer view ref pair (rhi::Device::HasBufferViewRef) does not move: refs already handed out name the pair's
-    // slot, which would keep naming the old buffer.
+    // A buffer with a buffer view ref pair (rhi::Device::HasBufferViewRef) gets one for the new backing, and stays where it is when
+    // the heap has no room for it. Refs already handed out go on naming the old backing, whose version keeps them readable.
     bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration);
 
     /**
