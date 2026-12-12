@@ -225,6 +225,20 @@ from there through the ledgers.
     submitted again by the index's next ticket that takes the same plan.
 -   **Cost.** In steady state, admission plus commit is a few microseconds per epoch on the submitting thread.
 
+## Order and barriers
+
+Passes run in their authored order, as far as their dependencies allow. Passes that conflict on a resource always keep their
+authored order.
+
+-   **Read groups.** Reads of a resource in one layout on one queue share a state step. Its barrier names the stages of all
+    of them (`SymbolicStateStep::lastPass`).
+-   **Wait groups.** A run of passes in one batch with no dependency between them waits once. All their barriers go before
+    the first of them (`Schedule::barrierPositionByPass`).
+-   **`KeepOrder()`.** A pass can do something its declarations do not show. The marked passes of one queue keep their
+    authored order. Passes with external waits, swap chain uses or no declared write are marked by themselves.
+-   **Shuffle check.** `OpenRenderGraphSettings::passShuffleSeed` shuffles the passes that nothing orders. An image that
+    changes with the seed shows a missing declaration.
+
 ## Async epochs: tickets
 
 `GraphHost::SetAsyncEpochs(epochs)` moves everything except submission onto a host thread of ORG's own. The render
@@ -265,6 +279,9 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
     (`relativeWaits` are only between queues), so nothing that synchronized before is lost.
     -   Each batch's passes are committed as submitted once the queue accepted the group
         (`PreparedRhiExecutionBatch::Gather`, `CommitGathered`).
+    -   `Desc::mergeTicketSubmissions` also groups the tickets queued at the submission thread.
+        `Desc::holdTicketSubmissions` lets the thread wait for more of them while the GPU still has work queued. The group
+        ends when a queue runs out of work, when a present or a seal is queued, or when a thread waits for a ticket.
 -   **Uploads.** The uploads go to the graphics queue, ahead of the ticket. They ride in the ticket's first queue submission
     when the ticket is not external, has one segment and every batch is on the graphics queue. A batch on another queue waits
     for them only when it uses what they write.
