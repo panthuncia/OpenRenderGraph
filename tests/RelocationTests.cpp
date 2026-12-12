@@ -15,6 +15,7 @@
 #include "Render/PassBuilders.h"
 #include "Render/PublicationBindingBundle.h"
 #include "Render/RenderGraph/RenderGraph.h"
+#include "Render/Runtime/Deleter.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
 #include "Resources/BackedResource.h"
 #include "Resources/Buffers/Buffer.h"
@@ -629,7 +630,8 @@ struct FaultyCommit {
 // Destroys what the GPU is past, wherever it was handed for that.
 void LetGo(org::Runtime& runtime) {
     runtime.RetireDetached();
-    runtime.WakeDeleter();
+    // Its thread has a low priority: on a busy PC no fixed time is long enough.
+    org::runtime::Deleter::Shared()->Drain();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
