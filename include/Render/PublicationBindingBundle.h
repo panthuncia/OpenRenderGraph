@@ -26,8 +26,8 @@ struct ResourceBindingSnapshot {
     std::shared_ptr<const void> recordingOwner;
     std::shared_ptr<const void> semanticConsumer;
     std::shared_ptr<const BindingTableVersion> bindingTable;
-    // A backed resource's pinned backing version (BackedResource::CaptureBackingVersion): the recording is stale once it is
-    // moved away. Null for alias-set backings and resources without one, which never move.
+    // The pinned backing version (BackingVersionOwner::CaptureBacking) that the memory, the views and their owners came from: the
+    // recording is stale once it is moved away. Null for alias-set backings and resources without one, which never move.
     std::shared_ptr<const BackingVersion> backingVersion;
     std::shared_ptr<const AliasHeapGeneration> aliasHeap;
     uint64_t aliasPoolID = 0, aliasOffset = 0, aliasSize = 0;

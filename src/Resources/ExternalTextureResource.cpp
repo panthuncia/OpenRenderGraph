@@ -70,7 +70,7 @@ std::shared_ptr<ExternalTextureResource> ExternalTextureResource::CreateShared(
 		return {};
     auto result = std::shared_ptr<ExternalTextureResource>(new ExternalTextureResource(
         resource.Get().GetHandle(), description.imageDimensions[0].width, description.imageDimensions[0].height));
-    result->m_resource = std::move(resource);
+    result->m_resource = std::make_shared<rhi::ResourcePtr>(std::move(resource));
 	result->m_description = description;
 	// The importer may state the lifetime; otherwise an import's contents are owned outside the graph and persist.
 	if (description.contentLifetime != rhi::ContentLifetime::Unspecified)
@@ -85,7 +85,7 @@ std::shared_ptr<ExternalTextureResource> ExternalTextureResource::CreateShared(
     // textures.
 	result->m_commonLayoutOnly = commonLayoutOnly;
 	auto views = BuildExternalTextureViews(description, result->m_mipLevels, result->m_arraySize);
-	auto apiResource = result->m_resource.Get();
+	auto apiResource = result->m_resource->Get();
 	DescriptorHeapManager::GetInstance().AssignDescriptorSlots(*result, apiResource, views);
     result->SeedInitialLayout(description.initialLayout);
     return result;
@@ -117,18 +117,34 @@ bool ExternalTextureResource::RefreshShared(
 {
 	if (!resource || !IsStructurallyCompatible(description))
 		return false;
+	std::scoped_lock lock(m_backingMutex);
+	const auto from = GetBackingGeneration();
 	auto previous = std::move(m_resource);
 	RotateDescriptorSlotsForPublication();
-	m_resource = std::move(resource);
-	m_handle = m_resource.Get().GetHandle();
+	m_resource = std::make_shared<rhi::ResourcePtr>(std::move(resource));
+	m_handle = m_resource->Get().GetHandle();
 	m_commonLayoutOnly = commonLayoutOnly;
 	m_description = description;
 	SeedInitialLayout(description.initialLayout);
 	auto views = BuildExternalTextureViews(description, m_mipLevels, m_arraySize);
-	auto apiResource = m_resource.Get();
+	auto apiResource = m_resource->Get();
 	DescriptorHeapManager::GetInstance().AssignDescriptorSlots(*this, apiResource, views);
-	DescriptorHeapManager::GetInstance().RetireNativeResource(std::move(previous));
+	DescriptorHeapManager::GetInstance().RetireRelocated(std::move(previous));
+	MoveBackingVersion(from);
 	return true;
+}
+
+BackingAllocationSnapshot ExternalTextureResource::CaptureBackingAllocation(bool retain)
+{
+	std::scoped_lock lock(m_backingMutex);
+	if (!m_handle.valid()) return {};
+	std::shared_ptr<const void> lease;
+	if (retain) {
+		auto self = weak_from_this().lock();
+		if (!self) return {};
+		lease = std::make_shared<const std::pair<std::shared_ptr<Resource>, std::shared_ptr<rhi::ResourcePtr>>>(std::move(self), m_resource);
+	}
+	return {GetGlobalResourceID(), GetBackingGeneration(), GetAPIResource(), std::move(lease)};
 }
 
 rhi::BarrierBatch ExternalTextureResource::GetEnhancedBarrierGroup(

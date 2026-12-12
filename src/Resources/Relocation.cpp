@@ -395,8 +395,7 @@ static bool HasReadyPoint(const Relocation& relocation) noexcept { return reloca
 static bool MustFollow(const Relocation& relocation) noexcept { return relocation.source == Source::External && HasReadyPoint(relocation); }
 
 static std::shared_ptr<const BackingVersion> VersionOf(const std::shared_ptr<Resource>& resource) {
-    auto* backed = dynamic_cast<BackedResource*>(resource.get());
-    return backed ? backed->CaptureBackingVersion() : nullptr;
+    return resource ? CaptureBackingVersion(*resource) : nullptr;
 }
 
 // The progress (everything submitted so far) of the queue the relocation submission runs on (copySlot, the graphics queue),

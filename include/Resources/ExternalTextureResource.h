@@ -4,6 +4,7 @@
 #include <rhi.h>
 #include <resource_states.h>
 
+#include "Resources/BackedResource.h"
 #include "Resources/GloballyIndexedResource.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Resources/TextureDescription.h"
@@ -12,7 +13,8 @@ namespace org {
 
 // Graph wrapper for an externally allocated texture. The legacy handle constructor remains
 // non-owning; CreateShared retains an imported BasicRHI resource for generation-safe interop.
-class ExternalTextureResource : public GloballyIndexedResource {
+// Its versions name the native resource by its handle, and hold it and this wrapper.
+class ExternalTextureResource : public GloballyIndexedResource, public BackingVersionOwner {
 public:
     ExternalTextureResource(rhi::ResourceHandle handle, unsigned int width, unsigned int height,
         rhi::Format format = rhi::Format::Unknown)
@@ -40,8 +42,11 @@ public:
     bool IsStructurallyCompatible(const TextureDescription& description) const noexcept;
 
     rhi::Resource GetAPIResource() override {
-        return m_resource ? m_resource.Get() : rhi::Resource(m_handle, true);
+        return m_resource ? m_resource->Get() : rhi::Resource(m_handle, true);
     }
+    uint64_t GetBackingGeneration() const override { return (uint64_t{m_handle.generation} << 32) | m_handle.index; }
+    BackingAllocationSnapshot CaptureBackingAllocation(bool retain = true) override;
+    std::recursive_mutex* BackingMutex() noexcept override { return &m_backingMutex; }
 
     rhi::BarrierBatch GetEnhancedBarrierGroup(
         RangeSpec range,
@@ -76,8 +81,13 @@ public:
     void SeedInitialLayout(rhi::ResourceLayout layout);
 	void ResetState(ResourceState state);
 
+protected:
+    BackingViews CaptureBackingViews() override { return {CaptureBindlessViews(), CaptureDescriptorOwnership()}; }
+    bool KeepsBackingVersion() const noexcept override { return false; }
+
 private:
-    rhi::ResourcePtr m_resource;
+    std::recursive_mutex m_backingMutex;
+    std::shared_ptr<rhi::ResourcePtr> m_resource;  // shared with the versions that name it; null for a borrowed handle
     rhi::ResourceHandle m_handle{};
     unsigned int m_width{};
     unsigned int m_height{};

@@ -268,18 +268,6 @@ void DescriptorHeapManager::RetireResource(std::shared_ptr<Resource> resource) {
     m_deferredReleases.push_back(std::move(release));
 }
 
-void DescriptorHeapManager::RetireNativeResource(rhi::ResourcePtr resource) {
-    if (!resource) {
-        return;
-    }
-
-    std::scoped_lock lock(m_descriptorMutationMutex);
-    DeferredRelease release{};
-    CaptureFencesUnlocked(release);
-    release.nativeResources.push_back(std::move(resource));
-    m_deferredReleases.push_back(std::move(release));
-}
-
 void DescriptorHeapManager::RetireBufferBacking(std::unique_ptr<GpuBufferBacking> backing) {
     if (!backing) {
         return;

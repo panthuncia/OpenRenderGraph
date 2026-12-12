@@ -838,6 +838,7 @@ void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t 
     RefreshDescriptorContents();
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    ForgetPublishedAllocation();
     if (m_dataBuffer) {
         OnBackingMaterialized();
     }

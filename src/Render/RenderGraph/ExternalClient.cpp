@@ -481,9 +481,9 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::
 		if (immutable || resource.AcquireAPIRepresentationSet() || UnwrapDynamic(&resource) != &resource)
 			throw std::invalid_argument("ExternalClient cannot take '" + resource.GetName() + "' exclusively");
 		Taken entry;
-		if (auto* backed = dynamic_cast<BackedResource*>(&resource)) {
+		if (auto* owner = dynamic_cast<BackingVersionOwner*>(&resource)) {
 			// The handle and the lease that keeps it alive come from one backing.
-			auto version = backed->CaptureBackingVersion();
+			auto version = owner->CaptureBackingVersion();
 			if (!version) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
 			if (version->allocation.aliasSize) throw std::invalid_argument("ExternalClient cannot take aliased '" + resource.GetName() + "' exclusively");
 			entry.handle = version->allocation.resource.GetHandle();

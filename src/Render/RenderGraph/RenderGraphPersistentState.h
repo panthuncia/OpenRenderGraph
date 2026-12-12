@@ -189,9 +189,9 @@ inline RotationKey RotationKeyOfResource(Resource& resource) {
 	auto* concrete = UnwrapDynamic(&resource);
 	if (!concrete) return key;
 	key.concreteID = concrete->GetGlobalResourceID();
-	// The generation and the views come from one backing (BackedResource::BackingMutex).
+	// The generation and the views come from one backing (BackingVersionOwner::BackingMutex).
 	std::unique_lock<std::recursive_mutex> backingLock;
-	if (auto* backed = dynamic_cast<BackedResource*>(concrete)) {
+	if (auto* backed = dynamic_cast<BackingVersionOwner*>(concrete)) {
 		if (auto* mutex = backed->BackingMutex()) backingLock = std::unique_lock(*mutex);
 		key.backingGeneration = backed->GetBackingGeneration();
 	} else {
@@ -366,7 +366,7 @@ struct RenderGraph::PersistentInstanceState {
 		// Cached classification of the registry object (polled every frame).
 		Resource* classified = nullptr;    // resource this classification was made for
 		Resource* concrete = nullptr;      // last unwrapped backing
-		BackedResource* backed = nullptr;
+		BackingVersionOwner* backed = nullptr;
 		GloballyIndexedResource* indexed = nullptr;
 		bool wrapper = false;
 		bool isBound = false;
@@ -779,7 +779,7 @@ inline RotationKey RotationKeyOf(State::SlotEntry& entry) {
 	if (!concrete) return key;
 	if (concrete != entry.concrete) {
 		entry.concrete = concrete;
-		entry.backed = dynamic_cast<BackedResource*>(concrete);
+		entry.backed = dynamic_cast<BackingVersionOwner*>(concrete);
 		entry.indexed = dynamic_cast<GloballyIndexedResource*>(concrete);
 	}
 	key.concreteID = concrete->GetGlobalResourceID();

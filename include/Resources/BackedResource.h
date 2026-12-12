@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include <rhi.h>
 
 #include "Resources/RelocationRecord.h"
@@ -15,9 +16,11 @@
 namespace org {
 
 class AliasHeapGeneration;
+class Resource;
+struct BindlessResourceViews;
 
 // Allocation ownership only: never implies descriptor-slot or alias-range
-// ownership. Unsupported/imported/aliased backings return an empty snapshot.
+// ownership. Unsupported backings return an empty snapshot.
 struct BackingAllocationSnapshot {
     uint64_t resourceID = 0, generation = 0;
     rhi::Resource resource;
@@ -29,7 +32,7 @@ struct BackingAllocationSnapshot {
     uint64_t aliasPoolID = 0;
     uint64_t aliasOffset = 0;
     uint64_t aliasSize = 0;
-    explicit operator bool() const noexcept { return resource && lease; }
+    explicit operator bool() const noexcept { return resource.GetHandle().valid() && lease; }
 };
 
 // What a backing's version may be used for. It only moves down this list, and the last two are final.
@@ -42,9 +45,16 @@ enum class VersionState : uint8_t {
 };
 const char* VersionStateName(VersionState value) noexcept;
 
-// One backing of a resource, as its users pin it: the allocation snapshot of one backing generation, immutable once made. A
-// publication or recording holds it (a shared_ptr), which keeps the allocation alive. Holding it is no permission to submit: the
-// state says whether work that bound it may still run (RenderGraph::PersistentTicketEligible).
+// What a backing is read through: its bindless views, and what keeps their descriptor slots from being given to other views.
+struct BackingViews {
+    std::shared_ptr<const BindlessResourceViews> views;
+    std::shared_ptr<const void> slots;
+};
+
+// One backing of a resource, as its users pin it: the allocation snapshot of one backing generation, immutable once made, with the
+// descriptor slots, the device address and the view ref pair that go with it. A publication or recording holds it (a shared_ptr),
+// which keeps all of them alive. Holding it is no permission to submit: the state says whether work that bound it may still run
+// (RenderGraph::PersistentTicketEligible).
 struct BackingVersion {
     explicit BackingVersion(BackingAllocationSnapshot snapshot, VersionState state = VersionState::Current) noexcept
         : allocation(std::move(snapshot)), m_state(state) {}
@@ -56,6 +66,10 @@ struct BackingVersion {
         const auto state = State();
         return state == VersionState::Current || state == VersionState::Replica;
     }
+    // This backing's device address, and a ref into its buffer view ref pair. Both stand while the version is held: BasicRHI makes
+    // the pair on the first call and frees it with the native buffer. 0 and null for a texture. Any thread.
+    uint64_t DeviceAddress() const noexcept;
+    rhi::BufferViewRef ViewRef(uint64_t byteOffset = 0) const noexcept;
     // Moves the state on. False, and nothing changes, when the state cannot follow the one it has: a prepared version is published
     // or abandoned, a current one becomes a replica or is revoked, a replica is revoked.
     bool Advance(VersionState next) const noexcept;
@@ -63,38 +77,35 @@ struct BackingVersion {
     // holds until it moves. A move to a replica leaves it alone.
     static uint64_t StrictSerial() noexcept { return s_strictSerial.load(std::memory_order_acquire); }
 private:
-    friend class BackedResource;
+    friend class BackingVersionOwner;
     mutable std::atomic<VersionState> m_state;
+    // The slots of every set of views this backing had. A backing gets a view it lacked by a new set, and readers of the older set
+    // go on using its slots. Changed only by the owner, under its locks.
+    mutable std::vector<std::shared_ptr<const void>> m_slots;
     inline static std::atomic<uint64_t> s_strictSerial{0};
 };
 
-class BackedResource {
-public:
-    virtual ~BackedResource() = default;
+// The current backing of a resource as it was at one moment. Nothing in it comes from another backing.
+struct CapturedBacking {
+    std::shared_ptr<const BackingVersion> version;
+    std::shared_ptr<const BindlessResourceViews> views;
+};
 
-    virtual bool IsMaterialized() const = 0;
+// Makes the versions of a resource's backings: a resource with a backing of its own (BackedResource), or an import.
+class BackingVersionOwner {
+public:
+    virtual ~BackingVersionOwner() = default;
     virtual uint64_t GetBackingGeneration() const = 0;
-    virtual void EnsureVirtualDescriptorSlotsAllocated() = 0;
-    // Capture and backing mutation are serialized by the preparation owner.
-    // Borrowed synchronous callers need the immutable allocation metadata but
-    // must not manufacture an ownership lease. Async publication requests the
-    // default retained form.
+    // Borrowed synchronous callers need the immutable allocation metadata but must not manufacture an ownership lease. Async
+    // publication requests the default retained form.
     virtual BackingAllocationSnapshot CaptureBackingAllocation(bool /*retain*/ = true) { return {}; }
-    // The lock that (de)materialization holds. A publication capture holds it across the allocation and the descriptor
-    // views, so both come from one backing: another graph of the arena can re-place this resource on its own thread.
+    // The lock every change of the backing or its views holds. A capture holds it throughout: a commit moves the backing on the
+    // render thread while the host's thread captures, and another graph of the arena can re-place it on its own thread.
     virtual std::recursive_mutex* BackingMutex() noexcept { return nullptr; }
-    // The current backing's version (BackingVersion), made at the first capture of its generation. A stable backing generation
-    // returns the same version; this is allocation ownership, not graph caching.
-    std::shared_ptr<const BackingVersion> CaptureBackingVersion() {
-        const auto generation = GetBackingGeneration();
-        std::scoped_lock lock(m_publicationMutex);
-        if (m_publishedVersion && m_publishedGeneration == generation)
-            return m_publishedVersion;
-        return MakeVersion(generation, VersionState::Current);
-    }
-    // The current backing becomes the private destination of a move: its version starts prepared. Call it once the backing exists and
-    // before anything captures it. False when it has no backing, or when something may already hold it as a current version.
-    bool PrepareBackingVersion();
+    // The current backing's version and views, both of one backing. The version is made at the first capture of its generation, and a
+    // stable backing generation returns the same version. Empty without a backing. Any thread.
+    CapturedBacking CaptureBacking();
+    std::shared_ptr<const BackingVersion> CaptureBackingVersion() { return CaptureBacking().version; }
     // The current version's allocation snapshot, sharing the version's ownership.
     std::shared_ptr<const BackingAllocationSnapshot> CapturePublishedBackingAllocation() {
         auto version = CaptureBackingVersion();
@@ -102,6 +113,39 @@ public:
         const auto* allocation = &version->allocation;
         return std::shared_ptr<const BackingAllocationSnapshot>(std::move(version), allocation);
     }
+    // The current backing becomes the private destination of a move: its version starts prepared. Call it once the backing exists and
+    // before anything captures it. False when it has no backing, or when something may already hold it as a current version.
+    bool PrepareBackingVersion();
+protected:
+    // The current backing's views. With BackingMutex held.
+    virtual BackingViews CaptureBackingViews() { return {}; }
+    // Whether the owner holds its current version. One that does not (the version holds the owner) gives out the version its users
+    // hold, and a new one when none of them does.
+    virtual bool KeepsBackingVersion() const noexcept { return true; }
+    // A dematerialized resource lets go of its cached version. The version holds a lease on the old allocation, so keeping it would
+    // keep the memory of a backing given back until the next publication, which a resource no graph uses never gets. Publications
+    // already captured keep their own reference.
+    void ForgetPublishedAllocation();
+    // A relocation adopted a new backing in place of generation fromGeneration's: that generation's version, if one was made,
+    // becomes a replica, and the next capture makes the new backing's. Each owner calls it with BackingMutex held.
+    void MoveBackingVersion(uint64_t fromGeneration);
+private:
+    // With m_publicationMutex held: the version of the generation, or null when there is none yet.
+    std::shared_ptr<const BackingVersion> PublishedVersion(uint64_t generation) const;
+    std::shared_ptr<const BackingVersion> MakeVersion(uint64_t generation, VersionState state);
+    mutable std::mutex m_publicationMutex;
+    uint64_t m_publishedGeneration = UINT64_MAX;
+    std::weak_ptr<const BackingVersion> m_publishedVersion;
+    std::shared_ptr<const BackingVersion> m_keptVersion;  // m_publishedVersion, with KeepsBackingVersion
+};
+
+// The version of the resource's current backing, a dynamic resource's current one included. Null without one. Any thread.
+std::shared_ptr<const BackingVersion> CaptureBackingVersion(Resource& resource);
+
+class BackedResource : public BackingVersionOwner {
+public:
+    virtual bool IsMaterialized() const = 0;
+    virtual void EnsureVirtualDescriptorSlotsAllocated() = 0;
     // The relocation class of this resource's backings (relocation::Class), from now on and for every later backing.
     // An owner marks a resource ReadOnly once nothing writes it any more (a sealed resource or version). Unset, each
     // backing keeps the class DeviceManager gave it. Owner thread of the resource.
@@ -123,35 +167,9 @@ protected:
     // Gives the current backing's record the class set with SetRelocationClass, if one was set, and the resource's ID.
     // Each owner calls it after it makes or adopts a backing, with BackingMutex held.
     void ApplyRelocationClass(uint64_t resourceID) noexcept;
-    // A dematerialized resource lets go of its cached publication snapshot. The snapshot holds a lease on the old allocation, so
-    // keeping it would keep the memory of a backing given back until the next publication, which a resource no graph uses never
-    // gets. Publications already captured keep their own reference.
-    void ForgetPublishedAllocation() {
-        std::scoped_lock lock(m_publicationMutex);
-        m_publishedVersion.reset();
-        m_publishedGeneration = UINT64_MAX;
-    }
-    // A relocation adopted a new backing in place of generation fromGeneration's: that generation's version, if one was made,
-    // becomes a replica, and the next capture makes the new backing's. Each owner calls it from AdoptRelocatedBacking.
-    void MoveBackingVersion(uint64_t fromGeneration) {
-        std::scoped_lock lock(m_publicationMutex);
-        if (m_publishedVersion && m_publishedVersion->allocation.generation == fromGeneration) m_publishedVersion->Advance(VersionState::Replica);
-        m_publishedVersion.reset();
-        m_publishedGeneration = UINT64_MAX;
-    }
 private:
-    // With m_publicationMutex held.
-    std::shared_ptr<const BackingVersion> MakeVersion(uint64_t generation, VersionState state) {
-        m_publishedGeneration = generation;
-        auto snapshot = CaptureBackingAllocation(true);
-        m_publishedVersion = snapshot ? std::make_shared<const BackingVersion>(std::move(snapshot), state) : nullptr;
-        return m_publishedVersion;
-    }
     static constexpr uint8_t kNoRelocationClass = 0xFF;
     std::atomic<uint8_t> m_relocationClass{kNoRelocationClass};
-    std::mutex m_publicationMutex;
-    uint64_t m_publishedGeneration = UINT64_MAX;
-    std::shared_ptr<const BackingVersion> m_publishedVersion;
 };
 
 

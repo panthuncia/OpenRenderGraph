@@ -12,7 +12,9 @@
 #include <rhi_allocator.h>
 
 #include "Resources/AllocationRelease.h"
+#include "Managers/Singletons/DeviceManager.h"
 #include "Resources/BackedResource.h"
+#include "Resources/DynamicResource.h"
 #include "Resources/Relocation.h"
 #include "Resources/Resource.h"
 
@@ -357,14 +359,87 @@ bool BackingVersion::Advance(VersionState next) const noexcept {
     return true;
 }
 
-bool BackedResource::PrepareBackingVersion() {
+uint64_t BackingVersion::DeviceAddress() const noexcept {
+    if (!allocation.bufferByteSize) return 0;
+    return DeviceManager::GetInstance().GetDevice().GetBufferDeviceAddress({allocation.resource.GetHandle(), 0});
+}
+
+rhi::BufferViewRef BackingVersion::ViewRef(uint64_t byteOffset) const noexcept {
+    if (!allocation.bufferByteSize) return {};
+    return DeviceManager::GetInstance().GetDevice().GetBufferViewRef({allocation.resource.GetHandle(), byteOffset});
+}
+
+namespace {
+std::unique_lock<std::recursive_mutex> LockBacking(BackingVersionOwner& owner) {
+    auto* mutex = owner.BackingMutex();
+    return mutex ? std::unique_lock(*mutex) : std::unique_lock<std::recursive_mutex>{};
+}
+} // namespace
+
+std::shared_ptr<const BackingVersion> BackingVersionOwner::PublishedVersion(uint64_t generation) const {
+    return m_publishedGeneration == generation ? m_publishedVersion.lock() : nullptr;
+}
+
+std::shared_ptr<const BackingVersion> BackingVersionOwner::MakeVersion(uint64_t generation, VersionState state) {
+    auto snapshot = CaptureBackingAllocation(true);
+    auto version = snapshot ? std::make_shared<const BackingVersion>(std::move(snapshot), state) : nullptr;
+    m_publishedGeneration = generation;
+    m_publishedVersion = version;
+    m_keptVersion = KeepsBackingVersion() ? version : nullptr;
+    return version;
+}
+
+CapturedBacking BackingVersionOwner::CaptureBacking() {
+    const auto backing = LockBacking(*this);
     const auto generation = GetBackingGeneration();
     std::scoped_lock lock(m_publicationMutex);
-    if (m_publishedVersion && m_publishedGeneration == generation) return false;
+    CapturedBacking captured;
+    captured.version = PublishedVersion(generation);
+    if (!captured.version) captured.version = MakeVersion(generation, VersionState::Current);
+    if (!captured.version) return {};
+    auto views = CaptureBackingViews();
+    auto& slots = captured.version->m_slots;
+    if (views.slots && (slots.empty() || slots.back() != views.slots)) slots.push_back(std::move(views.slots));
+    captured.views = std::move(views.views);
+    return captured;
+}
+
+void BackingVersionOwner::ForgetPublishedAllocation() {
+    std::shared_ptr<const BackingVersion> kept;  // freed without the lock
+    std::scoped_lock lock(m_publicationMutex);
+    kept = std::move(m_keptVersion);
+    m_publishedVersion.reset();
+    m_publishedGeneration = UINT64_MAX;
+}
+
+void BackingVersionOwner::MoveBackingVersion(uint64_t fromGeneration) {
+    std::shared_ptr<const BackingVersion> left, kept;  // freed without the lock
+    std::scoped_lock lock(m_publicationMutex);
+    left = PublishedVersion(fromGeneration);
+    kept = std::move(m_keptVersion);
+    if (left) left->Advance(VersionState::Replica);
+    m_publishedVersion.reset();
+    m_publishedGeneration = UINT64_MAX;
+}
+
+bool BackingVersionOwner::PrepareBackingVersion() {
+    const auto backing = LockBacking(*this);
+    const auto generation = GetBackingGeneration();
+    std::scoped_lock lock(m_publicationMutex);
+    if (PublishedVersion(generation)) return false;
     if (!MakeVersion(generation, VersionState::Prepared)) return false;
     // Recordings made from here on may bind it, and a recording is checked only once the serial has moved past it.
     BackingVersion::s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
     return true;
+}
+
+std::shared_ptr<const BackingVersion> CaptureBackingVersion(Resource& resource) {
+    if (auto* dynamic = dynamic_cast<DynamicResource*>(&resource)) {
+        const auto concrete = dynamic->GetResource();
+        return concrete ? CaptureBackingVersion(*concrete) : nullptr;
+    }
+    auto* owner = dynamic_cast<BackingVersionOwner*>(&resource);
+    return owner ? owner->CaptureBackingVersion() : nullptr;
 }
 
 void BackedResource::SetRelocationClass(relocation::Class value) {

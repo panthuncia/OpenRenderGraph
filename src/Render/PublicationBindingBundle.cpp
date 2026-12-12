@@ -48,9 +48,14 @@ PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& r
         return concrete ? Capture(*concrete) : Snapshot{};
     }
     auto result = std::make_shared<ResourceBindingSnapshot>();
-    std::unique_lock<std::recursive_mutex> backingLock;
     result->resourceID = resource.GetGlobalResourceID();
     result->externallyImmutable = resource.GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource;
+    // Held until everything of the resource is captured: a commit may move it on the render thread meanwhile, and a re-placement
+    // would pair this allocation with no views, or with the next backing's.
+    std::unique_lock<std::recursive_mutex> backingLock;
+    auto* owner = dynamic_cast<BackingVersionOwner*>(&resource);
+    if (owner)
+        if (auto* mutex = owner->BackingMutex()) backingLock = std::unique_lock(*mutex);
     resource.TryGetRHIResourceDesc(result->description);
     if (auto set = resource.AcquireAPIRepresentationSet();
         set && !set->devices.empty() && set->devices.front() && set->devices.front()->resource) {
@@ -70,11 +75,8 @@ PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& r
         result->aliasOffset = set->placement.offset;
         result->aliasSize = set->placement.size;
         result->allocationOwner = std::move(set);
-    } else if (auto* backed = dynamic_cast<BackedResource*>(&resource)) {
-        // Held until the views are captured: a re-placement between the two would pair this allocation with no views, or
-        // with the next backing's.
-        if (auto* mutex = backed->BackingMutex()) backingLock = std::unique_lock(*mutex);
-        auto version = backed->CaptureBackingVersion();
+    } else if (owner) {
+        auto [version, views] = owner->CaptureBacking();
         if (!version) return {};
         const auto& allocation = version->allocation;
         result->resource = allocation.resource;
@@ -84,6 +86,9 @@ PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& r
         result->aliasOffset = allocation.aliasOffset;
         result->aliasSize = allocation.aliasSize;
         result->backingVersion = version;
+        // The version owns the slots too.
+        if (views) result->descriptorOwner = version;
+        result->views = std::move(views);
         result->allocationOwner = std::move(version);
     } else {
         result->resource = resource.GetAPIResource();
@@ -93,12 +98,14 @@ PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& r
     }
     if (!result->resource.GetHandle().valid() || !result->allocationOwner) return {};
     result->semanticConsumer = resource.CaptureSemanticConsumerLease();
-    if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(&resource)) {
+    if (auto* indexed = result->backingVersion ? nullptr : dynamic_cast<GloballyIndexedResource*>(&resource)) {
         result->views = indexed->CaptureBindlessViews();
         result->descriptorOwner = indexed->CaptureDescriptorOwnership();
     }
     result->bindingTable = resource.GetBindingTableVersion();
-    result->recordingOwner = std::make_shared<const std::tuple<std::shared_ptr<const void>, std::shared_ptr<const void>,
+    const bool oneOwner = !result->bindingTable && (!result->descriptorOwner || result->descriptorOwner == result->allocationOwner);
+    if (oneOwner) result->recordingOwner = result->allocationOwner;
+    else result->recordingOwner = std::make_shared<const std::tuple<std::shared_ptr<const void>, std::shared_ptr<const void>,
         std::shared_ptr<const BindingTableVersion>>>(result->allocationOwner, result->descriptorOwner, result->bindingTable);
     return result;
 }

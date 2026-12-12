@@ -12,6 +12,7 @@
 #include "OpenRenderGraph/GraphHost.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/PassBuilders.h"
+#include "Render/PublicationBindingBundle.h"
 #include "Render/RenderGraph/RenderGraph.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
 #include "Resources/BackedResource.h"
@@ -734,6 +735,131 @@ int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>
     return 0;
 }
 
+// A backing that another thread moves while a capture is under way.
+class MovingBacking final : public org::BackedResource {
+public:
+    bool IsMaterialized() const override { return true; }
+    uint64_t GetBackingGeneration() const override {
+        const auto generation = m_generation.load();
+        if (std::this_thread::get_id() == m_capturing && m_move) {
+            m_move = false;
+            m_mover = std::thread([this] {
+                std::scoped_lock lock(m_mutex);
+                const auto from = m_generation.fetch_add(1);
+                const_cast<MovingBacking*>(this)->MoveBackingVersion(from);
+                m_moved = true;
+            });
+            for (int i = 0; i < 200 && !m_moved; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return generation;
+    }
+    void EnsureVirtualDescriptorSlotsAllocated() override {}
+    org::BackingAllocationSnapshot CaptureBackingAllocation(bool) override {
+        std::scoped_lock lock(m_mutex);
+        const auto generation = m_generation.load();
+        return {1, generation, rhi::Resource(rhi::ResourceHandle(static_cast<uint32_t>(generation), 1), true), std::make_shared<int>(0), kBytes};
+    }
+    std::recursive_mutex* BackingMutex() noexcept override { return &m_mutex; }
+    void MoveDuringNextCapture() {
+        m_capturing = std::this_thread::get_id();
+        m_move = true;
+    }
+    void Join() { if (m_mover.joinable()) m_mover.join(); }
+    ~MovingBacking() override { Join(); }
+private:
+    mutable std::recursive_mutex m_mutex;
+    mutable std::atomic<uint64_t> m_generation{1};
+    mutable std::atomic<bool> m_moved{false};
+    mutable std::thread m_mover;
+    mutable bool m_move = false;
+    std::thread::id m_capturing;
+};
+
+// A move that lands inside a capture: the capture names one backing or the other, and no backing has two versions. A second one
+// would stay current for whoever holds the first when the backing moves on.
+int RunCaptureRace() {
+    MovingBacking backing;
+    backing.MoveDuringNextCapture();
+    const auto during = backing.CaptureBackingVersion();
+    backing.Join();
+    const auto after = backing.CaptureBackingVersion();
+    CHECK(during && after && after->allocation.generation == 2);
+    CHECK(during == after || during->allocation.generation != after->allocation.generation);
+    CHECK((during == after) == !during->MovedAway() && !after->MovedAway());
+    return 0;
+}
+
+// The views and slots belong to the version: whoever pins it, and nothing else, keeps its slots from being given to another view.
+int RunVersionSlots(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    org::TextureDescription description{};
+    description.contentLifetime = rhi::ContentLifetime::Persistent;
+    description.imageDimensions = {{4, 4, 0, 0}};
+    description.format = rhi::Format::R8G8B8A8_UNorm;
+    description.channels = 4;
+    description.hasSRV = true;
+    description.srvFormat = description.format;
+    auto texture = org::PixelBuffer::CreateShared(description);
+    texture->SetName("version.views");
+    Backed(texture).SetRelocationClass(org::relocation::Class::ReadOnly);
+    auto pinned = Backed(texture).CaptureBackingVersion();
+    const std::weak_ptr<const org::BackingVersion> gone = pinned;
+    const auto slot = texture->GetSRVInfo(0).slot.index;
+    const std::weak_ptr<const void> slots = texture->CaptureDescriptorOwnership();
+    auto move = org::relocation::MakeGraphRelocation(texture, org::relocation::Source::Owner);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped && texture->GetSRVInfo(0).slot.index != slot);
+    source->results.clear();
+    // Enough frames for everything the move left to be let go.
+    const auto settle = [&] {
+        for (int i = 0; i < 8; ++i) {
+            ENSURE(scene.Run().ran);
+            scene.Seal();
+            LetGo(*runtime);
+        }
+    };
+    settle();
+    CHECK(!slots.expired());
+    pinned.reset();
+    settle();
+    CHECK(slots.expired() && gone.expired());
+    return 0;
+}
+
+// An import is captured like any other resource: the memory, the views and their owners come from one version, which a move leaves
+// behind as a replica and whoever captured it keeps alive.
+int RunImportVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    const auto make = [&](const char* name) {
+        rhi::ResourcePtr resource;
+        const auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, name);
+        ENSURE(device.CreateCommittedResource(desc, resource) == rhi::Result::Ok);
+        return resource;
+    };
+    auto imported = org::ExternalBufferResource::CreateShared(make("import.a"), kBytes);
+    const auto before = org::PublicationBindingBundle::Capture(*imported);
+    CHECK(before && before->backingVersion && before->backingVersion->State() == org::VersionState::Current);
+    CHECK(org::PublicationBindingBundle::Capture(*imported)->allocationOwner == before->allocationOwner);
+    org::relocation::Relocation move;
+    move.resource = imported;
+    move.source = org::relocation::Source::External;
+    move.next = make("import.b");
+    source->offers.push_back(std::move(move));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    CHECK(before->backingVersion->State() == org::VersionState::Replica && before->backingVersion->MaySubmit());
+    const auto after = org::PublicationBindingBundle::Capture(*imported);
+    CHECK(after && after->backingVersion != before->backingVersion && after->backingVersion->State() == org::VersionState::Current);
+    CHECK(after->allocationOwner != before->allocationOwner && after->backingGeneration != before->backingGeneration);
+    return 0;
+}
+
 int TestStates() {
     using State = org::VersionState;
     const auto made = [](State state) { return std::make_unique<org::BackingVersion>(org::BackingAllocationSnapshot{}, state); };
@@ -766,6 +892,9 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
         if (line && !failed) failed = line;
     };
     run("version states", TestStates);
+    run("a move inside a capture", RunCaptureRace);
+    run("a pinned version keeps its slots", [&] { return RunVersionSlots(device, runtime); });
+    run("an import's version", [&] { return RunImportVersion(device, runtime); });
     for (const bool texture : {false, true}) {
         const std::string kind = texture ? " (texture)" : " (buffer)";
         run("lost write, revision recording" + kind, [&] { return RunLostWrite(device, runtime, {.texture = texture, .revisions = true}); });

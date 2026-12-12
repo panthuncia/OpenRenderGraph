@@ -92,6 +92,7 @@ public:
 
     bool HasValidBackingResource() const;
     BackingAllocationSnapshot CaptureBackingAllocation(bool retain = true) override;
+    BackingViews CaptureBackingViews() override { return {CaptureBindlessViews(), CaptureDescriptorOwnership()}; }
     std::recursive_mutex* BackingMutex() noexcept override { return &m_materializationMutex; }
 
     uint64_t GetBackingGeneration() const override {
