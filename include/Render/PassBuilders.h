@@ -1225,6 +1225,8 @@ public:
 	RenderPassBuilder WithExternalWaitBindingBeforeTransitions(ExternalTimelineBinding binding) && { params.externalWaitBindingsBeforeTransitions.push_back(binding); return std::move(*this); }
 
     auto const& DeclaredResourceIds() const { return _declaredIds; }
+    // The declaring pass's (RenderGraphPass::SetHostTag).
+    uint64_t HostTag() const noexcept { return pass ? pass->HostTag() : 0; }
 
 private:
     std::shared_ptr<ResourceUseLayout> resourceUses_ = std::make_shared<ResourceUseLayout>();

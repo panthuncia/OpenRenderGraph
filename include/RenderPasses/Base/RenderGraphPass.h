@@ -74,6 +74,10 @@ public:
     // predicate must give the same answer for the same host data, because a kept recording keeps the answer. Set it before
     // the pass's first preparation. Without one, the pass is never skipped this way.
     void SetSkipWhen(std::function<bool(const IHostExecutionData*)> predicate) { m_skipWhen = std::move(predicate); }
+    // A number its host gives the pass before the graph declares it, for declaration code the pass shares with others (which of the
+    // host's resources this one takes, for example). RenderPassBuilder::HostTag reads it. 0 for none. ORG never reads it.
+    void SetHostTag(uint64_t tag) noexcept { m_hostTag = tag; }
+    uint64_t HostTag() const noexcept { return m_hostTag; }
     // The predicate's answer for host data (false without a predicate).
     bool SkipsFor(const IHostExecutionData* hostData) const { return m_skipWhen && m_skipWhen(hostData); }
 protected:
@@ -87,6 +91,7 @@ private:
     std::weak_ptr<runtime::IUploadService> m_uploadService;
     std::weak_ptr<runtime::IDescriptorService> m_descriptorService;
     std::function<bool(const IHostExecutionData*)> m_skipWhen;
+    uint64_t m_hostTag = 0;
 };
 
 } // namespace org
