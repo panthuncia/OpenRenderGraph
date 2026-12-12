@@ -1429,6 +1429,12 @@ private:
 	// Host thread, after a stale ticket's replacement: the epoch's queued tickets that are no longer current are abandoned and
 	// their leases freed, so the render thread does not find them stale one by one.
 	void DropStaleTickets(Async& state, uint32_t epochIndex);
+	// Host thread, on each pass: every epoch's kept recordings that bound a backing a move left behind go, and so do the tickets
+	// prepared ahead for an epoch that has stopped running. Nothing else would free that memory before the epoch's next run, which
+	// may not come. Two loads while nothing was left behind.
+	void DropSuperseded(Async& state);
+	// Host thread: gives up tickets taken out of the epoch's queue, with their leases.
+	void AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::PersistentTicket>> tickets);
 	// Host thread: the published copy a revision-driven epoch's next ticket takes: an idle one, else the least recently submitted
 	// one whose last run is done or sealed (waited for here: never a run that may still be in the host's stream). Null when every
 	// copy holds an unsealed run that is not done: the copies are busy until the next seal or one of their runs completes.

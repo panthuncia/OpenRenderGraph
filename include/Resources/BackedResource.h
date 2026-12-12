@@ -95,6 +95,9 @@ struct BackingVersion {
     // Moves whenever some version that could be submitted no longer can, and whenever a prepared one is made. A check that passed
     // holds until it moves. A move to a replica leaves it alone.
     static uint64_t StrictSerial() noexcept { return s_strictSerial.load(std::memory_order_acquire); }
+    // Moves whenever some version that was current no longer is (MovedAway), for any reason. A recording found current stays so until it
+    // moves. A move of a resource nobody captured leaves it alone.
+    static uint64_t SupersededSerial() noexcept { return s_supersededSerial.load(std::memory_order_acquire); }
 private:
     friend class BackingVersionOwner;
     void Join(std::shared_ptr<const CompatibilityGeneration> compatibility) const;
@@ -107,6 +110,7 @@ private:
     // only by the owner, under its locks.
     mutable std::vector<std::shared_ptr<const CompatibilityGeneration>> m_held;
     inline static std::atomic<uint64_t> s_strictSerial{0};
+    inline static std::atomic<uint64_t> s_supersededSerial{0};
 };
 
 // The current backing of a resource as it was at one moment. Nothing in it comes from another backing.
@@ -138,13 +142,20 @@ public:
         return std::shared_ptr<const BackingAllocationSnapshot>(std::move(version), allocation);
     }
     // The current backing becomes the private destination of a move: its version starts prepared. Call it once the backing exists and
-    // before anything captures it. False when it has no backing, when something may already hold it as a current version, or for an
-    // owner that doesn't hold its version.
+    // before anything captures it. False when it has no backing, when something may already hold it as a current version (a capture
+    // that was let go since doesn't count), or for an owner that doesn't hold its version.
     bool PrepareBackingVersion();
     // This resource takes the place of `from`, another resource whose contents it was given. `from`'s version becomes a replica, and
     // so does every version captured of it later. This one's joins `from`'s compatibility generation, or with `strict` starts the
     // next one, and a prepared version becomes current. Owner thread, where nothing is being submitted (relocation::Service::Commit).
     void TakePlaceOf(BackingVersionOwner& from, bool strict);
+    // The owner gives the backing new contents after a move left it behind or was called off, as a pool does when it hands the backing
+    // out again. Its next version is an ordinary current one in a compatibility generation of its own. Versions captured before keep
+    // the state they have, so what was refused stays refused. Nothing changes for a backing no move touched. Call it while nobody
+    // uses the backing.
+    void RenewBackingVersion();
+    // The number of the compatibility generation its versions join. Any thread.
+    uint64_t CompatibilityNumber();
 protected:
     // The current backing's views. With BackingMutex held.
     virtual BackingViews CaptureBackingViews() { return {}; }

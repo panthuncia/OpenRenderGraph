@@ -86,21 +86,22 @@ bool BufferMayMove(BufferBase& buffer, IgnoreReason* why) {
 
 // ---- journal ----
 
-void RelocationJournal::Append(uint64_t resourceID, uint64_t toGeneration, Source reason, uint64_t oldAddress, uint64_t newAddress) {
+void RelocationJournal::Append(JournalEntry entry) noexcept {
     std::scoped_lock lock(m_mutex);
-    const auto sequence = m_head.load(std::memory_order_relaxed);
-    m_entries.push_back({sequence, resourceID, toGeneration, reason, oldAddress, newAddress});
-    while (m_entries.size() > m_capacity) m_entries.pop_front();
-    m_head.store(sequence + 1, std::memory_order_release);
+    entry.sequence = m_head.load(std::memory_order_relaxed);
+    m_entries[entry.sequence % m_entries.size()] = entry;
+    // Before the head: whoever sees the head past this entry (MovedInPlace) sees what kind it is.
+    if (!entry.replacementID) m_inPlaceHead.store(entry.sequence + 1, std::memory_order_release);
+    m_head.store(entry.sequence + 1, std::memory_order_release);
 }
 
 bool RelocationJournal::Read(uint64_t& cursor, std::vector<JournalEntry>& out) const {
     std::scoped_lock lock(m_mutex);
     const auto head = m_head.load(std::memory_order_relaxed);
-    const uint64_t oldest = m_entries.empty() ? head : m_entries.front().sequence;
+    const uint64_t oldest = head - (std::min<uint64_t>)(head, m_entries.size());
     const bool complete = cursor >= oldest;
-    for (const auto& entry : m_entries)
-        if (entry.sequence >= cursor) out.push_back(entry);
+    for (auto sequence = (std::max)(cursor, oldest); sequence < head; ++sequence)
+        out.push_back(m_entries[sequence % m_entries.size()]);
     cursor = head;
     return complete;
 }
@@ -922,7 +923,11 @@ bool Service::SwitchInPlace(Relocation& relocation, IgnoreReason& why) {
         relocation.newAddress = DeviceAddressOf(CurrentHandle(*relocation.resource));
     }
     if (leftRecord) leftRecord->MarkMovedAway();
-    m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
+    auto* owner = dynamic_cast<BackingVersionOwner*>(relocation.resource.get());
+    const uint64_t compatibility = owner ? owner->CompatibilityNumber() : 0;
+    m_journal.Append({.resourceID = relocation.resourceID, .fromGeneration = from, .toGeneration = relocation.toGeneration,
+        .fromCompatibility = compatibility, .toCompatibility = compatibility, .reason = relocation.source,
+        .oldAddress = relocation.oldAddress, .newAddress = relocation.newAddress});
     detail::NoteMoved(relocation.sizeBytes);
     Retire(relocation, true, std::move(descriptors), &m_followHolds);
     return true;
@@ -1203,7 +1208,24 @@ size_t Service::Commit(const CommitContext& context) {
                 spdlog::error("ORG relocation: re-versioning '{}' failed: {}", relocation.resource->GetName(), error.what());
             }
             // Nothing is submitted until the commit returns, so what the owner published in between is checked against these states.
-            if (taken && left && adopted) taken->TakePlaceOf(*left, relocation.strict);
+            if (adopted) {
+                JournalEntry entry{.resourceID = relocation.resourceID, .replacementID = relocation.copyTarget ? relocation.copyTarget->GetGlobalResourceID() : 0,
+                    .reason = relocation.source};
+                if (taken && left) {
+                    entry.fromGeneration = left->GetBackingGeneration();
+                    entry.toGeneration = taken->GetBackingGeneration();
+                    entry.fromCompatibility = left->CompatibilityNumber();
+                    taken->TakePlaceOf(*left, relocation.strict);
+                    entry.toCompatibility = taken->CompatibilityNumber();
+                }
+                uint64_t bytes = 0;
+                if (entry.replacementID && relocation.resource->TryGetBufferByteSize(bytes)) {
+                    entry.oldAddress = relocation.oldAddress = DeviceAddressOf(CurrentHandle(*relocation.resource));
+                    entry.newAddress = relocation.newAddress = DeviceAddressOf(CurrentHandle(*relocation.copyTarget));
+                }
+                // Without a copy target there is nothing to name.
+                if (entry.replacementID) m_journal.Append(entry);
+            }
             if (!adopted) {
                 if (const auto destination = VersionOf(relocation.copyTarget)) (void)destination->Advance(VersionState::Abandoned);
                 ignore(i, IgnoreReason::Stale);

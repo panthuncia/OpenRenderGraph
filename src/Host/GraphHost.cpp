@@ -297,6 +297,10 @@ struct GraphHost::Async {
 	std::vector<uint32_t> inHand, mostAhead, runsThisFrame, runsLastFrame;
 	std::vector<uint64_t> lastSeal;
 	uint32_t nextAhead = 0;  // host thread: the epoch index whose turn it is to prepare a ticket ahead
+	// Host thread (DropSuperseded): BackingVersion::SupersededSerial and the seal count at its last pass, and whether that left
+	// something for a later one.
+	uint64_t supersededAt = 0, supersededSeal = 0;
+	bool supersededLeft = false;
 	// How many tickets the epoch keeps in hand: as many as it ran last frame (or this frame, when more), at most mostAhead. A
 	// revision-driven epoch keeps one.
 	uint32_t Depth(uint32_t index) const {
@@ -2155,7 +2159,11 @@ size_t GraphHost::CommitRelocationsNow() {
 				return points;
 			};
 		}
-		return relocation::Service::Get().Commit(context);
+		const auto superseded = BackingVersion::SupersededSerial();
+		const auto committed = relocation::Service::Get().Commit(context);
+		// The host's thread lets go of what the moves left behind (DropSuperseded), though nothing else may wake it.
+		if (m_async && BackingVersion::SupersededSerial() != superseded) (void)m_async->completionWake->Notify();
+		return committed;
 	} catch (const std::exception& error) {
 		spdlog::error("GraphHost: committing relocations failed: {}", error.what());
 		return 0;
@@ -3085,6 +3093,7 @@ void GraphHost::StartAsync() {
 				// Every run whose GPU work is done retires: its statistics are read, and its lists, arena regions, upload staging and
 				// owners are freed, even if no later run takes its lease again.
 				(void)RetireReachedLeases(state);
+				DropSuperseded(*state);
 				// The next tickets: an epoch keeps Async::Depth of them in hand. That is one, prepared once the last one was submitted,
 				// or up to its runs last frame (SetEpochTicketsAhead).
 				// - First, a ticket for every epoch with none in hand: the render thread may be about to wait for it.
@@ -3546,7 +3555,7 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 			// A kept recording of an older build or older versions never binds again, yet holds what it bound. Every copy's goes
 			// now, not only when its copy is next taken: a copy may not be taken again for a long time. A run still in flight
 			// holds its own reference.
-			// A kept recording that bound a backing that moved since goes too (relocation::Service): it would keep the old memory.
+			// A kept recording that bound a backing that moved since goes too (DropSuperseded).
 			if (keepsLive)
 				for (auto& entry : state.liveKept[epochIndex])
 					if (entry.recording && (entry.generation != state.generation[epochIndex] || entry.version != version
@@ -3637,12 +3646,59 @@ void GraphHost::DropStaleTickets(Async& state, uint32_t epochIndex) {
 		});
 		queue.count.store(static_cast<uint32_t>(queue.ready.size()), std::memory_order_release);
 	}
+	AbandonTickets(state, epochIndex, stale);
+	state.staleAhead.fetch_add(stale.size(), std::memory_order_relaxed);
+}
+
+void GraphHost::DropSuperseded(Async& state) {
+	// An epoch that has not run for this many frames may not run again for a long time.
+	constexpr uint64_t kDormantSeals = 8;
+	const auto serial = BackingVersion::SupersededSerial();
+	const auto seals = m_seals.load(std::memory_order_acquire);
+	if (serial == state.supersededAt && !(state.supersededLeft && seals != state.supersededSeal)) return;
+	state.supersededAt = serial;
+	state.supersededSeal = seals;
+	state.supersededLeft = false;
+	for (uint32_t index = 0; index < state.epochs.size(); ++index) {
+		if (state.paused[index] || state.epochFailed[index].load(std::memory_order_relaxed)) continue;
+		for (auto& entry : state.liveKept[index])
+			if (entry.recording && !RenderGraph::PersistentRecordingBackingsCurrent(*entry.recording)) entry = {};
+		// The tickets prepared ahead. One that bound a replica may still run, and an epoch that runs every frame takes it in the next
+		// one: dropping it would make the render thread wait for another.
+		const bool dormant = seals - (std::min)(seals, state.lastSeal[index]) >= kDormantSeals;
+		// The recordings a revision's ticket admits are its application's. While it holds them, another ticket would admit the same.
+		const bool held = state.revisionDriven[index] && std::ranges::any_of(state.liveRecordings[index], [](const auto& weak) {
+			const auto recording = weak.lock();
+			return recording && std::ranges::any_of(recording->copies, [](const auto& copy) {
+				return copy && !RenderGraph::PersistentRecordingBackingsCurrent(*copy);
+			});
+		});
+		std::vector<std::shared_ptr<Async::Ticket>> dropped;
+		{
+			auto& queue = state.queues[index];
+			std::scoped_lock lock(queue.mutex);
+			std::erase_if(queue.ready, [&](std::shared_ptr<Async::Ticket>& ticket) {
+				if (RenderGraph::PersistentTicketBackingsCurrent(*ticket)) return false;
+				if (!dormant || held) {
+					state.supersededLeft = true;
+					return false;
+				}
+				dropped.push_back(std::move(ticket));
+				return true;
+			});
+			queue.count.store(static_cast<uint32_t>(queue.ready.size()), std::memory_order_release);
+		}
+		AbandonTickets(state, index, dropped);
+	}
+}
+
+void GraphHost::AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::PersistentTicket>> tickets) {
 	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
-	for (const auto& ticket : stale) {
+	for (const auto& ticket : tickets) {
 		(void)graph.CompletePersistentTicket(*ticket, {});
 		ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), &state);
 		if (state.inHand[epochIndex]) --state.inHand[epochIndex];
-		state.staleAhead.fetch_add(1, std::memory_order_relaxed);
+		if (state.outstanding[epochIndex] == ticket) state.outstanding[epochIndex].reset();
 	}
 }
 

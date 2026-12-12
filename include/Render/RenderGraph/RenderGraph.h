@@ -424,6 +424,9 @@ private:
 	// keeps the old memory alive, so it is recorded again. It may still be submitted meanwhile when the move left it a replica;
 	// PersistentTicketEligible says so.
 	static bool PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept;
+	// The owner thread, of a ticket not handed out: whether that holds for everything its recordings and candidates bound. One that is not
+	// current is submitted all the same (PersistentTicketEligible), but keeps the old memory until it is.
+	static bool PersistentTicketBackingsCurrent(const PersistentTicket& ticket);
 	// Any thread: the first resource whose bound backing moved, by global ID. Empty when every backing is current.
 	static std::string PersistentRecordingStaleBacking(const PersistentRecording& recording);
 	// Submitting thread: binds a recording made ahead (PreparePersistentTicket for the same epoch and slot) to an admission-only

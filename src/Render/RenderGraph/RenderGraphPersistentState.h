@@ -247,9 +247,9 @@ struct RenderGraph::PersistentRecording {
 	std::vector<std::shared_ptr<const void>> leases;
 	// The version number each versioned slot bound when it was recorded (RenderGraph::PersistentRecordingVersionsCurrent).
 	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> versions;
-	// The relocation journal's head plus the strict serial (BackingVersion::StrictSerial) when every backing it bound was last found
-	// current (RenderGraph::PersistentRecordingBackingsCurrent). Both only grow: while the sum stands, nothing needs checking.
-	mutable std::atomic<uint64_t> backingsCheckedAt{0};
+	// BackingVersion::SupersededSerial when every backing it bound was last found current
+	// (RenderGraph::PersistentRecordingBackingsCurrent). The first check always looks: a recording may bind what was left behind before.
+	mutable std::atomic<uint64_t> backingsCheckedAt{UINT64_MAX};
 	// The strict serial when every version it bound was last found fit to submit (RenderGraph::PersistentTicketEligible).
 	mutable std::atomic<uint64_t> eligibleAt{0};
 

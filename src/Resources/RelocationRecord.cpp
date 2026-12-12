@@ -354,6 +354,7 @@ bool BackingVersion::Advance(VersionState next) const noexcept {
     }
     // After the state, so a check that read the new serial reads the new state too.
     if (next == VersionState::Abandoned) s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+    if (next != VersionState::Current) s_supersededSerial.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
 
@@ -453,6 +454,27 @@ void BackingVersionOwner::TakePlaceOf(BackingVersionOwner& from, bool strict) {
     if (!strict) return;
     left->ended.store(true, std::memory_order_release);
     BackingVersion::s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+    BackingVersion::s_supersededSerial.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint64_t BackingVersionOwner::CompatibilityNumber() {
+    std::scoped_lock lock(m_publicationMutex);
+    return Compatibility()->number;
+}
+
+void BackingVersionOwner::RenewBackingVersion() {
+    std::shared_ptr<const BackingVersion> kept;  // freed without the lock
+    std::scoped_lock lock(m_publicationMutex);
+    const auto version = m_publishedVersion.lock();
+    const bool ended = m_compatibility && m_compatibility->ended.load(std::memory_order_acquire);
+    if (!m_leftBehind && !ended && (!version || version->State() == VersionState::Current)) return;
+    // A destination its owner never published nor called off.
+    if (version) version->Advance(VersionState::Abandoned);
+    kept = std::move(m_keptVersion);
+    m_publishedVersion.reset();
+    m_publishedGeneration = UINT64_MAX;
+    m_leftBehind = false;
+    m_compatibility = std::make_shared<CompatibilityGeneration>(m_compatibility ? m_compatibility->number + 1 : 1);
 }
 
 bool BackingVersionOwner::PrepareBackingVersion() {
@@ -460,7 +482,9 @@ bool BackingVersionOwner::PrepareBackingVersion() {
     const auto backing = LockBacking(*this);
     const auto generation = GetBackingGeneration();
     std::scoped_lock lock(m_publicationMutex);
-    if (PublishedVersion(generation)) return false;
+    // A version that only this owner holds is bound nowhere. Only captures add holders, and they wait for this lock.
+    if (const auto version = PublishedVersion(generation); version && (version->State() != VersionState::Current || version.use_count() != 2))
+        return false;
     if (!MakeVersion(generation, VersionState::Prepared)) return false;
     // Recordings made from here on may bind it, and a recording is checked only once the serial has moved past it.
     BackingVersion::s_strictSerial.fetch_add(1, std::memory_order_acq_rel);

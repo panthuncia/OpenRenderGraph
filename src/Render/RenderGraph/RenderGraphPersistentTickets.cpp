@@ -300,14 +300,25 @@ std::string DescribeBacking(const ResourceBindingSnapshot& snapshot) {
 
 bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept {
 	try {
-		const auto head = relocation::Service::Get().Journal().Head() + BackingVersion::StrictSerial();
-		if (recording.backingsCheckedAt.load(std::memory_order_acquire) == head) return true;
+		const auto serial = BackingVersion::SupersededSerial();
+		if (recording.backingsCheckedAt.load(std::memory_order_acquire) == serial) return true;
 		if (FirstMovedBacking(recording)) return false;
-		recording.backingsCheckedAt.store(head, std::memory_order_release);
+		recording.backingsCheckedAt.store(serial, std::memory_order_release);
 		return true;
 	} catch (...) {
 		return false;
 	}
+}
+
+bool RenderGraph::PersistentTicketBackingsCurrent(const PersistentTicket& ticket) {
+	for (const auto& segment : ticket.segments) {
+		if (segment.recording && segment.recording->publication ? !PersistentRecordingBackingsCurrent(*segment.recording)
+			: FirstBacking(segment.admission.publication, segment.rebindings, [](const BackingVersion& version) { return version.MovedAway(); }) != nullptr)
+			return false;
+	}
+	for (const auto* candidate = ticket.candidates.load(std::memory_order_acquire); candidate; candidate = candidate->next)
+		if (candidate->segment.recording && !PersistentRecordingBackingsCurrent(*candidate->segment.recording)) return false;
+	return true;
 }
 
 std::string RenderGraph::PersistentRecordingStaleBacking(const PersistentRecording& recording) {

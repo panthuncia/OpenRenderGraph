@@ -89,8 +89,8 @@ struct Relocation {
     uint64_t sizeBytes = 0;
     // A re-version: nothing switches in place. The relocation batch copies resource into copyTarget, a resource of its own, and leaves
     // both in Common. Then Commit calls adopt on the owner thread, where the owner makes its users take copyTarget; false calls the
-    // move off. resource keeps its memory and descriptors until its owner and its users let it go, so the commit retires nothing of it
-    // and writes no journal entry: its users find the new resource as they find any new one.
+    // move off. resource keeps its memory and descriptors until its owner and its users let it go, so the commit retires nothing of it.
+    // The journal entry names both.
     std::function<bool()> adopt;
     // A re-version whose old resource must not be used once its users have the new one: it is written, so work that still named it would
     // read or write lost contents. copyTarget is prepared first (BackedResource::PrepareBackingVersion). Adopting the move makes it
@@ -133,11 +133,21 @@ bool MayMove(const RelocationRecord* record, IgnoreReason* why = nullptr) noexce
 bool BufferMayMove(BufferBase& buffer, IgnoreReason* why = nullptr);
 
 // The journal of committed relocations: what moved, and to which backing generation. Clients that cache a resource's bindless
-// index or raw handle read it once a frame with a cursor of their own and refresh what moved.
+// index or raw handle read it once a frame with a cursor of their own and refresh what moved. An entry only names things, so it keeps
+// no memory alive. It is no permission either: whether work may still run is its versions' to say (BackingVersion::MaySubmit).
 struct JournalEntry {
     uint64_t sequence = 0;
     uint64_t resourceID = 0;
+    // A re-version: the resource that took resourceID's place, which keeps its backing and its indices for those who still use it.
+    // 0 for a move in place.
+    uint64_t replacementID = 0;
+    // The backing generations before and after. Those of two resources, for a re-version.
+    uint64_t fromGeneration = 0;
     uint64_t toGeneration = 0;
+    // The compatibility generations' numbers before and after (CompatibilityGeneration). They differ after a strict move: what was
+    // made from any earlier backing may no longer be used.
+    uint64_t fromCompatibility = 0;
+    uint64_t toCompatibility = 0;
     Source reason = Source::Owner;
     // Buffers: the device address before and after the move, so a client that wrote the old address into GPU data can rebase
     // it (new = old + (newAddress - oldAddress) for an address inside the buffer). 0 when the buffer has none, and for textures.
@@ -147,11 +157,21 @@ struct JournalEntry {
 
 class RelocationJournal {
 public:
-    explicit RelocationJournal(size_t capacity = 4096) : m_capacity(capacity ? capacity : 1) {}
-    // Owner thread (Service::Commit).
-    void Append(uint64_t resourceID, uint64_t toGeneration, Source reason, uint64_t oldAddress = 0, uint64_t newAddress = 0);
+    explicit RelocationJournal(size_t capacity = 4096) : m_entries(capacity ? capacity : 1) {}
+    // Owner thread (Service::Commit). The entry's sequence is set here. Never allocates: the moves it tells of have happened.
+    void Append(JournalEntry entry) noexcept;
     // Any thread. The sequence the next entry gets. A new client starts its cursor here.
     uint64_t Head() const noexcept { return m_head.load(std::memory_order_acquire); }
+    // Any thread. The sequence after the last move in place, the only kind that gives a resource other indices and another handle.
+    // A cache of those holds while it stands, however many re-versions commit.
+    uint64_t InPlaceHead() const noexcept { return m_inPlaceHead.load(std::memory_order_acquire); }
+    // Any thread. False, with the cursor moved to Head(), when nothing moved in place since it.
+    bool MovedInPlace(uint64_t& cursor) const noexcept {
+        const auto head = Head();  // first, so a move after it is found the next time
+        if (InPlaceHead() > cursor) return true;
+        cursor = head;
+        return false;
+    }
     // Any thread. Appends the entries from `cursor` on to `out`, and moves `cursor` to Head(). Returns false when entries
     // after `cursor` were dropped (the journal keeps its last `capacity` entries). The client then re-reads everything it
     // caches; `out` still holds the entries that are kept.
@@ -159,9 +179,9 @@ public:
 
 private:
     mutable std::mutex m_mutex;
-    std::deque<JournalEntry> m_entries;
-    size_t m_capacity;
+    std::vector<JournalEntry> m_entries;  // a ring: an entry is at its sequence modulo the size
     std::atomic<uint64_t> m_head{0};
+    std::atomic<uint64_t> m_inPlaceHead{0};
 };
 
 // What a commit needs from the host. GraphHost::CommitRelocations fills it from its graphs.

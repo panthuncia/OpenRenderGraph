@@ -380,6 +380,8 @@ int RunLostWrite(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     }
     if (const int line = Warm(scene, old)) return line;
     (void)scene.host.TakeAsyncStats();
+    // The host's thread prepares the next ticket ahead of the move. Prepared after it, the ticket would not be stale.
+    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     source->offers.push_back(MakeMove(scene.history, second, true));
     scene.Seal();
     CHECK(source->results.size() == 1 && !source->results[0].skipped);
@@ -975,6 +977,167 @@ int RunImportVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     return 0;
 }
 
+// Every committed move is in the journal, a re-version with the resource that took the place. An entry only tells: a relaxed one leaves
+// every check that passed alone, and only a move in place makes the holders of indices look again.
+int RunJournal(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    auto& service = org::relocation::GetService();
+    const auto& journal = service.Journal();
+    SourceScope source;
+    Scene scene(device, runtime, {.revisions = true});
+    const auto recording = scene.Record(scene.history.Current());
+    CHECK(recording);
+    if (const int line = Warm(scene, recording)) return line;
+    auto cursor = journal.Head(), inPlace = journal.Head();
+    const auto serial = org::BackingVersion::StrictSerial();
+    const auto reversion = [&](const std::shared_ptr<org::Buffer>& from, const std::shared_ptr<org::Buffer>& to, bool strict) {
+        org::relocation::Relocation move;
+        move.resource = from;
+        move.copyTarget = to;
+        move.strict = strict;
+        move.adopt = [] { return true; };
+        source->offers.push_back(std::move(move));
+        scene.Seal();
+        return source->results.size() == 1 && !source->results[0].skipped;
+    };
+    const auto next = [&] {
+        std::vector<org::relocation::JournalEntry> entries;
+        ENSURE(journal.Read(cursor, entries));
+        return entries;
+    };
+    const auto a = MakeBuffer(rhi::HeapType::DeviceLocal, "window.a"), b = MakeBuffer(rhi::HeapType::DeviceLocal, "window.b");
+    const auto c = MakeBuffer(rhi::HeapType::DeviceLocal, "window.c");
+    const auto before = Backed(a).CaptureBackingVersion();
+    CHECK(reversion(a, b, false));
+    auto entries = next();
+    CHECK(entries.size() == 1 && entries[0].resourceID == a->GetGlobalResourceID() && entries[0].replacementID == b->GetGlobalResourceID());
+    CHECK(entries[0].fromCompatibility && entries[0].fromCompatibility == entries[0].toCompatibility);
+    CHECK(entries[0].oldAddress && entries[0].newAddress && entries[0].oldAddress != entries[0].newAddress);
+    CHECK(before->State() == org::VersionState::Replica && org::BackingVersion::StrictSerial() == serial);
+    CHECK(!journal.MovedInPlace(inPlace) && inPlace == cursor);
+    CHECK(scene.host.EpochRecordingBackingsCurrent(*recording, 0) && scene.Run(recording).Exact());
+
+    CHECK(Backed(c).PrepareBackingVersion());
+    CHECK(reversion(b, c, true));
+    entries = next();
+    CHECK(entries.size() == 1 && entries[0].resourceID == b->GetGlobalResourceID() && entries[0].replacementID == c->GetGlobalResourceID());
+    CHECK(entries[0].toCompatibility == entries[0].fromCompatibility + 1 && org::BackingVersion::StrictSerial() != serial);
+    CHECK(!journal.MovedInPlace(inPlace) && scene.Run(recording).Exact());
+
+    Backed(c).SetRelocationClass(org::relocation::Class::ReadOnly);
+    auto move = org::relocation::MakeGraphRelocation(c, org::relocation::Source::Owner);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    scene.Seal();
+    entries = next();
+    CHECK(entries.size() == 1 && entries[0].resourceID == c->GetGlobalResourceID() && !entries[0].replacementID);
+    CHECK(entries[0].fromGeneration != entries[0].toGeneration && entries[0].fromCompatibility == entries[0].toCompatibility);
+    CHECK(journal.MovedInPlace(inPlace) && journal.InPlaceHead() == cursor);
+
+    // A reader further behind than the journal keeps entries is told so, and gets the ones that are left.
+    org::relocation::RelocationJournal few(4);
+    for (uint64_t i = 1; i <= 6; ++i) few.Append({.resourceID = i, .replacementID = i == 5 ? uint64_t{0} : i});
+    uint64_t late = 1, recent = 2;
+    std::vector<org::relocation::JournalEntry> left, kept;
+    CHECK(!few.Read(late, left) && left.size() == 4 && left.front().resourceID == 3 && late == 6);
+    CHECK(few.Read(recent, kept) && kept.size() == 4 && kept.back().resourceID == 6 && few.InPlaceHead() == 5);
+    return 0;
+}
+
+// An epoch that stops running holds the memory its recordings bound: the kept ones, and the ticket prepared ahead for a run that does
+// not come. A move that left that memory behind must free it without another run of the epoch.
+int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions, bool inPlace) {
+    SourceScope source;
+    // The epoch that falls asleep is the one that only reads the history, or the revision-driven one.
+    Scene scene(device, runtime, {.revisions = revisions, .reuse = true, .touch = Touch::CopyOnGraphics});
+    auto first = scene.history.Current();
+    const std::weak_ptr<const org::BackingVersion> old = Backed(first->resource).CaptureBackingVersion();
+    std::shared_ptr<const org::GraphHost::EpochRecording> recording, fresh;
+    if (revisions) {
+        recording = scene.Record(first);
+        CHECK(recording);
+    }
+    for (int i = 0; i < 6; ++i) {
+        CHECK(scene.Run(recording).ran);
+        scene.RunTouch();
+        scene.Seal();
+    }
+    if (inPlace) {
+        Backed(first->resource).SetRelocationClass(org::relocation::Class::ReadOnly);
+        auto move = org::relocation::MakeGraphRelocation(first->resource, org::relocation::Source::Owner);
+        CHECK(move);
+        source->offers.push_back(std::move(*move));
+    } else {
+        source->offers.push_back(MakeMove(scene.history, scene.history.Make("history.b"), false));
+    }
+    first.reset();
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    source->results.clear();
+    if (revisions) {
+        fresh = scene.Record(scene.history.Current());
+        CHECK(fresh);
+        recording.reset();
+    }
+    for (int i = 0; i < 40 && !old.expired(); ++i) {
+        if (revisions) scene.RunTouch();
+        else CHECK(scene.Run().ran);
+        scene.Seal();
+        LetGo(*runtime);
+    }
+    if (!old.expired()) std::fprintf(stderr, "dormant: the left backing has %ld holders\n", old.use_count());
+    CHECK(old.expired());
+    // It wakes up on the new memory.
+    scene.RunTouch();
+    if (revisions) CHECK(scene.Run(fresh).ran);
+    scene.Seal();
+    CHECK(scene.Run(fresh).Exact());
+    return 0;
+}
+
+// A pool hands a backing out again after a move left it behind for good, or was called off: it is an ordinary backing again, and
+// recordings of what it held before stay refused.
+int RunRenewed(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {.revisions = true});
+    const auto first = scene.history.Current(), second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    const auto old = scene.Record(first), fresh = scene.Record(second);
+    CHECK(old && fresh);
+    if (const int line = Warm(scene, old)) return line;
+    const auto revoked = Backed(first->resource).CaptureBackingVersion();
+    source->offers.push_back(MakeMove(scene.history, second, true));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped && revoked->State() == org::VersionState::Revoked);
+    Backed(first->resource).RenewBackingVersion();
+    const auto again = Backed(first->resource).CaptureBackingVersion();
+    CHECK(again != revoked && again->State() == org::VersionState::Current && again->allocation.generation == revoked->allocation.generation);
+    CHECK(revoked->State() == org::VersionState::Revoked && !scene.Run(old).ran && scene.Run(fresh).Exact());
+    // Nothing happened to it since, so it stays as it is.
+    Backed(first->resource).RenewBackingVersion();
+    CHECK(Backed(first->resource).CaptureBackingVersion() == again);
+
+    // It serves as the destination of the next move, which is called off, and of the one after.
+    const auto spare = MakeBuffer(rhi::HeapType::DeviceLocal, "pooled");
+    CHECK(Backed(spare).PrepareBackingVersion());
+    const auto abandoned = Backed(spare).CaptureBackingVersion();
+    CHECK(abandoned->Advance(org::VersionState::Abandoned));
+    Backed(spare).RenewBackingVersion();
+    CHECK(StateOf(spare) == org::VersionState::Current && abandoned->State() == org::VersionState::Abandoned);
+    // Only the buffer itself holds the version just captured, so the buffer may still become a private destination.
+    CHECK(Backed(spare).PrepareBackingVersion() && StateOf(spare) == org::VersionState::Prepared);
+    const auto third = scene.history.buffer->Make(spare);
+    const auto last = scene.Record(third);
+    CHECK(last);
+    source->offers.push_back(MakeMove(scene.history, third, true));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped && !scene.Run(fresh).ran);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(scene.Run(last).Exact());
+        scene.Seal();
+    }
+    return 0;
+}
+
 int TestStates() {
     using State = org::VersionState;
     const auto made = [](State state) { return std::make_unique<org::BackingVersion>(org::BackingAllocationSnapshot{}, state); };
@@ -1027,6 +1190,12 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
     run("a strict move ends a chain of moves in place", [&] { return RunChain(device, runtime, true); });
+    run("every move is in the journal", [&] { return RunJournal(device, runtime); });
+    for (const bool revisions : {false, true})
+        for (const bool inPlace : {false, true})
+            run(std::string("a dormant ") + (revisions ? "revision-driven" : "live") + " epoch lets go" + (inPlace ? " (in place)" : ""),
+                [&] { return RunDormant(device, runtime, revisions, inPlace); });
+    run("a reused backing is renewed", [&] { return RunRenewed(device, runtime); });
     run("a moved buffer gets a pair of its own", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
     run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });
