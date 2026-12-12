@@ -168,6 +168,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         || graph.positionByPass.size() != graph.structure->passes.size()
         || graph.barrierPositionByPass.size() != graph.structure->passes.size()
         || graph.barrierCapacityByPass.size() != graph.structure->passes.size()
+        || graph.reusesMemoryByPass.size() != graph.structure->passes.size()
         || graph.stateDeltaCapacityByBatch.size() != graph.batches.size()
         || graph.stateSeedCapacityByBatch.size() != graph.batches.size())
         throw std::invalid_argument("Compiled graph has no execution placement index");
@@ -426,6 +427,10 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (crossDevice) { toExternal(release, rhi::QueueOwnership::Release); toExternal(acquire, rhi::QueueOwnership::Acquire); }
                     afterProducer->buffers.push_back(release);
                     beforePass.buffers.push_back(acquire);
+                    const auto ownAccess = static_cast<rhi::ResourceAccessType>(step.queueBefore.access);
+                    const auto ownSync = static_cast<rhi::ResourceSyncState>(step.queueBefore.sync);
+                    if (step.queueBefore.sync && !crossDevice && NeedsWholeBufferBarrier(ownAccess, afterAccess, ownSync, afterSync))
+                        beforePass.buffers.push_back(MakeWholeBufferBarrier(consumerHandle, ownAccess, afterAccess, ownSync, afterSync));
                 }
                 if (!fixedHeapState && previousQueue == consumerQueue
                     && beforeAccess != rhi::ResourceAccessType::None
@@ -513,6 +518,17 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         afterAccess, rhi::ResourceSyncState::All, afterSync);
                     toExternal(acquire, rhi::QueueOwnership::Acquire);
                     boundaryBuffers.push_back(acquire);
+                } else if (!fixedHeapState && invalidatedState && aliasedBacking) {
+                    // The memory's previous occupant has to be done with it: a resource of this graph (the placement orders the two, by
+                    // the compiled graph alone), or one of an earlier execution.
+                    const auto after = MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
+                        rhi::ResourceSyncState::All, afterSync);
+                    if (graph.reusesMemoryByPass[step.pass]) beforePass.buffers.push_back(after);
+                    if (wasInvalidated(handle)) output.buffers.push_back(after);
+                } else if (!fixedHeapState && queueHandoff && !uniformBefore->write) {
+                    // The ledger knows the last use alone, a read on another queue. It did not wait for the reads of this queue before it.
+                    boundaryBuffers.push_back(MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
+                        rhi::ResourceSyncState::All, afterSync));
                 } else if (!fixedHeapState && copyCompatible && !queueHandoff
                     && beforeAccess != rhi::ResourceAccessType::None
                     && beforeAccess != rhi::ResourceAccessType::Common

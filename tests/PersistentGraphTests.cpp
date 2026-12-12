@@ -2106,5 +2106,23 @@ int main() {
         CHECK(flipped->logical->declarations.placementEdges.size() == 1 && flipped->logical->declarations.placementEdges[0].first == b.index);
         CHECK(CheckConflicts(*flipped->executable->graph) && CheckStates(*flipped->executable->graph));
     }
+    {
+        // A direct write and a read through a group keep their authored order, also when memory shared with a later pass holds the
+        // write back. The placement then makes the read wait longer, and never turns the two around.
+        GraphProgram program; CompileWorkspace workspace; std::atomic_bool cancelled{false};
+        auto edit = program.BeginEdit();
+        const auto shared = edit.AddResource({1,1,false},Binding(1));
+        const CompileResourceState write{static_cast<uint64_t>(rhi::ResourceAccessType::UnorderedAccess),0,
+            static_cast<uint64_t>(rhi::ResourceSyncState::ComputeShading),true};
+        CompilePass first, second, third;
+        second.originalOrder = 1; third.originalOrder = 2;
+        const auto writer = edit.AddPass(first), reader = edit.AddPass(second), later = edit.AddPass(third);
+        edit.Declare(writer,shared,{0,1,0,1},write);
+        edit.DeclareGroupAccess(reader,edit.AddGroup({1,1,false},{shared}),{static_cast<uint64_t>(rhi::ResourceAccessType::ShaderResource),0,
+            static_cast<uint64_t>(rhi::ResourceSyncState::ComputeShading),false},0);
+        edit.AddPlacementOrdering(later,writer);
+        const auto built = edit.Build(workspace,cancelled,false);
+        CHECK(built && built->executable->graph->topologicalOrder == std::vector<uint32_t>({later.index,writer.index,reader.index}));
+    }
     std::puts("Persistent graph tests passed");
 }

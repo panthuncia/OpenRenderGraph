@@ -32,6 +32,12 @@ const CompileResourceState kCompute = State(A::ShaderResource, L::ShaderResource
 const CompileResourceState kCopy = State(A::CopySource, L::CopySource, S::Copy);
 const CompileResourceState kIndirect = State(A::IndirectArgument, L::Common, S::ExecuteIndirect);
 
+// As a buffer has it: no layout.
+CompileResourceState StateOfBuffer(CompileResourceState state) {
+	state.layout = 0;
+	return state;
+}
+
 struct Graph {
 	GraphCompileInput input;
 	std::shared_ptr<const Schedule> schedule;
@@ -79,16 +85,19 @@ struct Cell {
 	uint64_t layout = 0;
 	bool written = false;
 	uint64_t writeSync = 0, writeAccess = 0;  // the last write
+	uint32_t writeBatch = 0;
 	uint64_t seenSync = 0, seenAccess = 0;    // the stages and accesses that see it
 	struct Read {
 		uint64_t sync;
 		uint64_t orderedBefore;  // the stages that wait for it
+		uint32_t batch;
 	};
 	std::vector<Read> reads;  // since the last write
 };
 
-// Runs a one-queue schedule's passes with the barriers the admission plans for them. False when a use finds a layout it did not ask
-// for, reads what it cannot see, or overtakes a use it has to wait for. skips: the passes that do not run, whose barriers go to the
+// Runs a schedule's passes with the barriers the admission plans for them. False when a use finds a layout it did not ask for, reads
+// what it cannot see, or overtakes a use it has to wait for. A queue knows its own uses: those of another queue are ordered by a
+// timeline wait, which also orders what that queue ran before. skips: the passes that do not run, whose barriers go to the
 // next pass that does. Empty: every pass runs.
 bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vector<uint8_t>& skips = {}) {
 	const auto& structure = *graph.structure;
@@ -106,44 +115,62 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vec
 	}
 	BackingStateAdmissionLedger ledger;
 	const auto plan = ledger.Prepare(graph, backings);
-	std::vector<std::vector<Cell>> cells;
+	std::vector<std::vector<Cell>> empty;
 	for (const auto& shape : structure.resourceShapes) {
-		cells.emplace_back(size_t{shape.mips} * shape.slices);
-		for (auto& cell : cells.back()) cell.layout = shape.hasLayout ? static_cast<uint64_t>(L::Common) : 0;
+		empty.emplace_back(size_t{shape.mips} * shape.slices);
+		for (auto& cell : empty.back()) cell.layout = shape.hasLayout ? static_cast<uint64_t>(L::Common) : 0;
+	}
+	std::vector<std::vector<std::vector<Cell>>> cellsByQueue(structure.queues.size(), empty);
+	// The batches a batch starts after because a timeline wait says so.
+	std::vector<std::vector<bool>> waited(graph.batches.size(), std::vector<bool>(graph.batches.size()));
+	for (uint32_t batch = 0; batch < graph.batches.size(); ++batch) {
+		const auto take = [&](uint32_t from) { for (uint32_t i = 0; i < batch; ++i) if (waited[from][i]) waited[batch][i] = true; };
+		for (uint32_t earlier = 0; earlier < batch; ++earlier) if (graph.batches[earlier].queue == graph.batches[batch].queue) take(earlier);
+		for (const auto& wait : graph.relativeWaits) {
+			if (wait.consumerBatch != batch) continue;
+			for (uint32_t i = 0; i <= wait.producerBatch; ++i)
+				if (graph.batches[i].queue == graph.batches[wait.producerBatch].queue) { waited[batch][i] = true; take(i); }
+		}
 	}
 	bool ok = true;
+	uint32_t queue = 0, running = 0;
 	// Barriers of one batch do not see each other: each starts from what the cell was before the batch.
 	const auto barriers = [&](const std::vector<rhi::TextureBarrier>& textures, const std::vector<rhi::BufferBarrier>& buffers) {
 		if (textures.empty() && buffers.empty()) return;
 		++barrierBatches;
+		auto& cells = cellsByQueue[queue];
 		const auto before = cells;
 		const auto apply = [&](uint32_t resource, uint32_t mip, uint32_t slice, uint64_t beforeSync, uint64_t beforeAccess, uint64_t afterSync,
-								uint64_t afterAccess, uint64_t beforeLayout, uint64_t afterLayout, bool texture) {
+								uint64_t afterAccess, uint64_t beforeLayout, uint64_t afterLayout, bool texture, bool acquire) {
 			const auto index = size_t{slice} * structure.resourceShapes[resource].mips + mip;
 			const auto& from = before[resource][index];
 			auto& cell = cells[resource][index];
-			if (texture && from.layout != beforeLayout) ok = false;
+			// An acquire repeats the other queue's release.
+			if (texture && from.layout != (acquire ? afterLayout : beforeLayout)) ok = false;
 			const bool everything = (beforeSync & static_cast<uint64_t>(S::All)) != 0;
-			if (from.written && (everything || (!(from.writeSync & ~beforeSync) && !(from.writeAccess & ~beforeAccess)) || (from.seenSync & beforeSync))) {
+			if (from.written && (everything || waited[running][from.writeBatch] || (!(from.writeSync & ~beforeSync) && !(from.writeAccess & ~beforeAccess)) || (from.seenSync & beforeSync))) {
 				cell.seenSync |= afterSync;
 				cell.seenAccess |= afterAccess;
 			} else if (from.written && texture && beforeLayout != afterLayout) ok = false;
 			for (size_t read = 0; read < from.reads.size(); ++read)
-				if (everything || ((from.reads[read].sync | from.reads[read].orderedBefore) & beforeSync)) cell.reads[read].orderedBefore |= afterSync;
-			if (texture) cell.layout = afterLayout;
+				if (everything || waited[running][from.reads[read].batch] || ((from.reads[read].sync | from.reads[read].orderedBefore) & beforeSync)) cell.reads[read].orderedBefore |= afterSync;
+			if (texture) for (auto& other : cellsByQueue) other[resource][index].layout = afterLayout;
 		};
 		for (const auto& barrier : textures)
 			for (uint32_t slice = barrier.range.baseLayer; slice < barrier.range.baseLayer + barrier.range.layerCount; ++slice)
 				for (uint32_t mip = barrier.range.baseMip; mip < barrier.range.baseMip + barrier.range.mipCount; ++mip)
 					apply(barrier.texture.index - 10, mip, slice, static_cast<uint64_t>(barrier.beforeSync), barrier.beforeAccess,
 						static_cast<uint64_t>(barrier.afterSync), barrier.afterAccess, static_cast<uint64_t>(barrier.beforeLayout),
-						static_cast<uint64_t>(barrier.afterLayout), true);
-		for (const auto& barrier : buffers)
+						static_cast<uint64_t>(barrier.afterLayout), true, barrier.queueOwnership == rhi::QueueOwnership::Acquire);
+		// The backends drop a buffer's change of owner: its queues share it.
+		for (const auto& barrier : buffers) if (barrier.queueOwnership == rhi::QueueOwnership::None)
 			apply(barrier.buffer.index - 10, 0, 0, static_cast<uint64_t>(barrier.beforeSync), barrier.beforeAccess,
-				static_cast<uint64_t>(barrier.afterSync), barrier.afterAccess, 0, 0, false);
+				static_cast<uint64_t>(barrier.afterSync), barrier.afterAccess, 0, 0, false, false);
 	};
 	for (uint32_t batch = 0; batch < graph.batches.size(); ++batch) {
 		auto planned = plan.batches[batch];
+		queue = graph.batches[batch].queue;
+		running = batch;
 		if (!skips.empty()) {
 			std::vector<uint8_t> skipped;
 			for (const auto pass : graph.batches[batch].passes) skipped.push_back(skips[pass]);
@@ -164,20 +191,23 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vec
 				const auto& shape = structure.resourceShapes[use.resource];
 				for (uint32_t slice = use.range.slice; slice < use.range.slice + use.range.slices; ++slice)
 					for (uint32_t mip = use.range.mip; mip < use.range.mip + use.range.mips; ++mip) {
-						auto& cell = cells[use.resource][size_t{slice} * shape.mips + mip];
+						const auto index = size_t{slice} * shape.mips + mip;
+						auto& cell = cellsByQueue[queue][use.resource][index];
 						if (shape.hasLayout && cell.layout != use.state.layout) ok = false;
 						// The admission makes no barrier between two writes in one state, except of unordered access.
 						const bool same = use.state.write && cell.reads.empty() && use.state.sync == cell.writeSync
 							&& use.state.access == cell.writeAccess && use.state.access != kWrite.access;
-						if (cell.written && !same && ((use.state.sync & ~cell.seenSync) || (use.state.access & ~cell.seenAccess))) ok = false;
+						if (cell.written && !same && !waited[batch][cell.writeBatch] && ((use.state.sync & ~cell.seenSync) || (use.state.access & ~cell.seenAccess))) ok = false;
 						if (use.state.write) {
-							for (const auto& read : cell.reads) if (use.state.sync & ~read.orderedBefore) ok = false;
-							cell.reads.clear();
+							for (const auto& read : cell.reads) if (!waited[batch][read.batch] && (use.state.sync & ~read.orderedBefore)) ok = false;
+							// What another queue did before is ordered before this write, so what waits for the write waits for that too.
+							for (auto& other : cellsByQueue) other[use.resource][index] = {.layout = other[use.resource][index].layout};
 							cell.written = true;
 							cell.writeSync = use.state.sync;
 							cell.writeAccess = use.state.access;
+							cell.writeBatch = batch;
 							cell.seenSync = cell.seenAccess = 0;
-						} else cell.reads.push_back({use.state.sync, 0});
+						} else cell.reads.push_back({use.state.sync, 0, batch});
 					}
 			}
 			barriers(planned.afterPass[position].textures, planned.afterPass[position].buffers);
@@ -294,8 +324,8 @@ void RandomGraphs() {
 		for (const auto& step : schedule.states.steps) shared += step.lastPass != step.pass;
 		for (uint32_t pass = 0; pass < schedule.positionByPass.size(); ++pass) hoisted += schedule.barrierPositionByPass[pass] != schedule.positionByPass[pass];
 		size_t batches = 0;
+		CHECK(BarriersCover(schedule, batches));
 		if (!queues) {
-			CHECK(BarriersCover(schedule, batches));
 			std::vector<uint8_t> skips(schedule.positionByPass.size());
 			for (auto& skip : skips) skip = random() % 3 == 0;
 			CHECK(BarriersCover(schedule, batches, skips));
@@ -303,6 +333,85 @@ void RandomGraphs() {
 		if (failures) { std::printf("iteration %u\n", iteration); return; }
 	}
 	CHECK(shared > 100 && hoisted > 100);
+}
+
+// What a queue does with a buffer between two uses on another queue. Reads on different queues do not wait for each other, so the
+// other queue's timeline does not order the two uses.
+void BuffersAcrossQueues() {
+	const auto queues = [](Graph& graph) {
+		graph.input.structure.queues = {{0, true}, {0, true}};
+		return graph.Resource({1, 1, false});
+	};
+	size_t batches = 0;
+	{
+		// The write waits for the read on its own queue, not only for the last one.
+		Graph graph;
+		const auto buffer = queues(graph);
+		graph.Pass({{buffer, kWrite}});
+		// In a batch of its own, or the other queue would wait for it along with the first write.
+		graph.input.structure.passes[graph.Pass({{buffer, kPixel}})].recordAtExecution = true;
+		graph.Pass({{buffer, kCompute}}, 1);
+		graph.Pass({{buffer, kWrite}});
+		CHECK(BarriersCover(graph.Compile(), batches));
+	}
+	{
+		// The second read sees what its own queue wrote.
+		Graph graph;
+		const auto buffer = queues(graph);
+		graph.Pass({{buffer, kWrite}}, 1);
+		graph.Pass({{buffer, kPixel}});
+		graph.Pass({{buffer, kCompute}}, 1);
+		CHECK(BarriersCover(graph.Compile(), batches));
+	}
+	{
+		// Each queue's first use has to see what earlier executions did: it waits for their queues, and for its own.
+		Graph graph;
+		const auto buffer = queues(graph);
+		graph.Pass({{buffer, kPixel}});
+		graph.Pass({{buffer, kCompute}}, 1);
+		const auto& schedule = graph.Compile();
+		CHECK(schedule.incomingBoundaryAccessesByBatch[0].size() == 1 && schedule.incomingBoundaryAccessesByBatch[1].size() == 1);
+		PreparedBackingState backing;
+		backing.graphResourceID = 1;
+		backing.resource = {10, 1};
+		backing.shape = {1, 1, false};
+		const auto waitsForAll = [](const std::vector<rhi::BufferBarrier>& barriers, const CompileResourceState& use) {
+			return std::ranges::any_of(barriers, [&](const auto& barrier) {
+				return barrier.queueOwnership == rhi::QueueOwnership::None && barrier.beforeSync == S::All && barrier.beforeAccess == A::Common
+					&& static_cast<uint64_t>(barrier.afterSync) == use.sync && static_cast<uint64_t>(barrier.afterAccess) == use.access;
+			});
+		};
+		BackingStateAdmissionLedger ledger;
+		CHECK(waitsForAll(ledger.Prepare(schedule, std::span(&backing, 1)).batches[1].beforePass[0].buffers, kCompute));
+		// The ledger knows the last use alone. After a read on the other queue, this one may have uses of its own it has to wait for.
+		ledger.SeedUniform(backing.resource, backing.shape, StateOfBuffer(kCompute), 1);
+		CHECK(waitsForAll(ledger.Prepare(schedule, std::span(&backing, 1)).batches[0].buffers, kPixel));
+	}
+}
+
+// A transient buffer's first use waits for what used its memory before it.
+void TransientBuffers() {
+	Graph graph;
+	const auto first = graph.Resource({1, 1, false}), second = graph.Resource({1, 1, false});
+	graph.Pass({{first, kWrite}});
+	graph.Pass({{second, kWrite}});
+	graph.input.structure.placementEdges = {{0, 1}};
+	const auto& schedule = graph.Compile();
+	std::vector<PreparedBackingState> backings(2);
+	for (uint32_t i = 0; i < 2; ++i) {
+		backings[i].graphResourceID = i + 1;
+		backings[i].resource = {10 + i, 1};
+		backings[i].shape = {1, 1, false};
+		backings[i].aliasSize = 256;
+	}
+	const auto plan = BackingStateAdmissionLedger{}.Prepare(schedule, backings);
+	// Nothing used the first one's memory before.
+	CHECK(plan.batches[0].buffers.empty() && plan.batches[0].beforePass[0].buffers.empty());
+	// An earlier execution did: the wait is in the entry, which a recording does not keep.
+	const auto after = BackingStateAdmissionLedger{}.Prepare(schedule, backings, std::span(&backings[0].resource, 1));
+	CHECK(after.batches[0].buffers.size() == 1 && after.batches[0].buffers[0].buffer.index == 10 && after.batches[0].beforePass[0].buffers.empty());
+	const auto& barriers = plan.batches[0].beforePass[1].buffers;
+	CHECK(barriers.size() == 1 && barriers[0].buffer.index == 11 && barriers[0].beforeSync == S::All && barriers[0].afterSync == S::ComputeShading);
 }
 
 // Whether `first` runs before `second` on a one-queue schedule.
@@ -362,6 +471,8 @@ void BrokenPlans() {
 int main() {
 	ReadGroups();
 	WaitGroups();
+	BuffersAcrossQueues();
+	TransientBuffers();
 	RandomGraphs();
 	KeptOrder();
 	BrokenPlans();

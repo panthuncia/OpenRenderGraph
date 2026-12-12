@@ -1240,7 +1240,8 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                 Require(from < count && to < count && from != to, "Invalid group phase ordering");
                 successors[from].push_back(to); ++incoming[to];
             };
-            // Kinds, for the diagnostics of a cycle: direct access, explicit (authored, epochs, group phases), placement.
+            // Which of two passes comes first in a hazard is authored, so where memory was placed has no say in it.
+            // Kinds, for the diagnostics of a cycle: direct access, explicit (authored, epochs, group phases).
             std::vector<std::vector<std::pair<uint32_t,char>>> predecessors(count);
             for (auto [from,to] : *direct) { append(from,to); predecessors[to].emplace_back(from,'d'); }
             for (size_t e = 0; e < input.structure.explicitEdges.size(); ++e) {
@@ -1248,7 +1249,6 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                 append(from,to);
                 predecessors[to].emplace_back(from, e >= groupEdgesFrom ? 'g' : 'x');
             }
-            for (auto [from,to] : input.structure.placementEdges) { append(from,to); predecessors[to].emplace_back(from,'p'); }
             std::vector<uint32_t> order;
             order.reserve(count);
             std::vector<uint8_t> selected(count);
@@ -1264,7 +1264,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                         return (slot.debugName.empty() ? "#" + std::to_string(pass) : slot.debugName)
                             + "(e" + (slot.epoch == AllEpochs ? std::string("*") : std::to_string(slot.epoch)) + ")";
                     };
-                    std::string message = "Cyclic group phase ordering (edges d: access, x: authored or epoch, g: group phase, p: placement):";
+                    std::string message = "Cyclic group phase ordering (edges d: access, x: authored or epoch, g: group phase):";
                     size_t listed = 0;
                     for (uint32_t i = 0; i < count && listed < 24; ++i) {
                         if (selected[i]) continue;

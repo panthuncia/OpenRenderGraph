@@ -184,6 +184,11 @@ struct SymbolicStateStep {
     // access and sync are in the earlier read's `after` (SharesReadStep). These name the last pass that reads through this step,
     // and its batch. Without such a read they are `pass` and `batch`.
     uint32_t lastPass = UINT32_MAX, lastBatch = UINT32_MAX;
+    // A buffer whose previous use was on another queue (reads on different queues do not wait for each other): what this step still
+    // has to wait for on its own queue, which no timeline orders. The last use there and its state. No pass, but a state (Common,
+    // All): that use may be an earlier execution's. No state: nothing.
+    uint32_t queuePass = UINT32_MAX;
+    CompileResourceState queueBefore;
     bool operator==(const SymbolicStateStep&) const = default;
 };
 struct SymbolicFinalState {
@@ -222,6 +227,8 @@ struct Schedule {
     // Where in its batch a pass's barriers go: before the first pass of its wait group. A wait group is a run of passes of a batch
     // with no scheduling edge between them. None of them has to wait for another, so they wait once, for everything they need.
     std::vector<uint32_t> barrierPositionByPass;
+    // Whether a pass runs after another that used the same memory for another resource (GraphCompileStructure::placementEdges).
+    std::vector<uint8_t> reusesMemoryByPass;
     struct BarrierCapacity {
         uint32_t beforeTextures = 0;
         uint32_t beforeBuffers = 0;
