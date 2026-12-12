@@ -1246,6 +1246,7 @@ struct GraphHost::BuildInputs {
 	uint64_t hostConfiguration = 0, epochConfiguration = 0, requests = 0, serial = 0;
 	// A detached build's resolver capture context (BuildEpochGraph); null: the reshaped versions.
 	std::shared_ptr<const ResolverCaptureContext> captureContext;
+	RenderGraph::RenderExtent renderExtent{};  // SetRenderExtent's when the build started
 };
 
 GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
@@ -1283,6 +1284,7 @@ GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
 	inputs.epochConfiguration = instance.configuration->load(std::memory_order_acquire);
 	inputs.requests = instance.requests->load(std::memory_order_acquire);
 	inputs.serial = m_buildSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+	inputs.renderExtent = m_renderExtent;
 	return inputs;
 }
 
@@ -1320,6 +1322,8 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 		if (detached) graph->SetBuildCaptureContext(inputs.captureContext ? inputs.captureContext : ReshapedCaptureContext());
 		graph->SetSharedQueueTimelines(inputs.timelines);
 		graph->SetPassEpochFilter(inputs.epoch);
+		// Before the extensions are made: their exports are sized from it (PrepareForBuild).
+		graph->SetRenderExtent(inputs.renderExtent);
 		// Before the extensions gather their passes: one may record a pass at execution when the epoch is external
 		// (RenderGraph::PassEpochInHostStream).
 		graph->SetExternalPersistentEpochs(inputs.externalEpochs);

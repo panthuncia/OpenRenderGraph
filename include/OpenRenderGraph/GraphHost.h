@@ -178,6 +178,17 @@ public:
 	template<class T>
 	std::shared_ptr<T> KeptState(std::string_view id) { return m_keptState->Get<T>(id); }
 	void DropKeptState(std::string_view id) { m_keptState->Drop(id); }
+	// The render extent of the graphs built from now on (RenderGraph::GetRenderExtent): what modules size their Frame exports
+	// from. It does not request a rebuild: a host that renders at another size builds its graphs again anyway. Any thread; a
+	// build takes the value when it starts.
+	void SetRenderExtent(RenderGraph::RenderExtent extent) {
+		std::scoped_lock lock(m_configMutex);
+		m_renderExtent = extent;
+	}
+	RenderGraph::RenderExtent GetRenderExtent() const {
+		std::scoped_lock lock(m_configMutex);
+		return m_renderExtent;
+	}
 	/** @brief Whether an extension is registered under id (AddExtension). Owner thread. */
 	bool HasExtension(std::string_view id) const noexcept {
 		CheckOwner("HasExtension");
@@ -1441,6 +1452,7 @@ private:
 	// Guards what a build on another thread reads: m_extensions, m_externalEpochs, m_inlineAtExecution, m_frameWaitTimeline,
 	// the GPU pass range callbacks, m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
 	mutable std::mutex m_configMutex;
+	RenderGraph::RenderExtent m_renderExtent{};  // SetRenderExtent's, under m_configMutex
 	std::atomic<uint64_t> m_hostConfiguration{0};  // host-wide changes that a graph is built with (EpochGraph)
 	std::atomic<uint64_t> m_buildSerial{0};        // every build of any instance takes the next
 	std::vector<Registered> m_extensions;

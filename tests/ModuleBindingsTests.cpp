@@ -15,7 +15,8 @@
 // - shader slot aliases: a pass's named slot answers to the bound logical or host name as well;
 // - exports: an export the host does not supply is provided by its module, a supplied one by the host, a missing one fails
 //   naming the module and the export, and an export registered by someone other than its owner fails naming both;
-// - kept state: an extension's state outlives the graphs a GraphHost builds, until the host drops it.
+// - kept state: an extension's state outlives the graphs a GraphHost builds, until the host drops it;
+// - the render extent: a GraphHost's extent reaches the graphs it builds.
 
 #include "OpenRenderGraph/GraphHost.h"
 #include "OpenRenderGraph/Runtime.h"
@@ -750,6 +751,40 @@ int TestKeptState(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
 	return 0;
 }
 
+// An extension that records the render extent each build gives it.
+class ExtentExtension final : public org::IRenderGraphExtension {
+public:
+	explicit ExtentExtension(std::shared_ptr<std::vector<org::RenderGraph::RenderExtent>> seen) : m_seen(std::move(seen)) {}
+	void PrepareForBuild(org::RenderGraph& graph) override { m_seen->push_back(graph.GetRenderExtent()); }
+	void GatherStructuralPasses(org::RenderGraph&, std::vector<org::ExternalPassDesc>&) override {}
+private:
+	std::shared_ptr<std::vector<org::RenderGraph::RenderExtent>> m_seen;
+};
+
+// The render extent: none until the host sets one; a set extent reaches the next build, and setting it alone builds nothing.
+int TestRenderExtent(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+	auto seen = std::make_shared<std::vector<org::RenderGraph::RenderExtent>>();
+	{
+		org::GraphHost graphHost({ .runtime = runtime });
+		graphHost.AddExtension("test.extent", [seen] { return std::make_unique<ExtentExtension>(seen); });
+		const auto frame = [&] {
+			graphHost.ExecuteFrame(nullptr, [](org::RenderGraph&) {});
+			return device.WaitIdle() == rhi::Result::Ok;
+		};
+		CHECK(frame());
+		CHECK(seen->size() == 1 && !seen->back() && seen->back().width == 0 && seen->back().height == 0);
+		graphHost.SetRenderExtent({ 640, 360 });
+		CHECK((graphHost.GetRenderExtent() == org::RenderGraph::RenderExtent{ 640, 360 }));
+		CHECK(frame());
+		CHECK(seen->size() == 1);
+		graphHost.RequestRebuild("render-extent test");
+		CHECK(frame());
+		CHECK(seen->size() == 2 && seen->back() && (seen->back() == org::RenderGraph::RenderExtent{ 640, 360 }));
+	}
+	CHECK(device.WaitIdle() == rhi::Result::Ok);
+	return 0;
+}
+
 int TestShapeAndManifest(const std::shared_ptr<org::Runtime>& runtime) {
 	{
 		// A texture import bound to a buffer.
@@ -798,6 +833,7 @@ int main() {
 	if (const int line = TestShaderSlotAliases(runtime)) return line;
 	if (const int line = TestExports(device.Get(), runtime)) return line;
 	if (const int line = TestKeptState(device.Get(), runtime)) return line;
+	if (const int line = TestRenderExtent(device.Get(), runtime)) return line;
 	CHECK(device.Get().WaitIdle() == rhi::Result::Ok);
 	runtime.reset();
 	std::puts("PASS: ModuleBindingsTests");

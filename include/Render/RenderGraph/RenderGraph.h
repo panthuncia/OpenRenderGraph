@@ -817,6 +817,18 @@ public:
 	// The store this graph's KeptState reads. GraphHost sets its own before it registers the extensions.
 	void SetKeptStateStore(std::shared_ptr<KeptStateStore> store) { if (store) m_keptState = std::move(store); }
 	const std::shared_ptr<KeptStateStore>& GetKeptStateStore() const noexcept { return m_keptState; }
+
+	// The build's render extent: the size the host renders this graph's frames at, which modules size their Frame exports from
+	// (ModuleBindings.h, ResourceLifetime::Frame). 0 x 0 when the host gave none. GraphHost sets it (GraphHost::SetRenderExtent)
+	// before the extensions are made; it is fixed for the graph's life, so another extent is another graph.
+	struct RenderExtent {
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool operator==(const RenderExtent&) const = default;
+		explicit operator bool() const noexcept { return width != 0 && height != 0; }
+	};
+	void SetRenderExtent(RenderExtent extent) noexcept { m_renderExtent = extent; }
+	RenderExtent GetRenderExtent() const noexcept { return m_renderExtent; }
 	// The id the extension was registered under (RegisterExtension). For an extension a host wraps, the id of the binding scope
 	// applied on this thread. Throws when the graph does not hold it.
 	const std::string& ExtensionRegistrationId(const IRenderGraphExtension& extension) const;
@@ -1330,6 +1342,7 @@ private:
 	std::unordered_map<ResourceIdentifier, ExportOwner, ResourceIdentifier::Hasher> m_exportOwners;
 	// Kept state across builds (KeptState). GraphHost hands every graph it builds its own store; a graph made alone keeps one.
 	std::shared_ptr<KeptStateStore> m_keptState = std::make_shared<KeptStateStore>();
+	RenderExtent m_renderExtent{};
 
 	UINT64 GetNextQueueFenceValue(size_t queueSlotIndex) {
 		return m_queueRegistry.GetNextFenceValue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queueSlotIndex)));
