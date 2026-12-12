@@ -368,6 +368,11 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphAliasPackingTests tests/AliasPackingTests.cpp src/Render/RenderGraph/AliasPacking.cpp)
     target_compile_features(OpenRenderGraphAliasPackingTests PRIVATE cxx_std_23)
     add_test(NAME OpenRenderGraphAliasPackingTests COMMAND OpenRenderGraphAliasPackingTests)
+    # The compiler's read groups and wait groups (no device).
+    add_executable(OpenRenderGraphWaitGroupTests tests/WaitGroupTests.cpp tests/ScheduleChecks.h)
+    target_compile_features(OpenRenderGraphWaitGroupTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphWaitGroupTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphWaitGroupTests COMMAND OpenRenderGraphWaitGroupTests)
     add_executable(OpenRenderGraphGoldenScheduleTests tests/GoldenScheduleTests.cpp)
     target_compile_features(OpenRenderGraphGoldenScheduleTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphGoldenScheduleTests PRIVATE

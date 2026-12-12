@@ -166,6 +166,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
     result.batches.resize(graph.batches.size());
     if (graph.batchByPass.size() != graph.structure->passes.size()
         || graph.positionByPass.size() != graph.structure->passes.size()
+        || graph.barrierPositionByPass.size() != graph.structure->passes.size()
         || graph.barrierCapacityByPass.size() != graph.structure->passes.size()
         || graph.stateDeltaCapacityByBatch.size() != graph.batches.size()
         || graph.stateSeedCapacityByBatch.size() != graph.batches.size())
@@ -289,7 +290,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         // Externally immutable: it rests in its shader-read state and nothing writes it, so nothing to plan.
         if (captured.exempt) continue;
         auto& output = result.batches[step.batch];
-        auto& beforePass = output.beforePass[graph.positionByPass[step.pass]];
+        auto& beforePass = output.beforePass[graph.barrierPositionByPass[step.pass]];
         const bool crossQueue = step.previousBatch != UINT32_MAX
             && graph.batches[step.previousBatch].queue != graph.batches[step.batch].queue;
         // A buffer state imported at the beginning of an execution has no producer
@@ -690,9 +691,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (index == UINT32_MAX) continue;
                     // A buffer (one cell) or each texture cell, released after its own last use.
                     const auto& last = graph.states.steps[index];
-                    const auto queue = graph.batches[last.batch].queue;
-                    auto& output = result.batches[last.batch];
-                    auto& after = output.afterPass[graph.positionByPass[last.pass]];
+                    const auto queue = graph.batches[last.lastBatch].queue;
+                    auto& output = result.batches[last.lastBatch];
+                    auto& after = output.afterPass[graph.positionByPass[last.lastPass]];
                     if (captured.shape.hasLayout) {
                         rhi::TextureBarrier barrier{};
                         barrier.texture = handleOn(captured, queue);
@@ -788,8 +789,8 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (captured.shape.hasLayout && home.layout == static_cast<uint64_t>(rhi::ResourceLayout::Undefined))
                         home = {static_cast<uint64_t>(rhi::ResourceAccessType::Common), static_cast<uint64_t>(rhi::ResourceLayout::Common),
                             static_cast<uint64_t>(rhi::ResourceSyncState::All), false};
-                    auto& output = result.batches[last.batch];
-                    const auto lastQueue = graph.batches[last.batch].queue;
+                    auto& output = result.batches[last.lastBatch];
+                    const auto lastQueue = graph.batches[last.lastBatch].queue;
                     if (external && lastQueue != 0 && !fixedHeapState) {
                         // Released on its last use's queue to graphics, from where it was left to Common, and acquired on
                         // graphics, repeating it (Vulkan pairs them exactly; a backend whose transfer collapses drops the acquire),
@@ -805,7 +806,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         barrier.afterSync = rhi::ResourceSyncState::All;
                         barrier.queueOwnership = rhi::QueueOwnership::Release;
                         barrier.ownershipPeer = rhi::QueueKind::Graphics;
-                        if (!entryOnly) output.afterPass[graph.positionByPass[last.pass]].textures.push_back(barrier);
+                        if (!entryOnly) output.afterPass[graph.positionByPass[last.lastPass]].textures.push_back(barrier);
                         barrier.queueOwnership = rhi::QueueOwnership::Acquire;
                         barrier.ownershipPeer = OwnershipPeerForQueue(lastQueue);
                         result.homeAcquires.textures.push_back(barrier);
@@ -821,8 +822,8 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                             toHome.afterSync = rhi::ResourceSyncState::All;
                             result.homeAcquires.home.push_back(toHome);
                         }
-                        if (std::ranges::find(result.homeAcquires.producers, last.batch) == result.homeAcquires.producers.end())
-                            result.homeAcquires.producers.push_back(last.batch);
+                        if (std::ranges::find(result.homeAcquires.producers, last.lastBatch) == result.homeAcquires.producers.end())
+                            result.homeAcquires.producers.push_back(last.lastBatch);
                     } else if (captured.shape.hasLayout && !fixedHeapState && home.layout != last.after.layout
                         && !(external && entryOnly)) {
                         rhi::TextureBarrier barrier{};
@@ -834,14 +835,14 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         barrier.afterLayout = static_cast<rhi::ResourceLayout>(home.layout);
                         barrier.beforeSync = static_cast<rhi::ResourceSyncState>(last.after.sync);
                         barrier.afterSync = rhi::ResourceSyncState::All;
-                        output.afterPass[graph.positionByPass[last.pass]].textures.push_back(barrier);
+                        output.afterPass[graph.positionByPass[last.lastPass]].textures.push_back(barrier);
                     }
-                    if (pending.active && pending.batch == last.batch && pending.slice == slice && pending.mip + pending.mips == mip
+                    if (pending.active && pending.batch == last.lastBatch && pending.slice == slice && pending.mip + pending.mips == mip
                         && pending.state == home) {
                         ++pending.mips;
                     } else {
                         flush();
-                        pending = {true, mip, 1, slice, last.batch, home};
+                        pending = {true, mip, 1, slice, last.lastBatch, home};
                     }
                 }
         }

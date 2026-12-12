@@ -174,6 +174,10 @@ struct SymbolicStateStep {
     // Producer compiler pass for cross-queue release placement. UINT32_MAX
     // denotes the execution-boundary state supplied by admission.
     uint32_t previousPass = UINT32_MAX;
+    // Reads can share a step. A read that follows a read has no step of its own when both run on one queue and want one layout: its
+    // access and sync are in the earlier read's `after` (SharesReadStep). These name the last pass that reads through this step,
+    // and its batch. Without such a read they are `pass` and `batch`.
+    uint32_t lastPass = UINT32_MAX, lastBatch = UINT32_MAX;
     bool operator==(const SymbolicStateStep&) const = default;
 };
 struct SymbolicFinalState {
@@ -209,12 +213,15 @@ struct Schedule {
     // not rebuild these graph-structural lookup tables for every frame.
     std::vector<uint32_t> batchByPass;
     std::vector<uint32_t> positionByPass;
+    // Where in its batch a pass's barriers go: before the first pass of its wait group. A wait group is a run of passes of a batch
+    // with no scheduling edge between them. None of them has to wait for another, so they wait once, for everything they need.
+    std::vector<uint32_t> barrierPositionByPass;
     struct BarrierCapacity {
         uint32_t beforeTextures = 0;
         uint32_t beforeBuffers = 0;
         uint32_t afterTextures = 0;
     };
-    // Upper bounds indexed by compiler pass. They are exact for textures and
+    // Upper bounds indexed by compiler pass. A wait group's are at its first pass. They are exact for textures and
     // conservative for buffers whose heap/state policy is admission-bound.
     std::vector<BarrierCapacity> barrierCapacityByPass;
     std::vector<uint32_t> stateDeltaCapacityByBatch;
@@ -244,6 +251,9 @@ void NormalizeCompileInput(GraphCompileInput&);
 // wait reachability. Does not require the live scheduler's exact batch choices.
 std::string ValidateSymbolicSchedule(const GraphCompileInput&, const Schedule&);
 std::string ValidateSymbolicStates(const GraphCompileInput&, const Schedule&);
+// Whether a read can use the state step of an earlier read in the same layout and on the same queue. Only a state that names its
+// accesses and stages can: Common and All have no bits to add.
+bool SharesReadStep(const CompileResourceState&) noexcept;
 
 // A cache of compiled schedules, shared by every graph on a runtime (docs/job-graphs.md, Phase 3).
 // If a compile input matches an earlier one, the earlier schedule is reused instead of compiling again.
