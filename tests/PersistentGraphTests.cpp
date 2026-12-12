@@ -2124,5 +2124,28 @@ int main() {
         const auto built = edit.Build(workspace,cancelled,false);
         CHECK(built && built->executable->graph->topologicalOrder == std::vector<uint32_t>({later.index,writer.index,reader.index}));
     }
+    {
+        // The sizes the order by level weighs follow their slots: a retired one leaves the compiled resources, and a slot added
+        // after they were set has no transient memory yet.
+        GraphProgram program; CompileWorkspace workspace; std::atomic_bool cancelled{false};
+        const CompileResourceState write{static_cast<uint64_t>(rhi::ResourceAccessType::UnorderedAccess),0,
+            static_cast<uint64_t>(rhi::ResourceSyncState::ComputeShading),true};
+        auto edit = program.BeginEdit();
+        edit.SetOrderByLevel(true);
+        const auto retired = edit.AddResource({1,1,false},Binding(1));
+        const auto kept = edit.AddResource({1,1,false},Binding(2));
+        edit.SetTransients({{100},{10}});
+        const auto added = edit.AddResource({1,1,false},Binding(3));
+        edit.Declare(edit.AddPass({}),kept,{0,1,0,1},write);
+        edit.Declare(edit.AddPass({}),added,{0,1,0,1},write);
+        edit.RemoveResource(retired);
+        auto built = edit.Build(workspace,cancelled);
+        CHECK(built && built->executable->graph->authoredTransientPeak == 10 && program.Install(edit,built));
+        auto resized = program.BeginEdit();
+        CHECK(Rejects([&] { program.BeginEdit().SetTransients(std::vector<CompileTransient>(4)); }));
+        resized.SetTransients({{},{10},{5}});
+        built = resized.Build(workspace,cancelled);
+        CHECK(built && built->executable->graph->authoredTransientPeak == 10 && built->executable->structuralRevision == 2);
+    }
     std::puts("Persistent graph tests passed");
 }

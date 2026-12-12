@@ -24,6 +24,16 @@ enum class DiagnosticLog : uint32_t {
     KeepAliveLifetime = 1u << 2,   // immediate-execution keep-alive bags: creation and release
 };
 
+enum class PassOrder : uint8_t {
+    // As the host adds them. Transient memory is what the host's order makes of it.
+    Authored,
+    // Passes that can run at once follow each other, whatever kind of work they do. They share their waits, so they overlap on the
+    // GPU. This gains where a graph holds several chains of passes, and changes nothing where it is one chain. Transients can take
+    // up to a twentieth more memory. A use that no pass declares may run at another time than in authored order: look for those
+    // with passShuffleSeed first.
+    ByLevel,
+};
+
 struct OpenRenderGraphSettings {
     uint32_t numFramesInFlight = 3;
     bool collectPassStatistics = true;
@@ -36,6 +46,9 @@ struct OpenRenderGraphSettings {
     // this seed (GraphCompileStructure::shuffleSeed). An image that changes with the seed, or a synchronization error that appears
     // with one, names a pass that uses something it does not declare. Read when a graph is built.
     uint64_t passShuffleSeed = 0;
+    // The order of passes that nothing orders. Either way passes that conflict on a resource keep their authored order. Read when a
+    // graph is built.
+    PassOrder passOrder = PassOrder::Authored;
     bool renderGraphCompileDumpEnabled = false;
     bool renderGraphVramDumpEnabled = false;
     bool renderGraphBatchTraceEnabled = false;

@@ -616,6 +616,138 @@ uint64_t Shuffled(uint64_t seed, uint32_t pass) {
     value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
     return value ^ (value >> 31);
 }
+// The transient memory in use while passes run in some order (GraphCompileStructure::transients).
+class TransientMemory {
+public:
+    TransientMemory(const GraphCompileStructure& s, const std::vector<uint32_t>& authored)
+        : m_transients(s.transients), m_byPass(s.passes.size()), m_uses(m_transients.size()) {
+        std::vector<uint32_t> heaps;
+        for (const auto& transient : m_transients) if (transient.bytes) heaps.push_back(transient.heap);
+        std::sort(heaps.begin(), heaps.end());
+        heaps.erase(std::unique(heaps.begin(), heaps.end()), heaps.end());
+        for (const auto& transient : m_transients) m_heap.push_back(static_cast<uint32_t>(std::ranges::lower_bound(heaps, transient.heap) - heaps.begin()));
+        m_heaps.resize(heaps.size());
+        // A resource that is read before anything writes it holds something from an earlier execution, so nothing else may use its
+        // memory. The first use is the same one in every order the dependencies allow.
+        std::vector<uint8_t> seen(m_transients.size()), kept(m_transients.size());
+        for (const auto pass : authored) {
+            auto& resources = m_byPass[pass];
+            const auto use = [&](uint32_t resource, bool write) {
+                if (resource >= m_transients.size() || !m_transients[resource].bytes) return;
+                resources.push_back(resource);
+                if (!seen[resource]) seen[resource] = write ? 2 : 1;
+                else if (seen[resource] == 1 && write && !kept[resource]) seen[resource] = 2;
+            };
+            for (const auto& access : s.passes[pass].accesses) use(access.resourceIndex, access.write);
+            for (const auto& state : s.passes[pass].entryStates) use(state.resource, state.state.write);
+            for (const auto& state : s.passes[pass].exitStates) use(state.resource, true);
+            std::sort(resources.begin(), resources.end());
+            resources.erase(std::unique(resources.begin(), resources.end()), resources.end());
+            for (const auto resource : resources) kept[resource] = 1;
+            std::erase_if(resources, [&](uint32_t resource) { return seen[resource] == 1; });
+            for (const auto resource : resources) ++m_uses[resource];
+        }
+        m_left = m_uses;
+    }
+    // Whether the pass's new resources keep the sum of the heaps' peaks within `bytes`.
+    bool Fits(uint32_t pass, uint64_t bytes) {
+        for (auto& heap : m_heaps) heap.growth = 0;
+        uint64_t growth = 0;
+        for (const auto resource : m_byPass[pass]) if (m_left[resource] == m_uses[resource]) {
+            m_heaps[m_heap[resource]].growth += m_transients[resource].bytes;
+            growth += m_transients[resource].bytes;
+        }
+        uint64_t peak = 0;
+        for (const auto& heap : m_heaps) peak += (std::max)(heap.peak, heap.live + heap.growth);
+        return !growth || peak <= bytes;
+    }
+    // Starts the lifetimes of what the pass is the first to use.
+    void Begin(uint32_t pass) {
+        for (const auto resource : m_byPass[pass]) if (m_left[resource] == m_uses[resource]) m_heaps[m_heap[resource]].live += m_transients[resource].bytes;
+        for (auto& heap : m_heaps) heap.peak = (std::max)(heap.peak, heap.live);
+    }
+    // Ends the lifetimes of what no later pass uses.
+    void End(uint32_t pass) {
+        for (const auto resource : m_byPass[pass]) if (!--m_left[resource]) m_heaps[m_heap[resource]].live -= m_transients[resource].bytes;
+    }
+    // Runs the passes in an order, from nothing. The heaps keep its peaks.
+    uint64_t Peak(const std::vector<uint32_t>& order) {
+        for (auto& heap : m_heaps) heap = {};
+        m_left = m_uses;
+        for (const auto pass : order) {
+            Begin(pass);
+            End(pass);
+        }
+        m_left = m_uses;
+        uint64_t peak = 0;
+        for (const auto& heap : m_heaps) peak += heap.peak;
+        return peak;
+    }
+
+private:
+    struct Heap {
+        uint64_t live = 0, peak = 0, growth = 0;
+    };
+    const std::vector<CompileTransient>& m_transients;
+    std::vector<std::vector<uint32_t>> m_byPass;
+    std::vector<uint32_t> m_heap, m_uses, m_left;
+    std::vector<Heap> m_heaps;
+};
+// GraphCompileStructure::orderByLevel. `authored` is the order to start from, `successors` what waits for each pass. Returns the order,
+// or `authored` when it would take too much memory all the same.
+std::vector<uint32_t> OrderByLevel(const GraphCompileStructure& s, const std::vector<uint32_t>& authored,
+    const std::vector<std::vector<uint32_t>>& successors, Schedule& result) {
+    std::vector<uint32_t> rank(authored.size()), waits(authored.size()), chain(authored.size());
+    for (uint32_t i = 0; i < authored.size(); ++i) rank[authored[i]] = i;
+    for (const auto& after : successors) for (const auto pass : after) ++waits[pass];
+    compiler::ComputeCriticality(authored, [&](uint32_t i) -> const auto& { return successors[i]; },
+        [&](uint32_t i) { return chain[i]; }, [&](uint32_t i, uint32_t value) { chain[i] = value; });
+    TransientMemory memory(s, authored);
+    // The heaps start with the authored peaks: what another order adds counts, not where it adds it.
+    result.authoredTransientPeak = memory.Peak(authored);
+    const auto budget = result.authoredTransientPeak + result.authoredTransientPeak / 20;
+    std::vector<uint32_t> order, ready, level, later;
+    order.reserve(authored.size());
+    for (const auto pass : authored) if (!waits[pass]) ready.push_back(pass);
+    const auto kind = [&](uint32_t pass) { return std::pair{s.passes[pass].preferredQueueSlot, s.passes[pass].recordAtExecution}; };
+    while (!ready.empty()) {
+        // The passes with the longest chain behind them get the memory first: the others can wait for a later level.
+        std::sort(ready.begin(), ready.end(), [&](uint32_t l, uint32_t r) { return chain[l] != chain[r] ? chain[l] > chain[r] : rank[l] < rank[r]; });
+        level.clear();
+        later.clear();
+        for (const auto pass : ready) {
+            if (!memory.Fits(pass, budget)) {
+                later.push_back(pass);
+                continue;
+            }
+            memory.Begin(pass);
+            level.push_back(pass);
+        }
+        if (level.empty()) {
+            // Nothing fits. The authored order is the one known to free memory again.
+            const auto first = std::ranges::min_element(later, {}, [&](uint32_t pass) { return rank[pass]; });
+            memory.Begin(*first);
+            level.push_back(*first);
+            later.erase(first);
+        }
+        // Passes of one queue and one way of recording follow each other, starting with those the last level ended with: a change
+        // starts a submission of its own.
+        const auto last = order.empty() ? kind(level.front()) : kind(order.back());
+        std::sort(level.begin(), level.end(), [&](uint32_t l, uint32_t r) {
+            return std::tuple(kind(l) != last, kind(l), rank[l]) < std::tuple(kind(r) != last, kind(r), rank[r]);
+        });
+        ready.swap(later);
+        for (const auto pass : level) {
+            memory.End(pass);
+            order.push_back(pass);
+            for (const auto next : successors[pass]) if (!--waits[next]) ready.push_back(next);
+        }
+    }
+    result.transientPeak = memory.Peak(order);
+    if (result.transientPeak <= budget) return order;
+    result.transientPeak = result.authoredTransientPeak;
+    return authored;
+}
 // Schedule::barrierPositionByPass: a pass starts a wait group when it has to wait for one of the open group.
 std::vector<uint32_t> BarrierPositions(const Schedule& graph) {
     std::vector<uint32_t> waitsFor(graph.batchByPass.size(), UINT32_MAX);  // the latest position in its own batch
@@ -669,9 +801,12 @@ void NormalizeCompileInput(GraphCompileInput& input) {
     std::vector<std::string> keys;
     std::vector<std::string> diagnosticNames;
     std::vector<CompileResourceShape> shapes;
+    std::vector<CompileTransient> transients;
     std::vector<uint64_t> backingGenerations;
     if (!s.resourceShapes.empty() && s.resourceShapes.size() != order.size())
         throw std::invalid_argument("Captured resource shape count mismatch");
+    if (!s.transients.empty() && s.transients.size() != order.size())
+        throw std::invalid_argument("Transient sizes do not match the resources");
     if (!s.diagnosticResourceNames.empty() && s.diagnosticResourceNames.size() != order.size())
         throw std::invalid_argument("Captured diagnostic resource name count mismatch");
     if (!input.backingGenerations.empty() && input.backingGenerations.size() != order.size())
@@ -687,12 +822,14 @@ void NormalizeCompileInput(GraphCompileInput& input) {
         ids.push_back(id); remap[order[i]] = i;
         if (!s.resourceKeys.empty()) keys.emplace_back(key);
         if (!s.resourceShapes.empty()) shapes.push_back(s.resourceShapes[order[i]]);
+        if (!s.transients.empty()) transients.push_back(s.transients[order[i]]);
         if (!s.diagnosticResourceNames.empty()) diagnosticNames.push_back(s.diagnosticResourceNames[order[i]]);
         if (!input.backingGenerations.empty()) backingGenerations.push_back(input.backingGenerations[order[i]]);
     }
     s.resourceIDs = std::move(ids);
     s.resourceKeys = std::move(keys);
     s.resourceShapes = std::move(shapes);
+    s.transients = std::move(transients);
     s.diagnosticResourceNames = std::move(diagnosticNames);
     input.backingGenerations = std::move(backingGenerations);
     for (auto& pass : s.passes) {
@@ -1024,16 +1161,11 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
     if (cancelled.load(std::memory_order_relaxed)) return {};
     result->schedulingEdges = result->edges;
     {
-    BT_ZONE_SCOPE("ORG.FreshCompile.PlacementEdges");
-    for (auto edge : structure.placementEdges) {
-        if (edge.first >= passCount || edge.second >= passCount) throw std::invalid_argument("Invalid alias placement edge");
-        if (edge.first != edge.second) result->schedulingEdges.push_back(edge);
-    }
-    std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
-    result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
-    }
-    {
         BT_ZONE_SCOPE("ORG.FreshCompile.Topology");
+        const auto uniqueEdges = [&] {
+            std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
+            result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
+        };
         const auto sort = [&](auto&& orderOf) {
             m_successors.clear(); m_successors.resize(passCount);
             m_indegrees.assign(passCount, 0);
@@ -1052,6 +1184,7 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                 throw std::runtime_error("Captured dependency graph contains a cycle");
             return topology == compiler::TopologyResult::Complete;
         };
+        // The order is made without the placement edges. Memory is placed for an order, so it must not decide the next one.
         if (!sort([&](uint32_t i) { return structure.passes[i].originalOrder; })) return {};
         // The passes that keep their order follow each other as this order has them. An edge between two of them is one the order
         // above already agrees with, so it adds no cycle, also where an authored edge turns the authored positions around. Passes
@@ -1063,11 +1196,24 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
             if (previous != UINT32_MAX) result->schedulingEdges.emplace_back(previous, pass);
             previous = pass;
         }
-        std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
-        result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
-        if (!sort([&](uint32_t i) {
-                return structure.shuffleSeed ? static_cast<uint32_t>(Shuffled(structure.shuffleSeed, i) >> 32) : structure.passes[i].originalOrder;
-            })) return {};
+        uniqueEdges();
+        std::vector<uint32_t> place(passCount);
+        for (uint32_t i = 0; i < passCount; ++i)
+            place[i] = structure.shuffleSeed ? static_cast<uint32_t>(Shuffled(structure.shuffleSeed, i) >> 32) : structure.passes[i].originalOrder;
+        if (structure.orderByLevel && !structure.shuffleSeed) {
+            BT_ZONE_SCOPE("ORG.FreshCompile.OrderByLevel");
+            if (!structure.transients.empty() && structure.transients.size() != structure.resourceIDs.size())
+                throw std::invalid_argument("Transient sizes do not match the resources");
+            if (!sort([&](uint32_t i) { return structure.passes[i].originalOrder; })) return {};
+            const auto order = OrderByLevel(structure, result->topologicalOrder, m_successors, *result);
+            for (uint32_t i = 0; i < passCount; ++i) place[order[i]] = i;
+        }
+        for (const auto edge : structure.placementEdges) {
+            if (edge.first >= passCount || edge.second >= passCount) throw std::invalid_argument("Invalid alias placement edge");
+            if (edge.first != edge.second) result->schedulingEdges.push_back(edge);
+        }
+        uniqueEdges();
+        if (!sort([&](uint32_t i) { return place[i]; })) return {};
         result->criticality.assign(passCount, 0);
         compiler::ComputeCriticality(result->topologicalOrder,
             [&](uint32_t i) -> const auto& { return m_successors[i]; },
@@ -1358,6 +1504,9 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     mixEdges(s.explicitEdges);
     mixEdges(s.placementEdges);
     mix(s.shuffleSeed);
+    mix(s.orderByLevel);
+    mix(s.transients.size());
+    for (const auto& transient : s.transients) { mix(transient.bytes); mix(transient.heap); }
     mix(s.queues.size());
     for (const auto& queue : s.queues) { mix(queue.backendInstance); mix(queue.active); mix(queue.copyLayoutsCommon); }
     return h;
@@ -1366,7 +1515,8 @@ bool SameCacheStructure(const GraphCompileStructure& a, const GraphCompileStruct
     return a.registryGeneration == b.registryGeneration && a.resourceIDs == b.resourceIDs && a.resourceKeys == b.resourceKeys
         && a.passes == b.passes && a.diagnosticPassNames == b.diagnosticPassNames
         && a.diagnosticResourceNames == b.diagnosticResourceNames && a.explicitEdges == b.explicitEdges
-        && a.placementEdges == b.placementEdges && a.shuffleSeed == b.shuffleSeed && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
+        && a.placementEdges == b.placementEdges && a.shuffleSeed == b.shuffleSeed && a.orderByLevel == b.orderByLevel
+        && a.transients == b.transients && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
 }
 bool SameAnalyzedDependencies(const std::shared_ptr<const DependencyEdges>& a, const std::shared_ptr<const DependencyEdges>& b) {
     return a == b || (a && b && *a == *b);

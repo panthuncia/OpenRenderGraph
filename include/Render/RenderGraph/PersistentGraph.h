@@ -352,6 +352,9 @@ public:
     void SetQueues(std::vector<compiler::CompileQueue> queues);
     // GraphCompileStructure::shuffleSeed.
     void SetShuffleSeed(uint64_t seed);
+    // GraphCompileStructure::orderByLevel and transients (one per slot; the slots past the end have none).
+    void SetOrderByLevel(bool enabled);
+    void SetTransients(std::vector<compiler::CompileTransient> transients);
     void ReplaceBinding(ResourceSlotId slot, BindingVersion binding);
     ResourceSlotId AddSnapshot(std::shared_ptr<const ResourceBindingSnapshot> snapshot,
         const compiler::PreparedBackingState& initial, uint64_t descriptorRevision = 0, uint64_t contentRevision = 0);

@@ -227,8 +227,21 @@ from there through the ledgers.
 
 ## Order and barriers
 
-Passes run in their authored order, as far as their dependencies allow. Passes that conflict on a resource always keep their
-authored order.
+Passes that conflict on a resource always keep their authored order. `OpenRenderGraphSettings::passOrder` says what happens to
+the others:
+
+-   **`PassOrder::Authored`** (default). They run as the host adds them.
+-   **`PassOrder::ByLevel`.** They run level by level. A pass's level is the longest chain of passes it has to wait for. The
+    passes of a level wait together, once, and then overlap on the GPU. It helps any graph with several chains of passes, also
+    one of compute passes only. A graph that is one chain stays as it was.
+    -   Passes of one queue and one way of recording follow each other in a level, so it makes no more submissions.
+    -   The order is made first, and transient memory is placed for it after. A pass that starts early makes its outputs live
+        longer, so a pass whose transients do not fit waits for a later level. The limit is a twentieth more than the authored
+        order needs. If the order still needs more, the graph keeps its authored order. The alias plan's log line gives both
+        (`orderPeakMB`).
+    -   Run the shuffle check below before you turn it on. A use that no pass declares may move.
+
+Both are a function of the graph's structure alone, so recorded command lists stay valid.
 
 -   **Read groups.** Reads of a resource in one layout on one queue share a state step. Its barrier names the stages of all
     of them (`SymbolicStateStep::lastPass`).

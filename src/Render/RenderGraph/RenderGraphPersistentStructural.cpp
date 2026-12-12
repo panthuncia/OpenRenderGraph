@@ -30,6 +30,21 @@ void PublishRepresentationPair(Resource& concrete, const DeviceRegistryEntry& d3
 	concrete.RefreshAPIRepresentationDescriptors(vulkan.id);
 }
 
+// The kind of memory a transient is placed in: buffers, textures that are rendered to, and other textures each have pools of their own.
+uint8_t AliasResourceClass(Resource& concrete) {
+	const auto* texture = dynamic_cast<PixelBuffer*>(&concrete);
+	if (!texture) return 1u;
+	const auto& desc = texture->GetDescription();
+	return (desc.hasRTV || desc.hasDSV) ? 2u : 3u;
+}
+
+// What a placed texture or buffer is created from.
+rhi::ResourceDesc TransientResourceDesc(Resource& concrete) {
+	if (auto* texture = dynamic_cast<PixelBuffer*>(&concrete)) return alias::AliasTextureResourceDesc(texture->GetDescription());
+	auto& buffer = static_cast<BufferBase&>(concrete);
+	return alias::AliasBufferResourceDesc(buffer.GetBufferSize(), buffer.IsUnorderedAccessEnabled(), buffer.GetAccessType());
+}
+
 size_t DescriptionKey(const rhi::ResourceDesc& desc) {
 	size_t key = 0;
 	boost::hash_combine(key, static_cast<uint32_t>(desc.type));
@@ -251,6 +266,23 @@ void RenderGraph::BindUnboundPersistentEntries(persistent::GraphEditTransaction&
 		}
 		BindEntry(state, edit, index);
 	}
+	// The order by level weighs what its early passes keep in memory (GraphCompileStructure::transients).
+	if (runtime::GetOpenRenderGraphSettings().passOrder != runtime::PassOrder::ByLevel) return;
+	auto device = DeviceManager::GetInstance().GetDevice();
+	const bool placesVersions = m_framePlacementEnabled && m_framePlacementEnabled();
+	std::vector<compiler::CompileTransient> transients(state.entries.size());
+	for (uint32_t index = 0; index < state.entries.size(); ++index) {
+		const auto& entry = state.entries[index];
+		const auto version = entry.versioned && placesVersions && !entry.retired && !entry.multiDevice && !entry.versioned->PerFrame()
+			&& !entry.versioned->LateBound() ? entry.versioned->SelectVersion(nullptr) : nullptr;
+		auto* concrete = UnwrapDynamic(entry.versioned ? version ? version->resource.get() : nullptr : entry.resource);
+		if (!IsPersistentAliasCandidate(concrete)) continue;
+		const auto desc = TransientResourceDesc(*concrete);
+		rhi::ResourceAllocationInfo info{};
+		device.GetResourceAllocationInfo(&desc, 1, &info);
+		transients[index] = {info.sizeInBytes, AliasResourceClass(*concrete)};
+	}
+	edit.SetTransients(std::move(transients));
 }
 
 std::shared_ptr<const persistent::SelectedPublication> RenderGraph::BuildPersistentStructural(persistent::GraphEditTransaction& edit) {
@@ -911,6 +943,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		if (const auto found = candidateByConcrete.find(concrete); found != candidateByConcrete.end()) return found->second;
 		Candidate c;
 		c.concrete = concrete;
+		c.resourceClass = AliasResourceClass(*concrete);
 		if (version) {
 			c.version = std::move(version);
 			c.versionedEntry = slot.index;
@@ -920,12 +953,10 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		if (auto* texture = dynamic_cast<PixelBuffer*>(concrete)) {
 			const auto& d = texture->GetDescription();
 			c.texture = true;
-			c.resourceClass = (d.hasRTV || d.hasDSV) ? 2u : 3u;
 			c.manualPool = d.aliasingPoolID;
 			desc = alias::AliasTextureResourceDesc(d);
 		} else {
 			auto* buffer = static_cast<BufferBase*>(concrete);
-			c.resourceClass = 1u;
 			c.manualPool = buffer->GetAliasingPoolHint();
 			desc = alias::AliasBufferResourceDesc(buffer->GetBufferSize(), buffer->IsUnorderedAccessEnabled(), buffer->GetAccessType());
 		}
@@ -1785,14 +1816,19 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		WriteVramUsageDebugDump(state.frameIndex);
 	}
 	if (rematerialized) basic_telemetry::AddCounter("ORG.Persistent.AliasRematerializations", static_cast<int64_t>(rematerialized));
+	// How many times the graph's passes wait for earlier ones (Schedule::barrierPositionByPass).
+	size_t waitGroups = 0;
+	for (uint32_t p = 0; p < graph.barrierPositionByPass.size(); ++p) waitGroups += graph.barrierPositionByPass[p] == graph.positionByPass[p];
 	if (logging || state.aliasPlans <= 2 || rematerialized)
 		spdlog::info("Persistent alias plan #{}: epoch={} inHostStream={} candidates={} placed={} excluded={} pools={} overlapPairs={} "
 			"orderings={} rematerialized={} standalone={} independentMB={:.2f} requiredMB={:.2f} reservedMB={:.2f} rebuild={} "
-			"framePlacement={} framePlaced={} framePlacedMB={:.2f} frameWithheld={} frameOwnPath={} frameMoved={} frameFitted={}",
+			"framePlacement={} framePlaced={} framePlacedMB={:.2f} frameWithheld={} frameOwnPath={} frameMoved={} frameFitted={} "
+			"passes={} batches={} waitGroups={} orderPeakMB={:.2f}/{:.2f}",
 			state.aliasPlans, m_passEpochFilter, PassEpochInHostStream(), candidates.size(), placed, excludedCount, byPool.size(),
 			overlapPairs, edges.size(), rematerialized, standalone, independentBytes / (1024.0 * 1024.0), requiredBytes / (1024.0 * 1024.0),
 			reservedBytes / (1024.0 * 1024.0), changed, framePlacement ? framePlacement->Id() : 0, framePlacedCount,
-			framePlacedBytes / (1024.0 * 1024.0), frameWithheld, frameOwnPath, frameMoved, frameFitted);
+			framePlacedBytes / (1024.0 * 1024.0), frameWithheld, frameOwnPath, frameMoved, frameFitted,
+			nextRank, graph.batches.size(), waitGroups, graph.transientPeak / (1024.0 * 1024.0), graph.authoredTransientPeak / (1024.0 * 1024.0));
 	// Which queue slots this epoch's batches use, once per plan under logging: with inHostStream, which of them are in the host's stream.
 	if (logging) {
 		std::vector<uint32_t> queues;

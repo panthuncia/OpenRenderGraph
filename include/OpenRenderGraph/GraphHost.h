@@ -658,7 +658,7 @@ public:
 		// Epochs that may run more than once a frame. A resource several epochs use spans the whole slot of a repeated epoch
 		// at either end of its lifetime. Epochs given several tickets ahead (SetEpochTicketsAhead) count as repeated too.
 		std::vector<uint32_t> repeatedEpochs;
-		// Beam search instead of the greedy sweep line.
+		// Beam search instead of the greedy packings.
 		bool beamSearch = false;
 		// One log line per resource and per epoch slot with each new layout. Also a memory breakdown every memoryLogSeconds: each
 		// frame placement heap (reserved against packed bytes, generation, what holds it), the frame arena and the shared pools.

@@ -101,6 +101,11 @@ struct CompileQueue {
     bool copyLayoutsCommon = false;
     bool operator==(const CompileQueue&) const = default;
 };
+struct CompileTransient {
+    uint64_t bytes = 0;  // 0: the memory is the resource's own
+    uint32_t heap = 0;   // Only resources of one heap can use each other's memory.
+    bool operator==(const CompileTransient&) const = default;
+};
 struct GraphCompileStructure {
     uint64_t generation = 0;
     uint64_t registryGeneration = 0;
@@ -124,6 +129,14 @@ struct GraphCompileStructure {
     // 0: passes run in authored order as far as their dependencies allow. Otherwise the passes that nothing orders are shuffled, by
     // this seed. A graph that gives another result then has a dependency it does not declare (OpenRenderGraphSettings::passShuffleSeed).
     uint64_t shuffleSeed = 0;
+    // False: passes run in authored order. True: level by level, where a pass's level is the longest chain of passes it has to wait
+    // for. The barriers of a level are made once, so the GPU runs what nothing orders at the same time
+    // (OpenRenderGraphSettings::passOrder).
+    bool orderByLevel = false;
+    // The memory each resource takes from the first pass that uses it to the last. One per ID, or empty when nothing is transient.
+    // The order by level runs a pass early only where its resources fit: it may take a twentieth more memory than the authored order.
+    // That much is in the noise of how transients are packed, and more would have to be paid for by the work it lets overlap.
+    std::vector<CompileTransient> transients;
     bool operator==(const GraphCompileStructure&) const = default;
 };
 using DependencyEdges = std::vector<std::pair<uint32_t, uint32_t>>;
@@ -219,6 +232,9 @@ struct Schedule {
     DependencyEdges schedulingEdges;
     std::vector<uint32_t> topologicalOrder;
     std::vector<uint32_t> criticality;
+    // The most transient memory in use at once (GraphCompileStructure::transients), summed over the heaps, in authored order and in
+    // this one, if every byte no pass needs any more is used again. Zero unless the passes are ordered by level.
+    uint64_t authoredTransientPeak = 0, transientPeak = 0;
     std::vector<SymbolicBatch> batches;
     // Dense execution placement produced once by the compiler. Admission must
     // not rebuild these graph-structural lookup tables for every frame.

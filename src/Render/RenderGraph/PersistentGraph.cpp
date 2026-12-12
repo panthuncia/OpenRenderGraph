@@ -395,6 +395,7 @@ ResourceSlotId GraphEditTransaction::AddResource(compiler::CompileResourceShape 
         (*page)[i % BindingTable::PageSize] = std::move(empty);
         m_bindings.m_pages[i / BindingTable::PageSize] = page;
         structure.resourceShapes[i] = shape;
+        if (!structure.transients.empty()) structure.transients[i] = {};
         EditLogical().resourceActive[i] = 1;
         EditLogical().nativeContracts[i].reset();
         if (i < EditLogical().groupBySlot.size()) EditLogical().groupBySlot[i] = LogicalGraph::NoGroup;
@@ -406,6 +407,7 @@ ResourceSlotId GraphEditTransaction::AddResource(compiler::CompileResourceShape 
     ResourceSlotId slot{m_bindings.m_size++, 1};
     structure.resourceIDs.push_back(uint64_t{slot.index} + 1);
     structure.resourceShapes.push_back(shape);
+    if (!structure.transients.empty()) structure.transients.emplace_back();
     EditLogical().resourceActive.push_back(1);
     EditLogical().nativeContracts.emplace_back();
     EditLogical().groupBySlot.resize(EditLogical().resourceActive.size(), LogicalGraph::NoGroup);
@@ -752,6 +754,17 @@ void GraphEditTransaction::SetQueues(std::vector<compiler::CompileQueue> queues)
 void GraphEditTransaction::SetShuffleSeed(uint64_t seed) {
     MutationGuard mutation{m_failed};
     if (m_logical->declarations.shuffleSeed != seed) EditStructure().shuffleSeed = seed;
+}
+void GraphEditTransaction::SetOrderByLevel(bool enabled) {
+    MutationGuard mutation{m_failed};
+    if (m_logical->declarations.orderByLevel != enabled) EditStructure().orderByLevel = enabled;
+}
+void GraphEditTransaction::SetTransients(std::vector<compiler::CompileTransient> transients) {
+    MutationGuard mutation{m_failed};
+    const auto& structure = m_logical ? m_logical->declarations : m_base->logical->declarations;
+    Require(transients.size() <= structure.resourceIDs.size(), "More transient sizes than resources");
+    if (!transients.empty()) transients.resize(structure.resourceIDs.size());
+    if (structure.transients != transients) EditStructure().transients = std::move(transients);
 }
 void GraphEditTransaction::AddPlacementOrdering(PassId before, PassId after) {
     MutationGuard mutation{m_failed};
@@ -1321,11 +1334,13 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
             std::vector<uint32_t> dense(input.structure.resourceIDs.size(),UINT32_MAX);
             std::vector<uint64_t> identities;
             std::vector<compiler::CompileResourceShape> shapes;
+            std::vector<compiler::CompileTransient> transients;
             for (uint32_t i = 0; i < dense.size(); ++i) {
                 if (!m_logical->resourceActive.at(i) || canonical[i] != i) continue;
                 dense[i] = static_cast<uint32_t>(identities.size());
                 identities.push_back(input.structure.resourceIDs[i]);
                 shapes.push_back(input.structure.resourceShapes[i]);
+                if (!input.structure.transients.empty()) transients.push_back(input.structure.transients[i]);
             }
             auto lower = [&](uint32_t& resource) {
                 Require(resource < dense.size() && dense[resource] != UINT32_MAX, "Declaration references retired resource");
@@ -1337,6 +1352,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
             }
             input.structure.resourceIDs = std::move(identities);
             input.structure.resourceShapes = std::move(shapes);
+            input.structure.transients = std::move(transients);
             input.structure.resourceKeys.clear();
             input.structure.diagnosticResourceNames.clear();
         }

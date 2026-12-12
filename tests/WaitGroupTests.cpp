@@ -320,7 +320,13 @@ void RandomGraphs() {
 		}
 		// Every other graph shuffled: CheckConflicts then has the conflicting passes in authored order, and the barriers cover the new one.
 		if (iteration % 2) graph.input.structure.shuffleSeed = seeds();
+		// The same for the order by level, under a limit on memory.
+		else if (iteration % 8 >= 4) {
+			graph.input.structure.orderByLevel = true;
+			for (uint32_t i = 0; i < 8; ++i) graph.input.structure.transients.push_back({random() % 3 * 1024, random() % 2});
+		}
 		const auto& schedule = graph.Compile();
+		CHECK(schedule.transientPeak <= schedule.authoredTransientPeak + schedule.authoredTransientPeak / 20);
 		for (const auto& step : schedule.states.steps) shared += step.lastPass != step.pass;
 		for (uint32_t pass = 0; pass < schedule.positionByPass.size(); ++pass) hoisted += schedule.barrierPositionByPass[pass] != schedule.positionByPass[pass];
 		size_t batches = 0;
@@ -447,6 +453,104 @@ void KeptOrder() {
 	CHECK(moved > 100);
 }
 
+// What can run at once runs together: the order by level puts independent chains side by side, however they are authored.
+void LevelOrder() {
+	Graph graph;
+	for (uint32_t chain = 0; chain < 3; ++chain) {
+		const auto a = graph.Resource(), b = graph.Resource();
+		graph.Pass({{a, kTarget}});
+		graph.Pass({{a, kPixel}, {b, kTarget}});
+		graph.Pass({{b, kPixel}, {graph.Resource(), kTarget}});
+	}
+	graph.input.structure.orderByLevel = true;
+	const auto& schedule = graph.Compile();
+	CHECK((schedule.topologicalOrder == std::vector<uint32_t>{0, 3, 6, 1, 4, 7, 2, 5, 8}));
+	CHECK((schedule.barrierPositionByPass == std::vector<uint32_t>{0, 3, 6, 0, 3, 6, 0, 3, 6}));
+
+	// Passes recorded another way go last in one level and first in the next: the two levels share their batches.
+	for (const auto pass : {3u, 4u, 5u}) graph.input.structure.passes[pass].recordAtExecution = true;
+	const auto& recorded = graph.Compile();
+	CHECK((recorded.topologicalOrder == std::vector<uint32_t>{0, 6, 3, 4, 1, 7, 2, 8, 5}) && recorded.batches.size() == 4);
+
+	// Memory is placed for an order, and that order stays the one the compiler makes.
+	graph.input.structure.placementEdges = {{1, 8}, {7, 5}};
+	CHECK(graph.Compile().topologicalOrder == (std::vector<uint32_t>{0, 6, 3, 4, 1, 7, 2, 8, 5}));
+}
+
+// A graph of compute passes gains the same, on one queue or two.
+void LevelOrderCompute() {
+	Graph graph;
+	const auto buffer = [&] { return graph.Resource({1, 1, false}); };
+	for (uint32_t chain = 0; chain < 4; ++chain) {
+		const auto a = buffer(), b = buffer();
+		graph.Pass({{a, kWrite}});
+		graph.Pass({{a, kCompute}, {b, kWrite}});
+		graph.Pass({{b, kCompute}, {buffer(), kWrite}});
+	}
+	const auto groups = [](const Schedule& schedule) {
+		uint32_t count = 0;
+		for (uint32_t pass = 0; pass < schedule.positionByPass.size(); ++pass) count += schedule.barrierPositionByPass[pass] == schedule.positionByPass[pass];
+		return count;
+	};
+	size_t batches = 0;
+	const auto authored = graph.Compile();
+	CHECK(groups(authored) == 9 && authored.authoredTransientPeak == 0 && BarriersCover(authored, batches));
+	graph.input.structure.orderByLevel = true;
+	CHECK(groups(graph.Compile()) == 3 && BarriersCover(graph.Compile(), batches));
+	// The passes of each queue follow each other in a level, so the batches stay few.
+	graph.input.structure.queues = {{0, true}, {0, true}};
+	for (uint32_t pass = 6; pass < 12; ++pass) {
+		graph.input.structure.passes[pass].compatibleQueueSlots = {1};
+		graph.input.structure.passes[pass].preferredQueueSlot = 1;
+	}
+	CHECK(graph.Compile().batches.size() == 4 && BarriersCover(graph.Compile(), batches));
+}
+
+// An early pass keeps what it makes in memory until it is used.
+void LevelOrderMemory() {
+	const auto chains = [](uint64_t bytes) {
+		Graph graph;
+		const auto target = graph.Resource();
+		for (uint32_t chain = 0; chain < 4; ++chain) {
+			const auto a = graph.Resource();
+			graph.Pass({{a, kTarget}});
+			graph.Pass({{a, kPixel}, {target, kTarget}});
+		}
+		graph.input.structure.orderByLevel = true;
+		graph.input.structure.transients.assign(graph.input.structure.resourceIDs.size(), {bytes});
+		graph.input.structure.transients[target].bytes = 100 * bytes;
+		return graph;
+	};
+	// Four small ones side by side are within the limit.
+	auto fits = chains(1);
+	const auto& together = fits.Compile();
+	CHECK(together.authoredTransientPeak == 101 && together.transientPeak == 104 && Before(together, 6, 1));
+	// Four large ones are not, so each waits until the one before it is done with its memory.
+	auto one = chains(100);
+	one.input.structure.transients[0] = {};
+	const auto& single = one.Compile();
+	CHECK(single.authoredTransientPeak == 100 && single.transientPeak == 100 && Before(single, 1, 2) && Before(single, 5, 6));
+	// A large one that comes later, on top of the early ones: the order goes back to the authored one.
+	auto large = chains(1);
+	large.input.structure.transients[0].bytes = 10;
+	const auto& held = large.Compile();
+	CHECK(held.authoredTransientPeak == 11 && held.transientPeak == 11 && !Before(held, 2, 1) && !Before(held, 4, 3));
+	// Memory of one heap does not make up for that of another: the four and the target's are separate here.
+	auto apart = chains(1);
+	apart.input.structure.transients[0] = {100, 1};
+	CHECK(apart.Compile().authoredTransientPeak == 101 && apart.Compile().transientPeak == 104);
+	// What is read before it is written keeps its memory to itself, whatever the order.
+	auto kept = chains(100);
+	kept.input.structure.transients[0] = {};
+	for (auto& pass : kept.input.structure.passes) if (pass.entryStates.size() == 1) pass.entryStates[0].state = kPixel, pass.accesses[0].write = false;
+	CHECK(kept.Compile().authoredTransientPeak == 0);
+	// The sizes stay with their resources, whatever order a host lists those in.
+	auto listed = chains(100);
+	listed.input.structure.transients[0] = {};
+	std::reverse(listed.input.structure.resourceIDs.begin(), listed.input.structure.resourceIDs.end());
+	CHECK(listed.Compile().authoredTransientPeak == 100 && !listed.input.structure.transients.back().bytes);
+}
+
 // The checks refuse what they are there to find.
 void BrokenPlans() {
 	Graph graph;
@@ -475,6 +579,9 @@ int main() {
 	TransientBuffers();
 	RandomGraphs();
 	KeptOrder();
+	LevelOrder();
+	LevelOrderCompute();
+	LevelOrderMemory();
 	BrokenPlans();
 	if (failures) return 1;
 	std::puts("wait groups: ok");
