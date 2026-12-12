@@ -1430,30 +1430,8 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			independentBytes += c.sizeBytes;
 			items.push_back({c.sizeBytes, c.alignment, c.firstUse, c.lastUse, c.concrete->GetGlobalResourceID()});
 		}
-		auto packed = packingStrategy == AutoAliasPackingStrategy::BranchAndBound
-			? alias::PackBeamSearch(items) : alias::PackGreedySweepLine(items);
-		if (packingStrategy == AutoAliasPackingStrategy::GreedySweepLine && members.size() > 1) {
-			// The sweep places in this order, so among resources that start together the ones placed first take the low
-			// offsets. Placing the longest-lived first keeps the memory the others free as one range rather than split around
-			// a survivor: path tracing's culling frontiers, freed before the scene build, then hold its scratch and CLAS
-			// arena. Neither order wins everywhere, so the smaller heap is kept.
-			std::vector<size_t> order(members.size());
-			for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-			std::stable_sort(order.begin(), order.end(), [&](size_t l, size_t r) {
-				const auto& a = items[l]; const auto& b = items[r];
-				if (a.firstUse != b.firstUse) return a.firstUse < b.firstUse;
-				if (a.lastUse != b.lastUse) return a.lastUse > b.lastUse;
-				return a.sizeBytes > b.sizeBytes;
-			});
-			std::vector<alias::PackingItem> reordered(items.size());
-			for (size_t i = 0; i < order.size(); ++i) reordered[i] = items[order[i]];
-			const auto longestFirst = alias::PackGreedySweepLine(reordered);
-			if (longestFirst.heapEnd < packed.heapEnd) {
-				packed.heapEnd = longestFirst.heapEnd;
-				packed.alignment = longestFirst.alignment;
-				for (size_t i = 0; i < order.size(); ++i) packed.offsets[order[i]] = longestFirst.offsets[i];
-			}
-		}
+		const auto packed = packingStrategy == AutoAliasPackingStrategy::BranchAndBound
+			? alias::PackBeamSearch(items) : alias::PackGreedy(items);
 		for (size_t i = 0; i < members.size(); ++i) candidates[members[i]].offset = packed.offsets[i];
 		const uint64_t heapEnd = packed.heapEnd, poolAlignment = packed.alignment;
 		requiredBytes += heapEnd;

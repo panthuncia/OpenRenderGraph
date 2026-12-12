@@ -23,6 +23,8 @@ void CheckValid(const std::vector<PackingItem>& items, const PackingResult& resu
 			ENSURE(!(lifetimes && bytes));
 		}
 	}
+	// The result's alignment is the strictest of the items'.
+	for (const auto& item : items) ENSURE(result.alignment >= item.alignment);
 }
 } // namespace
 
@@ -34,7 +36,19 @@ int main() {
 		CheckValid(items, greedy);
 		ENSURE(greedy.heapEnd == 384);
 	}
-	// Random pools: both strategies are valid, and the beam search is never worse than the greedy sweep it starts from.
+	// The sweep places the early items before it sees the large ones, which then fit in no free range. PackGreedy reaches the
+	// most memory alive at once here (824 units, at 17).
+	{
+		const std::vector<PackingItem> items{{135, 1, 3, 16, 1}, {101, 1, 8, 24, 2}, {101, 1, 9, 17, 3}, {135, 1, 12, 15, 4},
+			{40, 1, 12, 21, 5}, {192, 1, 15, 17, 6}, {255, 1, 17, 21, 7}, {135, 1, 17, 21, 8}};
+		const auto sweep = PackGreedySweepLine(items);
+		const auto packed = PackGreedy(items);
+		CheckValid(items, packed);
+		ENSURE(sweep.heapEnd > 824);
+		ENSURE(packed.heapEnd == 824);
+	}
+	// Random pools: every strategy is valid, the greedy result is never larger than a sweep, and the beam search is never
+	// larger than the greedy result it starts from.
 	std::mt19937 rng(7);
 	for (int run = 0; run < 200; ++run) {
 		std::vector<PackingItem> items(1 + rng() % 24);
@@ -46,10 +60,13 @@ int main() {
 			return a.firstUse != b.firstUse ? a.firstUse < b.firstUse : a.sizeBytes > b.sizeBytes;
 		});
 		const auto greedy = PackGreedySweepLine(items);
+		const auto best = PackGreedy(items);
 		const auto beam = PackBeamSearch(items);
 		CheckValid(items, greedy);
+		CheckValid(items, best);
 		CheckValid(items, beam);
-		ENSURE(beam.heapEnd <= greedy.heapEnd);
+		ENSURE(best.heapEnd <= greedy.heapEnd);
+		ENSURE(beam.heapEnd <= best.heapEnd);
 	}
 	// Frame arena ranges: spans that do not overlap share bytes; overlapping spans stack; one lane shares whatever its span.
 	{

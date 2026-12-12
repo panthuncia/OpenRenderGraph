@@ -72,6 +72,75 @@ PackingResult PackGreedySweepLine(std::span<const PackingItem> items) {
 	return result;
 }
 
+PackingResult PackLowestOffset(std::span<const PackingItem> items, std::span<const size_t> order) {
+	PackingResult result;
+	result.offsets.resize(items.size());
+	std::vector<size_t> placed; // Item indices, sorted by offset.
+	placed.reserve(items.size());
+	for (const auto index : order) {
+		const auto& item = items[index];
+		uint64_t start = 0;
+		for (const auto other : placed) {
+			if (!LifetimesOverlap(item, items[other])) continue;
+			if (start + item.sizeBytes <= result.offsets[other]) break;
+			start = (std::max)(start, AlignUp(result.offsets[other] + items[other].sizeBytes, item.alignment));
+		}
+		result.offsets[index] = start;
+		result.heapEnd = (std::max)(result.heapEnd, start + item.sizeBytes);
+		result.alignment = (std::max)(result.alignment, item.alignment);
+		placed.insert(std::upper_bound(placed.begin(), placed.end(), start,
+			[&](uint64_t value, size_t other) { return value < result.offsets[other]; }), index);
+	}
+	return result;
+}
+
+PackingResult PackGreedy(std::span<const PackingItem> items) {
+	auto best = PackGreedySweepLine(items);
+	if (items.size() < 2) return best;
+	// No packing is smaller than the most memory alive at once. Lifetimes that reach it start at some item's first use.
+	uint64_t live = 0;
+	for (const auto& at : items) {
+		uint64_t sum = 0;
+		for (const auto& item : items)
+			if (item.firstUse <= at.firstUse && at.firstUse <= item.lastUse) sum += item.sizeBytes;
+		live = (std::max)(live, sum);
+	}
+	std::vector<size_t> order(items.size());
+	auto sorted = [&](auto before) {
+		for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+		std::stable_sort(order.begin(), order.end(), [&](size_t l, size_t r) { return before(items[l], items[r]); });
+	};
+	auto span = [](const PackingItem& item) { return uint64_t{item.lastUse} - item.firstUse + 1; };
+	if (best.heapEnd > live) {
+		// Among items that start together the sweep gives the first ones the low offsets. With the longest-lived first, the
+		// memory the others free stays one range and is not split around a survivor.
+		sorted([](const auto& a, const auto& b) {
+			if (a.firstUse != b.firstUse) return a.firstUse < b.firstUse;
+			if (a.lastUse != b.lastUse) return a.lastUse > b.lastUse;
+			return a.sizeBytes > b.sizeBytes;
+		});
+		std::vector<PackingItem> reordered(items.size());
+		for (size_t i = 0; i < order.size(); ++i) reordered[i] = items[order[i]];
+		const auto packed = PackGreedySweepLine(reordered);
+		if (packed.heapEnd < best.heapEnd) {
+			best.heapEnd = packed.heapEnd;
+			for (size_t i = 0; i < order.size(); ++i) best.offsets[order[i]] = packed.offsets[i];
+		}
+	}
+	// The sweep decides where an early item goes before it has seen the large ones that follow, and they may then fit in no
+	// free range. Placing the items that are hardest to fit first avoids that.
+	auto lowest = [&](auto before) {
+		if (best.heapEnd <= live) return;
+		sorted(before);
+		auto packed = PackLowestOffset(items, order);
+		if (packed.heapEnd < best.heapEnd) best = std::move(packed);
+	};
+	lowest([](const auto& a, const auto& b) { return a.sizeBytes > b.sizeBytes; });
+	lowest([&](const auto& a, const auto& b) { return a.sizeBytes * span(a) > b.sizeBytes * span(b); });
+	lowest([&](const auto& a, const auto& b) { return span(a) != span(b) ? span(a) > span(b) : a.sizeBytes > b.sizeBytes; });
+	return best;
+}
+
 PackingResult PackBeamSearch(std::span<const PackingItem> items) {
 	constexpr size_t kBeamWidth = 24;
 	constexpr size_t kStartsPerState = 8;
@@ -82,7 +151,7 @@ PackingResult PackBeamSearch(std::span<const PackingItem> items) {
 		uint64_t heapSize = 0;
 		double score = 0.0;
 	};
-	auto best = PackGreedySweepLine(items);
+	auto best = PackGreedy(items);
 	// Place the heaviest items first, by size times lifetime. They constrain the layout the most.
 	std::vector<size_t> order(items.size());
 	for (size_t i = 0; i < order.size(); ++i) order[i] = i;

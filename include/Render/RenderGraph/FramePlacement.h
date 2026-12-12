@@ -104,7 +104,7 @@ struct FramePlacementInputs {
 	// epoch at its ends.
 	std::vector<uint32_t> repeatedEpochs;
 	std::vector<std::shared_ptr<const PlacementSummary>> summaries;
-	// Beam search instead of the greedy sweep line (alias::PackBeamSearch).
+	// Beam search instead of the greedy packings (alias::PackBeamSearch).
 	bool beamSearch = false;
 };
 

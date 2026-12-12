@@ -193,28 +193,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		std::vector<alias::PackingItem> items;
 		items.reserve(members.size());
 		for (const auto* entry : members) items.push_back({entry->size, entry->alignment, entry->frameFirst, entry->frameLast, entry->key});
-		auto packed = inputs.beamSearch ? alias::PackBeamSearch(items) : alias::PackGreedySweepLine(items);
-		if (!inputs.beamSearch && members.size() > 1) {
-			// As the planner does: placing the longest-lived first among resources that start together can leave the free
-			// memory in one range. The smaller result is kept.
-			std::vector<size_t> sorted(items.size());
-			for (size_t i = 0; i < sorted.size(); ++i) sorted[i] = i;
-			std::stable_sort(sorted.begin(), sorted.end(), [&](size_t l, size_t r) {
-				const auto& a = items[l];
-				const auto& b = items[r];
-				if (a.firstUse != b.firstUse) return a.firstUse < b.firstUse;
-				if (a.lastUse != b.lastUse) return a.lastUse > b.lastUse;
-				return a.sizeBytes > b.sizeBytes;
-			});
-			std::vector<alias::PackingItem> reordered(items.size());
-			for (size_t i = 0; i < sorted.size(); ++i) reordered[i] = items[sorted[i]];
-			const auto longestFirst = alias::PackGreedySweepLine(reordered);
-			if (longestFirst.heapEnd < packed.heapEnd) {
-				packed.heapEnd = longestFirst.heapEnd;
-				packed.alignment = longestFirst.alignment;
-				for (size_t i = 0; i < sorted.size(); ++i) packed.offsets[sorted[i]] = longestFirst.offsets[i];
-			}
-		}
+		const auto packed = inputs.beamSearch ? alias::PackBeamSearch(items) : alias::PackGreedy(items);
 		if (packed.heapEnd == 0) continue;
 		Block block;
 		block.backendMask = group.first;
