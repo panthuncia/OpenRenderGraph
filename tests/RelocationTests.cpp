@@ -529,6 +529,65 @@ int RunReplica(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime)
     return 0;
 }
 
+// A, B and C hold the same contents: each is the last one moved, by a new resource or in place. All their recordings run. Then a
+// strict move puts D in the place of C, and none of them may run any more: what A's recording writes would be lost as surely as what
+// C's writes.
+int RunChain(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool inPlace) {
+    SourceScope source;
+    Scene scene(device, runtime, {.revisions = true});
+    std::vector<std::shared_ptr<const org::GraphHost::EpochRecording>> old;
+    std::vector<std::shared_ptr<const org::BackingVersion>> versions;
+    const auto note = [&] {
+        const auto current = scene.history.Current();
+        versions.push_back(Backed(current->resource).CaptureBackingVersion());
+        old.push_back(scene.Record(current));
+        return old.back() != nullptr;
+    };
+    CHECK(note());
+    if (const int line = Warm(scene, old[0])) return line;
+    const auto serial = org::BackingVersion::StrictSerial();
+    for (const char* name : {"history.b", "history.c"}) {
+        if (inPlace) {
+            const auto current = scene.history.Current();
+            Backed(current->resource).SetRelocationClass(org::relocation::Class::ReadOnly);
+            auto move = org::relocation::MakeGraphRelocation(current->resource, org::relocation::Source::Owner);
+            CHECK(move);
+            source->offers.push_back(std::move(*move));
+        } else {
+            source->offers.push_back(MakeMove(scene.history, scene.history.Make(name), false));
+        }
+        scene.Seal();
+        CHECK(source->results.size() == 1 && !source->results[0].skipped);
+        CHECK(note());
+    }
+    CHECK(org::BackingVersion::StrictSerial() == serial);
+    // All three, the newest last: these runs write, which a sealed replica's never do, so each is checked only for being let through.
+    for (const auto& recording : old) {
+        CHECK(scene.Run(recording).ran);
+        scene.Seal();
+    }
+    CHECK(versions[0]->State() == org::VersionState::Replica && versions[1]->State() == org::VersionState::Replica);
+    CHECK(versions[2]->State() == org::VersionState::Current);
+    const auto last = scene.history.Make("history.d");
+    CHECK(Backed(last->resource).PrepareBackingVersion());
+    const auto fresh = scene.Record(last);
+    CHECK(fresh);
+    source->offers.push_back(MakeMove(scene.history, last, true));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    for (size_t i = 0; i < old.size(); ++i) {
+        const bool ran = scene.Run(old[i]).ran;
+        if (ran) std::fprintf(stderr, "chain: the recording of %c still runs\n", static_cast<char>('A' + i));
+        CHECK(!ran && !versions[i]->MaySubmit() && versions[i]->MovedAway());
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK(scene.Run(fresh).Exact());
+        scene.Seal();
+    }
+    CHECK(StateOf(last->resource) == org::VersionState::Current);
+    return 0;
+}
+
 // A commit whose queues can be told to fail. Only the commit sees them: the graphs and the copy batch use the host's own.
 struct FaultyCommit {
     static inline bool failWait = false, noProgress = false;
@@ -896,6 +955,23 @@ int RunImportVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     const auto after = org::PublicationBindingBundle::Capture(*imported);
     CHECK(after && after->backingVersion != before->backingVersion && after->backingVersion->State() == org::VersionState::Current);
     CHECK(after->allocationOwner != before->allocationOwner && after->backingGeneration != before->backingGeneration);
+
+    // A re-version: another import takes its place. Nobody held a version of either, so nothing but the resources themselves can say
+    // which one was left behind.
+    auto left = org::ExternalBufferResource::CreateShared(make("import.c"), kBytes);
+    auto taken = org::ExternalBufferResource::CreateShared(make("import.d"), kBytes);
+    org::relocation::Relocation again;
+    again.resource = left;
+    again.copyTarget = taken;
+    again.adopt = [] { return true; };
+    source->offers.push_back(std::move(again));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    const auto leftVersion = left->CaptureBackingVersion(), takenVersion = taken->CaptureBackingVersion();
+    CHECK(leftVersion->State() == org::VersionState::Replica && leftVersion->MaySubmit());
+    CHECK(takenVersion->State() == org::VersionState::Current && takenVersion->Compatibility() == leftVersion->Compatibility());
+    // An import's version can't stay private: nobody but its users holds it.
+    CHECK(!taken->PrepareBackingVersion());
     return 0;
 }
 
@@ -908,13 +984,13 @@ int TestStates() {
     CHECK(!replica->Advance(State::Abandoned) && !replica->Advance(State::Prepared));
     CHECK(replica->Advance(State::Replica) && replica->MaySubmit() && replica->MovedAway());
     CHECK(org::BackingVersion::StrictSerial() == serial);
-    CHECK(replica->Advance(State::Revoked) && !replica->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 1);
-    CHECK(!replica->Advance(State::Current) && !replica->Advance(State::Replica));
+    // Only a strict move revokes, and then every version of the generation.
+    CHECK(!replica->Advance(State::Revoked) && !replica->Advance(State::Current) && !replica->Advance(State::Replica) && replica->MaySubmit());
     auto published = made(State::Prepared);
     CHECK(!published->MaySubmit() && !published->MovedAway() && !published->Advance(State::Replica) && !published->Advance(State::Revoked));
-    CHECK(published->Advance(State::Current) && published->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 1);
+    CHECK(published->Advance(State::Current) && published->MaySubmit() && org::BackingVersion::StrictSerial() == serial);
     auto abandoned = made(State::Prepared);
-    CHECK(abandoned->Advance(State::Abandoned) && !abandoned->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 2);
+    CHECK(abandoned->Advance(State::Abandoned) && !abandoned->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 1);
     CHECK(!abandoned->Advance(State::Current));
     return 0;
 }
@@ -949,6 +1025,8 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
+    run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
+    run("a strict move ends a chain of moves in place", [&] { return RunChain(device, runtime, true); });
     run("a moved buffer gets a pair of its own", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
     run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });

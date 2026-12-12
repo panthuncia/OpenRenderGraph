@@ -348,14 +348,20 @@ bool BackingVersion::Advance(VersionState next) const noexcept {
     auto state = m_state.load(std::memory_order_acquire);
     for (;;) {
         const bool follows = state == VersionState::Prepared ? next == VersionState::Current || next == VersionState::Abandoned
-            : state == VersionState::Current ? next == VersionState::Replica || next == VersionState::Revoked
-            : state == VersionState::Replica && next == VersionState::Revoked;
+            : state == VersionState::Current && next == VersionState::Replica;
         if (!follows) return false;
         if (m_state.compare_exchange_weak(state, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
     }
     // After the state, so a check that read the new serial reads the new state too.
-    if (next == VersionState::Revoked || next == VersionState::Abandoned) s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+    if (next == VersionState::Abandoned) s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
     return true;
+}
+
+void BackingVersion::Join(std::shared_ptr<const CompatibilityGeneration> compatibility) const {
+    if (m_compatibility.load(std::memory_order_relaxed) == compatibility.get()) return;
+    const auto* joined = compatibility.get();
+    m_held.push_back(std::move(compatibility));
+    m_compatibility.store(joined, std::memory_order_release);
 }
 
 uint64_t BackingVersion::DeviceAddress() const noexcept {
@@ -379,9 +385,15 @@ std::shared_ptr<const BackingVersion> BackingVersionOwner::PublishedVersion(uint
     return m_publishedGeneration == generation ? m_publishedVersion.lock() : nullptr;
 }
 
+const std::shared_ptr<CompatibilityGeneration>& BackingVersionOwner::Compatibility() {
+    if (!m_compatibility) m_compatibility = std::make_shared<CompatibilityGeneration>(1);
+    return m_compatibility;
+}
+
 std::shared_ptr<const BackingVersion> BackingVersionOwner::MakeVersion(uint64_t generation, VersionState state) {
     auto snapshot = CaptureBackingAllocation(true);
     auto version = snapshot ? std::make_shared<const BackingVersion>(std::move(snapshot), state) : nullptr;
+    if (version) version->Join(Compatibility());
     m_publishedGeneration = generation;
     m_publishedVersion = version;
     m_keptVersion = KeepsBackingVersion() ? version : nullptr;
@@ -394,7 +406,7 @@ CapturedBacking BackingVersionOwner::CaptureBacking() {
     std::scoped_lock lock(m_publicationMutex);
     CapturedBacking captured;
     captured.version = PublishedVersion(generation);
-    if (!captured.version) captured.version = MakeVersion(generation, VersionState::Current);
+    if (!captured.version) captured.version = MakeVersion(generation, m_leftBehind ? VersionState::Replica : VersionState::Current);
     if (!captured.version) return {};
     auto views = CaptureBackingViews();
     auto& slots = captured.version->m_slots;
@@ -421,7 +433,30 @@ void BackingVersionOwner::MoveBackingVersion(uint64_t fromGeneration) {
     m_publishedGeneration = UINT64_MAX;
 }
 
+void BackingVersionOwner::TakePlaceOf(BackingVersionOwner& from, bool strict) {
+    std::shared_ptr<CompatibilityGeneration> left;
+    {
+        std::scoped_lock lock(from.m_publicationMutex);
+        left = from.Compatibility();
+        from.m_leftBehind = true;
+        if (const auto version = from.m_publishedVersion.lock()) version->Advance(VersionState::Replica);
+    }
+    {
+        std::scoped_lock lock(m_publicationMutex);
+        m_compatibility = strict ? std::make_shared<CompatibilityGeneration>(left->number + 1) : left;
+        // The generation first: whoever sees the version current sees what it is current in.
+        if (const auto version = m_publishedVersion.lock()) {
+            version->Join(m_compatibility);
+            version->Advance(VersionState::Current);
+        }
+    }
+    if (!strict) return;
+    left->ended.store(true, std::memory_order_release);
+    BackingVersion::s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+}
+
 bool BackingVersionOwner::PrepareBackingVersion() {
+    if (!KeepsBackingVersion()) return false;
     const auto backing = LockBacking(*this);
     const auto generation = GetBackingGeneration();
     std::scoped_lock lock(m_publicationMutex);

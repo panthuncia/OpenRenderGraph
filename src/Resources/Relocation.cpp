@@ -1194,8 +1194,8 @@ size_t Service::Commit(const CommitContext& context) {
         }
         if (relocation.adopt) {
             // A re-version: the owner makes its users take the new resource. The old one keeps its memory for them meanwhile.
-            const auto left = relocation.strict ? VersionOf(relocation.resource) : nullptr;
-            const auto taken = relocation.strict ? VersionOf(relocation.copyTarget) : nullptr;
+            auto* left = dynamic_cast<BackingVersionOwner*>(relocation.resource.get());
+            auto* taken = dynamic_cast<BackingVersionOwner*>(relocation.copyTarget.get());
             bool adopted = false;
             try {
                 adopted = relocation.adopt();
@@ -1203,9 +1203,9 @@ size_t Service::Commit(const CommitContext& context) {
                 spdlog::error("ORG relocation: re-versioning '{}' failed: {}", relocation.resource->GetName(), error.what());
             }
             // Nothing is submitted until the commit returns, so what the owner published in between is checked against these states.
-            if (taken) (void)taken->Advance(adopted ? VersionState::Current : VersionState::Abandoned);
-            if (left && adopted) (void)left->Advance(VersionState::Revoked);
+            if (taken && left && adopted) taken->TakePlaceOf(*left, relocation.strict);
             if (!adopted) {
+                if (const auto destination = VersionOf(relocation.copyTarget)) (void)destination->Advance(VersionState::Abandoned);
                 ignore(i, IgnoreReason::Stale);
                 Retire(relocation, false);
                 continue;

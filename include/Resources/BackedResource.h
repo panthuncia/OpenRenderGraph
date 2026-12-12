@@ -40,10 +40,19 @@ enum class VersionState : uint8_t {
     Prepared,   // The destination of a move that is not published. Recordings may bind it; none may be submitted.
     Current,    // What new recordings bind.
     Replica,    // A move left it behind with the same contents. A reason to record again, never a reason to refuse the work.
-    Revoked,    // A strict move replaced it. Work that reads or writes it would use lost contents.
+    Revoked,    // A strict move ended its compatibility generation. Work that reads or writes it would use lost contents.
     Abandoned,  // A destination whose move was called off. It never gets the contents it was made for.
 };
 const char* VersionStateName(VersionState value) noexcept;
+
+// The versions of one logical resource that may stand in for each other: they hold the same contents, or held them when they were
+// left behind. Moves hand it on, in place or to another resource. A strict move ends it and starts the next one, which refuses every
+// earlier version at once, however many moves lie between.
+struct CompatibilityGeneration {
+    explicit CompatibilityGeneration(uint64_t value) noexcept : number(value) {}
+    const uint64_t number;
+    std::atomic<bool> ended{false};
+};
 
 // What a backing is read through: its bindless views, and what keeps their descriptor slots from being given to other views.
 struct BackingViews {
@@ -59,7 +68,12 @@ struct BackingVersion {
     explicit BackingVersion(BackingAllocationSnapshot snapshot, VersionState state = VersionState::Current) noexcept
         : allocation(std::move(snapshot)), m_state(state) {}
     BackingAllocationSnapshot allocation;
-    VersionState State() const noexcept { return m_state.load(std::memory_order_acquire); }
+    VersionState State() const noexcept {
+        const auto state = m_state.load(std::memory_order_acquire);
+        if (state != VersionState::Current && state != VersionState::Replica) return state;
+        const auto* compatibility = m_compatibility.load(std::memory_order_acquire);
+        return compatibility && compatibility->ended.load(std::memory_order_acquire) ? VersionState::Revoked : state;
+    }
     // Another version took its place: a recording that bound it should be made again.
     bool MovedAway() const noexcept { return State() >= VersionState::Replica; }
     bool MaySubmit() const noexcept {
@@ -70,18 +84,28 @@ struct BackingVersion {
     // the pair on the first call and frees it with the native buffer. 0 and null for a texture. Any thread.
     uint64_t DeviceAddress() const noexcept;
     rhi::BufferViewRef ViewRef(uint64_t byteOffset = 0) const noexcept;
+    // The number of its compatibility generation.
+    uint64_t Compatibility() const noexcept {
+        const auto* compatibility = m_compatibility.load(std::memory_order_acquire);
+        return compatibility ? compatibility->number : 0;
+    }
     // Moves the state on. False, and nothing changes, when the state cannot follow the one it has: a prepared version is published
-    // or abandoned, a current one becomes a replica or is revoked, a replica is revoked.
+    // or abandoned, and a current one becomes a replica. A version is revoked only with its whole compatibility generation.
     bool Advance(VersionState next) const noexcept;
     // Moves whenever some version that could be submitted no longer can, and whenever a prepared one is made. A check that passed
     // holds until it moves. A move to a replica leaves it alone.
     static uint64_t StrictSerial() noexcept { return s_strictSerial.load(std::memory_order_acquire); }
 private:
     friend class BackingVersionOwner;
+    void Join(std::shared_ptr<const CompatibilityGeneration> compatibility) const;
     mutable std::atomic<VersionState> m_state;
+    mutable std::atomic<const CompatibilityGeneration*> m_compatibility{nullptr};  // held by m_held
     // The slots of every set of views this backing had. A backing gets a view it lacked by a new set, and readers of the older set
     // go on using its slots. Changed only by the owner, under its locks.
     mutable std::vector<std::shared_ptr<const void>> m_slots;
+    // Every compatibility generation it was in: State may read the one before while a publication joins it to the next. Changed
+    // only by the owner, under its locks.
+    mutable std::vector<std::shared_ptr<const CompatibilityGeneration>> m_held;
     inline static std::atomic<uint64_t> s_strictSerial{0};
 };
 
@@ -114,8 +138,13 @@ public:
         return std::shared_ptr<const BackingAllocationSnapshot>(std::move(version), allocation);
     }
     // The current backing becomes the private destination of a move: its version starts prepared. Call it once the backing exists and
-    // before anything captures it. False when it has no backing, or when something may already hold it as a current version.
+    // before anything captures it. False when it has no backing, when something may already hold it as a current version, or for an
+    // owner that doesn't hold its version.
     bool PrepareBackingVersion();
+    // This resource takes the place of `from`, another resource whose contents it was given. `from`'s version becomes a replica, and
+    // so does every version captured of it later. This one's joins `from`'s compatibility generation, or with `strict` starts the
+    // next one, and a prepared version becomes current. Owner thread, where nothing is being submitted (relocation::Service::Commit).
+    void TakePlaceOf(BackingVersionOwner& from, bool strict);
 protected:
     // The current backing's views. With BackingMutex held.
     virtual BackingViews CaptureBackingViews() { return {}; }
@@ -130,13 +159,16 @@ protected:
     // becomes a replica, and the next capture makes the new backing's. Each owner calls it with BackingMutex held.
     void MoveBackingVersion(uint64_t fromGeneration);
 private:
-    // With m_publicationMutex held: the version of the generation, or null when there is none yet.
+    // With m_publicationMutex held, all three. The version of the generation, or null when there is none yet.
     std::shared_ptr<const BackingVersion> PublishedVersion(uint64_t generation) const;
     std::shared_ptr<const BackingVersion> MakeVersion(uint64_t generation, VersionState state);
+    const std::shared_ptr<CompatibilityGeneration>& Compatibility();
     mutable std::mutex m_publicationMutex;
     uint64_t m_publishedGeneration = UINT64_MAX;
     std::weak_ptr<const BackingVersion> m_publishedVersion;
     std::shared_ptr<const BackingVersion> m_keptVersion;  // m_publishedVersion, with KeepsBackingVersion
+    std::shared_ptr<CompatibilityGeneration> m_compatibility;  // what its versions join; made with the first one
+    bool m_leftBehind = false;  // another resource took its place (TakePlaceOf)
 };
 
 // The version of the resource's current backing, a dynamic resource's current one included. Null without one. Any thread.
