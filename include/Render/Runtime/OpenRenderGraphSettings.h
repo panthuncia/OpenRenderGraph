@@ -29,6 +29,8 @@ struct OpenRenderGraphSettings {
     bool collectPassStatistics = true;
     bool collectPipelineStatistics = false;
 
+    // Passes that prefer the compute queue run there. Off: they run on the graphics queue, in their authored place. Work on a second
+    // queue costs waits and shorter submissions on both, so whether the overlap pays depends on the GPU. Read when a graph is built.
     bool useAsyncCompute = true;
     bool renderGraphCompileDumpEnabled = false;
     bool renderGraphVramDumpEnabled = false;

@@ -220,12 +220,17 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 		default: return true;
 		}
 	};
+	// Without async compute (OpenRenderGraphSettings::useAsyncCompute), the graphics queue runs the compute queue's passes.
+	const auto* settings = graph.GetRenderGraphSettingsService();
+	const bool asyncCompute = !settings || settings->GetUseAsyncCompute();
+	const auto preferredKind = resources.preferredQueueKind == QueueKind::Compute && !asyncCompute ? QueueKind::Graphics : resources.preferredQueueKind;
 	for (size_t slot = 0; slot < queues.SlotCount(); ++slot) {
 		const auto index = static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot));
 		if (!queues.IsAutoAssignable(index)) continue;
 		const auto kind = queues.GetKind(index);
+		if (kind == QueueKind::Compute && !asyncCompute) continue;
 		const bool automatic = resources.queueAssignmentPolicy == QueueAssignmentPolicy::Automatic && kindCompatible(kind);
-		if (!automatic && kind != resources.preferredQueueKind) continue;
+		if (!automatic && kind != preferredKind) continue;
 		// A kind without a queue of its own runs on the queue the device aliases it to, in that queue's slot.
 		const auto physical = static_cast<uint32_t>(ToUnderlying(queues.PhysicalSlot(index)));
 		if (std::find(compatible.begin(), compatible.end(), physical) == compatible.end()) compatible.push_back(physical);
@@ -248,7 +253,7 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 			throw std::runtime_error("Persistent lowering: pass '" + pass.name + "' requires an unavailable backend");
 		compatible = kept.empty() ? onDevice(primary) : std::move(kept);
 	}
-	if (compatible.empty()) compatible.push_back(static_cast<uint32_t>(resources.preferredQueueKind));
+	if (compatible.empty()) compatible.push_back(static_cast<uint32_t>(preferredKind));
 	const auto device = queues.SlotCount() != 0
 		? queues.GetBackendInstance(static_cast<QueueSlotIndex>(static_cast<uint8_t>(compatible.front()))) : BackendInstanceId::Primary;
 	result.device = device;

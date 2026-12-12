@@ -1863,7 +1863,11 @@ static int Run(int argc, char** argv) {
 				.tasks = std::make_shared<org::test::TestTaskService>(2)});
 			// Without queue-scoped uploads the write waits for the uploads, which run in the host's stream: a segment of their own,
 			// and the copy's segment split from it. With them the upload goes to the compute queue, ahead of the write.
-			for (const bool scopedUploads : {false, true}) {
+			// Without async compute the write runs on the graphics queue: every batch is in the stream, and nothing splits it.
+			for (const auto& [scopedUploads, asyncCompute] : {std::pair{false, true}, {true, true}, {false, false}}) {
+				auto settings = org::runtime::GetOpenRenderGraphSettings();
+				settings.useAsyncCompute = asyncCompute;
+				org::runtime::SetOpenRenderGraphSettings(settings);
 				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .epochOrder = {0},
 					.externalHomeStates = home, .queueScopedUploads = scopedUploads, .submissionThread = threaded});
 				auto program = CreateProgram(device.Get());
@@ -1935,7 +1939,7 @@ static int Run(int argc, char** argv) {
 					uint32_t frame = 0;
 				};
 				for (uint32_t frame = 0; frame < 8; ++frame) {
-					value = 50000u + 10u * frame + (scopedUploads ? 5000u : 0u);
+					value = 50000u + 10u * frame + (scopedUploads ? 5000u : 0u) + (asyncCompute ? 0u : 1000u);
 					auto context = std::make_shared<Context>(Context{frame});
 					host.SetSubmissionContext(context);
 					host.SubmitEpoch(0, upload);
@@ -1950,12 +1954,13 @@ static int Run(int argc, char** argv) {
 					REQUIRE(executor.Execute(*execution), "the stream's segments");
 					REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, value), "the copy in the stream reads what the compute write wrote");
 				}
-				std::printf("stream (%s%s%s, %s uploads): %zu segments, %zu split over 8 frames\n", open ? "open" : "closed",
-					home ? ", external home" : "", threaded ? ", submission thread" : "", scopedUploads ? "queue-scoped" : "stream", segments, splits);
+				std::printf("stream (%s%s%s%s, %s uploads): %zu segments, %zu split over 8 frames\n", open ? "open" : "closed",
+					home ? ", external home" : "", threaded ? ", submission thread" : "", asyncCompute ? "" : ", no async compute", scopedUploads ? "queue-scoped" : "stream", segments, splits);
 				// External home: the texture is released from the graphics queue in a segment ahead (the write waits for it, so the
 				// copy's segment is split), and acquired back in a segment after the copy's (its wait is the copy's: no split).
 				// Threaded: two tickets per execution. The second's first segment is split when the first's exit is (exitSplit).
-				if (threaded) REQUIRE(scopedUploads ? (splits == 0 && segments == 16) : (splits == 24 && segments == 32),
+				if (!asyncCompute) REQUIRE(splits == 0, "no batch off the stream");
+				else if (threaded) REQUIRE(scopedUploads ? (splits == 0 && segments == 16) : (splits == 24 && segments == 32),
 					"two tickets' segments in one execution, the second split after the first's exit");
 				else if (home) REQUIRE(splits == 8 && segments == (scopedUploads ? 24u : 32u), "the host texture's release and acquire segments");
 				else if (!scopedUploads) REQUIRE(splits == 8 && segments == 16, "the copy's segment is split from the uploads' when the write waits for them");
