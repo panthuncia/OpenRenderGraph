@@ -14,7 +14,7 @@ namespace org {
 /**
  * @brief An external epoch's execution (RenderGraph::SetExternalPersistentEpochs, GraphHost::TakeExternalExecution).
  * It holds what the epoch's ticket would have submitted on the graphics queue. The host executes it in command buffers of
- * its own (DXVK's, inside external-commands callbacks) and submits it with them. The epoch's batches on other queues were
+ * its own (another API's command stream, for example) and submits it with them. The epoch's batches on other queues were
  * submitted by the graph already, on those queues.
  *
  * It is an ordered list of segments, which the host executes in order, each once. A segment contains, in order:

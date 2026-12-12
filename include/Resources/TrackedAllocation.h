@@ -344,7 +344,7 @@ public:
     // Called by DeletionManager when it's actually time to free.
     void Reset() noexcept {
         leaseOwner_.reset();
-        // An allocation is freed with its record through the release gate, which holds frees off during a defragmentation pass.
+        // An allocation is freed with its record through the release gate, which holds frees off while the mover reads the allocator's blocks.
         if (auto* allocation = std::get_if<rhi::ma::AllocationPtr>(&h_); allocation && *allocation)
             relocation::ReleaseAllocation(std::move(*allocation), std::move(record_));
         std::visit([](auto& v) {

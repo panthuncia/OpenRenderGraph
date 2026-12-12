@@ -5,7 +5,6 @@
 
 #include "Managers/Singletons/DeviceManager.h"
 #include "Resources/AllocationRelease.h"
-#include "Resources/Defragmenter.h"
 #include "Resources/RelocationRecord.h"
 
 namespace org::memory {
@@ -143,8 +142,6 @@ bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedB
     if (!allocator) {
         return false;
     }
-    // Safe during a defragmentation campaign: a block with open moves is never empty and never freed, and the campaign's
-    // cursor notices removed blocks (the block-set generation).
     released = allocator->ReleaseEmptyBlocks(segmentGroup);
     return true;
 }

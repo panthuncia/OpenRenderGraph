@@ -49,7 +49,7 @@ public:
 		// How many submissions can be in flight. When it is reached, Submit waits for the oldest one to finish.
 		size_t capacity = 64;
 		// Start each submission with a full memory barrier. Set this when the queue is shared with another API whose
-		// earlier work the ledgers don't know about (for example DXVK's).
+		// earlier work the ledgers don't know about.
 		bool entryFullBarrier = false;
 	};
 	struct Access {

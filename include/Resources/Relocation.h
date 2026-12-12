@@ -32,18 +32,17 @@ class GpuBufferBacking;
 // thread, and for each one:
 // 1. copies the old backing into the new one, when the relocation asks for it (the relocation batch),
 // 2. swaps the backing under BackedResource::BackingMutex, which bumps the backing generation,
-// 3. updates the descriptors: new slots in steady state, the same slots rewritten when the GPU is idle,
+// 3. writes the descriptors of the new backing to new slots, while frames in flight keep the old ones,
 // 4. retires the old backing behind the descriptor manager's frontier (DescriptorHeapManager::RetireRelocated),
 // 5. appends an entry to the journal, which clients that cache bindless indices read once a frame.
 namespace org::relocation {
 
 // Who produced a relocation.
 enum class Source : uint8_t {
-    Dxvk,          // DXVK moved one of its resources and already copied the data.
-    Defragmenter,  // ORG's defragmenter. The Allocation already names the new resource when the backing is adopted.
-    Owner,         // An owner that rebuilt its resource itself (streaming windows).
-    Stress,        // The ORG_RELOCATION_STRESS debug switch.
-    Mover,         // The mover (relocation::Mover): Static backings compacted during play, prepared on its worker.
+    External,  // Another API moved a resource it owns, which ORG imported, and already copied the data.
+    Owner,     // An owner that rebuilt its resource itself (streaming windows).
+    Stress,    // The ORG_RELOCATION_STRESS debug switch.
+    Mover,     // The mover (relocation::Mover): Static backings compacted during play, prepared on its worker.
     Count
 };
 const char* SourceName(Source value) noexcept;
@@ -51,11 +50,8 @@ const char* SourceName(Source value) noexcept;
 // One move of one resource's backing.
 //
 // What each source fills in:
-// - DXVK: resource (an ExternalTextureResource or ExternalBufferResource), next (the new storage, imported), ready (DXVK's
-//   copy), retired (whose deleter gives DXVK its storage back).
-// - Defragmenter: resource, fromGeneration, copyTarget (a wrapper of the new resource at the destination), fromBuffer for a
-//   buffer, and in BeforeAdopt retired (the retained allocation). nextTexture and nextBuffer stay null: after EndPass the
-//   backing's Allocation names the new resource.
+// - External: resource (an ExternalTextureResource or ExternalBufferResource), next (the new storage, imported), ready (the other
+//   API's copy), retired (whose deleter gives the other API its storage back).
 // - Graph resources made again (MakeGraphRelocation, the stress switch): resource, fromGeneration, nextTexture or nextBuffer,
 //   copyTarget.
 // - Re-versions (IReversion, the mover): resource, copyTarget (a resource of its own over the new memory), adopt, nextHeap.
@@ -76,8 +72,7 @@ struct Relocation {
     uint64_t toGeneration = 0;
     // Imports: the new native resource.
     rhi::ResourcePtr next;
-    // Graph resources: the new backing object, made with the same description. Null when the backing's Allocation already
-    // names the new resource.
+    // Graph resources: the new backing object, made with the same description.
     std::unique_ptr<GpuTextureBacking> nextTexture;
     std::unique_ptr<GpuBufferBacking> nextBuffer;
     // When set, Commit copies the resource's current backing into this resource in the relocation batch, before the switch.
@@ -86,7 +81,7 @@ struct Relocation {
     // Keeps the old backing (resource and memory) alive until the GPU is done with it.
     std::shared_ptr<const void> retired;
     // The GPU point after which the new storage holds the data, when another queue or API copied it. Every queue the
-    // graphs use waits for it before their next work. Invalid when nothing needs waiting for. Source::Dxvk cannot call its move
+    // graphs use waits for it before their next work. Invalid when nothing needs waiting for. Source::External cannot call its move
     // off, so when the wait or the switch must wait for a later commit, the service keeps the relocation (and retired with it) and
     // tries again at each commit.
     runtime::SubmittedPoint ready{};
@@ -100,26 +95,20 @@ struct Relocation {
     // A re-version whose old resource must not be used once its users have the new one: it is written, so work that still named it would
     // read or write lost contents. copyTarget is prepared first (BackedResource::PrepareBackingVersion). Adopting the move makes it
     // current and revokes the old version, and recordings that bound the old one are refused from then on. When an upload holds the
-    // resource the move is left for later: the relocation goes back to its source whole (AfterAdopt), and copyTarget stays prepared.
+    // resource the move is left for later: the relocation goes back to its source whole (EndCommit), and copyTarget stays prepared.
     // Any other refusal abandons copyTarget.
     bool strict = false;
     // The heap the new memory lives in, for the mover's placement check (re-versions; the mover reads a new backing's itself).
     rhi::HeapHandle nextHeap{};
-    // Buffers: the native buffer the move leaves. Needed when the backing's Allocation already names the new resource at the
-    // switch (the defragmenter), so the switch can hand the buffer's view ref pair over and read the old device address. Commit
-    // takes the current native buffer when it is not set.
-    rhi::ResourceHandle fromBuffer{};
     // Buffers: the device addresses before and after the move, set by Commit when it adopts the move. 0 when the buffer has
     // none, and for textures.
     uint64_t oldAddress = 0;
     uint64_t newAddress = 0;
     Source source = Source::Owner;
     // Set by Commit when it will not adopt the relocation (its resource is gone, its backing changed, its copy failed, or a queue
-    // could not be made to wait for the copy). A source reads it in BeforeAdopt, and may set it there itself to call the move off.
+    // could not be made to wait for the copy). A source reads it in EndCommit.
     bool skipped = false;
 };
-
-struct CommitContext;
 
 // A producer of relocations. Registered with Service::AddSource.
 class IRelocationSource {
@@ -129,24 +118,19 @@ public:
     // from its start. Returns how many it wrote. A source decides what may move (MayMove); Commit only skips moves whose
     // resource is gone, whose backing changed, or whose kind it cannot move.
     virtual size_t Poll(std::span<Relocation> out) = 0;
-    // Owner thread, once per commit, before the first Poll. A source that must know whether the GPU is idle (the defragmenter
-    // moves Written backings only then) reads it here.
-    virtual void BeginCommit(const CommitContext& context) { (void)context; }
-    // Owner thread, once per commit in which Poll returned any: after the relocation batch was submitted and before the
-    // backings switch. A defragmenter ends its pass here (EndPass), so each Allocation names its new resource by then.
-    virtual void BeforeAdopt(std::span<Relocation> polled) { (void)polled; }
-    // Owner thread, once per commit in which Poll returned any: after the backings switched. Each relocation's toGeneration is set
-    // when it was adopted, and skipped when it was not. A defragmenter lets go of the backing locks it held since Poll here.
-    virtual void AfterAdopt(std::span<Relocation> polled) { (void)polled; }
+    // Owner thread, once per commit, before the first Poll.
+    virtual void BeginCommit() {}
+    // Owner thread, once per commit in which Poll returned any: what became of them, after the backings switched. Each relocation's
+    // toGeneration is set when it was adopted, and skipped when it was not. Not called when the commit threw.
+    virtual void EndCommit(std::span<Relocation> polled) { (void)polled; }
 };
 
 // Whether a backing with this record may move now. When it may not, why says why.
-bool MayMove(const RelocationRecord* record, bool gpuIdle, IgnoreReason* why = nullptr) noexcept;
+bool MayMove(const RelocationRecord* record, IgnoreReason* why = nullptr) noexcept;
 
-// The rules a buffer adds to MayMove. A PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). A buffer with a buffer view
-// ref pair (rhi::Device::HasBufferViewRef) moves only while the GPU is idle (WrittenNotIdle otherwise), because the move rewrites
-// the pair in place. Owner thread.
-bool BufferMayMove(BufferBase& buffer, bool gpuIdle, IgnoreReason* why = nullptr);
+// The rules a buffer adds to MayMove. A PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). Nor does a buffer with a
+// buffer view ref pair (rhi::Device::HasBufferViewRef, ViewRef): refs handed out name the pair's slot, which names one native buffer.
+bool BufferMayMove(BufferBase& buffer, IgnoreReason* why = nullptr);
 
 // The journal of committed relocations: what moved, and to which backing generation. Clients that cache a resource's bindless
 // index or raw handle read it once a frame with a cursor of their own and refresh what moved.
@@ -192,8 +176,6 @@ struct CommitContext {
     // in every mode) before its next work, and only then are the moves adopted. When one of these waits cannot be submitted, no move
     // that depends on it is adopted.
     std::vector<rhi::Queue> queues;
-    // The GPU is idle: descriptors are rewritten in place (bindless indices stay), and Written backings may move.
-    bool gpuIdle = false;
     // Called once per commit that has relocations, after the sources were polled and before anything is recorded. The host
     // puts every submission it still holds on the device's queues here (GraphHost::DrainSubmissions), so the relocation batch
     // is admitted to the ledgers in the order the GPU runs it: after the frame's epochs, whose barriers would otherwise start
@@ -202,9 +184,10 @@ struct CommitContext {
     // For the overlap check: how many submissions the host still holds ahead of the commit after beforeSubmit. Must be 0.
     std::function<size_t()> submissionsAhead;
     // The queue fence's first half: the points the relocation batch waits for (every queue's latest submitted value, the
-    // uploader's included), read after beforeSubmit. Null: none. Guest mode passes null: work on its off-stream queues may wait
-    // for stream points DXVK has not submitted yet, so a batch in the stream that waited for them could wait on itself. The
-    // second half (each queue in `queues` waits for the batch) does not depend on it.
+    // uploader's included), read after beforeSubmit. Null: none. A host that runs its graphs in another API's stream passes
+    // null: work on its off-stream queues may wait for stream points that API has not submitted yet, so a batch in the stream
+    // that waited for them could wait on itself. The second half (each queue in `queues` waits for the batch) does not depend
+    // on it.
     std::function<std::vector<rhi::TimelinePoint>()> fencePoints;
 };
 
@@ -271,8 +254,8 @@ public:
     const RelocationJournal& Journal() const noexcept { return m_journal; }
 
     // The ORG_RELOCATION_STRESS debug switch: each commit makes this many ReadOnly graph backings again at a new
-    // allocation, copies them in the relocation batch and commits the moves, as DXVK's stress relocations do. The environment
-    // variable is read once; SetStress overrides it. 0 is off. Any thread.
+    // allocation, copies them in the relocation batch and commits the moves. The environment variable is read
+    // once; SetStress overrides it. 0 is off. Any thread.
     void SetStress(uint32_t perCommit) noexcept;
     // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, read once; the clock without it): where its turn through the
     // candidates starts. Logged when stress is on, so a run can be repeated. Set it before the first commit. Owner thread.
@@ -306,7 +289,7 @@ private:
     void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
     // Owner thread. Switches a resource to its new backing in place, with the journal entry and the retirement. False with why, and
     // only the new backing retired, when it did not switch.
-    bool SwitchInPlace(Relocation& relocation, bool gpuIdle, IgnoreReason& why);
+    bool SwitchInPlace(Relocation& relocation, IgnoreReason& why);
     // Owner thread, at the start of a commit: the foreign moves earlier commits had to leave. Returns how many were adopted.
     size_t AdoptForeignWaiting(const CommitContext& context);
     // Keeps a foreign move for the next commit, in place of an older one of the same resource that still waits.
@@ -344,18 +327,10 @@ inline Service& GetService() { return Service::Get(); }
 
 // Makes a relocation of a graph resource that has a backing of its own (a PixelBuffer, or a BufferBase): a new backing of the
 // same description, and a copy of the current backing into it in the relocation batch. Null when the resource may not move
-// now (MayMove with gpuIdle) or cannot move this way: no backing of its own, placed in an alias heap, multisampled,
+// now (MayMove) or cannot move this way: no backing of its own, placed in an alias heap, multisampled,
 // depth-stencil, externally immutable, or represented on other devices. why says which.
 // Any thread: it takes the resource's backing mutex only while it reads the backing and makes the new one (the mover prepares on
 // its worker). The caller hands the result to a commit (from a source's Poll), which checks the generation again.
-std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, bool gpuIdle = false,
-    IgnoreReason* why = nullptr);
-
-namespace detail {
-// The resource a relocation batch copies into (Relocation::copyTarget): a view of a native resource with the shape of `like`. It
-// does not own the native resource. lease keeps whatever owns it alive while the wrapper lives. Its state starts as a new
-// resource's: Undefined for a texture, Common for a buffer.
-std::shared_ptr<Resource> MakeCopyTarget(rhi::Resource resource, Resource& like, std::shared_ptr<const void> lease);
-}
+std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, IgnoreReason* why = nullptr);
 
 } // namespace org::relocation

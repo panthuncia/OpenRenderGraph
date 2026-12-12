@@ -54,8 +54,7 @@ void UploadHold::Reset() noexcept {
 
 const char* SourceName(Source value) noexcept {
     switch (value) {
-    case Source::Dxvk: return "Dxvk";
-    case Source::Defragmenter: return "Defragmenter";
+    case Source::External: return "External";
     case Source::Owner: return "Owner";
     case Source::Stress: return "Stress";
     case Source::Mover: return "Mover";
@@ -63,21 +62,21 @@ const char* SourceName(Source value) noexcept {
     }
 }
 
-bool MayMove(const RelocationRecord* record, bool gpuIdle, IgnoreReason* why) noexcept {
+bool MayMove(const RelocationRecord* record, IgnoreReason* why) noexcept {
     IgnoreReason reason = IgnoreReason::Count;
     if (!record) reason = IgnoreReason::NoRecord;
     else if (record->GetClass() == Class::Pinned) reason = IgnoreReason::Pinned;
-    else if (record->GetClass() == Class::Written && !gpuIdle) reason = IgnoreReason::WrittenNotIdle;
+    else if (record->GetClass() == Class::Written) reason = IgnoreReason::Written;
     if (reason == IgnoreReason::Count) return true;
     if (why) *why = reason;
     return false;
 }
 
-bool BufferMayMove(BufferBase& buffer, bool gpuIdle, IgnoreReason* why) {
+bool BufferMayMove(BufferBase& buffer, IgnoreReason* why) {
     IgnoreReason reason = IgnoreReason::Count;
     if (buffer.GetMemoryGroup() == MemoryGroup::PerFrame || buffer.GetMemoryGroup() == MemoryGroup::Mapped) {
         reason = IgnoreReason::Pinned;
-    } else if (!gpuIdle) {
+    } else {
         rhi::ResourceHandle handle{};
         try {
             handle = buffer.GetAPIResource().GetHandle();
@@ -85,7 +84,7 @@ bool BufferMayMove(BufferBase& buffer, bool gpuIdle, IgnoreReason* why) {
             // Not materialized: nothing to move.
             reason = IgnoreReason::Unsupported;
         }
-        if (handle.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(handle)) reason = IgnoreReason::WrittenNotIdle;
+        if (handle.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(handle)) reason = IgnoreReason::ViewRef;
     }
     if (reason == IgnoreReason::Count) return true;
     if (why) *why = reason;
@@ -178,29 +177,28 @@ void Retire(Relocation& relocation, bool committed, std::shared_ptr<const void> 
 
 // Switches the resource to its new backing. `from` is the generation it moved away from. False with why when it did not
 // switch.
-bool Adopt(Relocation& relocation, bool inPlace, uint64_t& from, IgnoreReason& why) {
+bool Adopt(Relocation& relocation, uint64_t& from, IgnoreReason& why) {
     Resource* resource = relocation.resource.get();
     if (auto* texture = dynamic_cast<PixelBuffer*>(resource)) {
-        if (relocation.nextBuffer || relocation.next) { why = IgnoreReason::Unsupported; return false; }
+        if (!relocation.nextTexture || relocation.nextBuffer || relocation.next) { why = IgnoreReason::Unsupported; return false; }
         from = relocation.fromGeneration ? relocation.fromGeneration : texture->GetBackingGeneration();
-        if (!texture->AdoptRelocatedBacking(relocation.nextTexture, from, inPlace)) { why = IgnoreReason::Stale; return false; }
+        if (!texture->AdoptRelocatedBacking(relocation.nextTexture, from)) { why = IgnoreReason::Stale; return false; }
         relocation.toGeneration = texture->GetBackingGeneration();
         return true;
     }
     if (auto* buffer = dynamic_cast<BufferBase*>(resource)) {
-        if (relocation.nextTexture || relocation.next) { why = IgnoreReason::Unsupported; return false; }
+        if (!relocation.nextBuffer || relocation.nextTexture || relocation.next) { why = IgnoreReason::Unsupported; return false; }
         from = relocation.fromGeneration ? relocation.fromGeneration : buffer->GetBackingGeneration();
-        if (!buffer->AdoptRelocatedBacking(relocation.nextBuffer, from, inPlace, relocation.fromBuffer)) {
-            // A buffer with a view ref pair outside an idle point refuses. Otherwise its backing changed.
-            why = !inPlace && relocation.fromBuffer.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(relocation.fromBuffer)
-                ? IgnoreReason::WrittenNotIdle : IgnoreReason::Stale;
+        if (!buffer->AdoptRelocatedBacking(relocation.nextBuffer, from)) {
+            // Refused for a view ref pair made since the move was prepared, or because the backing changed.
+            if (BufferMayMove(*buffer, &why)) why = IgnoreReason::Stale;
             return false;
         }
         relocation.toGeneration = buffer->GetBackingGeneration();
         return true;
     }
     if (auto* backing = dynamic_cast<ExternalBackingResource*>(resource)) {
-        if (relocation.nextTexture || relocation.next) { why = IgnoreReason::Unsupported; return false; }
+        if (!relocation.nextBuffer || relocation.nextTexture || relocation.next) { why = IgnoreReason::Unsupported; return false; }
         from = relocation.fromGeneration ? relocation.fromGeneration : backing->GetBackingGeneration();
         if (!backing->AdoptRelocatedBacking(relocation.nextBuffer, from)) { why = IgnoreReason::Stale; return false; }
         relocation.toGeneration = backing->GetBackingGeneration();
@@ -314,13 +312,7 @@ private:
 
 } // namespace
 
-std::shared_ptr<Resource> detail::MakeCopyTarget(rhi::Resource resource, Resource& like, std::shared_ptr<const void> lease) {
-    // A short-lived wrapper. It needs no memory statistics entity.
-    Resource::ScopedECSRegistrationSuppression noEntity;
-    return std::make_shared<CopyTarget>(resource, like, std::move(lease));
-}
-
-std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, bool gpuIdle, IgnoreReason* why) {
+std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, IgnoreReason* why) {
     const auto fail = [&](IgnoreReason reason) -> std::unique_ptr<Relocation> {
         if (why) *why = reason;
         return nullptr;
@@ -334,15 +326,14 @@ std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>&
         return fail(IgnoreReason::Unsupported);
     IgnoreReason reason = IgnoreReason::Failed;
     // Placed backings have no record of their own, so they stop here as NoRecord.
-    if (!MayMove(backed->CurrentRelocationRecord(), gpuIdle, &reason)) return fail(reason);
+    if (!MayMove(backed->CurrentRelocationRecord(), &reason)) return fail(reason);
     auto* movingBuffer = dynamic_cast<BufferBase*>(resource.get());
-    if (movingBuffer && !BufferMayMove(*movingBuffer, gpuIdle, &reason)) return fail(reason);
+    if (movingBuffer && !BufferMayMove(*movingBuffer, &reason)) return fail(reason);
     auto relocation = std::make_unique<Relocation>();
     relocation->resource = resource;
     relocation->resourceID = resource->GetGlobalResourceID();
     relocation->fromGeneration = backed->GetBackingGeneration();
     relocation->source = source;
-    if (movingBuffer) relocation->fromBuffer = CurrentHandle(*resource);
     try {
         // The copy target is a short-lived wrapper. It needs no memory statistics entity.
         Resource::ScopedECSRegistrationSuppression noEntity;
@@ -401,7 +392,7 @@ static bool SubmitWaits(const CommitContext& context, std::span<const rhi::Timel
 static bool HasReadyPoint(const Relocation& relocation) noexcept { return relocation.ready.timeline.IsValid() && relocation.ready.value; }
 
 // A move another API made, which it cannot take back: the resource's contents are in the new storage only.
-static bool MustFollow(const Relocation& relocation) noexcept { return relocation.source == Source::Dxvk && HasReadyPoint(relocation); }
+static bool MustFollow(const Relocation& relocation) noexcept { return relocation.source == Source::External && HasReadyPoint(relocation); }
 
 static std::shared_ptr<const BackingVersion> VersionOf(const std::shared_ptr<Resource>& resource) {
     auto* backed = dynamic_cast<BackedResource*>(resource.get());
@@ -739,7 +730,7 @@ void Service::MakeStressRelocations(uint32_t count, std::vector<Relocation>& out
     }
     for (const auto& resource : picked) {
         IgnoreReason why = IgnoreReason::Failed;
-        auto relocation = MakeGraphRelocation(resource, Source::Stress, false, &why);
+        auto relocation = MakeGraphRelocation(resource, Source::Stress, &why);
         if (!relocation) {
             detail::NoteIgnored(why);
             continue;
@@ -781,7 +772,7 @@ bool Service::SubmitCopies(const CommitContext& context, std::span<Relocation*> 
     // The batch's own barriers after the copies take every backing to Common, as the ledgers record it, and a full memory barrier
     // (all commands, all memory) ends it. Common carries no access on Vulkan, so the per-resource barriers only make the copies
     // available; the full barrier makes them visible to every later command on this queue, in this submission or a later one,
-    // whether or not it declares the resource (a bindless read of a material texture, DXVK's draws on a shared queue). Readers on
+    // whether or not it declares the resource (a bindless read of a material texture, another API's draws on a shared queue). Readers on
     // other queues are ordered by the fence-after in Commit. So the next graph that uses a moved resource starts from Common and
     // waits for this batch. Common is also the state that work outside the ledgers takes a tracked resource to rest in between
     // graphs (an application's own handle on the native resource, bindless reads of a sealed texture): a moved resource left in
@@ -911,27 +902,22 @@ void Service::LogVerification() noexcept {
     }
 }
 
-bool Service::SwitchInPlace(Relocation& relocation, bool gpuIdle, IgnoreReason& why) {
+bool Service::SwitchInPlace(Relocation& relocation, IgnoreReason& why) {
     uint64_t from = 0;
     bool adopted = false;
     // The descriptor slots the move rotates away from stay held until the frame after this one is past (Retire's hold): a
     // follower that wrote the old index into data before this commit is caught up by then.
     std::shared_ptr<const void> descriptors;
-    if (!gpuIdle)
-        if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
-            descriptors = indexed->CaptureDescriptorOwnership();
-    // A buffer's device address before the move. The defragmenter names the old buffer, since its allocation already names
-    // the new one.
+    if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
+        descriptors = indexed->CaptureDescriptorOwnership();
     uint64_t byteSize = 0;
     const bool isBuffer = relocation.resource->TryGetBufferByteSize(byteSize);
-    if (isBuffer && !relocation.fromBuffer.valid()) relocation.fromBuffer = CurrentHandle(*relocation.resource);
-    const uint64_t oldAddress = isBuffer ? DeviceAddressOf(relocation.fromBuffer) : 0;
-    // The record of the backing the move leaves, marked once the move is adopted so its free is poisoned. A defragmenter's
-    // record moved with its allocation at EndPass and names the new memory, so it is left alone.
+    const uint64_t oldAddress = isBuffer ? DeviceAddressOf(CurrentHandle(*relocation.resource)) : 0;
+    // The record of the backing the move leaves, marked once the move is adopted so its free is poisoned.
     auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
-    auto* leftRecord = backed && relocation.source != Source::Defragmenter ? backed->CurrentRelocationRecord() : nullptr;
+    auto* leftRecord = backed ? backed->CurrentRelocationRecord() : nullptr;
     try {
-        adopted = Adopt(relocation, gpuIdle, from, why);
+        adopted = Adopt(relocation, from, why);
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
     }
@@ -977,7 +963,7 @@ size_t Service::AdoptForeignWaiting(const CommitContext& context) {
     std::erase_if(m_foreignWaiting, [&](Relocation& relocation) {
         if (!relocation.resource->TryBeginRelocation()) return false;
         IgnoreReason why = IgnoreReason::Failed;
-        if (SwitchInPlace(relocation, context.gpuIdle, why)) ++adopted;
+        if (SwitchInPlace(relocation, why)) ++adopted;
         else detail::NoteIgnored(why);
         relocation.resource->EndRelocation();
         return true;
@@ -1011,13 +997,13 @@ size_t Service::Commit(const CommitContext& context) {
     // Before the polls: a source that looks at its resource's storage then finds the move it offered earlier.
     const size_t followed = AdoptForeignWaiting(context);
     std::vector<Relocation> pending;
-    // Per source that returned any, the range of `pending` it wrote, for BeforeAdopt.
+    // Per source that returned any, the range of `pending` it wrote, for EndCommit.
     struct Polled {
         IRelocationSource* source = nullptr;
         size_t first = 0, last = 0;
     };
     std::vector<Polled> polled;
-    for (const auto& source : sources) source->BeginCommit(context);
+    for (const auto& source : sources) source->BeginCommit();
     for (const auto& source : sources) {
         const size_t first = pending.size();
         for (;;) {
@@ -1035,7 +1021,7 @@ size_t Service::Commit(const CommitContext& context) {
 
     // A newer move of a resource whose older one still waits takes the older one's place, and has its chance in this commit.
     for (auto& relocation : pending) {
-        if (relocation.source != Source::Dxvk || !relocation.resource) continue;
+        if (relocation.source != Source::External || !relocation.resource) continue;
         const auto older = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& waiting) { return waiting.resource.get(); });
         if (older == m_foreignWaiting.end()) continue;
         if (!HasReadyPoint(relocation)) relocation.ready = older->ready;  // reached no later than its own data
@@ -1189,32 +1175,23 @@ size_t Service::Commit(const CommitContext& context) {
     if (!waiting) {
         // A queue may run its next work before the data is there, so nothing that depends on the data is adopted. The batch did run:
         // the destinations are retired behind it, and the uploader goes on waiting for it, since it reads the sources.
-        bool defragmenting = false;
         for (size_t i = 0; i < pending.size(); ++i) {
             if (!live[i] || (!pending[i].copyTarget && !HasReadyPoint(pending[i]))) continue;
             if (MustFollow(pending[i])) {
                 keepForeign(i, IgnoreReason::Failed);
                 continue;
             }
-            defragmenting = defragmenting || (pending[i].source == Source::Defragmenter && pending[i].copyTarget);
             ignore(i, IgnoreReason::Failed);
         }
-        // A defragmenter gives the destinations' memory back to the allocator in BeforeAdopt, whatever the GPU is doing.
-        if (defragmenting && done.first.IsValid()) (void)done.first.HostWait(done.second);
     }
 
     const double submitMs = msSince(submitStart);
     const auto adoptStart = Clock::now();
-    // 3. Sources finish their part before the switch (a defragmenter's EndPass).
-    for (const auto& entry : polled)
-        entry.source->BeforeAdopt(std::span<Relocation>(pending.data() + entry.first, entry.last - entry.first));
-
-    // 4. The switch, and the retirement of what each move leaves behind. The retirement is queued after the relocation
+    // 3. The switch, and the retirement of what each move leaves behind. The retirement is queued after the relocation
     // batch was submitted, so its frontier covers the copies.
     size_t committed = 0;
     for (size_t i = 0; i < pending.size(); ++i) {
         auto& relocation = pending[i];
-        if (live[i] && relocation.skipped) ignore(i, IgnoreReason::Failed);  // its source called it off in BeforeAdopt
         if (!live[i]) {
             if (postponed[i]) continue;
             if (relocation.strict && relocation.copyTarget)
@@ -1248,12 +1225,12 @@ size_t Service::Commit(const CommitContext& context) {
             continue;
         }
         IgnoreReason why = IgnoreReason::Failed;
-        if (SwitchInPlace(relocation, context.gpuIdle, why)) ++committed;
+        if (SwitchInPlace(relocation, why)) ++committed;
         else ignore(i, why);
     }
-    // 5. Sources let go of what they held for the switch (a defragmenter's backing locks).
+    // 4. The sources learn what became of their moves.
     for (const auto& entry : polled)
-        entry.source->AfterAdopt(std::span<Relocation>(pending.data() + entry.first, entry.last - entry.first));
+        entry.source->EndCommit(std::span<Relocation>(pending.data() + entry.first, entry.last - entry.first));
     detail::NoteJournalHead(m_journal.Head());
     basic_telemetry::AddCounter("ORG.Relocation.Moved", static_cast<int64_t>(committed));
     const double adoptMs = msSince(adoptStart);

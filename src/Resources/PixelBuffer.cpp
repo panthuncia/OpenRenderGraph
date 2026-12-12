@@ -282,34 +282,24 @@ std::unique_ptr<GpuTextureBacking> PixelBuffer::MakeRelocationBacking() {
     return GpuTextureBacking::CreateUnique(BackingDescription(), GetGlobalResourceID(), name.empty() ? nullptr : name.c_str());
 }
 
-bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration, bool rewriteInPlace) {
+bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration) {
     std::scoped_lock lock(m_materializationMutex);
-    if (!m_backing || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
+    if (!next || !m_backing || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
         return false;
-    if (!rewriteInPlace) RotateDescriptorSlotsForPublication();
-    if (next) std::swap(m_backing, next);
-    // Fresh slots after a rotation, or the same slots when they are rewritten in place.
+    RotateDescriptorSlotsForPublication();
+    std::swap(m_backing, next);
     EnsureVirtualDescriptorSlotsAllocatedLocked();
     DescriptorHeapManager::ViewRequirements views;
     views.views = BuildTextureViewRequirements(m_desc, m_mipLevels, m_arraySize);
     auto resource = m_backing->GetAPIResource();
     DescriptorHeapManager::GetInstance().UpdateDescriptorContents(*this, resource, views);
-    if (next) {
-        // A new backing object: it gets the resource's metadata and name, as Materialize gives them.
-        for (const auto& bundle : m_metadataBundles) m_backing->ApplyMetadataComponentBundle(bundle);
-        if (!name.empty()) m_backing->SetName(name.c_str());
-    }
+    // A new backing object: it gets the resource's metadata and name, as Materialize gives them.
+    for (const auto& bundle : m_metadataBundles) m_backing->ApplyMetadataComponentBundle(bundle);
+    if (!name.empty()) m_backing->SetName(name.c_str());
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
     MoveBackingVersion(fromGeneration);
     return true;
-}
-
-rhi::Result PixelBuffer::MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out) {
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_backing || m_backing->GetAllocation() != &source || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
-        return rhi::Result::InvalidCall;
-    return m_backing->CreateResourceAt(destination, name.empty() ? nullptr : name.c_str(), out);
 }
 
 rhi::ma::Allocation* PixelBuffer::RelocationAllocation() noexcept {

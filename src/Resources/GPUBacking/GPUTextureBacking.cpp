@@ -116,20 +116,6 @@ GpuTextureBacking::GpuTextureBacking(CreateTag)
 
 }
 
-rhi::Result GpuTextureBacking::CreateResourceAt(rhi::ma::Allocation& destination, const char* name, rhi::ResourcePtr& out) const
-{
-	rhi::ResourceDesc textureDesc = TextureResourceDesc(m_desc);
-	rhi::ClearValue clearValue{};
-	textureDesc.texture.optimizedClear = ClearValueOf(m_desc, clearValue) ? &clearValue : nullptr;
-	// Both APIs: a placed texture made over memory another resource used starts Undefined.
-	textureDesc.texture.initialLayout = rhi::ResourceLayout::Undefined;
-	const auto castableCount = static_cast<UINT32>(m_desc.castableFormats.size());
-	const rhi::Format* castable = castableCount ? m_desc.castableFormats.data() : nullptr;
-	const auto result = DeviceManager::GetInstance().CreateResourceAt(destination, textureDesc, castableCount, castable, out);
-	if (rhi::IsOk(result) && out && name) out->SetName(name);
-	return result;
-}
-
 GpuTextureBacking::~GpuTextureBacking()
 {
 	auto name = UnregisterLiveAlloc();

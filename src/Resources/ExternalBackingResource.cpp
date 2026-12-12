@@ -64,9 +64,9 @@ std::recursive_mutex* ExternalBackingResource::BackingMutex() noexcept {
 
 bool ExternalBackingResource::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration) {
     std::scoped_lock lock(m_impl->mutex);
-    if (!m_impl->backing || m_impl->generation != fromGeneration) return false;
-    if (next && next->GetSize() != m_impl->backing->GetSize()) return false;
-    if (next) std::swap(m_impl->backing, next);
+    if (!next || !m_impl->backing || m_impl->generation != fromGeneration) return false;
+    if (next->GetSize() != m_impl->backing->GetSize()) return false;
+    std::swap(m_impl->backing, next);
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_impl->generation;
     MoveBackingVersion(fromGeneration);

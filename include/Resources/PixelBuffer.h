@@ -140,16 +140,11 @@ public:
     // backing to move into. Null without a backing of its own.
     std::unique_ptr<GpuTextureBacking> MakeRelocationBacking();
     // Relocation. Switches to a new backing while the resource keeps its identity, under the backing lock:
-    // - next: the new backing. On success it holds the old one, for the caller to retire. Null when the current backing's
-    //   allocation already names the new resource (a defragmentation move); the backing stays and only its views change.
+    // - next: the new backing. On success it holds the old one, for the caller to retire.
     // - fromGeneration: the generation the move was made for. Nothing changes when the backing changed since.
-    // - rewriteInPlace: the GPU is idle, so the same descriptor slots are written again and bindless indices stay. Otherwise
-    //   the slots rotate: frames in flight keep the old ones, and new work gets new indices.
+    // The descriptor slots rotate: frames in flight keep the old ones, and new work gets new indices.
     // Bumps the backing generation and drops the cached publication snapshot. False when nothing changed.
-    bool AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration, bool rewriteInPlace);
-    // Defragmentation. Creates the current backing's texture again at the start of destination, when the current backing's
-    // allocation is source. Fails when the backing changed, or for an attached representation. The caller owns the result.
-    rhi::Result MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out);
+    bool AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration);
 
     void EnsureVirtualDescriptorSlotsAllocated() override;
 

@@ -19,7 +19,7 @@ namespace org {
 
 namespace {
 
-// The class a resource allocation starts with, when the caller names none (org-relocation.md, "Movability"):
+// The class a resource allocation starts with, when the caller names none:
 // - memory the CPU maps (upload, readback, ReBAR) never moves,
 // - shared resources never move: another API or process holds them,
 // - any other device-local resource is Written until its owner says it is sealed (BackedResource::SetRelocationClass).
@@ -264,20 +264,6 @@ rhi::Result DeviceManager::CreateResourceUntracked(
         return rhi::Result::InvalidCall;
     }
     return m_allocator->CreateResource(&allocDesc, &resourceDesc, 0, nullptr, outAllocation);
-}
-
-rhi::Result DeviceManager::CreateResourceAt(
-    rhi::ma::Allocation& allocation,
-    const rhi::ResourceDesc& resourceDesc,
-    UINT32 numCastableFormats,
-    const rhi::Format* pCastableFormats,
-    rhi::ResourcePtr& out) const noexcept
-{
-    std::scoped_lock lock(m_resourceCreationMutex);
-    if (!m_allocator) {
-        return rhi::Result::InvalidCall;
-    }
-    return m_allocator->CreateAliasingResource(&allocation, 0, &resourceDesc, numCastableFormats, pCastableFormats, out);
 }
 
 rhi::Result DeviceManager::AllocateMemoryTracked(

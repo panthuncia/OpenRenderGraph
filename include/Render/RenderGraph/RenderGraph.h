@@ -381,7 +381,7 @@ private:
 	 * external is recorded inline. Its late batch is recorded when the execution submits it, on the submitting thread (a ticket's:
 	 * after the run's commit), into a primary list of its queue's shared pool, with the admission's barriers before and after it,
 	 * and that list is submitted in the batch's place, with the batch's waits and signals. No secondary list, no extra submission,
-	 * any queue. For a host that owns its queues (no DXVK stream to run external epochs in). A kept recording's late batch is
+	 * any queue. For a host that owns its queues (no other API's stream to run external epochs in). A kept recording's late batch is
 	 * recorded again at each submission (PreparedPass::RecordAgain), into the same list. A replayable late batch whose passes are
 	 * all keyed by their skip answers (PreparedPass::KeyedBySkip: gated copies and clears) submits its list again while those
 	 * answers are unchanged, instead of recording it. Off (the default): such a pass must be an external epoch's.
@@ -616,8 +616,8 @@ public:
 	// nothing). Whatever submits on a queue while a pass records at execution calls it first: the held batches are committed as
 	// submitted, so nothing may come ahead of them on the queue (a wait on a value they signal would never end).
 	static bool FlushRecordingSubmitCarry();
-	// Hosts that share a queue with another API (for example an adopted DXVK
-	// VkQueue whose translated D3D11 work is submitted before and after the graph)
+	// Hosts that share a queue with another API (a queue it
+	// adopted, with that API's work submitted before and after the graph)
 	// order that work against the graph with full memory barriers: `entry` at the
 	// start of each queue's first batch in the frame, `exit` at the end of each
 	// queue's last batch. Barrier scopes span submissions on the same queue, so no

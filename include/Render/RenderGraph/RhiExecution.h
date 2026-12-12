@@ -534,7 +534,7 @@ public:
         }
         // One queue submission holds the waits, the lists, the passes' external signals and the batch's
         // own signal. The external signals are fixed at preparation, so they can travel with the lists.
-        // A host that orders submissions in its own stream (DXVK) then takes one entry per batch, instead
+        // A host that orders submissions in its own stream then takes one entry per batch, instead
         // of one per wait and one per signal.
         std::vector<rhi::TimelinePoint> signals;
         for (const auto& pass : m_submissionEffects)

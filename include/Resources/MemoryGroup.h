@@ -5,10 +5,9 @@
 namespace org {
 
 // Which blocks a buffer's backing is allocated from.
-// - Default: the allocator's shared blocks, with textures and long-lived buffers. The defragmenter may move it.
+// - Default: the allocator's shared blocks, with textures and long-lived buffers. The mover may move it.
 // - PerFrame: a block pool of its own, for buffers that are made and dropped every few frames (per-frame pools). It never shares
-//   a block with a Default allocation, so its churn leaves no holes among long-lived memory. It is never a defragmentation source
-//   or target.
+//   a block with a Default allocation, so its churn leaves no holes among long-lived memory. Nothing is moved out of it or into it.
 // - Mapped: a block pool of its own per host-visible heap type, for buffers the CPU maps (frame arenas, staged uploads, upload
 //   pages, readbacks). A buffer on a host-visible heap with no group chosen is Mapped (BufferBase::GetMemoryGroup). It never
 //   moves: a mapping holds the address.

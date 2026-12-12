@@ -36,11 +36,6 @@ namespace org::detail {
 class HostUploadExtension;
 }
 
-namespace org::relocation {
-struct DefragmentBudget;
-struct DefragmentReport;
-}
-
 namespace org {
 
 struct IHostExecutionData;
@@ -66,7 +61,7 @@ class FramePlacement;
 // Backpressure. The only blocking wait for the GPU is frame pacing: ExecuteFrame waits for the run of its position
 // framesInFlight frames back, and a host that runs async epochs paces its own frames. Leases never wait for a run of the
 // current frame: a host that holds its submissions in a stream until the frame's end (an external queue boundary,
-// DXVK's in-stream epochs) has not handed those runs to the device yet, so the wait would never end. When something runs
+// another API's in-stream epochs) has not handed those runs to the device yet, so the wait would never end. When something runs
 // dry, it waits only for a run behind a seal (SealSubmitted), or it grows.
 // Not thread-safe: all calls come from the host's render thread. With async epochs (SetAsyncEpochs) the host
 // runs one thread of its own that owns the graphs from then on; the render thread submits, and builds a graph only
@@ -1043,24 +1038,9 @@ public:
 	 * work. With Desc::relocationFence the batch waits for every registered queue's latest submission. In every mode each queue
 	 * the graphs use waits for the batch, and for the ready points of data another API copied, before its next work; the moves
 	 * are adopted after that.
-	 * @param gpuIdle The GPU has no work in flight (a loading screen after a wait): descriptors are rewritten in place, so
-	 * bindless indices stay, and Written backings may move.
 	 * @return How many relocations were committed. 0 before the first graph is built.
 	 */
-	size_t CommitRelocations(bool gpuIdle = false);
-	/**
-	 * @brief Owner thread, at an idle point such as a loading screen, after the frame's SealSubmitted: compacts the device-local
-	 * memory (relocation::Defragmenter). Safe to call every loading frame. Each call checks whether a campaign should run, then
-	 * runs up to budget.maxPasses passes within budget.maxMilliseconds. Before each pass it waits for every queue the graphs use
-	 * to go idle, so the descriptors are rewritten in place and bindless indices keep their values.
-	 *
-	 * Each pass is a relocation commit with the GPU idle. Moved resources keep their identity and indices. Their backing generation
-	 * changes and the relocation journal gets an entry for each, so holders of raw handles can follow.
-	 * @return What the call did. Nothing before the first graph is built, or when the GPU did not go idle in time.
-	 */
-	relocation::DefragmentReport DefragmentAtIdle(const relocation::DefragmentBudget& budget);
-	/** @brief Owner thread: ends a running defragmentation campaign (the idle point is over). The next DefragmentAtIdle starts again. */
-	void EndDefragmentation();
+	size_t CommitRelocations();
 	// Any thread: the SealSubmitted calls so far, queued seals included.
 	uint64_t Seals() const noexcept { return m_sealsPushed.load(std::memory_order_acquire); }
 	// Any thread: the point SealSubmitted last captured (none before the first). It names only work already on the device, and
@@ -1372,7 +1352,7 @@ private:
 	// Where a seal is passed: on the submission thread for a queued seal (a_marker set), else on the calling thread.
 	void PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker);
 	// CommitRelocations without the owner check, for SealSubmitted.
-	size_t CommitRelocationsNow(bool gpuIdle);
+	size_t CommitRelocationsNow();
 	// Submitting thread: an admitted ticket of a_segment, and the frame's end (the seal).
 	uint64_t m_buildGeneration = 0;
 	std::unique_ptr<Async> m_async;

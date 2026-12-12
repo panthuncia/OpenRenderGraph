@@ -93,7 +93,7 @@ public:
 	// The queue is about to be destroyed: its submissions have completed, or are covered by whoever destroys it.
 	void UnregisterQueue(rhi::Queue queue);
 	// A timeline whose values are given out before the work that signals them reaches a queue ORG submits to: a graph host's
-	// shared queue timeline, which a host's own command stream signals for in-stream epochs (DXVK, at its submission). The
+	// shared queue timeline, which a host's own command stream signals for in-stream epochs (when it submits them). The
 	// frontier covers every value given out so far (nextValue - 1), so a deferred deletion or descriptor release waits for
 	// that work too. Registering twice is harmless.
 	void RegisterAssignedTimeline(std::shared_ptr<rhi::TimelinePtr> fence, std::shared_ptr<const std::atomic<uint64_t>> nextValue);

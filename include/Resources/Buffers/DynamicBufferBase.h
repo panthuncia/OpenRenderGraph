@@ -173,24 +173,15 @@ public:
     // The buffer's content lifetime, for a new backing. Throws, naming the buffer, when it has none.
     rhi::ContentLifetime RequiredContentLifetime() const;
     // Relocation. Switches to a new backing of the same size while the buffer keeps its identity, as
-    // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing (or stays null when it
-    // was null: the allocation already names the new resource). False when nothing changed.
-    //
-    // `previous` is the native buffer the move leaves: the current one when `next` is set, else the one the allocation named
-    // before the defragmenter's EndPass (it need not be given when `next` is set). When it has a buffer view ref pair
-    // (rhi::Device::HasBufferViewRef), the pair goes to the new native buffer (RetargetBufferViewRef), so refs already handed out
-    // keep their slot. That rewrites the pair in place, so it is done only with rewriteInPlace (the GPU idle); without it a buffer
-    // with a pair does not move and this returns false.
-    bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration, bool rewriteInPlace,
-        rhi::ResourceHandle previous = {});
-    // Defragmentation. Creates the current backing's buffer again at the start of destination, when the current backing's
-    // allocation is source. Fails when the backing changed, is placed, or for an attached representation. The caller owns the result.
-    rhi::Result MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out);
+    // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing. False when nothing changed.
+    // A buffer with a buffer view ref pair (rhi::Device::HasBufferViewRef) does not move: refs already handed out name the pair's
+    // slot, which would keep naming the old buffer.
+    bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration);
 
     /**
      * @brief Chooses the block pool for this buffer's backings (MemoryGroup). Call it before Materialize: a backing made earlier
      * keeps its memory, and later backings (a resize, a relocation) use the new group. A PerFrame buffer never shares a block with
-     * Default allocations and never moves in a defragmentation. Alias placements and shared buffers ignore it.
+     * Default allocations and never moves. Alias placements and shared buffers ignore it.
      */
     void SetMemoryGroup(MemoryGroup group) noexcept { m_memoryGroup = group; }
     /**

@@ -7,12 +7,12 @@
 
 #include "Resources/RelocationRecord.h"
 
-// The one place ORG frees allocator memory it owns: tracked allocations (TrackedHandle), resources a host owns
-// (memory::AllocatedResource) and old ranges the defragmenter kept (relocation::Defragmenter).
+// The one place ORG frees allocator memory it owns: tracked allocations (TrackedHandle) and resources a host
+// owns (memory::AllocatedResource).
 //
-// A defragmentation pass names allocations by raw pointer between BeginPass and EndPass. The allocator does not lock them in that
-// time, so a free on another thread would leave the pass with a freed allocation. While a ReleaseHold is alive, frees wait in a
-// list and run when the last hold ends.
+// The mover lists the allocations in the allocator's blocks by raw pointer and reads their owner records after the allocator let go
+// of its locks, so a free on another thread in between would leave it with a freed allocation. While a ReleaseHold is alive, frees
+// wait in a list and run when the last hold ends.
 namespace org::relocation {
 
 // Any thread. Frees the allocation, then its owner record. While a hold is alive, both wait until the last hold ends.

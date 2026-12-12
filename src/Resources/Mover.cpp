@@ -451,7 +451,7 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
             continue;
         }
         IgnoreReason why = IgnoreReason::Failed;
-        auto relocation = MakeGraphRelocation(owner, Source::Mover, false, &why);
+        auto relocation = MakeGraphRelocation(owner, Source::Mover, &why);
         if (!relocation) {
             ++batch->ignored[static_cast<size_t>(why)];
             continue;
@@ -469,9 +469,8 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
     return batch;
 }
 
-void Mover::BeginCommit(const CommitContext& context) {
-    (void)context;
-    // A commit that took a batch and did not finish (it threw) never called AfterAdopt. Its moves went with it.
+void Mover::BeginCommit() {
+    // A commit that took a batch and did not finish (it threw) never called EndCommit. Its moves went with it.
     if (m_taken) {
         m_taken.reset();
         m_inFlight.store(false, std::memory_order_release);
@@ -525,7 +524,7 @@ size_t Mover::Poll(std::span<Relocation> out) {
     return written;
 }
 
-void Mover::AfterAdopt(std::span<Relocation> polled) {
+void Mover::EndCommit(std::span<Relocation> polled) {
     auto& totals = *m_totals;
     for (const auto& relocation : polled) {
         if (relocation.skipped || !relocation.toGeneration) {

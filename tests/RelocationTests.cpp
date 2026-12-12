@@ -233,15 +233,10 @@ public:
         offers.erase(offers.begin(), offers.begin() + static_cast<std::ptrdiff_t>(count));
         return count;
     }
-    void BeforeAdopt(std::span<org::relocation::Relocation> polled) override {
-        skippedBeforeAdopt = 0;
-        for (const auto& relocation : polled) skippedBeforeAdopt += relocation.skipped;
-    }
-    void AfterAdopt(std::span<org::relocation::Relocation> polled) override {
+    void EndCommit(std::span<org::relocation::Relocation> polled) override {
         results.clear();
         for (auto& relocation : polled) results.push_back(std::move(relocation));
     }
-    size_t skippedBeforeAdopt = 0;
 };
 struct SourceScope {
     std::shared_ptr<TestSource> source = std::make_shared<TestSource>();
@@ -611,8 +606,8 @@ int RunFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
         fail(false);
         CHECK(StateOf(second->resource) == org::VersionState::Abandoned);
     }
-    // Refused before the sources finish their part, and as if never offered.
-    CHECK(source->results.size() == 3 && source->skippedBeforeAdopt == 3);
+    // Refused, as if never offered.
+    CHECK(source->results.size() == 3);
     for (const auto& result : source->results) CHECK(result.skipped && !result.toGeneration);
     CHECK(relaxedAdopted == 0 && scene.history.Current() == first);
     CHECK(Backed(sealed).GetBackingGeneration() == sealedGeneration && sealedVersion->State() == org::VersionState::Current);
@@ -640,6 +635,34 @@ int RunFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
     return 0;
 }
 
+// Refs to a buffer's view pair name the pair's slot, and the slot goes on naming the buffer it was made for. So a buffer that has a
+// pair stays where it is, also when the pair is made between the move's preparation and its commit.
+int RunViewRef(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    FaultyCommit commit(scene.host);
+    auto sealed = MakeBuffer(rhi::HeapType::DeviceLocal, "sealed");
+    Backed(sealed).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto handle = [&] { return sealed->GetAPIResource().GetHandle(); };
+    auto move = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner);
+    CHECK(move);
+    const auto original = handle();
+    const auto ref = device.GetBufferViewRef({original, 0});
+    CHECK(device.HasBufferViewRef(original));
+    source->offers.push_back(std::move(*move));
+    CHECK(commit() == 0);
+    CHECK(source->results.size() == 1 && source->results[0].skipped);
+    CHECK(handle().index == original.index && handle().generation == original.generation);
+    const auto again = device.GetBufferViewRef({original, 0});
+    CHECK(again.viewSlot == ref.viewSlot && again.byteOffset == ref.byteOffset);
+    auto why = org::relocation::IgnoreReason::Count;
+    CHECK(!org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner, &why));
+    CHECK(why == org::relocation::IgnoreReason::ViewRef);
+    CHECK(scene.Run().Exact());
+    return 0;
+}
+
 // A move another API made: its contents are in the new storage already, and the old storage is only lent. A commit that cannot
 // install its wait keeps both and tries again, before it asks the sources for more.
 int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool replaced) {
@@ -663,7 +686,7 @@ int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>
     const auto offer = [&](const char* name, uint64_t value, std::shared_ptr<const void> storage) {
         org::relocation::Relocation move;
         move.resource = imported;
-        move.source = org::relocation::Source::Dxvk;
+        move.source = org::relocation::Source::External;
         move.next = make(name);
         move.ready = {timeline.Get(), value};
         move.retired = std::move(storage);
@@ -758,6 +781,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
+    run("a buffer with view refs stays", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
     run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });
     run("failed wait, foreign move", [&] { return RunForeignFailedWait(device, runtime, false); });

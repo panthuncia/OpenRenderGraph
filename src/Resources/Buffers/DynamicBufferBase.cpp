@@ -627,43 +627,24 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
     return backing;
 }
 
-bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration, bool rewriteInPlace,
-    rhi::ResourceHandle previous) {
+bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration) {
     // The swap is a backing change that concurrent captures must not see half done. The backing lock below orders it
     // against them, and the scope tells the buffer checks that it is allowed here.
     ScopedBackingMutation mutation;
     std::scoped_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
+    if (!next || !m_dataBuffer || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
         return false;
-    if (next && next->GetSize() != m_dataBuffer->GetSize()) return false;
-    // A buffer view ref pair is rewritten in place for the new buffer. Shaders may read it while frames are in flight, so the
-    // buffer moves only when the GPU is idle.
-    auto device = DeviceManager::GetInstance().GetDevice();
-    if (next) previous = m_dataBuffer->GetAPIResource().GetHandle();
-    const bool hasViewRef = previous.valid() && device.HasBufferViewRef(previous);
-    if (hasViewRef && !rewriteInPlace) return false;
-    if (!rewriteInPlace) RotateDescriptorSlotsForPublication();
-    if (next) std::swap(m_dataBuffer, next);
+    if (next->GetSize() != m_dataBuffer->GetSize()) return false;
+    const auto current = m_dataBuffer->GetAPIResource().GetHandle();
+    if (current.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(current)) return false;
+    RotateDescriptorSlotsForPublication();
+    std::swap(m_dataBuffer, next);
     RefreshDescriptorContents();
-    if (hasViewRef) {
-        const auto current = m_dataBuffer->GetAPIResource().GetHandle();
-        if (const auto result = device.RetargetBufferViewRef(previous, current); !rhi::IsOk(result))
-            spdlog::error("BufferBase: '{}' moved, and its buffer view ref could not follow ({}). Refs handed out read the old buffer",
-                GetName(), rhi::ResultName(result));
-    }
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
     MoveBackingVersion(fromGeneration);
-    if (next) OnBackingMaterialized();
+    OnBackingMaterialized();
     return true;
-}
-
-rhi::Result BufferBase::MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out) {
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_dataBuffer->GetAliasHeap() || m_dataBuffer->GetAllocation() != &source
-        || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
-        return rhi::Result::InvalidCall;
-    return m_dataBuffer->CreateResourceAt(destination, GetName().empty() ? nullptr : GetName().c_str(), out);
 }
 
 rhi::ma::Allocation* BufferBase::RelocationAllocation() noexcept {

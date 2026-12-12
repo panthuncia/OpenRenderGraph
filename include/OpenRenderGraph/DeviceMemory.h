@@ -23,7 +23,7 @@ public:
     explicit AllocatedResource(rhi::ma::AllocationPtr allocation) noexcept;
     // With an owner record (relocation::RecordOf), which the allocation names from here on.
     AllocatedResource(rhi::ma::AllocationPtr allocation, std::unique_ptr<relocation::RelocationRecord> record) noexcept;
-    // Frees the memory through ORG's release gate, which holds frees off during a defragmentation pass.
+    // Frees the memory through ORG's release gate, which holds frees off while the mover reads the allocator's blocks.
     ~AllocatedResource();
     AllocatedResource(const AllocatedResource&) = delete;
     AllocatedResource& operator=(const AllocatedResource&) = delete;
@@ -73,7 +73,7 @@ void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexce
 bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
 
 // Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
-// each pool keeps in reserve included, during a defragmentation campaign too. False, freeing nothing, without an allocator.
+// each pool keeps in reserve included. False, freeing nothing, without an allocator.
 bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
 
 // Any thread. Chooses the spill pool's blocks to empty (rhi::ma::Allocator::PlanSpillDrain): new spillable allocations avoid

@@ -28,10 +28,6 @@ struct Counters {
     std::array<std::atomic<uint64_t>, static_cast<size_t>(Class::Count)> records{};
     std::array<std::atomic<uint64_t>, static_cast<size_t>(Class::Count)> recordBytes{};
     std::atomic<uint64_t> journalHead{0};
-    std::atomic<uint64_t> defragCampaigns{0}, defragPasses{0}, defragMoves{0}, defragMovedBytes{0}, defragIgnored{0};
-    std::atomic<uint64_t> defragBlocksFreed{0}, defragMicroseconds{0};
-    std::atomic<int64_t> defragLingering{0}, defragLingeringBytes{0};
-    std::atomic<uint64_t> planningMax{0}, planningTotal{0}, planningPasses{0};
     std::atomic<int64_t> poisonKept{0}, poisonKeptBytes{0};
 };
 
@@ -61,7 +57,8 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     switch (value) {
     case IgnoreReason::NoRecord: return "NoRecord";
     case IgnoreReason::Pinned: return "Pinned";
-    case IgnoreReason::WrittenNotIdle: return "WrittenNotIdle";
+    case IgnoreReason::Written: return "Written";
+    case IgnoreReason::ViewRef: return "ViewRef";
     case IgnoreReason::Expired: return "Expired";
     case IgnoreReason::Stale: return "Stale";
     case IgnoreReason::Unsupported: return "Unsupported";
@@ -171,18 +168,6 @@ Stats GetStats() noexcept {
         stats.recordBytes[i] = counters.recordBytes[i].load(std::memory_order_relaxed);
     }
     stats.journalHead = counters.journalHead.load(std::memory_order_relaxed);
-    stats.defragCampaigns = counters.defragCampaigns.load(std::memory_order_relaxed);
-    stats.defragPasses = counters.defragPasses.load(std::memory_order_relaxed);
-    stats.defragMoves = counters.defragMoves.load(std::memory_order_relaxed);
-    stats.defragMovedBytes = counters.defragMovedBytes.load(std::memory_order_relaxed);
-    stats.defragIgnored = counters.defragIgnored.load(std::memory_order_relaxed);
-    stats.defragBlocksFreed = counters.defragBlocksFreed.load(std::memory_order_relaxed);
-    stats.defragMicroseconds = counters.defragMicroseconds.load(std::memory_order_relaxed);
-    stats.defragLingering = static_cast<uint64_t>((std::max)(int64_t{0}, counters.defragLingering.load(std::memory_order_relaxed)));
-    stats.defragLingeringBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.defragLingeringBytes.load(std::memory_order_relaxed)));
-    stats.defragPlanningLockMaxMicros = counters.planningMax.load(std::memory_order_relaxed);
-    stats.defragPlanningLockTotalMicros = counters.planningTotal.load(std::memory_order_relaxed);
-    stats.defragPlanningPasses = counters.planningPasses.load(std::memory_order_relaxed);
     stats.poisonKept = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKept.load(std::memory_order_relaxed)));
     stats.poisonKeptBytes = static_cast<uint64_t>((std::max)(int64_t{0}, counters.poisonKeptBytes.load(std::memory_order_relaxed)));
     return stats;
@@ -220,38 +205,10 @@ void NoteJournalHead(uint64_t head) noexcept {
     TheCounters().journalHead.store(head, std::memory_order_relaxed);
 }
 
-void NoteDefragCampaign() noexcept {
-    TheCounters().defragCampaigns.fetch_add(1, std::memory_order_relaxed);
-}
-
-void NoteDefragPass(uint64_t moves, uint64_t bytes, uint64_t ignored, uint64_t blocksFreed, uint64_t microseconds) noexcept {
-    auto& counters = TheCounters();
-    counters.defragPasses.fetch_add(1, std::memory_order_relaxed);
-    counters.defragMoves.fetch_add(moves, std::memory_order_relaxed);
-    counters.defragMovedBytes.fetch_add(bytes, std::memory_order_relaxed);
-    counters.defragIgnored.fetch_add(ignored, std::memory_order_relaxed);
-    counters.defragBlocksFreed.fetch_add(blocksFreed, std::memory_order_relaxed);
-    counters.defragMicroseconds.fetch_add(microseconds, std::memory_order_relaxed);
-}
-
-void NoteDefragPlanningLock(uint64_t maxMicros, uint64_t totalMicros, uint64_t passes) noexcept {
-    auto& counters = TheCounters();
-    uint64_t seen = counters.planningMax.load(std::memory_order_relaxed);
-    while (seen < maxMicros && !counters.planningMax.compare_exchange_weak(seen, maxMicros, std::memory_order_relaxed)) {}
-    counters.planningTotal.fetch_add(totalMicros, std::memory_order_relaxed);
-    counters.planningPasses.fetch_add(passes, std::memory_order_relaxed);
-}
-
 void NotePoisonKept(int64_t count, int64_t bytes) noexcept {
     auto& counters = TheCounters();
     counters.poisonKept.fetch_add(count, std::memory_order_relaxed);
     counters.poisonKeptBytes.fetch_add(bytes, std::memory_order_relaxed);
-}
-
-void NoteDefragLingering(int64_t count, int64_t bytes) noexcept {
-    auto& counters = TheCounters();
-    counters.defragLingering.fetch_add(count, std::memory_order_relaxed);
-    counters.defragLingeringBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 } // namespace detail

@@ -12,8 +12,7 @@
 
 #include "Resources/Relocation.h"
 
-// The mover: compaction of device-local memory during play (docs/development/plans/relocation-design.md in the application,
-// sections 3.3 and 3.6).
+// The mover: compaction of device-local memory during play.
 //
 // A worker thread looks at the device-local blocks every period. It plans from a snapshot (rhi::ma::Allocator::VisitBlocks, which
 // holds a block vector's read lock only while it lists one block's allocations) and picks the sparsest blocks whose live allocations
@@ -32,7 +31,7 @@
 // application's block trim gives empty blocks back.
 namespace org::relocation {
 
-// Limits of the mover. The defaults follow relocation-design.md section 6.
+// Limits of the mover.
 struct MoverSettings {
     // One batch per commit: at most these bytes and moves.
     uint64_t maxBytesPerBatch = 32ull << 20;
@@ -42,7 +41,8 @@ struct MoverSettings {
     // A block vector is compacted while the free space inside its blocks is over both of these.
     uint64_t minSlackBytes = 64ull << 20;
     double minSlackFraction = 0.10;
-    // Graph buffers move too. A moved buffer's device address changes (see DefragmentBudget::moveBuffers for what that needs).
+    // Graph buffers move too. A moved buffer's device address and bindless indices change, and the journal names the old and new
+    // addresses. The application must pin (Class::Pinned) every buffer whose address it keeps and does not rebase from the journal.
     bool moveBuffers = false;
     // After this many batches in a row with no block fewer, the mover rests this long before it looks again.
     uint32_t batchesWithoutFreedBlock = 8;
@@ -66,9 +66,9 @@ public:
     bool Running() const noexcept { return m_worker.joinable(); }
 
     // IRelocationSource.
-    void BeginCommit(const CommitContext& context) override;
+    void BeginCommit() override;
     size_t Poll(std::span<Relocation> out) override;
-    void AfterAdopt(std::span<Relocation> polled) override;
+    void EndCommit(std::span<Relocation> polled) override;
 
     ~Mover() override;
 
