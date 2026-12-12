@@ -238,7 +238,6 @@ struct GraphHost::Async {
 	struct LiveCopy {
 		std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 		uint64_t generation = 0;
-		uint64_t version = 0;  // the backing version it was recorded under (NoteNewVersions)
 	};
 	std::vector<std::vector<LiveCopy>> liveKept;
 	std::atomic<uint64_t> liveReused{0}, liveKeptCount{0}, liveUnkeepable{0}, liveSpilled{0};
@@ -297,8 +296,8 @@ struct GraphHost::Async {
 	std::vector<uint32_t> inHand, mostAhead, runsThisFrame, runsLastFrame;
 	std::vector<uint64_t> lastSeal;
 	uint32_t nextAhead = 0;  // host thread: the epoch index whose turn it is to prepare a ticket ahead
-	// Host thread (DropSuperseded): BackingVersion::SupersededSerial and the seal count at its last pass, and whether that left
-	// something for a later one.
+	// Host thread (DropSuperseded): the serials of moves and of adoptions, added, and the seal count at its last pass, and whether that
+	// left something for a later one.
 	uint64_t supersededAt = 0, supersededSeal = 0;
 	bool supersededLeft = false;
 	// How many tickets the epoch keeps in hand: as many as it ran last frame (or this frame, when more), at most mostAhead. A
@@ -348,9 +347,6 @@ struct GraphHost::Async {
 	std::unique_ptr<std::atomic<bool>[]> epochFailed;
 	std::vector<std::string> epochErrors;
 	std::thread thread;
-	// Advanced by NoteNewVersions. A ticket prepared under an older value may hold a version that is not the newest: it is not
-	// current (Current).
-	std::atomic<uint64_t> backingVersion{0};
 
 	// Host thread only.
 	// The worker stops on the first completion exception. Preserve the one
@@ -414,11 +410,11 @@ struct GraphHost::Async {
 		Preparation(const Preparation&) = delete;
 		Preparation& operator=(const Preparation&) = delete;
 	};
-	// Every pass it prepared would prepare the same invocation, every version it bound may be submitted, and no version was
-	// published since.
-	bool Current(const Ticket& ticket) const {
+	// Every pass it prepared would prepare the same invocation, every backing it bound may be submitted, and every versioned slot still
+	// has the version it bound.
+	static bool Current(const Ticket& ticket) {
 		return RenderGraph::PersistentTicketCurrent(ticket) && RenderGraph::PersistentTicketEligible(ticket)
-			&& RenderGraph::PersistentTicketHostTag(ticket) == backingVersion.load(std::memory_order_acquire);
+			&& RenderGraph::PersistentTicketVersionsCurrent(ticket);
 	}
 	void ThrowIfFailed() const {
 		if (failed.load(std::memory_order_acquire)) throw std::runtime_error("Async epochs failed: " + error);
@@ -3359,8 +3355,7 @@ bool GraphHost::AdvanceRecordingRequests(Async& state) {
 				std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 				{
 					Async::Preparation preparation;
-					const auto version = state.backingVersion.load(std::memory_order_acquire);
-					auto ticket = graph.PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, version, request.hostData);
+					auto ticket = graph.PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, request.hostData);
 					recording = RenderGraph::PersistentTicketRecording(*ticket);
 					// Recorded only: its admission is abandoned, never submitted.
 					(void)graph.CompletePersistentTicket(*ticket, {});
@@ -3551,15 +3546,14 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 			for (const auto& weak : live)
 				if (const auto recording = weak.lock()) AddRevisionCandidate(state, epochIndex, *ticket, *recording);
 		} else {
-			const auto version = state.backingVersion.load(std::memory_order_acquire);
 			// A kept recording of an older build or older versions never binds again, yet holds what it bound. Every copy's goes
 			// now, not only when its copy is next taken: a copy may not be taken again for a long time. A run still in flight
 			// holds its own reference.
 			// A kept recording that bound a backing that moved since goes too (DropSuperseded).
 			if (keepsLive)
 				for (auto& entry : state.liveKept[epochIndex])
-					if (entry.recording && (entry.generation != state.generation[epochIndex] || entry.version != version
-						|| !RenderGraph::PersistentRecordingBackingsCurrent(*entry.recording))) entry = {};
+					if (entry.recording && (entry.generation != state.generation[epochIndex] || RenderGraph::PersistentRecordingSuperseded(*entry.recording)))
+						entry = {};
 			// A live epoch's kept copy.
 			const bool liveCopy = keepsLive && lease->copy != RunRef::kNoCopy;
 			if (liveCopy && !reprepare) {
@@ -3571,14 +3565,11 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 				if (lease->copy < kept.size() && kept[lease->copy].recording) {
 					auto& entry = kept[lease->copy];
 					// The kept recording, bound now. It is checked again at submission, after the commit, like any ticket.
-					if (entry.generation == state.generation[epochIndex] && entry.version == version) {
+					if (entry.generation == state.generation[epochIndex]) {
 						// The host's loop retires every graph's finished executions on each pass: no retirement here.
 						auto reuse = graph.PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++, false);
 						graph.AddPersistentTicketCandidate(*reuse, entry.recording);
-						if (RenderGraph::BindPersistentTicketRecording(*reuse, entry.recording, version, nullptr)) {
-							RenderGraph::SetPersistentTicketHostTag(*reuse, version);
-							if (state.Current(*reuse)) ticket = std::move(reuse);
-						}
+						if (RenderGraph::BindPersistentTicketRecording(*reuse, entry.recording) && state.Current(*reuse)) ticket = std::move(reuse);
 						if (reuse) (void)graph.CompletePersistentTicket(*reuse, {});
 					}
 					if (ticket) state.liveReused.fetch_add(1, std::memory_order_relaxed);
@@ -3587,14 +3578,13 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 			}
 			if (!ticket) {
 				Async::Preparation preparation;
-				ticket = graph.PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++, version);
-				RenderGraph::SetPersistentTicketHostTag(*ticket, version);
+				ticket = graph.PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
 				if (liveCopy) {
 					auto& kept = state.liveKept[epochIndex];
 					if (kept.size() <= lease->copy) kept.resize(size_t{lease->copy} + 1);
 					auto recording = RenderGraph::PersistentTicketRecording(*ticket);
 					if (recording && RenderGraph::PersistentRecordingReplayable(*recording)) {
-						kept[lease->copy] = {std::move(recording), state.generation[epochIndex], version};
+						kept[lease->copy] = {std::move(recording), state.generation[epochIndex]};
 						state.liveKeptCount.fetch_add(1, std::memory_order_relaxed);
 					} else {
 						kept[lease->copy] = {};
@@ -3653,7 +3643,8 @@ void GraphHost::DropStaleTickets(Async& state, uint32_t epochIndex) {
 void GraphHost::DropSuperseded(Async& state) {
 	// An epoch that has not run for this many frames may not run again for a long time.
 	constexpr uint64_t kDormantSeals = 8;
-	const auto serial = BackingVersion::SupersededSerial();
+	// Each only grows, so their sum moves when either does.
+	const auto serial = BackingVersion::SupersededSerial() + IVersionedResource::AdoptionSerial();
 	const auto seals = m_seals.load(std::memory_order_acquire);
 	if (serial == state.supersededAt && !(state.supersededLeft && seals != state.supersededSeal)) return;
 	state.supersededAt = serial;
@@ -3662,15 +3653,15 @@ void GraphHost::DropSuperseded(Async& state) {
 	for (uint32_t index = 0; index < state.epochs.size(); ++index) {
 		if (state.paused[index] || state.epochFailed[index].load(std::memory_order_relaxed)) continue;
 		for (auto& entry : state.liveKept[index])
-			if (entry.recording && !RenderGraph::PersistentRecordingBackingsCurrent(*entry.recording)) entry = {};
-		// The tickets prepared ahead. One that bound a replica may still run, and an epoch that runs every frame takes it in the next
-		// one: dropping it would make the render thread wait for another.
+			if (entry.recording && RenderGraph::PersistentRecordingSuperseded(*entry.recording)) entry = {};
+		// The tickets prepared ahead. An epoch that runs every frame takes its ticket in the next one, which may still run when all it
+		// bound is a replica: dropping it would make the render thread wait for another.
 		const bool dormant = seals - (std::min)(seals, state.lastSeal[index]) >= kDormantSeals;
 		// The recordings a revision's ticket admits are its application's. While it holds them, another ticket would admit the same.
 		const bool held = state.revisionDriven[index] && std::ranges::any_of(state.liveRecordings[index], [](const auto& weak) {
 			const auto recording = weak.lock();
 			return recording && std::ranges::any_of(recording->copies, [](const auto& copy) {
-				return copy && !RenderGraph::PersistentRecordingBackingsCurrent(*copy);
+				return copy && RenderGraph::PersistentRecordingSuperseded(*copy);
 			});
 		});
 		std::vector<std::shared_ptr<Async::Ticket>> dropped;
@@ -3678,7 +3669,7 @@ void GraphHost::DropSuperseded(Async& state) {
 			auto& queue = state.queues[index];
 			std::scoped_lock lock(queue.mutex);
 			std::erase_if(queue.ready, [&](std::shared_ptr<Async::Ticket>& ticket) {
-				if (RenderGraph::PersistentTicketBackingsCurrent(*ticket)) return false;
+				if (!RenderGraph::PersistentTicketSuperseded(*ticket)) return false;
 				if (!dormant || held) {
 					state.supersededLeft = true;
 					return false;
@@ -3726,11 +3717,6 @@ void GraphHost::AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGr
 	// A recording of some copies only (RequestEpochRecording's copy) is no candidate for a run of another copy.
 	if (!recording.copies[run.copy]) return;
 	m_instances[state.instanceOf[epochIndex]].graph->AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
-}
-
-void GraphHost::NoteNewVersions() noexcept {
-	// After the version's publication (release), so a preparation that reads the new value resolves the new version.
-	if (m_async) m_async->backingVersion.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool GraphHost::EpochRecordingVersionsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
@@ -4252,7 +4238,7 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 	if (async.revisionDriven[index]) {
 		std::string why;  // empty unless the bind says why (no allocation on the common path)
 		const bool bound = recording && recording->epoch == async.epochs[index] && run.Published() && run.copy < recording->copies.size()
-			&& RenderGraph::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], async.backingVersion.load(std::memory_order_acquire), &why);
+			&& RenderGraph::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], &why);
 		if (!bound) {
 			Async::Message discard;
 			discard.kind = Async::Message::Kind::Discard;

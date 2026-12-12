@@ -404,19 +404,21 @@ private:
 	uint64_t KeptListGroup(uint32_t epoch, KeptListKind kind) const noexcept;
 	// Owner thread. run: the run it is prepared for (GraphHost's run lease, or a published copy's run). Its lease index is the
 	// frame index of the run's statistics range, upload pages and preparation data, and the run is what its recording's
-	// RecordingContext::Run names. hostFrame numbers the execution (its statistics and lifecycle). hostTag: the host's currency
-	// tag the ticket is prepared under (SetPersistentTicketHostTag). hostData: what the passes prepare for
+	// RecordingContext::Run names. hostFrame numbers the execution (its statistics and lifecycle). hostData: what the passes prepare for
 	// (FramePreparationContext::preparationData), e.g. a scene revision; retained while it records. admissionOnly: the ticket
 	// carries the admission alone, and its recording is bound before submission (BindPersistentTicketRecording) - an epoch
 	// recorded ahead, for a revision (GraphHost::RequestEpochRecording).
 	std::shared_ptr<PersistentTicket> PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
-		uint64_t hostTag = 0, std::shared_ptr<const IHostExecutionData> hostData = {}, bool admissionOnly = false);
+		std::shared_ptr<const IHostExecutionData> hostData = {}, bool admissionOnly = false);
 	// The ticket's recording (one segment), or null; the ticket keeps it.
 	static std::shared_ptr<const PersistentRecording> PersistentTicketRecording(const PersistentTicket& ticket) noexcept;
 	// Whether it may be submitted again and again (every pass replayable, recorded for resubmission).
 	static bool PersistentRecordingReplayable(const PersistentRecording& recording) noexcept;
 	// Any thread: whether every versioned slot it bound still has the version it was recorded with as its current one.
 	static bool PersistentRecordingVersionsCurrent(const PersistentRecording& recording) noexcept;
+	// Submitting thread: whether that holds for what the ticket will run. One that is not current must not run in place of one prepared
+	// now: it would read and write the version the slot had.
+	static bool PersistentTicketVersionsCurrent(const PersistentTicket& ticket) noexcept;
 	// Any thread: the first versioned slot whose current version is not the one the recording bound, named with both version
 	// numbers. Empty when every slot is current.
 	static std::string PersistentRecordingStaleVersion(const PersistentRecording& recording);
@@ -424,16 +426,18 @@ private:
 	// keeps the old memory alive, so it is recorded again. It may still be submitted meanwhile when the move left it a replica;
 	// PersistentTicketEligible says so.
 	static bool PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept;
-	// The owner thread, of a ticket not handed out: whether that holds for everything its recordings and candidates bound. One that is not
-	// current is submitted all the same (PersistentTicketEligible), but keeps the old memory until it is.
-	static bool PersistentTicketBackingsCurrent(const PersistentTicket& ticket);
+	// Any thread: whether it holds memory of the past, by a backing that moved or by a version that a newer one replaced. A version that
+	// waits to be adopted is not of the past.
+	static bool PersistentRecordingSuperseded(const PersistentRecording& recording) noexcept;
+	// The owner thread, of a ticket not handed out: whether its recordings or candidates do. It may still be submitted, and holds that
+	// memory until it is.
+	static bool PersistentTicketSuperseded(const PersistentTicket& ticket);
 	// Any thread: the first resource whose bound backing moved, by global ID. Empty when every backing is current.
 	static std::string PersistentRecordingStaleBacking(const PersistentRecording& recording);
 	// Submitting thread: binds a recording made ahead (PreparePersistentTicket for the same epoch and slot) to an admission-only
-	// ticket. It must have been recorded for the ticket's publication, bindings, descriptor heaps and hostTag (the host's backing
-	// version now); otherwise false, with why, and the ticket unchanged. A revision ticket (PrepareRevisionTicket) instead takes the
-	// candidate admitted for exactly this recording, which needs no tag: the recording holds every backing it was recorded with.
-	static bool BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording, uint64_t hostTag,
+	// ticket. It must have been recorded for the ticket's publication, bindings and descriptor heaps; otherwise false, with why, and the
+	// ticket unchanged. A revision ticket (PrepareRevisionTicket) instead takes the candidate admitted for exactly this recording.
+	static bool BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording,
 		std::string* why = nullptr);
 	// Revision-driven epochs (immutable inputs). A recording made for host data (a revision) resolves the graph's resolvers through
 	// it (ResolverCaptureContext of IHostExecutionData), so its publication and bindings are the revision's own, and it holds them.
@@ -498,10 +502,6 @@ private:
 	static uint64_t PersistentTicketHostFrame(const PersistentTicket& ticket) noexcept;
 	// The execution the ticket prepared. It is submitted, or poisoned, when the ticket completes (CompletePersistentTicket).
 	static ExecutionHandle PersistentTicketExecution(const PersistentTicket& ticket) noexcept;
-	// A value the host keeps with the ticket for its own currency checks (GraphHost: the backing version it was
-	// prepared under). Set by the owner thread before the ticket is published.
-	static uint64_t PersistentTicketHostTag(const PersistentTicket& ticket) noexcept;
-	static void SetPersistentTicketHostTag(PersistentTicket& ticket, uint64_t tag) noexcept;
 	// After RecordTakenUploads planned the ticket's uploads by queue: its batches off the graphics queue that will not wait for
 	// the graphics queue's uploads (statistics); 0 when not planned.
 	static uint32_t PersistentTicketSparedUploadWaits(const PersistentTicket& ticket) noexcept;
@@ -909,7 +909,6 @@ private:
 	// defaults; a ticket's set its ticket.
 	struct PersistentExecutionOptions {
 		PersistentTicket* ticket = nullptr;
-		uint64_t hostTag = 0;
 		bool admissionOnly = false;
 		bool hostData = false;
 		// What the recording's RecordingContext::Run names. Without one: UpdateExecutionContext::run, else the execution's frame

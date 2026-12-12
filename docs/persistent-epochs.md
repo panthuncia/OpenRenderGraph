@@ -366,7 +366,7 @@ effect). Pipelines and other objects a recording binds are retained by the recor
         copies as its runs need them, up to `Desc::liveCopiesMost`. A run that finds none free takes a lease of its own and
         records (`AsyncStats::liveSpilled`).
     -   Each copy keeps the last replayable recording made for it. The next ticket of the copy binds that recording when it
-        is still current: the same build of the graph, no version published since (`NoteNewVersions`), and every pass's
+        is still current: the same build of the graph, the same version in every versioned slot it bound, and every pass's
         revision unchanged. Nothing is prepared or recorded for it. The submission checks the revisions again after the
         commit, and a stale one is prepared again for the same copy, as for any live ticket.
     -   Before a copy is reused, its regions are cleared in every arena block, whatever its policy
@@ -435,7 +435,7 @@ recording per frame slot. These options serve it; each is independent of the oth
     admission found alias activations and planned against the ledgers instead of taking its predicted plan.
 -   **Current versions.** A revision's recording binds the versions it was recorded with. `EpochRecordingVersionsCurrent(recording,
     copy)` says whether every versioned slot that copy bound still has that version as its current one, so a host whose revision
-    names no versions records again only when a slot its epoch uses moved, not at every `NoteNewVersions`.
+    names no versions records again only when a slot its epoch uses moved.
 -   **Passes the host data turns off.** `RenderGraphPass::SetSkipWhen(predicate)` is asked at each preparation with the
     preparation's host data. True marks the prepared pass skipped ahead (`PreparedPass::SkippedAhead`): its recorder records
     only the barriers around it, whether it is recorded ahead or at execution. The answer must depend on the host data alone.
@@ -456,8 +456,11 @@ declared resource gets another backing". Passes declare the versioned resource i
 
 -   **Making versions.** `Make(next, owner)` makes a pending version on any thread. `Adopt` makes it current on the owner
     thread, and `Publish` does both. `owner` is kept alive with the version, such as the lease of a pooled backing.
-    `VersionedBuffer::GrowStructured` and `GrowBytes` make, materialize and adopt a buffer at another size. After a growth,
-    `GraphHost::NoteNewVersions` makes the tickets prepared before it stale.
+    `VersionedBuffer::GrowStructured` and `GrowBytes` make, materialize and adopt a buffer at another size.
+-   **Tickets follow by themselves.** A live ticket and a live epoch's kept recordings know the versions their slots bound.
+    Once a slot they use has another current version, the ticket is prepared again at its submission, and the host lets go of
+    the kept recordings. Versions of other resources cost them nothing. A pass that reads the current version of a resource it
+    does not declare must name it in its revision (`RevisionHash`), like any other state it reads.
 -   **Image versions.** `VersionedTexture::CreateImage`, `PublishImage` and `MakeImage` take any texture resource, such as an
     imported or exported image (`ExternalTextureResource`), under the same rules. Such a version's `texture` is null.
 -   **Shape class.** Every version must have the first one's shape class. For a texture that is its format and mip count. A

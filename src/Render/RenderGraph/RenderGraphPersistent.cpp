@@ -1588,7 +1588,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 	// the one its host data's revision names (IResourceVersions), or else the current one. Admission takes that version as a
 	// frame rebinding. Preparation and recording take it through an overlay of the bindings.
 	std::vector<persistent::FrameRebinding> rebindings;
-	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> versionStamps;
+	std::shared_ptr<persistent::BoundVersions> versions;
 	bool perFrame = false;
 	if (executing) {
 		BT_ZONE_SCOPE("ORG.Persistent.BindVersions");
@@ -1604,7 +1604,10 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 			if (version && version->resource && ShapeOf(*version->resource) != entry.shape)
 				if (auto reshaped = entry.versioned->Reshaped(); reshaped && reshaped->resource && ShapeOf(*reshaped->resource) == entry.shape)
 					version = std::move(reshaped);
-			if (version) versionStamps.emplace_back(entry.versioned, version->number);
+			if (version && !entry.versioned->PerFrame()) {
+				if (!versions) versions = std::make_shared<persistent::BoundVersions>();
+				versions->numbers.emplace_back(entry.versioned, version->number);
+			}
 			if (!version || !version->resource)
 				throw std::runtime_error("Persistent slot of '" + (entry.resource ? entry.resource->GetName() : std::string("?"))
 					+ "' has no version to bind");
@@ -1647,7 +1650,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 	main.label = "Main";
 	main.publication = executing;
 	if (!rebindings.empty()) main.rebindings = std::make_shared<const std::vector<persistent::FrameRebinding>>(std::move(rebindings));
-	main.versions = std::move(versionStamps);
+	main.versions = std::move(versions);
 	main.perFrame = perFrame;
 	main.bindings = preparation.bindings;
 	main.invocations.resize(selected->logical->passSlots.size());

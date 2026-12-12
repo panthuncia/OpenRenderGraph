@@ -207,6 +207,29 @@ using namespace persistent_impl;
 
 // ---------------------------------------------------------------------------
 
+namespace persistent {
+// The versions that the versioned slots of one preparation bound, by number. Its ticket and its recording share them.
+struct BoundVersions {
+	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> numbers;
+	// IVersionedResource::AdoptionSerial when all of them were last found current. The first check always looks.
+	mutable std::atomic<uint64_t> checkedAt{UINT64_MAX};
+	// Any thread: whether every slot has the version it bound as its current one.
+	bool Current() const noexcept {
+		const auto serial = IVersionedResource::AdoptionSerial();
+		if (checkedAt.load(std::memory_order_acquire) == serial) return true;
+		for (const auto& [versioned, number] : numbers)
+			if (versioned->CurrentNumber() != number) return false;
+		checkedAt.store(serial, std::memory_order_release);
+		return true;
+	}
+	// Any thread: whether some slot has a newer one. A graph built for another slice count binds a version ahead of its adoption,
+	// which is neither current nor replaced.
+	bool Replaced() const noexcept {
+		return !Current() && std::ranges::any_of(numbers, [](const auto& bound) { return bound.first->CurrentNumber() > bound.second; });
+	}
+};
+}
+
 // A segment's recorded packets, and what they were recorded for. A revision's published copy, when replayable: then submitted by
 // every ticket that takes it, one at a time (a copy's tickets follow each other's completion).
 struct RenderGraph::PersistentRecording {
@@ -234,7 +257,6 @@ struct RenderGraph::PersistentRecording {
 	mutable std::vector<uint8_t> frameReaders;
 	mutable uint64_t frameReadersBackings = 0;
 	// The reuse key.
-	uint64_t hostTag = 0;
 	std::shared_ptr<const persistent::SelectedPublication> publication;
 	std::shared_ptr<const FrozenExecutionBindings> bindings;
 	rhi::DescriptorHeapHandle resourceHeap{}, samplerHeap{};
@@ -245,21 +267,12 @@ struct RenderGraph::PersistentRecording {
 	std::vector<persistent::FrameProducerWait> waits;
 	persistent::SharedFrameRebindings rebindings;
 	std::vector<std::shared_ptr<const void>> leases;
-	// The version number each versioned slot bound when it was recorded (RenderGraph::PersistentRecordingVersionsCurrent).
-	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> versions;
+	std::shared_ptr<const persistent::BoundVersions> versions;  // RenderGraph::PersistentRecordingVersionsCurrent
 	// BackingVersion::SupersededSerial when every backing it bound was last found current
 	// (RenderGraph::PersistentRecordingBackingsCurrent). The first check always looks: a recording may bind what was left behind before.
 	mutable std::atomic<uint64_t> backingsCheckedAt{UINT64_MAX};
 	// The strict serial when every version it bound was last found fit to submit (RenderGraph::PersistentTicketEligible).
 	mutable std::atomic<uint64_t> eligibleAt{0};
-
-	bool Recorded(uint64_t a_hostTag, const persistent::SelectedPublication* a_publication, const FrozenExecutionBindings* a_bindings,
-		rhi::DescriptorHeapHandle a_resourceHeap, rhi::DescriptorHeapHandle a_samplerHeap,
-		const std::vector<std::pair<const RenderGraphPass*, uint64_t>>& a_revisions) const {
-		return hostTag == a_hostTag && publication.get() == a_publication && bindings.get() == a_bindings
-			&& resourceHeap.index == a_resourceHeap.index && resourceHeap.generation == a_resourceHeap.generation
-			&& samplerHeap.index == a_samplerHeap.index && samplerHeap.generation == a_samplerHeap.generation && revisions == a_revisions;
-	}
 };
 
 // An epoch's main execution, prepared and recorded ahead of its submission (RenderGraph::PreparePersistentTicket).
@@ -281,6 +294,7 @@ struct RenderGraph::PersistentTicket {
 		// versioned slots).
 		std::vector<persistent::FrameProducerWait> waits;
 		persistent::SharedFrameRebindings rebindings;
+		std::shared_ptr<const persistent::BoundVersions> versions;  // null: it bound no versioned slot
 		bool admitted = false;   // admission is the submission's, pending
 		bool committed = false;  // and committed
 		// What RecordPersistentTicketLate found for the segment's inline late batches, which SubmitPersistentTicket uses as found:
@@ -301,7 +315,6 @@ struct RenderGraph::PersistentTicket {
 	// What each prepared pass's preparation depended on (RenderGraphPass::RevisionHash).
 	std::vector<std::pair<const RenderGraphPass*, uint64_t>> revisions;
 	bool uncheckable = false;  // a pass that cannot report its revision: never current
-	uint64_t hostTag = 0;      // the host's, for its own currency checks (GraphHost: the backing version)
 	bool external = false;     // an external epoch's (SetExternalPersistentEpochs): its submission is the host's execution
 	// A revision ticket (PrepareRevisionTicket), or a live one with alternatives to its own segment: its candidates, pushed by the
 	// owner thread (newest first) and read by the bind on the submitting thread; the one the bind took. A candidate is a recording
@@ -624,7 +637,6 @@ struct RenderGraph::PersistentLayoutState {
 // One execution, from its preparation (PreparePersistentExecution) to its submission (ExecutePersistentFrame).
 struct RenderGraph::PersistentExecution {
 	// How it executes. A ticket's (PreparePersistentTicket) is recorded for the ticket's host to submit, not submitted.
-	// - hostTag: the host's tag, which a kept recording must have been recorded under too;
 	// - admissionOnly: it only admits, and the ticket binds a recording made ahead (BindPersistentTicketRecording);
 	// - hostData: prepared for host data (a revision). Its passes' revision hashes do not see that data (RevisionHash reads
 	//   live state), so its recording is neither taken from nor added to the kept sets.
@@ -635,8 +647,7 @@ struct RenderGraph::PersistentExecution {
 		std::vector<PreparedPass> invocations;
 		std::shared_ptr<const std::vector<std::string>> names; // Per logical pass slot, for statistics/present detection.
 		persistent::SharedFrameRebindings rebindings;
-		// The version each versioned slot bound (its number), for a recording's VersionsCurrent check.
-		std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> versions;
+		std::shared_ptr<const persistent::BoundVersions> versions;  // null: it bound no versioned slot
 		bool perFrame = false;  // a rebinding is a per-frame resource's (IVersionedResource::PerFrame): never kept
 		std::vector<persistent::FrameProducerWait> waits;
 		std::shared_ptr<const FrozenExecutionBindings> bindings;

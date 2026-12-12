@@ -97,7 +97,7 @@ public:
 		// With reuseRecordings, async live epochs keep their recordings. Each run of a live epoch takes one of the epoch's kept
 		// copies: a lease whose LatchBlock regions stay at its index, like a published copy's. A copy keeps the last replayable
 		// recording made for it. While that recording is current, the next ticket of the copy binds it: nothing is prepared or
-		// recorded. Current means every pass's revision is unchanged, no new version was published since (NoteNewVersions), and
+		// recorded. Current means every pass's revision is unchanged, every versioned slot still has the version it bound, and
 		// the epoch's graph was not built again. Otherwise the ticket is prepared and recorded, and its recording is
 		// kept if it is replayable. Each reuse clears the copy's latch regions first, whatever their blocks' policy
 		// (LatchBlock::ZeroStableRun), and its run gates' open bits (RunGate::ClearOpenAll), so a block the run's commit does not
@@ -837,8 +837,7 @@ public:
 	bool IsOwnerThread() const noexcept;
 	// Any thread: whether copy `copy` of the recording was recorded with the versions its versioned slots have now (a recording
 	// for host data that names no versions binds the current ones). False for a copy it does not have. A host whose revision does
-	// not name versions checks this instead of counting NoteNewVersions: a version of a resource the epoch does not use leaves it
-	// true.
+	// not name versions checks this: a version of a resource the epoch does not use leaves it true.
 	bool EpochRecordingVersionsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept;
 	// Any thread: whether copy `copy` of the recording bound only backings that have not moved since (relocation::Service). A copy
 	// whose backing moved still holds the old backing, so submitting it stays safe while the application records it again. The
@@ -846,10 +845,6 @@ public:
 	bool EpochRecordingBackingsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept;
 	// Any thread: the versioned slot that makes copy `copy` of the recording not current, by name (empty when none).
 	std::string EpochRecordingStaleVersion(const EpochRecording& recording, uint32_t copy) const;
-	// Submitting thread: a versioned buffer (VersionedBuffer) published a new version. Nothing changed in place, so nothing waits;
-	// a ticket prepared before resolved the old version and is not current (it is prepared again, or takes a kept recording).
-	// Revision-driven epochs need no call: their recordings resolve the versions their revisions name.
-	void NoteNewVersions() noexcept;
 	// SubmitEpoch counters since the last call.
 	struct AsyncStats {
 		uint64_t submitted = 0;

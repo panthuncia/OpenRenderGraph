@@ -131,14 +131,17 @@ struct HistoryRevision final : org::IHostExecutionData, org::IResourceVersions {
     }
 };
 
+// Changed by a scenario that wants every history pass prepared from scratch.
+std::atomic<uint64_t> historyRevision{0};
+
 struct HistoryBindings { org::ResourceBindingToken history, buffer; bool write = false, texture = false; };
 // Copies the history into a readback buffer, or the run's counter into the history.
 class HistoryPass final : public org::TypedRenderGraphPass<HistoryPass, org::EmptyPassFrameData, HistoryBindings> {
 public:
     HistoryPass(History history, std::shared_ptr<org::Buffer> buffer, bool write)
         : m_history(std::move(history)), m_buffer(std::move(buffer)), m_write(write) {}
-    // Nothing of its own changes, so a ticket is stale only for what the graph knows of the memory it bound.
-    void Revision(std::vector<uint64_t>&) const {}
+    // Nothing else of its own changes, so a ticket is stale only for what the graph knows of the memory it bound.
+    void Revision(std::vector<uint64_t>& values) const { values.push_back(historyRevision.load()); }
     HistoryBindings Declare(org::PassBuilder& builder) {
         builder.PreferQueue(org::QueueKind::Graphics);
         HistoryBindings bindings;
@@ -365,8 +368,7 @@ int Warm(Scene& scene, const std::shared_ptr<const org::GraphHost::EpochRecordin
 }
 
 // A strict move while recordings of the old memory are still admitted: a revision's, the live ticket prepared ahead, or the kept
-// recordings of a live epoch. The owner does not announce the new version (NoteNewVersions), so nothing but the old version's state
-// says that they are stale.
+// recordings of a live epoch. Nothing but the old version's state and the slot's number says that they are stale.
 int RunLostWrite(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, const Scene::Options& options) {
     SourceScope source;
     Scene scene(device, runtime, options);
@@ -402,7 +404,7 @@ int RunLostWrite(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     CHECK(!options.revisions || refused);
     const auto stats = scene.host.TakeAsyncStats();
     // Kept recordings that all name the old memory agree with each other there. A preparation from scratch reads what its owner has.
-    scene.host.NoteNewVersions();
+    ++historyRevision;
     const auto last = scene.Run(fresh);
     if (!last.Exact()) std::fprintf(stderr, "lost write: the new memory holds %#x, the run before wrote %#x\n", last.read, last.expected);
     CHECK(last.Exact());
@@ -1094,8 +1096,9 @@ int RunJournal(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime)
 }
 
 // An epoch that stops running holds the memory its recordings bound: the kept ones, and the ticket prepared ahead for a run that does
-// not come. A move that left that memory behind must free it without another run of the epoch.
-int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions, bool inPlace) {
+// not come. Memory that a move or a newer version left behind must go without another run of the epoch.
+enum class Left { Replaced, InPlace, Adopted };  // by a move to a new resource, a move in place, or a version of other contents
+int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions, Left left) {
     SourceScope source;
     // The epoch that falls asleep is the one that only reads the history, or the revision-driven one.
     Scene scene(device, runtime, {.revisions = revisions, .reuse = true, .touch = Touch::CopyOnGraphics});
@@ -1111,7 +1114,9 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
         scene.RunTouch();
         scene.Seal();
     }
-    if (inPlace) {
+    if (left == Left::Adopted) {
+        scene.history.Adopt(scene.history.Make("history.b"));
+    } else if (left == Left::InPlace) {
         Backed(first->resource).SetRelocationClass(org::relocation::Class::ReadOnly);
         auto move = org::relocation::MakeGraphRelocation(first->resource, org::relocation::Source::Owner);
         CHECK(move);
@@ -1121,7 +1126,7 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     }
     first.reset();
     scene.Seal();
-    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    CHECK(left == Left::Adopted || (source->results.size() == 1 && !source->results[0].skipped));
     source->results.clear();
     if (revisions) {
         fresh = scene.Record(scene.history.Current());
@@ -1141,6 +1146,82 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     if (revisions) CHECK(scene.Run(fresh).ran);
     scene.Seal();
     CHECK(scene.Run(fresh).Exact());
+    return 0;
+}
+
+// A versioned slot takes a version of other contents between two frames, with no word to the host: a frame revision adopted it, or a
+// texture joined the slot. The ticket prepared ahead and every kept recording bound the old one. None of them may run.
+int RunNewVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, const Scene::Options& options) {
+    Scene scene(device, runtime, options);
+    const auto first = scene.history.Current();
+    if (const int line = Warm(scene)) return line;
+    const uint32_t left = scene.written;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the next ticket is prepared
+    (void)scene.host.TakeAsyncStats();
+    const auto second = scene.history.Make("history.b");
+    scene.history.Adopt(second);
+    CHECK(scene.Run().ran);  // reads memory nobody wrote
+    for (int i = 0; i < 6; ++i) {
+        scene.Seal();
+        CHECK(scene.Run().Exact());
+    }
+    CHECK(scene.host.TakeAsyncStats().stale >= 1);
+    // What those runs wrote went to the new memory, and the old one holds what it was left with.
+    const uint32_t wrote = scene.written;
+    scene.history.Adopt(first);
+    scene.written = left;
+    const auto back = scene.Run();
+    if (!back.Exact()) std::fprintf(stderr, "new version: the old memory holds %#x, it was left with %#x\n", back.read, left);
+    CHECK(back.Exact());
+    scene.history.Adopt(second);
+    scene.written = wrote;
+    CHECK(scene.Run().Exact());
+    // Versions of slots the epoch doesn't use cost it nothing.
+    const auto other = History::Create(options.texture);
+    scene.Seal();
+    CHECK(scene.Run().Exact());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    (void)scene.host.TakeAsyncStats();
+    for (int i = 0; i < 4; ++i) {
+        other.Adopt(other.Make("other"));
+        CHECK(scene.Run().Exact());
+        scene.Seal();
+    }
+    CHECK(scene.host.TakeAsyncStats().stale == 0);
+    return 0;
+}
+
+// A frame revision adopts a version whose recordings it made. Its own epoch takes them, and the live epoch beside it, whose ticket was
+// prepared for the old version, follows without being told.
+int RunVersionBesideRevision(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {.texture = true, .revisions = true, .touch = Touch::CopyOnGraphics});
+    auto first = scene.history.Current();
+    auto old = scene.Record(first);
+    CHECK(old);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(scene.Run(old).ran);
+        scene.RunTouch();
+        scene.Seal();
+    }
+    const auto second = scene.history.Make("history.b");
+    const auto fresh = scene.Record(second);
+    CHECK(fresh);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    (void)scene.host.TakeAsyncStats();
+    const std::weak_ptr<const org::ResourceVersion> gone = first;
+    scene.history.Adopt(second);
+    old.reset();
+    first.reset();
+    CHECK(scene.Run(fresh).ran);
+    scene.RunTouch();
+    CHECK(scene.host.TakeAsyncStats().stale == 1);
+    for (int i = 0; i < 12; ++i) {
+        scene.Seal();
+        CHECK(scene.Run(fresh).Exact());
+        scene.RunTouch();
+        LetGo(*runtime);
+    }
+    CHECK(gone.expired());
     return 0;
 }
 
@@ -1243,9 +1324,16 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a version keeps the storage another API lent", [&] { return RunLentStorage(device, runtime); });
     run("every move is in the journal", [&] { return RunJournal(device, runtime); });
     for (const bool revisions : {false, true})
-        for (const bool inPlace : {false, true})
-            run(std::string("a dormant ") + (revisions ? "revision-driven" : "live") + " epoch lets go" + (inPlace ? " (in place)" : ""),
-                [&] { return RunDormant(device, runtime, revisions, inPlace); });
+        for (const auto left : {Left::Replaced, Left::InPlace, Left::Adopted})
+            run(std::string("a dormant ") + (revisions ? "revision-driven" : "live") + " epoch lets go"
+                    + (left == Left::InPlace ? " (in place)" : left == Left::Adopted ? " (a new version)" : ""),
+                [&] { return RunDormant(device, runtime, revisions, left); });
+    for (const bool texture : {false, true})
+        for (const bool reuse : {false, true})
+            run(std::string("a live epoch follows a new version") + (reuse ? ", kept recordings" : "") + (texture ? " (texture)" : " (buffer)"),
+                [&] { return RunNewVersion(device, runtime, {.texture = texture, .reuse = reuse}); });
+    run("a live epoch follows a new version, submission thread", [&] { return RunNewVersion(device, runtime, {.submissionThread = true}); });
+    run("a live epoch follows a new version (texture), beside a revision", [&] { return RunVersionBesideRevision(device, runtime); });
     run("a reused backing is renewed", [&] { return RunRenewed(device, runtime); });
     run("a moved buffer gets a pair of its own", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });

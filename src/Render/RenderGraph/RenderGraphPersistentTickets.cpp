@@ -7,7 +7,7 @@
 namespace org {
 
 std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
-	uint64_t hostTag, std::shared_ptr<const IHostExecutionData> hostData, bool admissionOnly) {
+	std::shared_ptr<const IHostExecutionData> hostData, bool admissionOnly) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareTicket");
 	const uint32_t slot = run.lease;
 	auto ticket = std::make_shared<PersistentTicket>();
@@ -15,9 +15,8 @@ std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PreparePersistentTic
 	ticket->slot = slot;
 	ticket->run = run;
 	ticket->hostFrame = hostFrame;
-	ticket->hostTag = hostTag;
 	ticket->external = IsExternalPersistentEpoch(epoch);
-	const PersistentExecutionOptions options{.ticket = ticket.get(), .hostTag = hostTag, .admissionOnly = admissionOnly,
+	const PersistentExecutionOptions options{.ticket = ticket.get(), .admissionOnly = admissionOnly,
 		.hostData = static_cast<bool>(hostData), .run = run};
 	SetPersistentEpoch(epoch);
 	UpdateExecutionContext update{};
@@ -74,6 +73,7 @@ void RenderGraph::AddPersistentTicketCandidate(PersistentTicket& ticket, std::sh
 	candidate->segment.samplerHeap = recording->samplerHeap;
 	candidate->segment.waits = recording->waits;
 	candidate->segment.rebindings = recording->rebindings;
+	candidate->segment.versions = recording->versions;
 	candidate->next = ticket.candidates.load(std::memory_order_relaxed);
 	ticket.candidates.store(candidate, std::memory_order_release);  // the owner thread is the only writer
 }
@@ -138,8 +138,6 @@ uint32_t RenderGraph::PersistentTicketEpoch(const PersistentTicket& ticket) noex
 RunRef RenderGraph::PersistentTicketRun(const PersistentTicket& ticket) noexcept { return ticket.run; }
 uint64_t RenderGraph::PersistentTicketHostFrame(const PersistentTicket& ticket) noexcept { return ticket.hostFrame; }
 ExecutionHandle RenderGraph::PersistentTicketExecution(const PersistentTicket& ticket) noexcept { return ExecutionHandle(ticket.execution); }
-uint64_t RenderGraph::PersistentTicketHostTag(const PersistentTicket& ticket) noexcept { return ticket.hostTag; }
-void RenderGraph::SetPersistentTicketHostTag(PersistentTicket& ticket, uint64_t tag) noexcept { ticket.hostTag = tag; }
 bool RenderGraph::PersistentTicketUsesQueue(const PersistentTicket& ticket, uint32_t queue) noexcept {
 	for (const auto& segment : ticket.segments) {
 		const auto& publication = segment.admission.publication;
@@ -178,11 +176,11 @@ void TakeCandidateSegment(std::vector<RenderGraph::PersistentTicket::Segment>& s
 	segment.samplerHeap = candidate.samplerHeap;
 	segment.waits = candidate.waits;
 	segment.rebindings = candidate.rebindings;
+	segment.versions = candidate.versions;
 }
 }
 
-bool RenderGraph::BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording, uint64_t hostTag,
-	std::string* why) {
+bool RenderGraph::BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording, std::string* why) {
 	auto fail = [&](const char* reason) {
 		if (why) *why = reason;
 		return false;
@@ -221,12 +219,10 @@ bool RenderGraph::BindPersistentTicketRecording(PersistentTicket& ticket, std::s
 	if (recording->resourceHeap.index != segment.resourceHeap.index || recording->resourceHeap.generation != segment.resourceHeap.generation
 		|| recording->samplerHeap.index != segment.samplerHeap.index || recording->samplerHeap.generation != segment.samplerHeap.generation)
 		return fail("recorded for other descriptor heaps");
-	if (recording->hostTag != hostTag) return fail("recorded under another backing version");
 	if (!PersistentRecordingBackingsCurrent(*recording)) return fail("recorded with a backing that moved since");
 	recording->lastUse.store(ticket.hostFrame, std::memory_order_relaxed);
 	segment.recording = std::move(recording);
 	ticket.revisions = segment.recording->revisions;
-	ticket.hostTag = hostTag;
 	return true;
 }
 
@@ -236,6 +232,21 @@ RenderGraph::PersistentRecordingStats RenderGraph::TakePersistentRecordingStats(
 	if (m_compilerState && m_compilerState->persistent && m_compilerState->persistent->admission)
 		std::tie(stats.predicted, stats.planned) = m_compilerState->persistent->admission->TakePredictionCounts();
 	return stats;
+}
+
+namespace {
+// The first slot that no longer has the version it bound, by name. Empty when there is none.
+std::string StaleVersionOf(const persistent::BoundVersions* versions) {
+	if (!versions) return {};
+	for (const auto& [versioned, number] : versions->numbers) {
+		const auto current = versioned->SelectVersion(nullptr);
+		if (current && current->number == number) continue;
+		const std::string name = current && current->resource ? current->resource->GetName() : std::string("?");
+		return "'" + name + "' (slot " + std::to_string(versioned->SlotID()) + ", version " + std::to_string(current ? current->number : 0)
+			+ ", recorded with " + std::to_string(number) + ")";
+	}
+	return {};
+}
 }
 
 std::string RenderGraph::PersistentTicketStaleReason(const PersistentTicket& ticket) {
@@ -248,25 +259,20 @@ std::string RenderGraph::PersistentTicketStaleReason(const PersistentTicket& tic
 		if (now != hash) return "revision changed: " + name;
 	}
 	if (std::string refused; !PersistentTicketEligible(ticket, &refused)) return "bound " + refused;
+	for (const auto& segment : ticket.segments)
+		if (auto replaced = StaleVersionOf(segment.versions.get()); !replaced.empty()) return "bound an older version of " + replaced;
 	return "current";
 }
 
 bool RenderGraph::PersistentRecordingVersionsCurrent(const PersistentRecording& recording) noexcept {
-	for (const auto& [versioned, number] : recording.versions)
-		if (!versioned || versioned->CurrentNumber() != number) return false;
-	return true;
+	return !recording.versions || recording.versions->Current();
 }
 
-std::string RenderGraph::PersistentRecordingStaleVersion(const PersistentRecording& recording) {
-	for (const auto& [versioned, number] : recording.versions) {
-		const auto current = versioned ? versioned->SelectVersion(nullptr) : nullptr;
-		if (current && current->number == number) continue;
-		const std::string name = current && current->resource ? current->resource->GetName() : std::string("?");
-		return "'" + name + "' (slot " + std::to_string(versioned ? versioned->SlotID() : 0) + ", version " + std::to_string(current ? current->number : 0)
-			+ ", recorded with " + std::to_string(number) + ")";
-	}
-	return {};
+bool RenderGraph::PersistentTicketVersionsCurrent(const PersistentTicket& ticket) noexcept {
+	return std::ranges::all_of(ticket.segments, [](const auto& segment) { return !segment.versions || segment.versions->Current(); });
 }
+
+std::string RenderGraph::PersistentRecordingStaleVersion(const PersistentRecording& recording) { return StaleVersionOf(recording.versions.get()); }
 
 namespace {
 // The first snapshot bound by a publication and its frame rebindings whose pinned backing version `test` holds for, or null.
@@ -310,15 +316,20 @@ bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& 
 	}
 }
 
-bool RenderGraph::PersistentTicketBackingsCurrent(const PersistentTicket& ticket) {
+bool RenderGraph::PersistentRecordingSuperseded(const PersistentRecording& recording) noexcept {
+	return !PersistentRecordingBackingsCurrent(recording) || (recording.versions && recording.versions->Replaced());
+}
+
+bool RenderGraph::PersistentTicketSuperseded(const PersistentTicket& ticket) {
 	for (const auto& segment : ticket.segments) {
+		if (segment.versions && segment.versions->Replaced()) return true;
 		if (segment.recording && segment.recording->publication ? !PersistentRecordingBackingsCurrent(*segment.recording)
 			: FirstBacking(segment.admission.publication, segment.rebindings, [](const BackingVersion& version) { return version.MovedAway(); }) != nullptr)
-			return false;
+			return true;
 	}
 	for (const auto* candidate = ticket.candidates.load(std::memory_order_acquire); candidate; candidate = candidate->next)
-		if (candidate->segment.recording && !PersistentRecordingBackingsCurrent(*candidate->segment.recording)) return false;
-	return true;
+		if (candidate->segment.recording && PersistentRecordingSuperseded(*candidate->segment.recording)) return true;
+	return false;
 }
 
 std::string RenderGraph::PersistentRecordingStaleBacking(const PersistentRecording& recording) {

@@ -494,7 +494,6 @@ void RenderGraph::SubmitPersistentSegment(PersistentSegmentRun& run) {
 			recording->ahead = run.ahead;
 			m_recordingsRecorded.fetch_add(1, std::memory_order_relaxed);
 			if (recording->replayable) {
-				recording->hostTag = options.hostTag;
 				recording->publication = segment.publication;
 				recording->bindings = segment.bindings;
 				recording->resourceHeap = run.resourceHeap;
@@ -509,7 +508,7 @@ void RenderGraph::SubmitPersistentSegment(PersistentSegmentRun& run) {
 			// A recording made for host data is its caller's (BindPersistentTicketRecording). Nothing else keeps a recording: the
 			// ticket's is used once.
 			ticket->segments.push_back({std::move(admission), std::move(recording), segment.bindings, run.resourceHeap, run.samplerHeap,
-				segment.waits, segment.rebindings});
+				segment.waits, segment.rebindings, segment.versions});
 			return;
 		}
 		// Admission at submission (docs/job-graphs.md, "Phase 2 investigation"): under the sequencer, the ledger's handoff is

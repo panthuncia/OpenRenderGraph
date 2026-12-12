@@ -103,6 +103,7 @@ void VersionedResource::AdoptVersion(const std::shared_ptr<const ResourceVersion
     }
     m_state->current.store(version, std::memory_order_release);
     m_state->currentNumber.store(version ? version->number : 0, std::memory_order_release);
+    NoteAdopted();
     {
         // The reshaped version is pending no more once it, or a newer version, is current.
         std::scoped_lock lock(m_state->reshapeMutex);

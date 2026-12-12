@@ -51,12 +51,21 @@ public:
         const auto version = SelectVersion(nullptr);
         return version ? version->number : 0;
     }
+    // Moves after some resource's current version changed. What was found to bind only current versions does so until it moves. A
+    // late-bound version leaves it alone, and so does a per-frame one: a recording binds neither by its number.
+    static uint64_t AdoptionSerial() noexcept { return s_adoptionSerial.load(std::memory_order_acquire); }
     // True when a recording made with one version may only run while that version is selected, such as a swapchain's
     // acquired image. The graph never keeps such recordings for reuse.
     virtual bool PerFrame() const noexcept { return false; }
     // A pending version with another slice count than the current one (VersionedResource::Reshaped), or null. A graph built
     // while it is pending is lowered for it and binds it until it is current.
     virtual std::shared_ptr<const ResourceVersion> Reshaped() const { return nullptr; }
+
+protected:
+    static void NoteAdopted() noexcept { s_adoptionSerial.fetch_add(1, std::memory_order_acq_rel); }
+
+private:
+    inline static std::atomic<uint64_t> s_adoptionSerial{0};
 };
 
 // What a revision names as its immutable inputs: the version of each versioned resource its passes use. A preparation
@@ -78,6 +87,10 @@ struct IResourceVersions {
 // Passes declare the versioned resource itself, since it is a resolver. The persistent graph gives it one slot, which no
 // publication binds. Each preparation binds the slot to the version it selects, as an overlay of that preparation's
 // bindings. Admission, barriers and recording all see that version's backing.
+//
+// A live epoch's ticket knows the versions its slots bound, and is prepared again once one of them is not current. Nobody has to
+// announce a new version. A pass that reads the current version of a resource it does not declare must name it in its revision
+// (RenderGraphPass::RevisionHash), like any other state it reads.
 //
 // Every version must have the shape class of the first one. For a texture that is its format and mip count. Buffers have no
 // constraint, since a buffer's size is not part of its graph slot. A resource of another shape class is a new resource, and
