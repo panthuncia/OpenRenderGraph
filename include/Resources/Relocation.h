@@ -26,7 +26,7 @@ class GpuBufferBacking;
 }
 
 // Resource relocation: a resource keeps its identity (Resource*, global ID, versioned slot) while its backing moves to new
-// memory. See docs/development/plans/org-relocation.md in the application.
+// memory.
 //
 // Relocations come from sources (IRelocationSource). Service::Commit takes them at the frame boundary, on the GraphHost owner
 // thread, and for each one:
@@ -86,7 +86,9 @@ struct Relocation {
     // Keeps the old backing (resource and memory) alive until the GPU is done with it.
     std::shared_ptr<const void> retired;
     // The GPU point after which the new storage holds the data, when another queue or API copied it. Every queue the
-    // graphs use waits for it before their next work. Invalid when nothing needs waiting for.
+    // graphs use waits for it before their next work. Invalid when nothing needs waiting for. Source::Dxvk cannot call its move
+    // off, so when the wait or the switch must wait for a later commit, the service keeps the relocation (and retired with it) and
+    // tries again at each commit.
     runtime::SubmittedPoint ready{};
     // The size of the old backing, for the counters. Commit fills it from the owner record when 0.
     uint64_t sizeBytes = 0;
@@ -95,6 +97,12 @@ struct Relocation {
     // move off. resource keeps its memory and descriptors until its owner and its users let it go, so the commit retires nothing of it
     // and writes no journal entry: its users find the new resource as they find any new one.
     std::function<bool()> adopt;
+    // A re-version whose old resource must not be used once its users have the new one: it is written, so work that still named it would
+    // read or write lost contents. copyTarget is prepared first (BackedResource::PrepareBackingVersion). Adopting the move makes it
+    // current and revokes the old version, and recordings that bound the old one are refused from then on. When an upload holds the
+    // resource the move is left for later: the relocation goes back to its source whole (AfterAdopt), and copyTarget stays prepared.
+    // Any other refusal abandons copyTarget.
+    bool strict = false;
     // The heap the new memory lives in, for the mover's placement check (re-versions; the mover reads a new backing's itself).
     rhi::HeapHandle nextHeap{};
     // Buffers: the native buffer the move leaves. Needed when the backing's Allocation already names the new resource at the
@@ -106,8 +114,8 @@ struct Relocation {
     uint64_t oldAddress = 0;
     uint64_t newAddress = 0;
     Source source = Source::Owner;
-    // Set by Commit when it will not adopt the relocation (its resource is gone, its backing changed, its copy failed). A source
-    // reads it in BeforeAdopt, and may set it there itself to call the move off.
+    // Set by Commit when it will not adopt the relocation (its resource is gone, its backing changed, its copy failed, or a queue
+    // could not be made to wait for the copy). A source reads it in BeforeAdopt, and may set it there itself to call the move off.
     bool skipped = false;
 };
 
@@ -181,7 +189,8 @@ struct CommitContext {
     // The client's graphics queue slot.
     uint32_t copySlot = 0;
     // Every queue the graphs run on. Each waits for the relocations' ready points and for the relocation batch (the fence-after,
-    // in every mode) before its next work, and only then are the moves adopted.
+    // in every mode) before its next work, and only then are the moves adopted. When one of these waits cannot be submitted, no move
+    // that depends on it is adopted.
     std::vector<rhi::Queue> queues;
     // The GPU is idle: descriptors are rewritten in place (bindless indices stay), and Written backings may move.
     bool gpuIdle = false;
@@ -219,7 +228,7 @@ public:
     // - an uploader copy recorded while a commit switches its resource (the lock-out failed), or recorded before a move and
     //   submitted after it (NoteUploadRecorded, NoteUploadSubmitted),
     // - a move of a resource outside the ledgers' reach: an import, a mapped or per-frame buffer, or one with an attached API
-    //   representation (check 4 of relocation-design.md 4.3).
+    //   representation.
     // Any thread.
     void SetOverlapCheck(bool on) noexcept;
     bool OverlapCheck() const noexcept { return m_overlapCheck.load(std::memory_order_acquire); }
@@ -295,6 +304,13 @@ private:
     bool SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
         std::pair<rhi::Timeline, uint64_t>& done);
     void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
+    // Owner thread. Switches a resource to its new backing in place, with the journal entry and the retirement. False with why, and
+    // only the new backing retired, when it did not switch.
+    bool SwitchInPlace(Relocation& relocation, bool gpuIdle, IgnoreReason& why);
+    // Owner thread, at the start of a commit: the foreign moves earlier commits had to leave. Returns how many were adopted.
+    size_t AdoptForeignWaiting(const CommitContext& context);
+    // Keeps a foreign move for the next commit, in place of an older one of the same resource that still waits.
+    void KeepForeign(Relocation&& relocation);
 
     std::mutex m_sourcesMutex;
     std::vector<std::shared_ptr<IRelocationSource>> m_sources;
@@ -320,6 +336,8 @@ private:
     // What the last commit's moves left (old backings and leases on their old descriptor slots). The next commit retires it behind
     // the frontier it takes, which covers the frame in between. Owner thread.
     std::vector<std::shared_ptr<const void>> m_followHolds;
+    // Foreign moves whose wait could not be submitted, or whose resource an upload held. At most one per resource. Owner thread.
+    std::vector<Relocation> m_foreignWaiting;
 };
 
 inline Service& GetService() { return Service::Get(); }

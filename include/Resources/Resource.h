@@ -445,7 +445,7 @@ public:
 		return m_ecsEntity.ToEntity();
 	}
 
-	// The relocation lock-out (relocation::UploadHold; relocation-design.md 4.2, finding 4). The copy-queue uploader works outside
+	// The relocation lock-out (relocation::UploadHold). The copy-queue uploader works outside
 	// the ledgers, so a resource it has a copy queued for must not move, and it must not take a resource's native resource while a
 	// commit switches its backing. One atomic: the queued uploads in the low bits, the relocating bit on top. Any thread.
 	void AddUploadHold() noexcept { m_relocationLockout.fetch_add(1, std::memory_order_acq_rel); }

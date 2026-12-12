@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 #include <rhi_helpers.h>
 
@@ -381,6 +382,32 @@ struct Service::Candidates {
     bool seeded = false;
 };
 
+// Makes every queue the graphs use wait for the points before its next work. False when one of them could not.
+static bool SubmitWaits(const CommitContext& context, std::span<const rhi::TimelinePoint> waits) {
+    if (waits.empty()) return true;
+    bool every = true;
+    for (auto queue : context.queues) {
+        if (!queue) continue;
+        rhi::SubmitDesc submit{};
+        submit.waits = {waits.data(), static_cast<uint32_t>(waits.size())};
+        if (const auto result = queue.Submit({}, submit); result != rhi::Result::Ok) {
+            every = false;
+            spdlog::error("ORG relocation: a queue's wait for moved resources ({} points) failed: {}", waits.size(), rhi::ResultName(result));
+        }
+    }
+    return every;
+}
+
+static bool HasReadyPoint(const Relocation& relocation) noexcept { return relocation.ready.timeline.IsValid() && relocation.ready.value; }
+
+// A move another API made, which it cannot take back: the resource's contents are in the new storage only.
+static bool MustFollow(const Relocation& relocation) noexcept { return relocation.source == Source::Dxvk && HasReadyPoint(relocation); }
+
+static std::shared_ptr<const BackingVersion> VersionOf(const std::shared_ptr<Resource>& resource) {
+    auto* backed = dynamic_cast<BackedResource*>(resource.get());
+    return backed ? backed->CaptureBackingVersion() : nullptr;
+}
+
 // The progress (everything submitted so far) of the queue the relocation submission runs on (copySlot, the graphics queue),
 // from the commit's queues, which are in slot order. It lives with the device, unlike the client's timeline.
 static rhi::QueueProgress QueueProgressOf(const CommitContext& context) noexcept {
@@ -557,6 +584,7 @@ void Service::ProcessPoison(const CommitContext& context) noexcept {
 void Service::ReleasePoisoned() noexcept {
     // The GPU is idle: what the last commits held for their followers goes now, while the device is alive.
     m_followHolds.clear();
+    m_foreignWaiting.clear();
     auto& poison = *m_poison;
     for (auto& kept : poison.kept) {
         if (kept.timeline.IsValid()) (void)kept.timeline.HostWait(kept.value);
@@ -883,10 +911,85 @@ void Service::LogVerification() noexcept {
     }
 }
 
+bool Service::SwitchInPlace(Relocation& relocation, bool gpuIdle, IgnoreReason& why) {
+    uint64_t from = 0;
+    bool adopted = false;
+    // The descriptor slots the move rotates away from stay held until the frame after this one is past (Retire's hold): a
+    // follower that wrote the old index into data before this commit is caught up by then.
+    std::shared_ptr<const void> descriptors;
+    if (!gpuIdle)
+        if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
+            descriptors = indexed->CaptureDescriptorOwnership();
+    // A buffer's device address before the move. The defragmenter names the old buffer, since its allocation already names
+    // the new one.
+    uint64_t byteSize = 0;
+    const bool isBuffer = relocation.resource->TryGetBufferByteSize(byteSize);
+    if (isBuffer && !relocation.fromBuffer.valid()) relocation.fromBuffer = CurrentHandle(*relocation.resource);
+    const uint64_t oldAddress = isBuffer ? DeviceAddressOf(relocation.fromBuffer) : 0;
+    // The record of the backing the move leaves, marked once the move is adopted so its free is poisoned. A defragmenter's
+    // record moved with its allocation at EndPass and names the new memory, so it is left alone.
+    auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
+    auto* leftRecord = backed && relocation.source != Source::Defragmenter ? backed->CurrentRelocationRecord() : nullptr;
+    try {
+        adopted = Adopt(relocation, gpuIdle, from, why);
+    } catch (const std::exception& error) {
+        spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
+    }
+    if (!adopted) {
+        Retire(relocation, false);
+        return false;
+    }
+    if (isBuffer) {
+        relocation.oldAddress = oldAddress;
+        relocation.newAddress = DeviceAddressOf(CurrentHandle(*relocation.resource));
+    }
+    if (leftRecord) leftRecord->MarkMovedAway();
+    m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
+    detail::NoteMoved(relocation.sizeBytes);
+    Retire(relocation, true, std::move(descriptors), &m_followHolds);
+    return true;
+}
+
+void Service::KeepForeign(Relocation&& relocation) {
+    const auto older = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& waiting) { return waiting.resource.get(); });
+    if (older == m_foreignWaiting.end()) {
+        m_foreignWaiting.push_back(std::move(relocation));
+        return;
+    }
+    // The resource goes straight to the newest storage. It still uses the storage the older move leaves, and the API may still read
+    // the one in between, so both are let go with the newest move.
+    struct Skipped {
+        std::shared_ptr<const void> left, between;
+        rhi::ResourcePtr next;
+    };
+    relocation.retired = std::make_shared<Skipped>(std::move(older->retired), std::move(relocation.retired), std::move(older->next));
+    *older = std::move(relocation);
+}
+
+size_t Service::AdoptForeignWaiting(const CommitContext& context) {
+    if (m_foreignWaiting.empty()) return 0;
+    if (context.beforeSubmit) context.beforeSubmit();
+    std::vector<rhi::TimelinePoint> waits;
+    for (const auto& relocation : m_foreignWaiting)
+        waits.push_back({relocation.ready.timeline.GetHandle(), relocation.ready.value});
+    if (!SubmitWaits(context, waits)) return 0;
+    size_t adopted = 0;
+    std::erase_if(m_foreignWaiting, [&](Relocation& relocation) {
+        if (!relocation.resource->TryBeginRelocation()) return false;
+        IgnoreReason why = IgnoreReason::Failed;
+        if (SwitchInPlace(relocation, context.gpuIdle, why)) ++adopted;
+        else detail::NoteIgnored(why);
+        relocation.resource->EndRelocation();
+        return true;
+    });
+    detail::NoteJournalHead(m_journal.Head());
+    return adopted;
+}
+
 size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
     // What the previous commit's moves left goes behind a frontier taken now: it covers the frame submitted since, whose work may still
-    // name an old descriptor slot written before its followers caught up (relocation-review-1211 finding 6).
+    // name an old descriptor slot written before its followers caught up.
     if (!m_followHolds.empty()) {
         auto held = std::make_shared<std::vector<std::shared_ptr<const void>>>(std::move(m_followHolds));
         m_followHolds.clear();
@@ -905,6 +1008,8 @@ size_t Service::Commit(const CommitContext& context) {
         std::scoped_lock lock(m_sourcesMutex);
         sources = m_sources;
     }
+    // Before the polls: a source that looks at its resource's storage then finds the move it offered earlier.
+    const size_t followed = AdoptForeignWaiting(context);
     std::vector<Relocation> pending;
     // Per source that returned any, the range of `pending` it wrote, for BeforeAdopt.
     struct Polled {
@@ -925,8 +1030,19 @@ size_t Service::Commit(const CommitContext& context) {
         if (pending.size() > first) polled.push_back({source.get(), first, pending.size()});
     }
     if (const auto stress = Stress()) MakeStressRelocations(stress, pending);
-    if (pending.empty()) return 0;
+    if (pending.empty()) return followed;
     const double pollMs = msSince(commitStart);
+
+    // A newer move of a resource whose older one still waits takes the older one's place, and has its chance in this commit.
+    for (auto& relocation : pending) {
+        if (relocation.source != Source::Dxvk || !relocation.resource) continue;
+        const auto older = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& waiting) { return waiting.resource.get(); });
+        if (older == m_foreignWaiting.end()) continue;
+        if (!HasReadyPoint(relocation)) relocation.ready = older->ready;  // reached no later than its own data
+        KeepForeign(std::move(relocation));
+        relocation = std::move(*older);
+        m_foreignWaiting.erase(older);
+    }
 
     // The relocation batch goes behind everything the host still holds, so the ledgers see it in GPU order.
     const auto drainStart = Clock::now();
@@ -956,16 +1072,37 @@ size_t Service::Commit(const CommitContext& context) {
         auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
         if (!relocation.sizeBytes && backed)
             if (auto* record = backed->CurrentRelocationRecord()) relocation.sizeBytes = record->SizeBytes();
-        if (relocation.fromGeneration && backed && backed->GetBackingGeneration() != relocation.fromGeneration)
+        if (relocation.fromGeneration && backed && backed->GetBackingGeneration() != relocation.fromGeneration) {
             ignore(i, IgnoreReason::Stale);
+            continue;
+        }
+        if (relocation.strict) {
+            // Recordings may be bound to the destination already. Only its version's state keeps them from running early.
+            const auto to = relocation.copyTarget ? VersionOf(relocation.copyTarget) : nullptr;
+            const auto from = VersionOf(relocation.resource);
+            if (!relocation.adopt || !to || to->State() != VersionState::Prepared || !from || !from->MaySubmit())
+                ignore(i, IgnoreReason::Unsupported);
+        }
     }
+    // A foreign move that must wait for a later commit. Its source sees it skipped.
+    const auto keepForeign = [&](size_t index, IgnoreReason reason) {
+        auto& relocation = pending[index];
+        Relocation left;
+        left.resource = relocation.resource;
+        left.resourceID = relocation.resourceID;
+        left.source = relocation.source;
+        left.sizeBytes = relocation.sizeBytes;
+        KeepForeign(std::exchange(relocation, std::move(left)));
+        ignore(index, reason);
+    };
 
-    // The uploader lock-out (relocation-design.md 4.2, finding 4). After the drain, so nothing the drain waits for waits on the
-    // uploader. A resource the copy-queue uploader holds a copy of stays where it is. One taken here is marked relocating until
-    // the commit ends, and the uploader takes neither backing meanwhile. Nothing below waits for the uploader: the relocation
-    // client has room of its own, and the fence names only submitted points.
+    // The uploader lock-out. After the drain, so nothing the drain waits for waits on the uploader. A resource the copy-queue
+    // uploader holds a copy of stays where it is. One taken here is marked relocating until the commit ends, and the uploader takes
+    // neither backing meanwhile. Nothing below waits for the uploader: the relocation client has room of its own, and the fence names
+    // only submitted points.
     std::vector<Resource*> lockedOut;
     lockedOut.reserve(pending.size());
+    std::vector<uint8_t> postponed(pending.size(), 0);  // strict moves an upload holds back: they go back to their source whole
     struct LockOut {
         std::vector<Resource*>& resources;
         ~LockOut() {
@@ -974,8 +1111,14 @@ size_t Service::Commit(const CommitContext& context) {
     } lockOut{lockedOut};
     for (size_t i = 0; i < pending.size(); ++i) {
         if (!live[i]) continue;
-        if (!pending[i].resource->TryBeginRelocation()) ignore(i, IgnoreReason::Uploading);
-        else lockedOut.push_back(pending[i].resource.get());
+        if (pending[i].resource->TryBeginRelocation()) {
+            lockedOut.push_back(pending[i].resource.get());
+        } else if (MustFollow(pending[i])) {
+            keepForeign(i, IgnoreReason::Uploading);
+        } else {
+            postponed[i] = pending[i].strict;
+            ignore(i, IgnoreReason::Uploading);
+        }
     }
 
     // 1. The relocation batch: one submission on the graphics queue, before the frame's first graph submission.
@@ -986,7 +1129,7 @@ size_t Service::Commit(const CommitContext& context) {
             copies.push_back(&pending[i]);
             copyIndices.push_back(i);
         }
-    // Check 4 of relocation-design.md 4.3: no move of a resource outside the ledgers' reach. The sources filter these out.
+    // No move of a resource outside the ledgers' reach. The sources filter these out.
     if (check)
         for (auto* relocation : copies) {
             // A re-version switches nothing in place: its old resource keeps its memory for every user outside the ledgers.
@@ -1026,39 +1169,39 @@ size_t Service::Commit(const CommitContext& context) {
         m_relocatingCount.store(m_relocating.size(), std::memory_order_release);
     }
 
-    // 2. Data another queue or API copied: every queue the graphs use waits for it before their next work.
+    // 2. Every queue the graphs use waits, before its next work, for the data another queue or API copied, and for the batch. The
+    // second is the fence-after, in every mode: the adoptions below publish the moved resources' new indices only after it, so a
+    // reader on another queue that could have learnt one is submitted behind the wait, whatever the ledgers know. It makes the batch
+    // wait for nothing, so it cannot cycle in guest either. The graphics queue's progress names the batch, and lives with the device:
+    // the client's timeline goes with its graph, and on Vulkan the wait is carried into each queue's next submission, which may come
+    // after a rebuild.
     std::vector<rhi::TimelinePoint> waits;
     for (size_t i = 0; i < pending.size(); ++i)
-        if (live[i] && pending[i].ready.timeline.IsValid() && pending[i].ready.value)
-            waits.push_back({pending[i].ready.timeline.GetHandle(), pending[i].ready.value});
-    // The fence-after, in every mode (window-relocation.md, "Ordering against undeclared readers"): each queue waits for the batch
-    // before its next work, whatever the ledgers know. The adoptions below publish the moved resources' new indices only after
-    // this, so a reader on another queue that could have learnt one is submitted behind the wait. It makes the batch wait for
-    // nothing, so it cannot cycle in guest either. The graphics queue's progress names the batch, and lives with the device: the
-    // client's timeline goes with its graph, and on Vulkan the wait is carried into each queue's next submission, which may come
-    // after a rebuild.
-    bool batchWait = false;
-    if (done.first.IsValid())
-        if (const auto progress = QueueProgressOf(context); progress.timeline.IsValid()) {
-            waits.push_back({progress.timeline.GetHandle(), progress.submitted});
-            batchWait = true;
-        }
-    // Without a batch (no copies, or a failed one) there is nothing to wait for.
-    bool fencedAfter = !done.first.IsValid() || batchWait;
-    if (!waits.empty())
-        for (auto queue : context.queues) {
-            if (!queue) continue;
-            rhi::SubmitDesc submit{};
-            submit.waits = {waits.data(), static_cast<uint32_t>(waits.size())};
-            if (const auto result = queue.Submit({}, submit); result != rhi::Result::Ok) {
-                fencedAfter = false;
-                spdlog::error("ORG relocation: a queue's wait for {} moved resources failed: {}", waits.size(), rhi::ResultName(result));
+        if (live[i] && HasReadyPoint(pending[i])) waits.push_back({pending[i].ready.timeline.GetHandle(), pending[i].ready.value});
+    bool waiting = true;
+    if (done.first.IsValid()) {
+        const auto progress = QueueProgressOf(context);
+        waiting = progress.timeline.IsValid();
+        if (waiting) waits.push_back({progress.timeline.GetHandle(), progress.submitted});
+        else spdlog::error("ORG relocation: the graphics queue names no point for the relocation batch of {} copies", copies.size());
+    }
+    waiting = SubmitWaits(context, waits) && waiting;
+    if (!waiting) {
+        // A queue may run its next work before the data is there, so nothing that depends on the data is adopted. The batch did run:
+        // the destinations are retired behind it, and the uploader goes on waiting for it, since it reads the sources.
+        bool defragmenting = false;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (!live[i] || (!pending[i].copyTarget && !HasReadyPoint(pending[i]))) continue;
+            if (MustFollow(pending[i])) {
+                keepForeign(i, IgnoreReason::Failed);
+                continue;
             }
+            defragmenting = defragmenting || (pending[i].source == Source::Defragmenter && pending[i].copyTarget);
+            ignore(i, IgnoreReason::Failed);
         }
-    // The development check of the publication rule: no moved resource is adopted (its new index published) unless every graph
-    // queue was given the batch's wait.
-    if (check && !fencedAfter)
-        NoteOverlapMiss("a commit adopts {} moves before every graph queue waits for the relocation batch", std::to_string(copies.size()));
+        // A defragmenter gives the destinations' memory back to the allocator in BeforeAdopt, whatever the GPU is doing.
+        if (defragmenting && done.first.IsValid()) (void)done.first.HostWait(done.second);
+    }
 
     const double submitMs = msSince(submitStart);
     const auto adoptStart = Clock::now();
@@ -1073,18 +1216,26 @@ size_t Service::Commit(const CommitContext& context) {
         auto& relocation = pending[i];
         if (live[i] && relocation.skipped) ignore(i, IgnoreReason::Failed);  // its source called it off in BeforeAdopt
         if (!live[i]) {
+            if (postponed[i]) continue;
+            if (relocation.strict && relocation.copyTarget)
+                if (const auto to = VersionOf(relocation.copyTarget)) (void)to->Advance(VersionState::Abandoned);
             // A new backing a failed batch may name: it goes behind the frontier too.
             Retire(relocation, false);
             continue;
         }
         if (relocation.adopt) {
             // A re-version: the owner makes its users take the new resource. The old one keeps its memory for them meanwhile.
+            const auto left = relocation.strict ? VersionOf(relocation.resource) : nullptr;
+            const auto taken = relocation.strict ? VersionOf(relocation.copyTarget) : nullptr;
             bool adopted = false;
             try {
                 adopted = relocation.adopt();
             } catch (const std::exception& error) {
                 spdlog::error("ORG relocation: re-versioning '{}' failed: {}", relocation.resource->GetName(), error.what());
             }
+            // Nothing is submitted until the commit returns, so what the owner published in between is checked against these states.
+            if (taken) (void)taken->Advance(adopted ? VersionState::Current : VersionState::Abandoned);
+            if (left && adopted) (void)left->Advance(VersionState::Revoked);
             if (!adopted) {
                 ignore(i, IgnoreReason::Stale);
                 Retire(relocation, false);
@@ -1096,44 +1247,9 @@ size_t Service::Commit(const CommitContext& context) {
             ++committed;
             continue;
         }
-        uint64_t from = 0;
         IgnoreReason why = IgnoreReason::Failed;
-        bool adopted = false;
-        // The descriptor slots the move rotates away from stay held until the frame after this one is past (Retire's hold): a
-        // follower that wrote the old index into data before this commit is caught up by then.
-        std::shared_ptr<const void> descriptors;
-        if (!context.gpuIdle)
-            if (auto* indexed = dynamic_cast<GloballyIndexedResource*>(relocation.resource.get()))
-                descriptors = indexed->CaptureDescriptorOwnership();
-        // A buffer's device address before the move. The defragmenter names the old buffer, since its allocation already names
-        // the new one.
-        uint64_t byteSize = 0;
-        const bool isBuffer = relocation.resource->TryGetBufferByteSize(byteSize);
-        if (isBuffer && !relocation.fromBuffer.valid()) relocation.fromBuffer = CurrentHandle(*relocation.resource);
-        const uint64_t oldAddress = isBuffer ? DeviceAddressOf(relocation.fromBuffer) : 0;
-        // The record of the backing the move leaves, marked once the move is adopted so its free is poisoned. A defragmenter's
-        // record moved with its allocation at EndPass and names the new memory, so it is left alone.
-        auto* backed = dynamic_cast<BackedResource*>(relocation.resource.get());
-        auto* leftRecord = backed && relocation.source != Source::Defragmenter ? backed->CurrentRelocationRecord() : nullptr;
-        try {
-            adopted = Adopt(relocation, context.gpuIdle, from, why);
-        } catch (const std::exception& error) {
-            spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
-        }
-        if (adopted && isBuffer) {
-            relocation.oldAddress = oldAddress;
-            relocation.newAddress = DeviceAddressOf(CurrentHandle(*relocation.resource));
-        }
-        if (!adopted) {
-            ignore(i, why);
-            Retire(relocation, false);
-            continue;
-        }
-        if (leftRecord) leftRecord->MarkMovedAway();
-        m_journal.Append(relocation.resourceID, relocation.toGeneration, relocation.source, relocation.oldAddress, relocation.newAddress);
-        detail::NoteMoved(relocation.sizeBytes);
-        Retire(relocation, true, std::move(descriptors), &m_followHolds);
-        ++committed;
+        if (SwitchInPlace(relocation, context.gpuIdle, why)) ++committed;
+        else ignore(i, why);
     }
     // 5. Sources let go of what they held for the switch (a defragmenter's backing locks).
     for (const auto& entry : polled)
@@ -1154,7 +1270,7 @@ size_t Service::Commit(const CommitContext& context) {
     m_timings.submitMsMax = (std::max)(m_timings.submitMsMax, submitMs);
     m_timings.adoptMsSum += adoptMs;
     m_timings.adoptMsMax = (std::max)(m_timings.adoptMsMax, adoptMs);
-    return committed;
+    return committed + followed;
 }
 
 } // namespace org::relocation

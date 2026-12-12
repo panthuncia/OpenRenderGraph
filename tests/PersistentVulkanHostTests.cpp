@@ -12,6 +12,7 @@
 //     frame (a binding-only edit, no rebuild), and a requested rebuild keeps working;
 //   - shutdown leaves the host's device and buffers intact.
 
+#include <algorithm>
 #include <array>
 #include "rhi.h"
 #include "TestSupport.h"
@@ -46,6 +47,7 @@
 #include <fstream>
 #include <Resources/ExternalTextureResource.h>
 #include <Render/RenderGraph/PersistentAliasArena.h>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <memory>
@@ -642,10 +644,70 @@ bool Matches(const HostBuffer& buffer, uint32_t value) {
 
 int TestFrameRetirement(rhi::Device device, rhi::Backend backend);
 int TestRebindingGpu(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime);
+int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, std::function<void()> traceBegin,
+	std::function<int(rhi::Resource, rhi::Resource, const char*)> traceCheck);
 int TestFramePlacementCompute();
 int TestContributors(rhi::Device device, const std::function<std::shared_ptr<org::Resource>()>& importOutput, const uint32_t* mapped,
 	const char* spirvPath,
 	rhi::PipelineLayoutHandle layout);
+
+namespace {
+// The image barriers recorded while a trace is on. It stands in for the device's vkCmdPipelineBarrier, which every barrier goes through.
+struct ImageBarrierTrace {
+	static inline std::mutex mutex;
+	static inline std::vector<VkImageMemoryBarrier> seen;
+	static inline PFN_vkCmdPipelineBarrier real = nullptr;
+	static VKAPI_ATTR void VKAPI_CALL Barrier(VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags,
+		uint32_t memoryCount, const VkMemoryBarrier* memory, uint32_t bufferCount, const VkBufferMemoryBarrier* buffers,
+		uint32_t imageCount, const VkImageMemoryBarrier* images) {
+		{
+			std::scoped_lock lock(mutex);
+			seen.insert(seen.end(), images, images + imageCount);
+		}
+		real(commands, from, to, flags, memoryCount, memory, bufferCount, buffers, imageCount, images);
+	}
+	ImageBarrierTrace() {
+		real = vkCmdPipelineBarrier;
+		vkCmdPipelineBarrier = &Barrier;
+	}
+	~ImageBarrierTrace() { vkCmdPipelineBarrier = real; }
+	static void Begin() {
+		std::scoped_lock lock(mutex);
+		seen.clear();
+	}
+	// The barriers of each image since Begin follow one another in some order (a submission's entry barriers are recorded after its
+	// body), and nothing drops the destination's contents once the copy wrote them. The new recording's passes were recorded before
+	// Begin, so what is seen of the destination is the batch's barriers and the execution's entry, into the copy source its body
+	// starts from.
+	static int Check(rhi::Resource from, rhi::Resource to, const char* name) {
+		std::scoped_lock lock(mutex);
+		const auto chain = [&](rhi::Resource resource, const char* which, bool written) {
+			const VkImage image = rhi::vulkan::get_resource(resource);
+			std::printf("  %s, %s:", name, which);
+			std::vector<std::pair<VkImageLayout, VkImageLayout>> steps;
+			for (const auto& barrier : seen) {
+				if (barrier.image != image) continue;
+				std::printf(" [%d -> %d, access %#x -> %#x]", barrier.oldLayout, barrier.newLayout, barrier.srcAccessMask, barrier.dstAccessMask);
+				steps.emplace_back(barrier.oldLayout, barrier.newLayout);
+			}
+			std::printf("\n");
+			if (steps.empty() || steps.size() > 6) return false;
+			std::ranges::sort(steps);
+			do {
+				bool connected = written ? steps.size() >= 2 && steps.back().second == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+					: steps.front().first != VK_IMAGE_LAYOUT_UNDEFINED;
+				for (size_t i = 1; i < steps.size(); ++i)
+					connected = connected && steps[i].first == steps[i - 1].second && steps[i].first != VK_IMAGE_LAYOUT_UNDEFINED;
+				if (connected) return true;
+			} while (std::ranges::next_permutation(steps).found);
+			return false;
+		};
+		CHECK(chain(from, "the memory it left", false));
+		CHECK(chain(to, "the destination", true));
+		return 0;
+	}
+};
+} // namespace
 
 static int Run(int argc, char** argv) {
 	// "reuse": async epochs that record replayable recordings (GraphHost::Desc::reuseRecordings). A live epoch's runs take kept
@@ -667,6 +729,8 @@ static int Run(int argc, char** argv) {
 	const bool contributor = argc > 1 && std::strcmp(argv[1], "contributor") == 0;
 	// "rebinding": slots that start or stop sharing a backing (RebindingGpuTests.cpp) instead of the graph scenario.
 	const bool rebinding = argc > 1 && std::strcmp(argv[1], "rebinding") == 0;
+	// "relocation": moves at the submission boundary (RelocationTests.cpp) instead of the graph scenario.
+	const bool relocation = argc > 1 && std::strcmp(argv[1], "relocation") == 0;
 	// "arena": two epochs whose transient scratch buffers share the host's alias arena (the second's write on the compute queue
 	// when the family has a second queue), against two of their own.
 	const bool arena = argc > 1 && std::strcmp(argv[1], "arena") == 0;
@@ -747,7 +811,7 @@ static int Run(int argc, char** argv) {
 				return 77;
 			}
 			info.queues[1] = spare;  // the compute queue
-		} else if (arena && host.spare) {
+		} else if ((arena || relocation) && host.spare) {
 			info.queues[1] = spare;  // the compute queue
 		} else if (host.spare) {
 			info.spareQueues = &spare;
@@ -764,6 +828,17 @@ static int Run(int argc, char** argv) {
 			runtime.reset();
 			if (line) std::printf("FAIL: rebinding (line %d)\n", line);
 			REQUIRE(line == 0, "rebinding");
+		} else if (relocation) {
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			int line = 0;
+			{
+				ImageBarrierTrace trace;
+				line = TestRelocation(device.Get(), runtime, &ImageBarrierTrace::Begin, &ImageBarrierTrace::Check);
+			}
+			runtime.reset();
+			if (line) std::printf("FAIL: relocation (line %d)\n", line);
+			REQUIRE(line == 0, "relocation");
 		} else if (retired) {
 			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
 				.tasks = std::make_shared<org::test::TestTaskService>(2)});

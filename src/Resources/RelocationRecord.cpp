@@ -375,6 +375,41 @@ ParkedReleases GetParkedReleases() noexcept {
 
 namespace org {
 
+const char* VersionStateName(VersionState value) noexcept {
+    switch (value) {
+    case VersionState::Prepared: return "prepared";
+    case VersionState::Current: return "current";
+    case VersionState::Replica: return "replica";
+    case VersionState::Revoked: return "revoked";
+    case VersionState::Abandoned: return "abandoned";
+    }
+    return "unknown";
+}
+
+bool BackingVersion::Advance(VersionState next) const noexcept {
+    auto state = m_state.load(std::memory_order_acquire);
+    for (;;) {
+        const bool follows = state == VersionState::Prepared ? next == VersionState::Current || next == VersionState::Abandoned
+            : state == VersionState::Current ? next == VersionState::Replica || next == VersionState::Revoked
+            : state == VersionState::Replica && next == VersionState::Revoked;
+        if (!follows) return false;
+        if (m_state.compare_exchange_weak(state, next, std::memory_order_acq_rel, std::memory_order_acquire)) break;
+    }
+    // After the state, so a check that read the new serial reads the new state too.
+    if (next == VersionState::Revoked || next == VersionState::Abandoned) s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool BackedResource::PrepareBackingVersion() {
+    const auto generation = GetBackingGeneration();
+    std::scoped_lock lock(m_publicationMutex);
+    if (m_publishedVersion && m_publishedGeneration == generation) return false;
+    if (!MakeVersion(generation, VersionState::Prepared)) return false;
+    // Recordings made from here on may bind it, and a recording is checked only once the serial has moved past it.
+    BackingVersion::s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
 void BackedResource::SetRelocationClass(relocation::Class value) {
     m_relocationClass.store(static_cast<uint8_t>(value), std::memory_order_release);
     std::unique_lock<std::recursive_mutex> lock;

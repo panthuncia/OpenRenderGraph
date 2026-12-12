@@ -32,17 +32,40 @@ struct BackingAllocationSnapshot {
     explicit operator bool() const noexcept { return resource && lease; }
 };
 
+// What a backing's version may be used for. It only moves down this list, and the last two are final.
+enum class VersionState : uint8_t {
+    Prepared,   // The destination of a move that is not published. Recordings may bind it; none may be submitted.
+    Current,    // What new recordings bind.
+    Replica,    // A move left it behind with the same contents. A reason to record again, never a reason to refuse the work.
+    Revoked,    // A strict move replaced it. Work that reads or writes it would use lost contents.
+    Abandoned,  // A destination whose move was called off. It never gets the contents it was made for.
+};
+const char* VersionStateName(VersionState value) noexcept;
+
 // One backing of a resource, as its users pin it: the allocation snapshot of one backing generation, immutable once made. A
-// publication or recording holds it (a shared_ptr), which keeps the allocation alive. When a relocation adopts a new backing,
-// the version it leaves is marked moved away, so a recording that pinned it knows it is stale with one load
-// (RenderGraph::PersistentRecordingBackingsCurrent).
+// publication or recording holds it (a shared_ptr), which keeps the allocation alive. Holding it is no permission to submit: the
+// state says whether work that bound it may still run (RenderGraph::PersistentTicketEligible).
 struct BackingVersion {
-    explicit BackingVersion(BackingAllocationSnapshot snapshot) noexcept : allocation(std::move(snapshot)) {}
+    explicit BackingVersion(BackingAllocationSnapshot snapshot, VersionState state = VersionState::Current) noexcept
+        : allocation(std::move(snapshot)), m_state(state) {}
     BackingAllocationSnapshot allocation;
-    bool MovedAway() const noexcept { return m_movedAway.load(std::memory_order_acquire); }
-    void MarkMovedAway() const noexcept { m_movedAway.store(true, std::memory_order_release); }
+    VersionState State() const noexcept { return m_state.load(std::memory_order_acquire); }
+    // Another version took its place: a recording that bound it should be made again.
+    bool MovedAway() const noexcept { return State() >= VersionState::Replica; }
+    bool MaySubmit() const noexcept {
+        const auto state = State();
+        return state == VersionState::Current || state == VersionState::Replica;
+    }
+    // Moves the state on. False, and nothing changes, when the state cannot follow the one it has: a prepared version is published
+    // or abandoned, a current one becomes a replica or is revoked, a replica is revoked.
+    bool Advance(VersionState next) const noexcept;
+    // Moves whenever some version that could be submitted no longer can, and whenever a prepared one is made. A check that passed
+    // holds until it moves. A move to a replica leaves it alone.
+    static uint64_t StrictSerial() noexcept { return s_strictSerial.load(std::memory_order_acquire); }
 private:
-    mutable std::atomic<bool> m_movedAway{false};
+    friend class BackedResource;
+    mutable std::atomic<VersionState> m_state;
+    inline static std::atomic<uint64_t> s_strictSerial{0};
 };
 
 class BackedResource {
@@ -67,16 +90,11 @@ public:
         std::scoped_lock lock(m_publicationMutex);
         if (m_publishedVersion && m_publishedGeneration == generation)
             return m_publishedVersion;
-        auto snapshot = CaptureBackingAllocation(true);
-        if (!snapshot) {
-            m_publishedVersion.reset();
-            m_publishedGeneration = generation;
-            return {};
-        }
-        m_publishedVersion = std::make_shared<const BackingVersion>(std::move(snapshot));
-        m_publishedGeneration = generation;
-        return m_publishedVersion;
+        return MakeVersion(generation, VersionState::Current);
     }
+    // The current backing becomes the private destination of a move: its version starts prepared. Call it once the backing exists and
+    // before anything captures it. False when it has no backing, or when something may already hold it as a current version.
+    bool PrepareBackingVersion();
     // The current version's allocation snapshot, sharing the version's ownership.
     std::shared_ptr<const BackingAllocationSnapshot> CapturePublishedBackingAllocation() {
         auto version = CaptureBackingVersion();
@@ -114,14 +132,21 @@ protected:
         m_publishedGeneration = UINT64_MAX;
     }
     // A relocation adopted a new backing in place of generation fromGeneration's: that generation's version, if one was made,
-    // is marked moved away, and the next capture makes the new backing's. Each owner calls it from AdoptRelocatedBacking.
+    // becomes a replica, and the next capture makes the new backing's. Each owner calls it from AdoptRelocatedBacking.
     void MoveBackingVersion(uint64_t fromGeneration) {
         std::scoped_lock lock(m_publicationMutex);
-        if (m_publishedVersion && m_publishedVersion->allocation.generation == fromGeneration) m_publishedVersion->MarkMovedAway();
+        if (m_publishedVersion && m_publishedVersion->allocation.generation == fromGeneration) m_publishedVersion->Advance(VersionState::Replica);
         m_publishedVersion.reset();
         m_publishedGeneration = UINT64_MAX;
     }
 private:
+    // With m_publicationMutex held.
+    std::shared_ptr<const BackingVersion> MakeVersion(uint64_t generation, VersionState state) {
+        m_publishedGeneration = generation;
+        auto snapshot = CaptureBackingAllocation(true);
+        m_publishedVersion = snapshot ? std::make_shared<const BackingVersion>(std::move(snapshot), state) : nullptr;
+        return m_publishedVersion;
+    }
     static constexpr uint8_t kNoRelocationClass = 0xFF;
     std::atomic<uint8_t> m_relocationClass{kNoRelocationClass};
     std::mutex m_publicationMutex;

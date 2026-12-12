@@ -1,0 +1,766 @@
+// Relocation at the submission boundary, on the GPU and for any backend: copy passes only.
+//
+// A history is written with a counter by each run and read by the next, so a write that lands in memory nobody reads any more shows
+// as a counter that is one behind. The scenarios move it while recordings that name its old memory are still around:
+// - a strict move: the old recordings are refused or made again, for a revision's recording, a live ticket and a kept one,
+// - a destination that is prepared and not published, across a postponed commit and after a cancelled one,
+// - a recording made against the destination before its copy ran, from every state the source can be left in,
+// - a relaxed move: the old recordings keep running,
+// - a commit whose queue waits cannot be installed: nothing it copied is adopted.
+
+#include "OpenRenderGraph/ExternalClient.h"
+#include "OpenRenderGraph/GraphHost.h"
+#include "OpenRenderGraph/Runtime.h"
+#include "Render/PassBuilders.h"
+#include "Render/RenderGraph/RenderGraph.h"
+#include "RenderPasses/Base/TypedRenderGraphPass.h"
+#include "Resources/BackedResource.h"
+#include "Resources/Buffers/Buffer.h"
+#include "Resources/Buffers/VersionedBuffer.h"
+#include "Resources/ExternalBufferResource.h"
+#include "Resources/PixelBuffer.h"
+#include "Resources/Relocation.h"
+#include "Resources/UploadHold.h"
+#include "Resources/VersionedTexture.h"
+#include "TestSupport.h"
+#include "rhi_helpers.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+constexpr uint32_t kCount = 64;
+constexpr uint64_t kBytes = kCount * sizeof(uint32_t);
+constexpr uint32_t kHistoryEpoch = 0, kTouchEpoch = 1;
+
+bool Write(org::Buffer& buffer, uint32_t value) {
+    void* mapped = nullptr;
+    buffer.GetAPIResource().Map(&mapped, 0, kBytes);
+    if (!mapped) return false;
+    auto* words = static_cast<uint32_t*>(mapped);
+    for (uint32_t i = 0; i < kCount; ++i) words[i] = value;
+    buffer.GetAPIResource().Unmap(0, kBytes);
+    return true;
+}
+// The value every element holds, or 0 when they differ.
+uint32_t Read(org::Buffer& buffer) {
+    void* mapped = nullptr;
+    buffer.GetAPIResource().Map(&mapped, 0, kBytes);
+    if (!mapped) return 0;
+    const auto* words = static_cast<const uint32_t*>(mapped);
+    uint32_t value = words[0];
+    for (uint32_t i = 1; i < kCount; ++i) if (words[i] != value) value = 0;
+    buffer.GetAPIResource().Unmap(0, 0);
+    return value;
+}
+
+std::shared_ptr<org::Buffer> MakeBuffer(rhi::HeapType heap, const char* name) {
+    auto buffer = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, heap, kBytes);
+    buffer->SetName(name);
+    return buffer;
+}
+
+// The history: one versioned slot, a buffer or a texture.
+struct History {
+    std::shared_ptr<org::VersionedBuffer> buffer;
+    std::shared_ptr<org::VersionedTexture> texture;
+
+    static History Create(bool asTexture) {
+        History history;
+        if (asTexture) history.texture = org::VersionedTexture::Create(MakeTexture("history.a"));
+        else history.buffer = org::VersionedBuffer::Create(MakeBuffer(rhi::HeapType::DeviceLocal, "history.a"));
+        return history;
+    }
+    static std::shared_ptr<org::PixelBuffer> MakeTexture(const char* name) {
+        org::TextureDescription description{};
+        description.contentLifetime = rhi::ContentLifetime::Transient;
+        description.imageDimensions = {{kCount, 1, 0, 0}};
+        description.format = rhi::Format::R32_UInt;
+        description.channels = 1;
+        auto texture = org::PixelBuffer::CreateShared(description);
+        texture->SetName(name);
+        return texture;
+    }
+    std::shared_ptr<const org::ResourceVersion> Make(const char* name) const {
+        if (texture) return texture->Make(MakeTexture(name));
+        return buffer->Make(MakeBuffer(rhi::HeapType::DeviceLocal, name));
+    }
+    std::shared_ptr<const org::ResourceVersion> Current() const {
+        if (texture) return texture->Current();
+        return buffer->Current();
+    }
+    void Adopt(const std::shared_ptr<const org::ResourceVersion>& version) const {
+        if (texture) texture->Adopt(std::static_pointer_cast<const org::TextureVersion>(version));
+        else buffer->Adopt(std::static_pointer_cast<const org::BufferVersion>(version));
+    }
+};
+
+org::BackedResource& Backed(const std::shared_ptr<org::Resource>& resource) {
+    auto* backed = dynamic_cast<org::BackedResource*>(resource.get());
+    ENSURE(backed);
+    return *backed;
+}
+org::VersionState StateOf(const std::shared_ptr<org::Resource>& resource) {
+    const auto version = Backed(resource).CaptureBackingVersion();
+    ENSURE(version);
+    return version->State();
+}
+
+// A revision that names a version of the history.
+struct HistoryRevision final : org::IHostExecutionData, org::IResourceVersions {
+    const void* key = nullptr;
+    std::shared_ptr<const org::ResourceVersion> version;
+    const void* TryGet(std::type_index type) const noexcept override {
+        if (type == std::type_index(typeid(org::IResourceVersions))) return static_cast<const org::IResourceVersions*>(this);
+        return nullptr;
+    }
+    std::shared_ptr<const org::BufferVersion> Find(const org::VersionedBuffer& buffer) const noexcept override {
+        return buffer.Key() == key ? std::static_pointer_cast<const org::BufferVersion>(version) : nullptr;
+    }
+    std::shared_ptr<const org::TextureVersion> FindTexture(const org::VersionedTexture& texture) const noexcept override {
+        return texture.Key() == key ? std::static_pointer_cast<const org::TextureVersion>(version) : nullptr;
+    }
+};
+
+struct HistoryBindings { org::ResourceBindingToken history, buffer; bool write = false, texture = false; };
+// Copies the history into a readback buffer, or the run's counter into the history.
+class HistoryPass final : public org::TypedRenderGraphPass<HistoryPass, org::EmptyPassFrameData, HistoryBindings> {
+public:
+    HistoryPass(History history, std::shared_ptr<org::Buffer> buffer, bool write)
+        : m_history(std::move(history)), m_buffer(std::move(buffer)), m_write(write) {}
+    // Nothing of its own changes, so a ticket is stale only for what the graph knows of the memory it bound.
+    void Revision(std::vector<uint64_t>&) const {}
+    HistoryBindings Declare(org::PassBuilder& builder) {
+        builder.PreferQueue(org::QueueKind::Graphics);
+        HistoryBindings bindings;
+        bindings.write = m_write;
+        bindings.texture = static_cast<bool>(m_history.texture);
+        if (m_write) bindings.buffer = builder.CopySource(m_buffer);
+        else bindings.buffer = builder.CopyDestination(m_buffer);
+        if (m_history.texture) {
+            if (m_write) bindings.history = builder.CopyDestination(*m_history.texture).Resource();
+            else bindings.history = builder.CopySource(*m_history.texture);
+        } else {
+            if (m_write) bindings.history = builder.CopyDestination(*m_history.buffer).Resource();
+            else bindings.history = builder.CopySource(*m_history.buffer);
+        }
+        return bindings;
+    }
+    static void Record(const HistoryBindings& bindings, org::PassRecordContext& recording) {
+        const auto history = recording.Resolve(bindings.history).GetHandle();
+        const auto buffer = recording.Resolve(bindings.buffer).GetHandle();
+        auto& commands = recording.Commands();
+        if (!bindings.texture) {
+            commands.CopyBufferRegion(bindings.write ? history : buffer, 0, bindings.write ? buffer : history, 0, kBytes);
+            return;
+        }
+        rhi::BufferTextureCopyFootprint copy{};
+        copy.texture = history;
+        copy.buffer = buffer;
+        copy.footprint = {0, static_cast<uint32_t>(kBytes), kCount, 1, 1};
+        if (bindings.write) commands.CopyBufferToTexture(copy);
+        else commands.CopyTextureToBuffer(copy);
+    }
+private:
+    History m_history;
+    std::shared_ptr<org::Buffer> m_buffer;
+    bool m_write = false;
+};
+
+// Uses the history in another state, on another queue, and leaves it there.
+enum class Touch { None, CopyOnGraphics, ShaderOnCompute, CopyOnCopy };
+class TouchPass final : public org::TypedRenderGraphPass<TouchPass, org::EmptyPassFrameData, HistoryBindings> {
+public:
+    TouchPass(History history, Touch touch) : m_history(std::move(history)), m_touch(touch) {}
+    org::QueueKind Queue() const {
+        return m_touch == Touch::ShaderOnCompute ? org::QueueKind::Compute : m_touch == Touch::CopyOnCopy ? org::QueueKind::Copy : org::QueueKind::Graphics;
+    }
+    // Nothing of its own changes, so a ticket is stale only for what the graph knows of the memory it bound.
+    void Revision(std::vector<uint64_t>&) const {}
+    HistoryBindings Declare(org::PassBuilder& builder) {
+        builder.PreferQueue(Queue());
+        const std::span<const org::SrvView> noViews{};
+        if (m_touch == Touch::ShaderOnCompute) {
+            if (m_history.texture) builder.ShaderResource(*m_history.texture, noViews);
+            else builder.ShaderResource(*m_history.buffer, noViews);
+        } else if (m_touch != Touch::None) {
+            if (m_history.texture) builder.CopySource(*m_history.texture);
+            else builder.CopySource(*m_history.buffer);
+        }
+        return {};
+    }
+    static void Record(const HistoryBindings&, org::PassRecordContext&) {}
+private:
+    History m_history;
+    Touch m_touch;
+};
+
+class HistoryExtension final : public org::RenderGraph::IRenderGraphExtension {
+public:
+    HistoryExtension(History history, std::shared_ptr<org::Buffer> counter, std::shared_ptr<org::Buffer> readback, Touch touch)
+        : m_history(std::move(history)), m_counter(std::move(counter)), m_readback(std::move(readback)), m_touch(touch) {}
+    void GatherStructuralPasses(org::RenderGraph&, std::vector<org::RenderGraph::ExternalPassDesc>& out) override {
+        using Pass = org::RenderGraph::ExternalPassDesc;
+        out.push_back(Pass::Copy("history.read", std::make_shared<HistoryPass>(m_history, m_readback, false))
+            .PreferQueue(org::QueueKind::Graphics).Epoch(kHistoryEpoch));
+        out.push_back(Pass::Copy("history.write", std::make_shared<HistoryPass>(m_history, m_counter, true))
+            .PreferQueue(org::QueueKind::Graphics).Epoch(kHistoryEpoch));
+        if (m_touch == Touch::None) return;
+        auto touch = std::make_shared<TouchPass>(m_history, m_touch);
+        const auto queue = touch->Queue();
+        out.push_back((m_touch == Touch::ShaderOnCompute ? Pass::Compute("history.touch", touch) : Pass::Copy("history.touch", touch))
+            .PreferQueue(queue).Epoch(kTouchEpoch));
+    }
+private:
+    History m_history;
+    std::shared_ptr<org::Buffer> m_counter, m_readback;
+    Touch m_touch;
+};
+
+// Hands hand-built relocations to the next commit, and keeps what the commit made of them.
+class TestSource final : public org::relocation::IRelocationSource {
+public:
+    std::vector<org::relocation::Relocation> offers, results;
+    size_t Poll(std::span<org::relocation::Relocation> out) override {
+        const size_t count = (std::min)(out.size(), offers.size());
+        for (size_t i = 0; i < count; ++i) out[i] = std::move(offers[i]);
+        offers.erase(offers.begin(), offers.begin() + static_cast<std::ptrdiff_t>(count));
+        return count;
+    }
+    void BeforeAdopt(std::span<org::relocation::Relocation> polled) override {
+        skippedBeforeAdopt = 0;
+        for (const auto& relocation : polled) skippedBeforeAdopt += relocation.skipped;
+    }
+    void AfterAdopt(std::span<org::relocation::Relocation> polled) override {
+        results.clear();
+        for (auto& relocation : polled) results.push_back(std::move(relocation));
+    }
+    size_t skippedBeforeAdopt = 0;
+};
+struct SourceScope {
+    std::shared_ptr<TestSource> source = std::make_shared<TestSource>();
+    SourceScope() { org::relocation::GetService().AddSource(source); }
+    ~SourceScope() { org::relocation::GetService().RemoveSource(source.get()); }
+    TestSource* operator->() const { return source.get(); }
+};
+
+// Moves the history from its current version to `next`.
+org::relocation::Relocation MakeMove(const History& history, std::shared_ptr<const org::ResourceVersion> next, bool strict) {
+    org::relocation::Relocation move;
+    move.resource = history.Current()->resource;
+    move.copyTarget = next->resource;
+    move.strict = strict;
+    move.adopt = [history, next] {
+        history.Adopt(next);
+        return true;
+    };
+    return move;
+}
+
+// A host that runs the history epoch, and the epoch that touches it, one run at a time.
+struct Scene {
+    rhi::Device device;
+    History history;
+    std::shared_ptr<org::Buffer> counter = MakeBuffer(rhi::HeapType::Upload, "history.counter");
+    std::shared_ptr<org::Buffer> readback = MakeBuffer(rhi::HeapType::Readback, "history.readback");
+    org::GraphHost host;
+    bool revisions = false;
+    Touch touch = Touch::None;
+    uint32_t written = 0x100;  // what the last run that counted wrote
+
+    struct Options {
+        bool texture = false, revisions = false, reuse = false, submissionThread = false;
+        Touch touch = Touch::None;
+    };
+    Scene(rhi::Device a_device, const std::shared_ptr<org::Runtime>& runtime, const Options& options)
+        : device(a_device), history(History::Create(options.texture)),
+          host({.runtime = runtime, .epochOrder = options.touch == Touch::None ? std::vector<uint32_t>{kHistoryEpoch}
+                  : std::vector<uint32_t>{kHistoryEpoch, kTouchEpoch},
+              .reuseRecordings = options.reuse || options.revisions, .submissionThread = options.submissionThread}),
+          revisions(options.revisions), touch(options.touch) {
+        host.AddExtension("test.history", [this] { return std::make_unique<HistoryExtension>(history, counter, readback, touch); });
+        std::vector<uint32_t> epochs{kHistoryEpoch};
+        if (touch != Touch::None) epochs.push_back(kTouchEpoch);
+        host.SetAsyncEpochs(epochs, revisions ? std::vector<uint32_t>{kHistoryEpoch} : std::vector<uint32_t>{});
+    }
+    ~Scene() {
+        (void)device.WaitIdle();
+        host.SetAsyncEpochs({});
+        host.DestroyGraph();
+    }
+
+    // Records the history epoch for a version of the history, for every copy.
+    std::shared_ptr<const org::GraphHost::EpochRecording> Record(std::shared_ptr<const org::ResourceVersion> version) {
+        auto data = std::make_shared<HistoryRevision>();
+        data->key = history.texture ? history.texture->Key() : history.buffer->Key();
+        data->version = std::move(version);
+        std::atomic<int> state{0};
+        std::shared_ptr<const org::GraphHost::EpochRecording> result;
+        if (!host.RequestEpochRecording(kHistoryEpoch, data,
+                [&](std::shared_ptr<const org::GraphHost::EpochRecording> recording, std::exception_ptr error) {
+                    if (error) {
+                        try {
+                            std::rethrow_exception(error);
+                        } catch (const std::exception& why) {
+                            std::fprintf(stderr, "recording failed: %s\n", why.what());
+                        }
+                    }
+                    result = std::move(recording);
+                    state.store(error ? 2 : 1, std::memory_order_release);
+                })) {
+            std::fprintf(stderr, "recording refused\n");
+            return nullptr;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (state.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        return state.load(std::memory_order_acquire) == 1 ? result : nullptr;
+    }
+
+    struct Result {
+        bool ran = false;
+        uint32_t read = 0;      // what the history held
+        uint32_t expected = 0;  // what the last run wrote
+        bool Exact() const { return ran && read == expected; }
+    };
+    // One run of the history epoch: reads what the last one wrote, and writes the next counter. A refused run writes nothing.
+    Result Run(const std::shared_ptr<const org::GraphHost::EpochRecording>& recording = {}) {
+        Result result;
+        result.expected = written;
+        const uint32_t next = written + 1;
+        ENSURE(Write(*counter, next));
+        try {
+            host.SubmitEpoch(kHistoryEpoch, {}, {}, recording);
+        } catch (const std::logic_error&) {
+            return result;
+        }
+        result.ran = true;
+        host.DrainSubmissions("test");
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+        result.read = Read(*readback);
+        written = next;
+        return result;
+    }
+    void RunTouch() {
+        if (touch == Touch::None) return;
+        host.SubmitEpoch(kTouchEpoch, {});
+        host.DrainSubmissions("test");
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+    }
+    // The frame boundary, where relocations commit.
+    void Seal() { host.SealSubmitted(); }
+};
+
+// The first run reads memory nobody wrote; the rest must be exact.
+int Warm(Scene& scene, const std::shared_ptr<const org::GraphHost::EpochRecording>& recording = {}) {
+    CHECK(scene.Run(recording).ran);
+    for (int i = 0; i < 5; ++i) {
+        scene.Seal();
+        CHECK(scene.Run(recording).Exact());
+    }
+    return 0;
+}
+
+// A strict move while recordings of the old memory are still admitted: a revision's, the live ticket prepared ahead, or the kept
+// recordings of a live epoch. The owner does not announce the new version (NoteNewVersions), so nothing but the old version's state
+// says that they are stale.
+int RunLostWrite(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, const Scene::Options& options) {
+    SourceScope source;
+    Scene scene(device, runtime, options);
+    const auto first = scene.history.Current();
+    const auto second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    std::shared_ptr<const org::GraphHost::EpochRecording> old, fresh;
+    if (options.revisions) {
+        old = scene.Record(first);
+        fresh = scene.Record(second);
+        CHECK(old && fresh);
+    }
+    if (const int line = Warm(scene, old)) return line;
+    (void)scene.host.TakeAsyncStats();
+    source->offers.push_back(MakeMove(scene.history, second, true));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    CHECK(scene.history.Current() == second);
+    // The old recording's write, if it is let through, goes to memory the next run does not read.
+    bool refused = false;
+    if (options.revisions) {
+        const auto late = scene.Run(old);
+        refused = !late.ran;
+    }
+    for (int i = 0; i < 8; ++i) {
+        const auto run = scene.Run(fresh);
+        if (!run.Exact()) std::fprintf(stderr, "lost write: run %d read %#x, the run before wrote %#x\n", i, run.read, run.expected);
+        CHECK(run.Exact());
+        scene.Seal();
+    }
+    CHECK(!options.revisions || refused);
+    const auto stats = scene.host.TakeAsyncStats();
+    // Kept recordings that all name the old memory agree with each other there. A preparation from scratch reads what its owner has.
+    scene.host.NoteNewVersions();
+    const auto last = scene.Run(fresh);
+    if (!last.Exact()) std::fprintf(stderr, "lost write: the new memory holds %#x, the run before wrote %#x\n", last.read, last.expected);
+    CHECK(last.Exact());
+    CHECK(options.revisions ? stats.stale == 0 : stats.stale >= 1);
+    CHECK(StateOf(first->resource) == org::VersionState::Revoked && StateOf(second->resource) == org::VersionState::Current);
+    return 0;
+}
+
+// A destination recorded for and not published. An upload holds the history at the boundary, so the move waits; the old recording runs
+// another frame meanwhile, and the copy made a frame later carries it. With `cancel` the move is given up instead.
+int RunPrivateDestination(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool texture, bool cancel) {
+    SourceScope source;
+    Scene scene(device, runtime, {.texture = texture, .revisions = true});
+    const auto first = scene.history.Current();
+    const auto second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    // Prepared once, and only before anything could bind it as a current version.
+    CHECK(!Backed(second->resource).PrepareBackingVersion());
+    const auto old = scene.Record(first), fresh = scene.Record(second);
+    CHECK(old && fresh);
+    if (const int line = Warm(scene, old)) return line;
+    CHECK(!scene.Run(fresh).ran);
+    {
+        org::relocation::UploadHold hold(first->resource);
+        source->offers.push_back(MakeMove(scene.history, second, true));
+        scene.Seal();
+    }
+    CHECK(source->results.size() == 1 && source->results[0].skipped);
+    CHECK(scene.history.Current() == first && StateOf(first->resource) == org::VersionState::Current);
+    CHECK(StateOf(second->resource) == org::VersionState::Prepared);
+    CHECK(!scene.Run(fresh).ran);
+    CHECK(scene.Run(old).Exact());
+    if (cancel) {
+        CHECK(Backed(second->resource).CaptureBackingVersion()->Advance(org::VersionState::Abandoned));
+        // Offered by mistake after that: refused, and the history stays where it is.
+        source->offers.push_back(MakeMove(scene.history, second, true));
+        scene.Seal();
+        CHECK(source->results.size() == 1 && source->results[0].skipped);
+        CHECK(StateOf(second->resource) == org::VersionState::Abandoned && StateOf(first->resource) == org::VersionState::Current);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(!scene.Run(fresh).ran);
+            CHECK(scene.Run(old).Exact());
+            scene.Seal();
+        }
+        return 0;
+    }
+    // The relocation came back whole, so it is offered again as it is.
+    CHECK(source->results[0].copyTarget && source->results[0].adopt);
+    source->results[0].skipped = false;
+    source->offers.push_back(std::move(source->results[0]));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped && scene.history.Current() == second);
+    CHECK(!scene.Run(old).ran);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(scene.Run(fresh).Exact());
+        scene.Seal();
+    }
+    return 0;
+}
+
+// Every copy of the new recording is made before the history is copied, and first runs after it, from each state and queue the old
+// memory can be left in. `trace` brackets the runs after the commit, for a backend that can show the barriers.
+struct BarrierTrace {
+    std::function<void()> begin;
+    std::function<int(rhi::Resource from, rhi::Resource to, const char* name)> check;
+};
+int RunEntryStates(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool texture, Touch touch, const BarrierTrace* trace) {
+    static constexpr const char* kNames[] = {"left by the write", "copy on graphics", "shader read on compute", "copy on the copy queue"};
+    SourceScope source;
+    Scene scene(device, runtime, {.texture = texture, .revisions = true, .touch = touch});
+    const auto first = scene.history.Current();
+    const auto second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    const auto old = scene.Record(first), fresh = scene.Record(second);
+    CHECK(old && fresh);
+    if (const int line = Warm(scene, old)) return line;
+    for (int i = 0; i < 3; ++i) {
+        scene.RunTouch();
+        scene.Seal();
+        CHECK(scene.Run(old).Exact());
+    }
+    scene.RunTouch();
+    if (trace) trace->begin();
+    source->offers.push_back(MakeMove(scene.history, second, true));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    // The touch epoch is live: its ticket was prepared against the old memory, and it follows.
+    const auto copies = static_cast<int>(fresh->copies.size());
+    for (int i = 0; i < 2 * copies; ++i) {
+        const auto run = scene.Run(fresh);
+        if (!run.Exact()) std::fprintf(stderr, "entry states (%s): run %d read %#x, expected %#x\n", kNames[static_cast<int>(touch)], i, run.read, run.expected);
+        CHECK(run.Exact());
+        if (i == 0 && trace) {
+            if (const int line = trace->check(first->resource->GetAPIResource(), second->resource->GetAPIResource(), kNames[static_cast<int>(touch)])) return line;
+        }
+        scene.RunTouch();
+        scene.Seal();
+    }
+    return 0;
+}
+
+// A relaxed move in place. The old recordings read the same contents from the old memory: they are due to be made again, and run
+// until they are.
+int RunReplica(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {.revisions = true});
+    const auto version = scene.history.Current();
+    const auto old = scene.Record(version);
+    CHECK(old);
+    if (const int line = Warm(scene, old)) return line;
+    Backed(version->resource).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto before = Backed(version->resource).CaptureBackingVersion();
+    const auto serial = org::BackingVersion::StrictSerial();
+    auto move = org::relocation::MakeGraphRelocation(version->resource, org::relocation::Source::Owner);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    CHECK(before->State() == org::VersionState::Replica && before->MaySubmit() && StateOf(version->resource) == org::VersionState::Current);
+    CHECK(org::BackingVersion::StrictSerial() == serial);
+    CHECK(!scene.host.EpochRecordingBackingsCurrent(*old, 0));
+    // The history is written, so this is no move a real owner may ask for. It shows which memory the old recording still uses.
+    for (int i = 0; i < 6; ++i) {
+        CHECK(scene.Run(old).Exact());
+        scene.Seal();
+    }
+    return 0;
+}
+
+// A commit whose queues can be told to fail. Only the commit sees them: the graphs and the copy batch use the host's own.
+struct FaultyCommit {
+    static inline bool failWait = false, noProgress = false;
+    static inline const rhi::QueueVTable* real = nullptr;
+    static rhi::Result Submit(rhi::Queue* queue, rhi::Span<rhi::CommandList> lists, const rhi::SubmitDesc& submit) noexcept {
+        return failWait ? rhi::Result::Failed : real->submit(queue, lists, submit);
+    }
+    static rhi::QueueProgress Progress(const rhi::Queue* queue) noexcept { return noProgress ? rhi::QueueProgress{} : real->progress(queue); }
+    rhi::QueueVTable table{};
+    org::relocation::CommitContext context;
+
+    // failing: the slot whose waits fail. The graphics queue's progress is the one that names the batch.
+    explicit FaultyCommit(org::GraphHost& host) {
+        auto& graph = *host.Graph();
+        const auto& queues = graph.GetQueueRegistry();
+        context.client = &graph.GetRelocationClient();
+        context.copySlot = static_cast<uint32_t>(org::ToUnderlying(queues.FindGraphicsSlot()));
+        for (size_t index = 0; index < queues.SlotCount(); ++index)
+            context.queues.push_back(queues.GetQueue(static_cast<org::QueueSlotIndex>(static_cast<uint8_t>(index))));
+        auto& last = context.queues.back();
+        real = last.vt;
+        table = *real;
+        table.submit = &Submit;
+        last.vt = &table;
+        auto& graphics = context.queues[context.copySlot];
+        graphicsTable = *graphics.vt;
+        graphicsTable.progress = &Progress;
+        if (&graphics != &last) graphics.vt = &graphicsTable;
+        else table.progress = &Progress;
+        context.beforeSubmit = [&host] { host.DrainSubmissions("test"); };
+    }
+    ~FaultyCommit() { failWait = noProgress = false; }
+    rhi::QueueVTable graphicsTable{};
+    size_t operator()() { return org::relocation::GetService().Commit(context); }
+};
+
+// Destroys what the GPU is past, wherever it was handed for that.
+void LetGo(org::Runtime& runtime) {
+    runtime.RetireDetached();
+    runtime.WakeDeleter();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+enum class Fault { Wait, Progress };
+int RunFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, Fault fault) {
+    auto& service = org::relocation::GetService();
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    FaultyCommit commit(scene.host);
+    const auto fail = [&](bool on) { (fault == Fault::Wait ? FaultyCommit::failWait : FaultyCommit::noProgress) = on; };
+
+    auto sealed = MakeBuffer(rhi::HeapType::DeviceLocal, "sealed");
+    Backed(sealed).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto sealedGeneration = Backed(sealed).GetBackingGeneration();
+    const auto sealedVersion = Backed(sealed).CaptureBackingVersion();
+    const auto first = scene.history.Current();
+    auto relaxed = MakeBuffer(rhi::HeapType::DeviceLocal, "relaxed.a");
+    auto relaxedNext = MakeBuffer(rhi::HeapType::DeviceLocal, "relaxed.b");
+    const std::weak_ptr<org::Resource> relaxedTarget = relaxedNext;
+    uint32_t relaxedAdopted = 0;
+    const auto journal = service.Journal().Head();
+    {
+        auto inPlace = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner);
+        CHECK(inPlace);
+        source->offers.push_back(std::move(*inPlace));
+        const auto second = scene.history.Make("history.b");
+        CHECK(Backed(second->resource).PrepareBackingVersion());
+        source->offers.push_back(MakeMove(scene.history, second, true));
+        org::relocation::Relocation move;
+        move.resource = relaxed;
+        move.copyTarget = std::move(relaxedNext);
+        move.adopt = [&] { ++relaxedAdopted; return true; };
+        source->offers.push_back(std::move(move));
+        fail(true);
+        CHECK(commit() == 0);
+        fail(false);
+        CHECK(StateOf(second->resource) == org::VersionState::Abandoned);
+    }
+    // Refused before the sources finish their part, and as if never offered.
+    CHECK(source->results.size() == 3 && source->skippedBeforeAdopt == 3);
+    for (const auto& result : source->results) CHECK(result.skipped && !result.toGeneration);
+    CHECK(relaxedAdopted == 0 && scene.history.Current() == first);
+    CHECK(Backed(sealed).GetBackingGeneration() == sealedGeneration && sealedVersion->State() == org::VersionState::Current);
+    CHECK(StateOf(first->resource) == org::VersionState::Current);
+    CHECK(service.Journal().Head() == journal);
+    for (const auto& resource : {std::shared_ptr<org::Resource>(sealed), first->resource, std::shared_ptr<org::Resource>(relaxed)}) CHECK(!resource->Relocating());
+    // The batch did run: an upload into a source waits for it, and for nothing once it is done.
+    CHECK(device.WaitIdle() == rhi::Result::Ok);
+    rhi::TimelinePoint point{};
+    for (const auto& resource : {std::shared_ptr<org::Resource>(sealed), first->resource, std::shared_ptr<org::Resource>(relaxed)}) CHECK(!service.MoveInFlight(*resource, point));
+    // The destinations go once the GPU is past the batch.
+    for (int i = 0; i < 200 && !relaxedTarget.expired(); ++i) {
+        CHECK(scene.Run().ran);
+        (void)commit();
+        LetGo(*runtime);
+    }
+    CHECK(relaxedTarget.expired());
+    // The sources are where they were, and move when offered again.
+    CHECK(scene.Run().Exact());
+    auto again = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner);
+    CHECK(again);
+    source->offers.push_back(std::move(*again));
+    CHECK(commit() == 1);
+    CHECK(Backed(sealed).GetBackingGeneration() != sealedGeneration && sealedVersion->State() == org::VersionState::Replica);
+    return 0;
+}
+
+// A move another API made: its contents are in the new storage already, and the old storage is only lent. A commit that cannot
+// install its wait keeps both and tries again, before it asks the sources for more.
+int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool replaced) {
+    auto& service = org::relocation::GetService();
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    FaultyCommit commit(scene.host);
+    const auto make = [&](const char* name) {
+        rhi::ResourcePtr resource;
+        const auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, name);
+        ENSURE(device.CreateCommittedResource(desc, resource) == rhi::Result::Ok);
+        return resource;
+    };
+    rhi::TimelinePtr timeline;
+    CHECK(device.CreateTimeline(timeline, 0, "foreign") == rhi::Result::Ok);
+    CHECK(device.GetQueue(rhi::QueueKind::Graphics).Signal({timeline->GetHandle(), 2}) == rhi::Result::Ok);
+    auto imported = org::ExternalBufferResource::CreateShared(make("foreign.a"), kBytes);
+    const auto handle = [&] { return imported->GetAPIResource().GetHandle().index; };
+    const auto original = handle();
+    const auto offer = [&](const char* name, uint64_t value, std::shared_ptr<const void> storage) {
+        org::relocation::Relocation move;
+        move.resource = imported;
+        move.source = org::relocation::Source::Dxvk;
+        move.next = make(name);
+        move.ready = {timeline.Get(), value};
+        move.retired = std::move(storage);
+        const auto next = move.next->GetHandle().index;
+        source->offers.push_back(std::move(move));
+        return next;
+    };
+    auto storage = std::make_shared<int>(1);
+    const std::weak_ptr<int> lent = storage;
+    auto next = offer("foreign.b", 1, std::move(storage));
+    const auto journal = service.Journal().Head();
+    FaultyCommit::failWait = true;
+    CHECK(commit() == 0);
+    CHECK(source->results.size() == 1 && source->results[0].skipped);
+    CHECK(handle() == original && service.Journal().Head() == journal && !imported->Relocating());
+    std::weak_ptr<int> lentLater;
+    for (int i = 0; i < 5; ++i) {
+        // Still failing, and a newer move of the same resource arrives: it takes the place of the one that waits.
+        if (replaced && i == 2) {
+            auto later = std::make_shared<int>(2);
+            lentLater = later;
+            next = offer("foreign.c", 2, std::move(later));
+        }
+        CHECK(commit() == 0);
+        CHECK(scene.Run().Exact());
+        LetGo(*runtime);
+        CHECK(!lent.expired() && handle() == original);
+    }
+    // An upload may hold the import when the wait goes in at last. The move cannot be called off, so it waits for that too.
+    FaultyCommit::failWait = false;
+    {
+        org::relocation::UploadHold hold(imported);
+        CHECK(commit() == 0);
+        CHECK(!lent.expired() && handle() == original);
+    }
+    CHECK(commit() == 1);
+    CHECK(handle() == next && service.Journal().Head() == journal + 1);
+    for (int i = 0; i < 200 && !(lent.expired() && lentLater.expired()); ++i) {
+        CHECK(scene.Run().ran);
+        (void)commit();
+        LetGo(*runtime);
+    }
+    CHECK(lent.expired() && lentLater.expired());
+    CHECK(commit() == 0);
+    return 0;
+}
+
+int TestStates() {
+    using State = org::VersionState;
+    const auto made = [](State state) { return std::make_unique<org::BackingVersion>(org::BackingAllocationSnapshot{}, state); };
+    const auto serial = org::BackingVersion::StrictSerial();
+    auto replica = made(State::Current);
+    CHECK(replica->MaySubmit() && !replica->MovedAway());
+    CHECK(!replica->Advance(State::Abandoned) && !replica->Advance(State::Prepared));
+    CHECK(replica->Advance(State::Replica) && replica->MaySubmit() && replica->MovedAway());
+    CHECK(org::BackingVersion::StrictSerial() == serial);
+    CHECK(replica->Advance(State::Revoked) && !replica->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 1);
+    CHECK(!replica->Advance(State::Current) && !replica->Advance(State::Replica));
+    auto published = made(State::Prepared);
+    CHECK(!published->MaySubmit() && !published->MovedAway() && !published->Advance(State::Replica) && !published->Advance(State::Revoked));
+    CHECK(published->Advance(State::Current) && published->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 1);
+    auto abandoned = made(State::Prepared);
+    CHECK(abandoned->Advance(State::Abandoned) && !abandoned->MaySubmit() && org::BackingVersion::StrictSerial() == serial + 2);
+    CHECK(!abandoned->Advance(State::Current));
+    return 0;
+}
+} // namespace
+
+// trace: null for a backend that cannot show its barriers. Runs every scenario, and returns the line of the first one that failed.
+int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, std::function<void()> traceBegin,
+    std::function<int(rhi::Resource, rhi::Resource, const char*)> traceCheck) {
+    int failed = 0;
+    const auto run = [&](const std::string& name, const std::function<int()>& scenario) {
+        const int line = scenario();
+        std::printf("relocation: %-60s %s\n", name.c_str(), line ? "FAILED" : "ok");
+        std::fflush(stdout);
+        if (line && !failed) failed = line;
+    };
+    run("version states", TestStates);
+    for (const bool texture : {false, true}) {
+        const std::string kind = texture ? " (texture)" : " (buffer)";
+        run("lost write, revision recording" + kind, [&] { return RunLostWrite(device, runtime, {.texture = texture, .revisions = true}); });
+        run("lost write, live ticket" + kind, [&] { return RunLostWrite(device, runtime, {.texture = texture}); });
+        run("lost write, kept live recording" + kind, [&] { return RunLostWrite(device, runtime, {.texture = texture, .reuse = true}); });
+        run("private destination, postponed" + kind, [&] { return RunPrivateDestination(device, runtime, texture, false); });
+        run("private destination, cancelled" + kind, [&] { return RunPrivateDestination(device, runtime, texture, true); });
+        const BarrierTrace trace{traceBegin, traceCheck};
+        for (const auto touch : {Touch::None, Touch::CopyOnGraphics, Touch::ShaderOnCompute, Touch::CopyOnCopy})
+            run("entry states, touch " + std::to_string(static_cast<int>(touch)) + kind,
+                [&] { return RunEntryStates(device, runtime, texture, touch, texture && traceCheck ? &trace : nullptr); });
+    }
+    run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
+    run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
+    run("replica keeps running", [&] { return RunReplica(device, runtime); });
+    run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
+    run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });
+    run("failed wait, foreign move", [&] { return RunForeignFailedWait(device, runtime, false); });
+    run("failed wait, foreign move replaced by a newer one", [&] { return RunForeignFailedWait(device, runtime, true); });
+    return failed;
+}

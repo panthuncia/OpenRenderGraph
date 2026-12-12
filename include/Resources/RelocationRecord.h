@@ -17,7 +17,7 @@ namespace org {
 class Resource;
 }
 
-// Owner records for relocation (docs: org-relocation.md, "Movability").
+// Owner records for relocation.
 // Each tracked allocation carries a RelocationRecord. Allocation::SetPrivateData points at it, so a defragmenter that only
 // sees allocations can find out whether a move is allowed. The record lives as long as the allocation's TrackedHandle.
 namespace org::relocation {

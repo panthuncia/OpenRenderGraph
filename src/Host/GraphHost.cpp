@@ -411,9 +411,10 @@ struct GraphHost::Async {
 		Preparation(const Preparation&) = delete;
 		Preparation& operator=(const Preparation&) = delete;
 	};
-	// Every pass it prepared would prepare the same invocation, and no version was published since.
+	// Every pass it prepared would prepare the same invocation, every version it bound may be submitted, and no version was
+	// published since.
 	bool Current(const Ticket& ticket) const {
-		return RenderGraph::PersistentTicketCurrent(ticket)
+		return RenderGraph::PersistentTicketCurrent(ticket) && RenderGraph::PersistentTicketEligible(ticket)
 			&& RenderGraph::PersistentTicketHostTag(ticket) == backingVersion.load(std::memory_order_acquire);
 	}
 	void ThrowIfFailed() const {
@@ -4243,6 +4244,18 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		postDiscard(discard);
 		throw std::logic_error("A revision's recording was given for a live epoch, which records every run");
 	}
+	// After the last bind or preparation, so it is the recording that will run: one that bound memory whose contents are lost, or not
+	// there yet, is never submitted.
+	const auto refuseIneligible = [&](const char* what) {
+		std::string why;
+		if (RenderGraph::PersistentTicketEligible(*ticket, &why)) return;
+		Async::Message discard;
+		discard.kind = Async::Message::Kind::Discard;
+		discard.epochIndex = index;
+		discard.ticket = std::move(ticket);
+		postDiscard(discard);
+		throw std::logic_error(std::string(what) + " may not be submitted: it bound " + why);
+	};
 	if (async.revisionDriven[index]) {
 		std::string why;  // empty unless the bind says why (no allocation on the common path)
 		const bool bound = recording && recording->epoch == async.epochs[index] && run.Published() && run.copy < recording->copies.size()
@@ -4256,6 +4269,8 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 			throw std::logic_error("A revision-driven epoch was submitted without its revision's copy for the run: "
 				+ (why.empty() ? std::string("no recording given") : why));
 		}
+		// Nothing can take its place here: a revision is recorded by its owner.
+		refuseIneligible("A revision's recording");
 		++m_asyncStats.revisionSubmissions;
 	}
 	// The revision check stays with the commit. Each pass's revision reads the caller's state, and so does the preparation of a
@@ -4292,6 +4307,8 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		ticket = async.WaitTicket(index, true);
 		if (!(RenderGraph::PersistentTicketRun(*ticket) == run))
 			throw std::logic_error("A reprepared async epoch ticket is not for the run whose upload list the render thread records");
+		// The owner still names a version that may not be used: preparing it again would bind the same one.
+		refuseIneligible("A live epoch's ticket, prepared again,");
 	}
 	// The submitted ticket's frame: one prepared again above has a new number, and the completed-frame callback
 	// reports it by that one.

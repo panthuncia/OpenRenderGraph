@@ -9,7 +9,7 @@ class Resource;
 namespace org::relocation {
 
 // An upload's hold on a resource (Resource::AddUploadHold): the resource does not move while it lives. The copy-queue uploader
-// takes one when a copy is queued and drops it when the copy's batch finishes (relocation-design.md 4.2, finding 4). Any thread.
+// takes one when a copy is queued and drops it when the copy's batch finishes. Any thread.
 class UploadHold {
 public:
     UploadHold() = default;

@@ -247,6 +247,7 @@ std::string RenderGraph::PersistentTicketStaleReason(const PersistentTicket& tic
 		if (!pass->RevisionHash(now)) return "revision hash gone: " + name;
 		if (now != hash) return "revision changed: " + name;
 	}
+	if (std::string refused; !PersistentTicketEligible(ticket, &refused)) return "bound " + refused;
 	return "current";
 }
 
@@ -268,27 +269,38 @@ std::string RenderGraph::PersistentRecordingStaleVersion(const PersistentRecordi
 }
 
 namespace {
-// The first snapshot the recording bound whose pinned backing version moved away since (BackingVersion::MovedAway), or null.
-const ResourceBindingSnapshot* FirstMovedBacking(const RenderGraph::PersistentRecording& recording) {
-	const auto moved = [](const ResourceBindingSnapshot* snapshot) {
-		return snapshot && snapshot->backingVersion && snapshot->backingVersion->MovedAway();
+// The first snapshot bound by a publication and its frame rebindings whose pinned backing version `test` holds for, or null.
+template <typename Test>
+const ResourceBindingSnapshot* FirstBacking(const std::shared_ptr<const persistent::SelectedPublication>& publication,
+	const persistent::SharedFrameRebindings& rebindings, Test test) {
+	const auto found = [&](const ResourceBindingSnapshot* snapshot) {
+		return snapshot && snapshot->backingVersion && test(*snapshot->backingVersion);
 	};
-	if (recording.publication) {
-		const auto& table = recording.publication->bindings;
+	if (publication) {
+		const auto& table = publication->bindings;
 		for (uint32_t index = 0; index < table.Size(); ++index) {
 			const auto* binding = table.TryAt(index);
-			if (binding && binding->bound && moved(binding->recording.get())) return binding->recording.get();
+			if (binding && binding->bound && found(binding->recording.get())) return binding->recording.get();
 		}
 	}
-	for (const auto& rebinding : persistent::RebindingsOf(recording.rebindings))
-		if (moved(rebinding.recording.get())) return rebinding.recording.get();
+	for (const auto& rebinding : persistent::RebindingsOf(rebindings))
+		if (found(rebinding.recording.get())) return rebinding.recording.get();
 	return nullptr;
+}
+
+const ResourceBindingSnapshot* FirstMovedBacking(const RenderGraph::PersistentRecording& recording) {
+	return FirstBacking(recording.publication, recording.rebindings, [](const BackingVersion& version) { return version.MovedAway(); });
+}
+
+std::string DescribeBacking(const ResourceBindingSnapshot& snapshot) {
+	return "resource id " + std::to_string(snapshot.resourceID) + " (its backing of generation " + std::to_string(snapshot.backingGeneration) + " is "
+		+ VersionStateName(snapshot.backingVersion->State()) + ")";
 }
 }
 
 bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept {
 	try {
-		const auto head = relocation::Service::Get().Journal().Head();
+		const auto head = relocation::Service::Get().Journal().Head() + BackingVersion::StrictSerial();
 		if (recording.backingsCheckedAt.load(std::memory_order_acquire) == head) return true;
 		if (FirstMovedBacking(recording)) return false;
 		recording.backingsCheckedAt.store(head, std::memory_order_release);
@@ -300,9 +312,22 @@ bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& 
 
 std::string RenderGraph::PersistentRecordingStaleBacking(const PersistentRecording& recording) {
 	const auto* snapshot = FirstMovedBacking(recording);
-	if (!snapshot) return {};
-	return "resource id " + std::to_string(snapshot->resourceID) + " (its backing of generation "
-		+ std::to_string(snapshot->backingGeneration) + " moved)";
+	return snapshot ? DescribeBacking(*snapshot) : std::string{};
+}
+
+bool RenderGraph::PersistentTicketEligible(const PersistentTicket& ticket, std::string* why) {
+	const auto serial = BackingVersion::StrictSerial();
+	for (const auto& segment : ticket.segments) {
+		if (segment.recording && segment.recording->eligibleAt.load(std::memory_order_acquire) == serial) continue;
+		// The segment's, which its recording was made with: a recording that is not replayable keeps no copy of them.
+		const auto* refused = FirstBacking(segment.admission.publication, segment.rebindings, [](const BackingVersion& version) { return !version.MaySubmit(); });
+		if (refused) {
+			if (why) *why = DescribeBacking(*refused);
+			return false;
+		}
+		if (segment.recording) segment.recording->eligibleAt.store(serial, std::memory_order_release);
+	}
+	return true;
 }
 
 bool RenderGraph::PersistentTicketCurrent(const PersistentTicket& ticket) {

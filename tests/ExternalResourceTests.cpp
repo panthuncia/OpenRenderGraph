@@ -19,6 +19,7 @@
 #include <directx/d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <functional>
 #include <future>
 #include <algorithm>
 #include <cstring>
@@ -32,6 +33,8 @@ int TestStatisticsPoolRetirement(rhi::Device device);
 int TestExternalClient(rhi::Device device);
 int TestProgramVersions(rhi::Device device);
 int TestRebindingGpu(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime);
+int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, std::function<void()> traceBegin,
+    std::function<int(rhi::Resource, rhi::Resource, const char*)> traceCheck);
 int TestRunGates();
 
 namespace {
@@ -1413,6 +1416,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestStatisticsPoolRetirement(device.Get())) return failure;
     if (const auto failure = TestExternalClient(device.Get())) return failure;
     if (const auto failure = TestRebindingGpu(device.Get(), orgRuntime)) return failure;
+    if (const auto failure = TestRelocation(device.Get(), orgRuntime, {}, {})) return failure;
     if (const auto failure = TestRunGates()) return failure;
 	orgRuntime.reset();
 	return 0;
