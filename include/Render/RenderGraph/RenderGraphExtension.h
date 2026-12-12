@@ -81,6 +81,8 @@ struct ExternalPassDesc {
 	// time, for example, and one may draw nothing. So a resource this pass writes first is not known to be written in every
 	// run. The alias planners then keep it out of shared memory, unless a pass without this flag writes it first.
 	bool mayNotWrite = false;
+	// The pass keeps its place among the passes that keep theirs (RenderPassBuilder::KeepOrder).
+	bool keepOrder = false;
 
 	static ExternalPassDesc Render(std::string name, std::shared_ptr<RenderPass> renderPass) {
 		ExternalPassDesc desc{};
@@ -152,6 +154,16 @@ struct ExternalPassDesc {
 
 	ExternalPassDesc MayNotWrite() && {
 		mayNotWrite = true;
+		return std::move(*this);
+	}
+
+	ExternalPassDesc& KeepOrder() & {
+		keepOrder = true;
+		return *this;
+	}
+
+	ExternalPassDesc KeepOrder() && {
+		keepOrder = true;
 		return std::move(*this);
 	}
 

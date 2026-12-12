@@ -1165,6 +1165,23 @@ public:
 		return std::move(*this);
 	}
 
+	// For a pass that does something the graph cannot see in its declarations. Examples: it uses a resource through an address or a
+	// descriptor it has no declaration for, its recording leaves a value for another pass's, or its submission signals something
+	// that stands for more than its own writes. The graph may run passes in another order than the authored one, where no declared
+	// access orders them. The passes of one queue that call this keep their authored order among themselves. So both ends must call it, or
+	// the use must be declared, which is better where it can be.
+	RenderPassBuilder& KeepOrder() & {
+		m_keepOrder = true;
+		params.keepOrder = true;
+		return *this;
+	}
+
+	RenderPassBuilder KeepOrder() && {
+		m_keepOrder = true;
+		params.keepOrder = true;
+		return std::move(*this);
+	}
+
     RenderPassBuilder& PreferQueue(QueueKind kind)& {
         if (!IsQueueKindSupportedByRenderPass(kind)) {
             throw std::invalid_argument("Render passes only support the graphics queue");
@@ -1299,6 +1316,7 @@ private:
 
         params.isGeometryPass = m_isGeometryPass;
         params.mayNotWrite = params.mayNotWrite || m_mayNotWrite;
+        params.keepOrder = params.keepOrder || m_keepOrder;
         params.preferredQueueKind = m_preferredQueueKind;
         params.queueAssignmentPolicy = m_queueAssignmentPolicy;
 		params.backendAffinity = m_backendAffinity;
@@ -1339,6 +1357,7 @@ private:
         resolverSnapshots_.clear();
         m_isGeometryPass = false;
         m_mayNotWrite = false;
+        m_keepOrder = false;
 		m_preferredQueueKind = QueueKind::Graphics;
 		m_queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
 		m_backendAffinity = {};
@@ -1767,6 +1786,7 @@ private:
     bool built_ = false;
     bool m_isGeometryPass = false;
     bool m_mayNotWrite = false;
+    bool m_keepOrder = false;
 	QueueKind m_preferredQueueKind = QueueKind::Graphics;
     QueueAssignmentPolicy m_queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
 	BackendAffinity m_backendAffinity{};

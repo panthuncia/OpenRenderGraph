@@ -32,6 +32,10 @@ struct OpenRenderGraphSettings {
     // Passes that prefer the compute queue run there. Off: they run on the graphics queue, in their authored place. Work on a second
     // queue costs waits and shorter submissions on both, so whether the overlap pays depends on the GPU. Read when a graph is built.
     bool useAsyncCompute = true;
+    // A check of the passes' declarations. 0: off. Otherwise each graph runs the passes that nothing orders in an order shuffled by
+    // this seed (GraphCompileStructure::shuffleSeed). An image that changes with the seed, or a synchronization error that appears
+    // with one, names a pass that uses something it does not declare. Read when a graph is built.
+    uint64_t passShuffleSeed = 0;
     bool renderGraphCompileDumpEnabled = false;
     bool renderGraphVramDumpEnabled = false;
     bool renderGraphBatchTraceEnabled = false;

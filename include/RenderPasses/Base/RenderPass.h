@@ -59,6 +59,8 @@ struct PassParameters {
 	bool isGeometryPass = false;
 	// The pass may skip its writes in some runs (ExternalPassDesc::mayNotWrite, RenderPassBuilder::MayNotWrite).
 	bool mayNotWrite = false;
+	// The pass keeps its place among those that do (ExternalPassDesc::keepOrder, RenderPassBuilder::KeepOrder).
+	bool keepOrder = false;
 	QueueKind preferredQueueKind = QueueKind::Graphics;
 	QueueAssignmentPolicy queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
 	BackendAffinity backendAffinity{};

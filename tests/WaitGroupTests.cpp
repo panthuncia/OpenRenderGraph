@@ -1,5 +1,5 @@
-// Read groups and wait groups of the compiler (no device): which reads share a state step, which passes wait together, and a check
-// of the barriers the admission plans against a model of what each use needs.
+// Order and barriers of the compiler (no device): which reads share a state step, which passes wait together, which passes keep
+// their order when the others are shuffled, and a check of the barriers the admission plans against a model of what each use needs.
 #include "ScheduleChecks.h"
 #include "Render/RenderGraph/ExecutionState.h"
 
@@ -251,6 +251,7 @@ void WaitGroups() {
 
 void RandomGraphs() {
 	std::mt19937 random(0x0a7e);
+	std::mt19937_64 seeds(0x0a7e);
 	size_t shared = 0, hoisted = 0;
 	for (uint32_t iteration = 0; iteration < 400; ++iteration) {
 		Graph graph;
@@ -271,7 +272,10 @@ void RandomGraphs() {
 			}
 			graph.Pass(uses, queues ? random() % 2 : 0);
 			graph.input.structure.passes.back().recordAtExecution = random() % 6 == 0;
+			graph.input.structure.passes.back().keepOrder = random() % 8 == 0;
 		}
+		// Every other graph shuffled: CheckConflicts then has the conflicting passes in authored order, and the barriers cover the new one.
+		if (iteration % 2) graph.input.structure.shuffleSeed = seeds();
 		const auto& schedule = graph.Compile();
 		for (const auto& step : schedule.states.steps) shared += step.lastPass != step.pass;
 		for (uint32_t pass = 0; pass < schedule.positionByPass.size(); ++pass) hoisted += schedule.barrierPositionByPass[pass] != schedule.positionByPass[pass];
@@ -280,6 +284,39 @@ void RandomGraphs() {
 		if (failures) { std::printf("iteration %u\n", iteration); return; }
 	}
 	CHECK(shared > 100 && hoisted > 100);
+}
+
+// Whether `first` runs before `second` on a one-queue schedule.
+bool Before(const Schedule& graph, uint32_t first, uint32_t second) {
+	return std::pair{graph.batchByPass[first], graph.positionByPass[first]} < std::pair{graph.batchByPass[second], graph.positionByPass[second]};
+}
+
+void KeptOrder() {
+	// Passes with nothing in common but that some keep their order.
+	size_t moved = 0;
+	for (uint64_t seed = 0; seed < 50; ++seed) {
+		Graph graph;
+		graph.input.structure.shuffleSeed = seed;
+		std::vector<uint32_t> kept;
+		for (uint32_t i = 0; i < 12; ++i) {
+			const auto pass = graph.Pass({{graph.Resource(), kTarget}});
+			if (i % 3) continue;
+			graph.input.structure.passes[pass].keepOrder = true;
+			kept.push_back(pass);
+		}
+		// An authored edge turns two of the kept passes around.
+		graph.input.structure.explicitEdges = {{kept[2], kept[1]}};
+		std::swap(kept[1], kept[2]);
+		const auto& schedule = graph.Compile();
+		for (size_t i = 1; i < kept.size(); ++i) CHECK(Before(schedule, kept[i - 1], kept[i]));
+		for (uint32_t i = 1; i < 12; ++i) moved += seed && Before(schedule, i, i - 1);
+		// A pass that keeps its order waits for the one before it, so it starts a wait group.
+		CHECK(schedule.barrierPositionByPass[kept[1]] > schedule.positionByPass[kept[0]]);
+		Graph again;
+		again.input = graph.input;
+		CHECK(again.Compile().topologicalOrder == schedule.topologicalOrder);
+	}
+	CHECK(moved > 100);
 }
 
 // The checks refuse what they are there to find.
@@ -307,6 +344,7 @@ int main() {
 	ReadGroups();
 	WaitGroups();
 	RandomGraphs();
+	KeptOrder();
 	BrokenPlans();
 	if (failures) return 1;
 	std::puts("wait groups: ok");

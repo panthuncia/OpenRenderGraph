@@ -749,6 +749,10 @@ void GraphEditTransaction::SetQueues(std::vector<compiler::CompileQueue> queues)
     Require(!queues.empty(), "Graph has no queues");
     EditStructure().queues = std::move(queues);
 }
+void GraphEditTransaction::SetShuffleSeed(uint64_t seed) {
+    MutationGuard mutation{m_failed};
+    if (m_logical->declarations.shuffleSeed != seed) EditStructure().shuffleSeed = seed;
+}
 void GraphEditTransaction::AddPlacementOrdering(PassId before, PassId after) {
     MutationGuard mutation{m_failed};
     auto& structure = EditStructure();

@@ -88,6 +88,9 @@ struct CompilePass {
     // The pass may skip its writes in some runs (ExternalPassDesc::mayNotWrite). Its first writes are not guaranteed, so the
     // alias planners do not count them as the write that starts a transient's lifetime.
     bool mayNotWrite = false;
+    // The pass does something its declared accesses do not say (RenderPassBuilder::KeepOrder). Such passes of one queue keep their
+    // authored order among themselves.
+    bool keepOrder = false;
     bool operator==(const CompilePass&) const = default;
 };
 struct CompileQueue {
@@ -118,6 +121,9 @@ struct GraphCompileStructure {
     std::vector<CompileQueue> queues{{}};
     // Empty means dependency/schedule-only capture. Otherwise one per ID.
     std::vector<CompileResourceShape> resourceShapes;
+    // 0: passes run in authored order as far as their dependencies allow. Otherwise the passes that nothing orders are shuffled, by
+    // this seed. A graph that gives another result then has a dependency it does not declare (OpenRenderGraphSettings::passShuffleSeed).
+    uint64_t shuffleSeed = 0;
     bool operator==(const GraphCompileStructure&) const = default;
 };
 using DependencyEdges = std::vector<std::pair<uint32_t, uint32_t>>;

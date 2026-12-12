@@ -141,6 +141,7 @@ std::array<uint64_t, 5> FingerprintParts(const LoweredPass& lowered) {
 	parts.push_back(d.backend); parts.push_back(d.preferredQueueSlot); parts.push_back(d.forceBatchIsolation ? 1 : 0);
 	parts.push_back(d.recordAtExecution ? 1 : 0);
 	parts.push_back(d.mayNotWrite ? 0x200 : 0);
+	parts.push_back(d.keepOrder ? 0x400 : 0);
 	{
 		auto slots = d.compatibleQueueSlots; std::sort(slots.begin(), slots.end());
 		for (auto slot : slots) parts.push_back(0x100 + slot);
@@ -182,7 +183,7 @@ std::string DescribeDeclaration(const LoweredPass& lowered) {
 	for (const auto slot : d.compatibleQueueSlots) slots += std::to_string(slot) + ",";
 	return "backend=" + std::to_string(d.backend) + " preferred=" + std::to_string(d.preferredQueueSlot) + " slots=" + slots
 		+ " isolated=" + std::to_string(d.forceBatchIsolation) + " atExecution=" + std::to_string(d.recordAtExecution)
-		+ " mayNotWrite=" + std::to_string(d.mayNotWrite);
+		+ " mayNotWrite=" + std::to_string(d.mayNotWrite) + " keepOrder=" + std::to_string(d.keepOrder);
 }
 
 const char* FingerprintPartName(size_t part) noexcept {
@@ -380,6 +381,19 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 	// A pass recorded at execution shares its batch only with others recorded at execution (GraphCompiler's batching).
 	declaration.forceBatchIsolation = !result.explicitWaits.empty()
 		|| !resources.externalWaitBindingsBeforeTransitions.empty();
+	// What a pass does beyond its declared accesses keeps its order: what it says itself, waits that hold up the passes after it, the
+	// swapchain, whose uses end in the present, and whatever a pass that declares no write is there for.
+	const auto writes = [](const CompileResourceState& state) { return state.write; };
+	const auto presents = [&](const LoweredUse& use) {
+		return graph.IsSwapchainResource(use.resource) || (use.state.access & static_cast<uint64_t>(rhi::ResourceAccessType::Present));
+	};
+	const bool declaresWrite = std::ranges::any_of(result.entries, writes, &LoweredUse::state)
+		|| std::ranges::any_of(result.exits, writes, &LoweredUse::state)
+		|| std::ranges::any_of(result.groups, [&](const LoweredGroup& group) {
+			return std::ranges::any_of(group.templates, [&](const auto& request) { return writes(request.second); });
+		});
+	declaration.keepOrder = resources.keepOrder || declaration.forceBatchIsolation || !declaresWrite
+		|| std::ranges::any_of(result.entries, presents) || std::ranges::any_of(result.exits, presents);
 	// On D3D12, admission emits the producer's release and the consumer's acquire around a cross-queue wait. On other
 	// backends, a pass leaves the graphics route only when nothing it touches needs a queue-family ownership transfer.
 	if (!d3d12OwnedQueueTransfers) {

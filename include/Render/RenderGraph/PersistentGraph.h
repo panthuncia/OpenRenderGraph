@@ -350,6 +350,8 @@ public:
     void ClearPlacementOrderings();
     void ReplaceResourceContract(ResourceSlotId slot, compiler::CompileResourceShape shape, BindingVersion binding);
     void SetQueues(std::vector<compiler::CompileQueue> queues);
+    // GraphCompileStructure::shuffleSeed.
+    void SetShuffleSeed(uint64_t seed);
     void ReplaceBinding(ResourceSlotId slot, BindingVersion binding);
     ResourceSlotId AddSnapshot(std::shared_ptr<const ResourceBindingSnapshot> snapshot,
         const compiler::PreparedBackingState& initial, uint64_t descriptorRevision = 0, uint64_t contentRevision = 0);

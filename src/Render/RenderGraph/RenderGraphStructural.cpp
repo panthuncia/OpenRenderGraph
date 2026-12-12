@@ -90,6 +90,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			par.resources.isGeometryPass = b.params.isGeometryPass;
 			// Set on the description, or by the pass on the builder while it declared.
 			par.resources.mayNotWrite = d.mayNotWrite || b.params.mayNotWrite;
+			par.resources.keepOrder = d.keepOrder || b.params.keepOrder;
 			par.resources.preferredQueueKind = ResolveExternalPreferredQueueKind(d);
 			par.resources.queueAssignmentPolicy = ResolveExternalQueueAssignmentPolicy(d);
 			if (logStructuralMaterialize) {

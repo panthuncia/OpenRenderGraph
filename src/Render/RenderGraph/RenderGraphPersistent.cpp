@@ -889,6 +889,7 @@ void RenderGraph::BootstrapPersistentGraph() {
 		const auto primaryBackend = m_backendDevices.empty() ? rhi::Backend::Null : m_backendDevices.front().backend;
 		auto edit = state.program.BeginEdit();
 		edit.SetQueues(RegistryQueues(m_queueRegistry, m_runtime->Backend()));
+		edit.SetShuffleSeed(org::runtime::GetOpenRenderGraphSettings().passShuffleSeed);
 		edit.SetEpochOrder(m_persistentEpochOrder);
 		for (uint32_t mainIndex = 0; mainIndex < state.mainPasses.size(); ++mainIndex) {
 			auto& main = state.mainPasses[mainIndex];

@@ -582,6 +582,13 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     plan.complete = true;
     return plan;
 }
+// The place of a pass in a shuffled order: the seed and the pass's index, mixed.
+uint64_t Shuffled(uint64_t seed, uint32_t pass) {
+    uint64_t value = seed * 0x9E3779B97F4A7C15ull + pass;
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+    return value ^ (value >> 31);
+}
 // Schedule::barrierPositionByPass: a pass starts a wait group when it has to wait for one of the open group.
 std::vector<uint32_t> BarrierPositions(const Schedule& graph) {
     std::vector<uint32_t> waitsFor(graph.batchByPass.size(), UINT32_MAX);  // the latest position in its own batch
@@ -973,23 +980,40 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
     }
     {
         BT_ZONE_SCOPE("ORG.FreshCompile.Topology");
-        m_successors.clear(); m_successors.resize(passCount);
-        m_indegrees.assign(passCount, 0);
-        for (auto [from, to] : result->schedulingEdges) {
-            m_successors[from].push_back(to);
-            ++m_indegrees[to];
+        const auto sort = [&](auto&& orderOf) {
+            m_successors.clear(); m_successors.resize(passCount);
+            m_indegrees.assign(passCount, 0);
+            for (auto [from, to] : result->schedulingEdges) {
+                m_successors[from].push_back(to);
+                ++m_indegrees[to];
+            }
+            // The kernel snapshots each indegree before mutating scratch, so this
+            // accessor may read the same vector supplied as remaining-indegree storage.
+            const auto topology = compiler::BuildTopologicalOrder<uint32_t>(passCount, orderOf,
+                [&](uint32_t i) -> const auto& { return m_successors[i]; },
+                [&](uint32_t i) { return m_indegrees[i]; },
+                [&] { return cancelled.load(std::memory_order_relaxed); },
+                m_indegrees, m_ready, result->topologicalOrder);
+            if (topology == compiler::TopologyResult::Cycle)
+                throw std::runtime_error("Captured dependency graph contains a cycle");
+            return topology == compiler::TopologyResult::Complete;
+        };
+        if (!sort([&](uint32_t i) { return structure.passes[i].originalOrder; })) return {};
+        // The passes that keep their order follow each other as this order has them. An edge between two of them is one the order
+        // above already agrees with, so it adds no cycle, also where an authored edge turns the authored positions around. Passes
+        // of different queues have no order to keep: without a dependency neither waits for the other.
+        std::vector<uint32_t> latest(structure.queues.size(), UINT32_MAX);
+        for (const auto pass : result->topologicalOrder) {
+            if (!structure.passes[pass].keepOrder || structure.passes[pass].preferredQueueSlot >= latest.size()) continue;
+            auto& previous = latest[structure.passes[pass].preferredQueueSlot];
+            if (previous != UINT32_MAX) result->schedulingEdges.emplace_back(previous, pass);
+            previous = pass;
         }
-        // The kernel snapshots each indegree before mutating scratch, so this
-        // accessor may read the same vector supplied as remaining-indegree storage.
-        const auto topology = compiler::BuildTopologicalOrder<uint32_t>(passCount,
-            [&](uint32_t i) { return structure.passes[i].originalOrder; },
-            [&](uint32_t i) -> const auto& { return m_successors[i]; },
-            [&](uint32_t i) { return m_indegrees[i]; },
-            [&] { return cancelled.load(std::memory_order_relaxed); },
-            m_indegrees, m_ready, result->topologicalOrder);
-        if (topology == compiler::TopologyResult::Cancelled) return {};
-        if (topology == compiler::TopologyResult::Cycle)
-            throw std::runtime_error("Captured dependency graph contains a cycle");
+        std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
+        result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
+        if (!sort([&](uint32_t i) {
+                return structure.shuffleSeed ? static_cast<uint32_t>(Shuffled(structure.shuffleSeed, i) >> 32) : structure.passes[i].originalOrder;
+            })) return {};
         result->criticality.assign(passCount, 0);
         compiler::ComputeCriticality(result->topologicalOrder,
             [&](uint32_t i) -> const auto& { return m_successors[i]; },
@@ -1263,7 +1287,7 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     mix(s.passes.size());
     for (const auto& pass : s.passes) {
         mix(pass.originalOrder); mix(pass.backend); mix(pass.preferredQueueSlot); mix(pass.preparedPassIndex);
-        mix(pass.forceBatchIsolation); mix(pass.recordAtExecution); mix(pass.mayNotWrite);
+        mix(pass.forceBatchIsolation); mix(pass.recordAtExecution); mix(pass.mayNotWrite); mix(pass.keepOrder);
         mix(pass.accesses.size());
         for (const auto& access : pass.accesses) { mix(access.resourceIndex); mix(access.write); }
         mix(pass.compatibleQueueSlots.size());
@@ -1273,6 +1297,7 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     }
     mixEdges(s.explicitEdges);
     mixEdges(s.placementEdges);
+    mix(s.shuffleSeed);
     mix(s.queues.size());
     for (const auto& queue : s.queues) { mix(queue.backendInstance); mix(queue.active); mix(queue.copyLayoutsCommon); }
     return h;
@@ -1281,7 +1306,7 @@ bool SameCacheStructure(const GraphCompileStructure& a, const GraphCompileStruct
     return a.registryGeneration == b.registryGeneration && a.resourceIDs == b.resourceIDs && a.resourceKeys == b.resourceKeys
         && a.passes == b.passes && a.diagnosticPassNames == b.diagnosticPassNames
         && a.diagnosticResourceNames == b.diagnosticResourceNames && a.explicitEdges == b.explicitEdges
-        && a.placementEdges == b.placementEdges && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
+        && a.placementEdges == b.placementEdges && a.shuffleSeed == b.shuffleSeed && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
 }
 bool SameAnalyzedDependencies(const std::shared_ptr<const DependencyEdges>& a, const std::shared_ptr<const DependencyEdges>& b) {
     return a == b || (a && b && *a == *b);
