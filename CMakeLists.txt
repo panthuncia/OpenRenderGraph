@@ -361,6 +361,11 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphBlockReportTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
+    # How a range pool's pages are filled and used again (no device).
+    add_executable(OpenRenderGraphRangeAppendTests tests/RangeAppendTests.cpp)
+    target_compile_features(OpenRenderGraphRangeAppendTests PRIVATE cxx_std_23)
+    target_compile_definitions(OpenRenderGraphRangeAppendTests PRIVATE NOMINMAX)
+    add_test(NAME OpenRenderGraphRangeAppendTests COMMAND OpenRenderGraphRangeAppendTests)
     # Which blocks the mover empties (no device).
     add_executable(OpenRenderGraphDrainPlanTests tests/DrainPlanTests.cpp)
     target_compile_features(OpenRenderGraphDrainPlanTests PRIVATE cxx_std_23)
