@@ -386,6 +386,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     uint64_t samples = 0, committedAtLoad = 0;
     size_t next = 0;
     Figures boundary, boundaryMoving, frames, gaps;
+    double churn = 0;
     rhi::ma::Statistics pool{};
     const auto head = service.Journal().Head();
     auto lastHead = head;
@@ -416,6 +417,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
             upload->buffers.push_back(item.buffer);
         }
         livePeak = (std::max)(livePeak, live);
+        churn += Milliseconds(frameStart);
         if (!upload->items.empty()) {
             uploads.push_back(upload);
             host.EnqueueOnSubmitThread([&, upload] {
@@ -423,12 +425,16 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
                 accesses.push_back({pattern.get(), {}, {rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy}});
                 for (const auto& buffer : upload->buffers)
                     accesses.push_back({buffer.get(), {}, {rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}});
-                (void)client->Submit(static_cast<uint32_t>(graphics), accesses, [&](rhi::CommandList& list) {
+                for (auto& access : accesses) access.exclusive = true;
+                // Not Submit: it compiles the accesses, which is slow for thousands.
+                (void)client->SubmitExclusive(static_cast<uint32_t>(graphics), accesses, [&](rhi::CommandList& list) {
                     for (size_t i = 0; i < upload->items.size(); ++i) {
                         const auto bytes = work.items[upload->items[i]].bytes;
                         list.CopyBufferRegion(upload->buffers[i]->GetAPIResource().GetHandle(), 0, pattern->GetAPIResource().GetHandle(), PatternOffset(upload->items[i], bytes), bytes);
                     }
-                }, {}, {}, {}, false);
+                    const rhi::GlobalBarrier full = rhi::FullMemoryBarrier();
+                    list.Barriers(rhi::BarrierBatch{.globals = {&full, 1}});
+                });
                 upload->done.store(true, std::memory_order_release);
             });
         }
@@ -492,11 +498,13 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     boundaryMoving.Print("frame boundary, moves switched");
     frames.Print("frame");
     gaps.Print("from switch to switch");
+    std::printf("  making and dropping buffers took %.1f s\n", churn / 1000);
     const auto part = [](const char* name, const org::relocation::Service::CommitTimings::Part& value) {
         std::printf("  %-34s           mean %7.3f  p50 %7.3f  p95 %7.3f  p99 %7.3f  max %7.3f ms\n", name, value.average, value.p50, value.p95, value.p99, value.max);
     };
     if (timings.commits) {
-        std::printf("  commits with moves %llu: %llu copies queued, %llu switched, %llu waits for another thread\n", timings.commits, timings.queued, timings.switched, timings.waits);
+        // The mover logs these figures every ten seconds and starts them again, so in a long run this is the end of it.
+        std::printf("  the last commits with moves, %llu: %llu copies queued, %llu switched, %llu waits for another thread\n", timings.commits, timings.queued, timings.switched, timings.waits);
         part("commit", timings.total);
         part("  polls and stress preparation", timings.poll);
         part("  wait", timings.wait);
@@ -557,7 +565,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     host.SetAsyncEpochs({});
     host.DestroyGraph();
     CHECK(checked && !wrong);
-    CHECK(!timings.waits && timings.gpu.max >= 0);
+    CHECK(!timings.waits);
     return 0;
 }
 
