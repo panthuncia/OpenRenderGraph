@@ -1723,6 +1723,7 @@ RenderGraph::Impl::TakenUploads RenderGraph::Impl::TakePendingUploads(rhi::Devic
 		}
 	}
 	if (!m_uploadService->TakeStagedUploads(slot, taken.staged)) taken.supported = false;
+	taken.owners = org::runtime::StagedUploadBatch::TakeOwners(taken.staged);
 	return taken;
 }
 

@@ -824,6 +824,15 @@ void UploadInstance::PostTextureSubresources(UploadTarget target, rhi::Format fm
 	MarkPendingWorkChangedLocked();
 }
 
+void UploadInstance::UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+	std::shared_ptr<const org::runtime::StagedOwner> owner) {
+	if (target.kind != UploadTarget::Kind::PinnedShared || !target.pinned) throw std::invalid_argument("An owned upload needs a pointer target");
+	StageProducer([&](org::runtime::StagedUploadBatch& batch) {
+		batch.StageOwned(std::move(target), dstOffset, data, size, paddedSize, std::move(owner));
+	});
+	basic_telemetry::AddCounter("ORG.Upload.FrameInstance.ProducerStagedBytes", static_cast<std::int64_t>(size));
+}
+
 void UploadInstance::SubmitStagedUploads(std::shared_ptr<org::runtime::StagedUploadBatch> batch) {
 	NoteOffOwnerCall("SubmitStagedUploads");
 	if (!batch || batch->Empty()) return;

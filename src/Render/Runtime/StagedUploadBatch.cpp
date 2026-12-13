@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 #include <BasicTelemetry/Tracy.h>
 
+#include "Managers/Singletons/DeletionManager.h"
 #include "Resources/Buffers/Buffer.h"
 
 namespace org::runtime {
@@ -50,6 +51,10 @@ void StagedUploadBatch::HoldTarget(const UploadTarget& target) {
 }
 
 std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, size_t size) {
+    return Add(std::move(target), dstOffset, size, false);
+}
+
+std::byte* StagedUploadBatch::Add(UploadTarget target, size_t dstOffset, size_t size, bool owned) {
     if (!size) return nullptr;
     if (m_entries.empty() || m_entries.back().target != target) HoldTarget(target);
     // Copies want 16-byte aligned sources for every backend's fast path.
@@ -63,14 +68,14 @@ std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, size_
     // not change ordering, and it never merges across the alignment padding between non-aligned writes.
     if (!m_entries.empty()) {
         auto& previous = m_entries.back();
-        if (previous.target == target && previous.page == page.buffer &&
+        if (previous.target == target && previous.page == page.buffer && previous.owned == owned &&
             previous.dstOffset + previous.size == dstOffset && previous.pageOffset + previous.size == offset) {
             previous.size += size;
         } else {
-            m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset});
+            m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset, owned});
         }
     } else {
-        m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset});
+        m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset, owned});
     }
     m_bytes += size;
     return staging;
@@ -106,12 +111,57 @@ std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, const
     return staging;
 }
 
+void StagedUploadBatch::StageOwned(UploadTarget target, size_t dstOffset, const void* data, size_t size, size_t paddedSize,
+    std::shared_ptr<const StagedOwner> owner) {
+    if (!size || paddedSize < size || !owner) throw std::invalid_argument("An owned upload needs bytes, an owner and a padded size not below its size");
+    auto* staging = Add(std::move(target), dstOffset, paddedSize, true);
+    std::memcpy(staging, data, size);
+    std::memset(staging + size, 0, paddedSize - size);
+    m_owners.push_back(std::move(owner));
+    m_owned = true;
+}
+
+void StagedUploadBatch::ReleaseTargets() noexcept {
+    m_holds.clear();
+    if (!m_owned) return;
+    RetireOwners(std::exchange(m_owners, {}));
+    for (auto& entry : m_entries)
+        if (entry.owned) entry.target = {};
+    m_owned = false;
+}
+
+StagedOwners StagedUploadBatch::TakeOwners(std::span<const std::shared_ptr<StagedUploadBatch>> batches) {
+    StagedOwners owners;
+    for (const auto& batch : batches) {
+        if (!batch || batch->m_owners.empty()) continue;
+        if (owners.empty()) owners = std::exchange(batch->m_owners, {});
+        else owners.insert(owners.end(), std::make_move_iterator(batch->m_owners.begin()), std::make_move_iterator(batch->m_owners.end()));
+        batch->m_owners.clear();
+    }
+    return owners;
+}
+
+void StagedUploadBatch::RetireOwners(StagedOwners&& owners) {
+    if (owners.empty()) return;
+    struct Copies {
+        StagedOwners owners;
+        ~Copies() {
+            for (const auto& owner : owners) owner->Copied();
+        }
+    };
+    auto copies = std::make_shared<Copies>();
+    copies->owners = std::move(owners);
+    DeletionManager::GetInstance().MarkForRelease(std::move(copies));
+}
+
 void StagedUploadBatch::Reset() {
     for (auto& page : m_pages) page.used = 0;
     m_current = 0;
     m_entries.clear();
     m_textures.clear();
     m_holds.clear();
+    m_owners.clear();
+    m_owned = false;
     m_bytes = 0;
 }
 

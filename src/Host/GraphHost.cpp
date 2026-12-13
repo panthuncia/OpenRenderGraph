@@ -4796,8 +4796,12 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 		// unknown, so preserve both owners until device teardown.
 		if (submitted.resourceOwner) m_uncertainExecutionOwners.push_back(std::move(submitted.resourceOwner));
 		if (submitted.keepAlive) m_uncertainUploadOwners.push_back(std::move(submitted.keepAlive));
+		if (!commit.uploads.owners.empty())
+			m_uncertainUploadOwners.push_back(std::make_shared<runtime::StagedOwners>(std::move(commit.uploads.owners)));
 		throw;
 	}
+	// What the uploads wrote into is kept until the GPU is past them. A failed ticket's owners go without having been copied.
+	if (ok) runtime::StagedUploadBatch::RetireOwners(std::move(commit.uploads.owners));
 	publishQueueValues.Publish();
 	assigning.reset();
 	// Published: the frontier covers this ticket's work from here on.

@@ -25,7 +25,7 @@
 #include "Render/Runtime/PushStack.h"
 
 namespace org::imm { class ImmediateCommandList; }
-namespace org::runtime { class StagedUploadBatch; }
+namespace org::runtime { class StagedUploadBatch; class StagedOwner; }
 
 namespace org {
 
@@ -184,6 +184,9 @@ public:
 	// Call once per frame after the GPU has finished with the retiring frame.
 	void ProcessDeferredReleases(uint32_t frameIndex);
 
+	// IUploadService::UploadOwned.
+	void UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+		std::shared_ptr<const org::runtime::StagedOwner> owner);
 	// Owner thread: queues a producer's staged batch (IUploadService::SubmitStagedUploads).
 	void SubmitStagedUploads(std::shared_ptr<org::runtime::StagedUploadBatch> batch);
 	void SetStagedUploadsRecordedDirectly(bool direct);

@@ -44,6 +44,7 @@
 #include "Render/RunRef.h"
 #include "Render/Runtime/IRenderGraphSettingsService.h"
 #include "Render/Runtime/ITaskService.h"
+#include "Render/Runtime/StagedUploadBatch.h"
 #include "Render/Runtime/TaskServiceAccess.h"
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/PixelBuffer.h"
@@ -399,6 +400,7 @@ struct RenderGraph::Impl {
 		std::function<void(rhi::CommandList&)> recordCopies;  // records the upload pass's copies; null when it queued none
 		std::shared_ptr<void> keepAlive;                      // the staging those copies read
 		std::vector<std::shared_ptr<runtime::StagedUploadBatch>> staged;  // the staged batches, in order
+		runtime::StagedOwners owners;  // theirs: for StagedUploadBatch::RetireOwners once the ticket was submitted, else dropped
 		bool supported = true;  // false: an upload is not a pointer-targeted buffer copy
 		bool Any() const noexcept { return recordCopies || !staged.empty(); }
 	};
