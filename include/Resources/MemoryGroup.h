@@ -13,15 +13,12 @@ namespace org {
 //   moves: a mapping holds the address.
 // - MappedLarge: a memory allocation of its own per buffer, for large mapped buffers that come in bursts and go soon after. In the
 //   Mapped blocks a small buffer made beside one would keep its whole block. It never moves.
-// - Geometry: a block pool of its own with small blocks, for many small device-local buffers that stay a while and then go together
-//   (meshes). Their churn leaves no holes among textures, and the mover can empty whole blocks by moving the buffers that are left
-//   (MoverSettings::geometry). A buffer whose address someone keeps must be pinned (relocation::Class::Pinned).
+// Many small objects that are written once, such as meshes, go in a RangePool (Resources/RangePool.h) and not in buffers of their own.
 enum class MemoryGroup : uint8_t {
     Default,
     PerFrame,
     Mapped,
     MappedLarge,
-    Geometry,
 };
 
 // The group's name for logs and memory reports.
@@ -31,12 +28,11 @@ inline const char* MemoryGroupName(MemoryGroup group) noexcept {
     case MemoryGroup::PerFrame: return "PerFrame";
     case MemoryGroup::Mapped: return "Mapped";
     case MemoryGroup::MappedLarge: return "MappedLarge";
-    case MemoryGroup::Geometry: return "Geometry";
     }
     return "Unknown";
 }
 
 // Whether a buffer of the group may be moved at all. The relocation class decides about the single buffer.
-inline bool MemoryGroupMayMove(MemoryGroup group) noexcept { return group == MemoryGroup::Default || group == MemoryGroup::Geometry; }
+inline bool MemoryGroupMayMove(MemoryGroup group) noexcept { return group == MemoryGroup::Default; }
 
 } // namespace org

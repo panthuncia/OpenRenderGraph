@@ -869,8 +869,7 @@ struct TestWindow final : org::relocation::IReversion, std::enable_shared_from_t
     }
 };
 
-// The mover and one sparse block that may go in the allocator's own blocks, in the spill pool and among geometry, beside one kept by a pin and one by a
-// hold. All go, with the contents whole, no block opens for it, and nothing moves out of the kept ones.
+// The mover and one sparse block that may go in the allocator's own blocks and in the spill pool, beside one kept by a pin and one by a hold. All go, with the contents whole, no block opens for it, and nothing moves out of the kept ones.
 int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     Scene scene(device, runtime, {});
     if (const int line = Warm(scene)) return line;
@@ -883,23 +882,21 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
         std::shared_ptr<org::Resource> Resource() const { return window ? window->shown.resource : std::static_pointer_cast<org::Resource>(buffer); }
         org::relocation::RelocationRecord& Record() const { return window ? *window->shown.memory->Record() : *Backed(buffer).CurrentRelocationRecord(); }
     };
-    enum Pool { Shared, Spill, Geometry, kPools };
+    enum Pool { Shared, Spill, kPools };
     std::array<std::array<std::vector<Item>, kBlocks>, kPools> pools;
     for (size_t pool = 0; pool < pools.size(); ++pool) {
         // Fills blocks until enough hold nothing but these.
         std::vector<Item> made;
         std::vector<std::vector<Item>> full;
-        const size_t atLeast = pool == Geometry ? 4 : 8;
         while (full.size() < kBlocks && made.size() < 256) {
             for (int i = 0; i < 8; ++i) {
-                static constexpr std::array<const char*, kPools> kNames{"buffer ", "window ", "geometry "};
+                static constexpr std::array<const char*, kPools> kNames{"buffer ", "window "};
                 const auto name = kNames[pool] + std::to_string(made.size());
                 auto& item = made.emplace_back();
                 if (pool == Spill) {
                     item.window = TestWindow::Make(device, name);
                 } else {
                     item.buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, TestWindow::kSize);
-                    if (pool == Geometry) item.buffer->SetMemoryGroup(org::MemoryGroup::Geometry);
                     item.buffer->Materialize();
                     item.buffer->SetName(name);
                     Backed(item.buffer).NoteRelocationOwner();
@@ -908,7 +905,7 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
             }
             full.clear();
             for (const auto& block : scene.host.ReportBlocks().blocks) {
-                if (block.used != block.size || block.spillPool != (pool == Spill) || block.residents.size() < atLeast) continue;
+                if (block.used != block.size || block.spillPool != (pool == Spill) || block.residents.size() < 8) continue;
                 auto& ours = full.emplace_back();
                 for (const auto& resident : block.residents)
                     for (const auto& item : made)
@@ -972,7 +969,7 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     const auto before = census();
     auto& mover = org::relocation::Mover::Get();
     const org::relocation::MoverPoolSettings settings{.startFreeFraction = 0, .moveBuffers = true};
-    mover.Start({.periodMilliseconds = 10, .shared = settings, .spill = settings, .geometry = settings});
+    mover.Start({.periodMilliseconds = 10, .shared = settings, .spill = settings});
     auto now = before;
     bool opened = false;
     const auto released = [&] {
@@ -993,8 +990,7 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     mover.Stop();
     const bool right = released() && !opened && generations() == kept;
     if (!right) {
-        std::fprintf(stderr, "blocks %llu -> %llu, spill pool %llu -> %llu, geometry %llu -> %llu\n", before[Shared], now[Shared], before[Spill], now[Spill],
-            before[Geometry], now[Geometry]);
+        std::fprintf(stderr, "blocks %llu -> %llu, spill pool %llu -> %llu\n", before[Shared], now[Shared], before[Spill], now[Spill]);
         Print(scene.host.ReportBlocks());
     }
     CHECK(right);

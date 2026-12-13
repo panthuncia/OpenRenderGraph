@@ -12,7 +12,7 @@
 //   --lives same|mixed   the further copies live as long as their original, or as long as another buffer of its step
 //   --order game|frees|allocs|<percent>   within a step the frees and allocations are mixed, all frees come first, all allocations come first,
 //                        or that share of the frees comes after the allocations ("game": see kFreesLast)
-//   --layout own|shared|ranges   geometry in blocks of its own, in the shared blocks, or as ranges in the pages of a range pool, whose compactor
+//   --layout shared|ranges   geometry as buffers in the shared blocks, or as ranges in the pages of a range pool, whose compactor
 //                        is off, at work (mover) or always at work (steady). --moves is its batch then, and the figures of "geometry" are its pages
 //   --load off|mover|steady|stress   geometry stays, the mover moves it, or beside the mover every boundary also moves --moves buffers: prepared
 //                        on a thread as the mover's are (steady), or by the commit itself (the service's stress switch)
@@ -74,7 +74,7 @@ constexpr double kFreesLast = 0.1;
 struct Options {
     std::string trace;
     bool d3d12 = false, vsync = true, debug = false, mover = false, steady = false, stress = false;
-    bool shared = false, ranges = false, mixedLives = false;
+    bool ranges = false, mixedLives = false;
     uint32_t scale = 1, moves = 64, seed = 1;
     double speed = 1.0, settle = 30.0;
     double freesLast = kFreesLast;  // the share of a step's frees that comes after its allocations; below 0 all come before them
@@ -450,28 +450,23 @@ struct Blocks {
         uint64_t blocks = 0, committed = 0, used = 0, allocations = 0;
     } shared, windows, geometry;
     static Blocks Read(const org::RangePool* ranges = nullptr) {
-        struct Context {
-            Blocks blocks;
-            const rhi::ma::Pool* geometry = nullptr;
-        } context;
-        auto& devices = org::DeviceManager::GetInstance();
-        context.geometry = devices.FindMemoryGroupPool(org::MemoryGroup::Geometry, rhi::HeapType::DeviceLocal);
-        devices.GetAllocator()->VisitBlocks(rhi::MemorySegmentGroup::Local, [](void* to, const rhi::ma::BlockVisit& block, const rhi::ma::BlockAllocationVisit*, uint32_t count) {
-            auto& into = *static_cast<Context*>(to);
-            auto* pool = block.spillPool ? &into.blocks.windows : !block.pool ? &into.blocks.shared : block.pool == into.geometry ? &into.blocks.geometry : nullptr;
+        Blocks blocks;
+        org::DeviceManager::GetInstance().GetAllocator()->VisitBlocks(rhi::MemorySegmentGroup::Local, [](void* to, const rhi::ma::BlockVisit& block, const rhi::ma::BlockAllocationVisit*, uint32_t count) {
+            auto& into = *static_cast<Blocks*>(to);
+            auto* pool = block.spillPool ? &into.windows : !block.pool ? &into.shared : nullptr;
             if (!pool) return;
             ++pool->blocks;
             pool->committed += block.size;
             pool->used += block.usedBytes;
             pool->allocations += count;
-        }, &context);
+        }, &blocks);
         if (ranges) {
             const auto report = ranges->MakeReport();
-            auto& pages = context.blocks.geometry;
+            auto& pages = blocks.geometry;
             pages = {.blocks = report.pages.size(), .committed = report.pages.size() * report.pageBytes + report.ownBytes, .used = report.ownBytes, .allocations = report.moved};
             for (const auto& page : report.pages) pages.used += page.live;
         }
-        return context.blocks;
+        return blocks;
     }
 };
 
@@ -530,10 +525,9 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         org::relocation::MoverSettings settings;
         settings.spill.on = windows;
         settings.spill.moveBuffers = true;  // the windows are buffers here
-        settings.shared.on = moving && options.shared;
+        settings.shared.on = moving;
         settings.shared.moveBuffers = true;
-        settings.geometry.on = moving && !options.shared;
-        settings.shared.maxMovesPerBatch = settings.geometry.maxMovesPerBatch = options.moves;
+        settings.shared.maxMovesPerBatch = options.moves;
         mover.Start(settings);
     }
     // What a range pool costs: a commit that switches a batch or queues one, and an object without its staging, by how many there are.
@@ -617,7 +611,6 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
                 continue;
             }
             item.buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, item.bytes);
-            if (!options.shared) item.buffer->SetMemoryGroup(org::MemoryGroup::Geometry);
             item.buffer->SetName("geometry " + std::to_string(work.events[next].item));
             item.buffer->Materialize();
             // Shaders find it by a bindless index, as they find geometry. A moved buffer gets another pair.
@@ -685,7 +678,6 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         runtime->RetireDetached();
         runtime->WakeDeleter();
         if (pages) pool.blockBytes = pages->PageBytes(), pool.allocationBytes = live;
-        else (void)org::memory::MemoryGroupStatistics(org::MemoryGroup::Geometry, pool);
         peak = (std::max)(peak, pool.blockBytes);
         if (now >= work.end && !atLoad.shared.blocks) atLoad = Blocks::Read(pages.get());
         if (now < work.end) {
@@ -754,7 +746,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         part("batch on the submission thread", timings.submit);
         part("batch on the GPU", timings.gpu);
     }
-    std::printf("  geometry pool: committed %.0f MB on average (%.0f MB free in it), at most %.0f, %.0f when the last load is done, %.0f now (%.0f used); %llu moves\n",
+    if (pages) std::printf("  geometry pages: committed %.0f MB on average (%.0f MB free in it), at most %.0f, %.0f when the last load is done, %.0f now (%.0f used); %llu moves\n",
         megabytes(committedSum / static_cast<double>(samples)), megabytes((committedSum - usedSum) / static_cast<double>(samples)), megabytes(static_cast<double>(peak)),
         megabytes(static_cast<double>(committedAtLoad)), megabytes(static_cast<double>(pool.blockBytes)), megabytes(static_cast<double>(pool.allocationBytes)), moves);
 
@@ -871,7 +863,7 @@ int main(int argc, char** argv) {
             else if (name == "--backend") options.d3d12 = !std::strcmp(value, "d3d12");
             else if (name == "--seed") options.seed = static_cast<uint32_t>(std::atoi(value));
             else if (name == "--speed") options.speed = std::atof(value);
-            else if (name == "--layout") options.shared = !std::strcmp(value, "shared"), options.ranges = !std::strcmp(value, "ranges");
+            else if (name == "--layout") options.ranges = !std::strcmp(value, "ranges");
             else if (name == "--check") options.check = std::atoi(value) != 0;
             else if (name == "--lives") options.mixedLives = !std::strcmp(value, "mixed");
             else if (name == "--order") options.freesLast = !std::strcmp(value, "game") ? kFreesLast : !std::strcmp(value, "frees") ? -1.0 : !std::strcmp(value, "allocs") ? 1.0 : std::atof(value) / 100.0;

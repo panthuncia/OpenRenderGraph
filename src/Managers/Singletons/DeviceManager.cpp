@@ -154,7 +154,7 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 
 namespace {
 
-// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge, device-local memory for Geometry.
+// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
 // Others keep the allocator's own blocks.
 const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     if (group == MemoryGroup::PerFrame) {
@@ -166,7 +166,6 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
         default: return nullptr;
         }
     }
-    if (group == MemoryGroup::Geometry) return heapType == rhi::HeapType::DeviceLocal ? "ORG Geometry" : nullptr;
     if (group == MemoryGroup::Mapped) {
         switch (heapType) {
         case rhi::HeapType::Upload: return "ORG Mapped (Upload)";
@@ -191,8 +190,7 @@ int PoolRow(MemoryGroup group) noexcept {
     switch (group) {
     case MemoryGroup::PerFrame: return 0;
     case MemoryGroup::Mapped: return 1;
-    case MemoryGroup::Geometry: return 2;
-    case MemoryGroup::MappedLarge: return 3;
+    case MemoryGroup::MappedLarge: return 2;
     default: return -1;
     }
 }
@@ -228,14 +226,6 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     if (desc.blockSize) spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, desc.blockSize >> 20);
     else spdlog::info("ORG memory: pool '{}' made, one allocation per buffer", name);
     return pool;
-}
-
-rhi::ma::Pool* DeviceManager::FindMemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept {
-    const int row = PoolRow(group);
-    const auto index = static_cast<size_t>(heapType);
-    if (row < 0 || index >= kPoolHeapTypes) return nullptr;
-    std::scoped_lock lock(m_poolMutex);
-    return m_groupPools[row][index];
 }
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept {

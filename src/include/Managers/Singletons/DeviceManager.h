@@ -88,11 +88,9 @@ public:
 	void SetResidencyPriority(TrackedHandle& allocation, rhi::ResidencyPriority priority) const noexcept;
 
 	// The block size of a memory group's pools, and the largest buffer that goes there. Default allocations use the allocator's own blocks.
-	// Geometry's blocks are small, so that the last buffers in one are few and move out fast.
 	// 0: the group has no blocks, and each buffer of any size gets an allocation of its own.
 	static constexpr uint64_t MemoryGroupBlockBytes(MemoryGroup group) noexcept {
-		if (group == MemoryGroup::MappedLarge) return 0;
-		return (group == MemoryGroup::Geometry ? 16ull : 32ull) << 20;
+		return group == MemoryGroup::MappedLarge ? 0 : 32ull << 20;
 	}
 	static constexpr bool MemoryGroupTakes(MemoryGroup group, uint64_t bytes) noexcept {
 		const auto blockBytes = MemoryGroupBlockBytes(group);
@@ -106,9 +104,6 @@ public:
 	 */
 	rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
 
-	/** @brief The same pool, or null while none was made. Any thread. */
-	rhi::ma::Pool* FindMemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
-
 	/**
 	 * @brief Adds up the block statistics of a memory group's pools. Any thread.
 	 * @return False for MemoryGroup::Default or when the group has no pool yet; out is zero then.
@@ -119,9 +114,9 @@ public:
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
 
 private:
-	// One pool per group with pools (PerFrame, Mapped, MappedLarge, Geometry) and heap type (indexed by the rhi::HeapType value).
+	// One pool per group with pools (PerFrame, Mapped, MappedLarge) and heap type (indexed by the rhi::HeapType value).
 	static constexpr size_t kPoolHeapTypes = 8;
-	static constexpr size_t kPoolGroups = 4;
+	static constexpr size_t kPoolGroups = 3;
 	mutable std::mutex m_poolMutex;
 	std::array<std::array<rhi::ma::Pool*, kPoolHeapTypes>, kPoolGroups> m_groupPools{};
 	std::array<std::array<bool, kPoolHeapTypes>, kPoolGroups> m_groupPoolFailed{};

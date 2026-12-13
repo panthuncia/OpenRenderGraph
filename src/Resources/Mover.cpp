@@ -164,8 +164,8 @@ void Mover::Start(const MoverSettings& settings) {
         return pool.on ? fmt::format("{} moves and {} MB a batch, from {:.0f} % free{}", pool.maxMovesPerBatch, pool.maxBytesPerBatch >> 20,
                              pool.startFreeFraction * 100.0, pool.moveBuffers ? ", buffers too" : "") : std::string("off");
     };
-    spdlog::info("ORG relocation: the mover is on, a look every {} ms. Shared blocks: {}. Spill pool: {}. Geometry: {}", settings.periodMilliseconds,
-        limits(settings.shared), limits(settings.spill), limits(settings.geometry));
+    spdlog::info("ORG relocation: the mover is on, a look every {} ms. Shared blocks: {}. Spill pool: {}", settings.periodMilliseconds,
+        limits(settings.shared), limits(settings.spill));
     m_worker = std::jthread([this](std::stop_token stop) { Run(stop); });
 }
 
@@ -245,17 +245,13 @@ void Mover::Plan(Batch& batch) {
         std::vector<uint32_t> sources;  // of them, those with something to move now, the emptiest first
     };
     std::map<std::pair<const void*, uint32_t>, Pool> pools;
-    const void* geometry = DeviceManager::GetInstance().FindMemoryGroupPool(MemoryGroup::Geometry, rhi::HeapType::DeviceLocal);
     for (uint32_t b = 0; b < snapshot.blocks.size(); ++b) {
         const auto& block = snapshot.blocks[b];
         ++batch.blocks;
         batch.blockBytes += block.size;
         batch.slackBytes += block.size - block.used;
-        // The other memory groups' pools hold nothing that may move.
-        const auto* settings = block.spillPool ? &m_settings.spill
-            : !block.pool                      ? &m_settings.shared
-            : block.pool == geometry           ? &m_settings.geometry
-                                               : nullptr;
+        // The memory groups' pools hold nothing that may move.
+        const auto* settings = block.spillPool ? &m_settings.spill : !block.pool ? &m_settings.shared : nullptr;
         if (!settings || !settings->on) continue;
         const std::pair<const void*, uint32_t> key{block.pool, block.pool ? 0 : block.vector};
         auto& pool = pools[key];
