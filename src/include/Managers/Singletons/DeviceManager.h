@@ -119,7 +119,7 @@ public:
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
 
 private:
-	// One pool per group with pools (PerFrame, Mapped, Geometry) and heap type (indexed by the rhi::HeapType value).
+	// One pool per group with pools (PerFrame, Mapped, MappedLarge, Geometry) and heap type (indexed by the rhi::HeapType value).
 	static constexpr size_t kPoolHeapTypes = 8;
 	static constexpr size_t kPoolGroups = 4;
 	mutable std::mutex m_poolMutex;
