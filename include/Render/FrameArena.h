@@ -47,6 +47,9 @@ public:
 	// Oversize chunks up to this size are a power of two, so close sizes share them. Larger ones round up to kLargeStep.
 	static constexpr uint32_t kLargeOversizeBytes = 4u * 1024u * 1024u;
 	static constexpr uint32_t kLargeStep = 1024u * 1024u;
+	// Oversize chunks of this size and more have a memory allocation of their own (MemoryGroup::MappedLarge): they come in bursts
+	// during a load, and in shared blocks the long-lived small chunks made meanwhile would keep the blocks after them.
+	static constexpr uint32_t kOwnMemoryBytes = 4u * 1024u * 1024u;
 
 	// The smallest GPU upload heap that DeviceUploadHeap uses. Without resizable BAR a device's host-visible video memory is a
 	// BAR window of 256 MB or less. Vulkan still reports it as a GPU upload heap, but the arena alone outgrows it during a load.

@@ -154,7 +154,7 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 
 namespace {
 
-// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped, device-local memory for Geometry.
+// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge, device-local memory for Geometry.
 // Others keep the allocator's own blocks.
 const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     if (group == MemoryGroup::PerFrame) {
@@ -175,6 +175,14 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
         default: return nullptr;
         }
     }
+    if (group == MemoryGroup::MappedLarge) {
+        switch (heapType) {
+        case rhi::HeapType::Upload: return "ORG MappedLarge (Upload)";
+        case rhi::HeapType::Readback: return "ORG MappedLarge (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG MappedLarge (GPUUpload)";
+        default: return nullptr;
+        }
+    }
     return nullptr;
 }
 
@@ -184,6 +192,7 @@ int PoolRow(MemoryGroup group) noexcept {
     case MemoryGroup::PerFrame: return 0;
     case MemoryGroup::Mapped: return 1;
     case MemoryGroup::Geometry: return 2;
+    case MemoryGroup::MappedLarge: return 3;
     default: return -1;
     }
 }
@@ -202,6 +211,7 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     rhi::ma::PoolDesc desc{};
     desc.heapType = heapType;
     desc.blockSize = MemoryGroupBlockBytes(group);
+    if (desc.blockSize == 0) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
     // Buffers only, which D3D12 resource heap tier 1 needs and tier 2 allows.
     desc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
     desc.debugName = name;
@@ -215,7 +225,8 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     }
     pool->SetName(name);
     m_groupPools[row][index] = pool;
-    spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, desc.blockSize >> 20);
+    if (desc.blockSize) spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, desc.blockSize >> 20);
+    else spdlog::info("ORG memory: pool '{}' made, one allocation per buffer", name);
     return pool;
 }
 

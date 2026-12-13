@@ -26,6 +26,7 @@
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "Render/Runtime/DescriptorServiceAccess.h"
 #include "TestTaskService.h"
+#include "OpenRenderGraph/DeviceMemory.h"
 #include "OpenRenderGraph/GraphHost.h"
 #include "Render/LatchBlock.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
@@ -2245,6 +2246,13 @@ static int Run(int argc, char** argv) {
 					auto again = arena->AcquireOversize(org::FrameArena::kChunkBytes + 1);
 					REQUIRE(again && again->buffer == largeBuffer, "a freed oversize chunk is reused by the next region that fits");
 					REQUIRE(arena->TakeStats().oversizeChunks == before + 2, "no chunk is made for a reused region");
+					// A large one has its own memory, which takes no blocks.
+					rhi::ma::Statistics groupBefore{}, groupAfter{};
+					(void)org::memory::MemoryGroupStatistics(org::MemoryGroup::MappedLarge, groupBefore);
+					auto huge = arena->AcquireOversize(40u * 1024u * 1024u);
+					REQUIRE(huge && org::memory::MemoryGroupStatistics(org::MemoryGroup::MappedLarge, groupAfter), "the large chunks' group is in use");
+					REQUIRE(groupAfter.allocationCount == groupBefore.allocationCount + 1 && groupAfter.blockBytes - groupBefore.blockBytes == huge->buffer->GetSize(),
+						"a large chunk costs its own size");
 				}
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");

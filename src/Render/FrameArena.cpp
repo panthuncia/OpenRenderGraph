@@ -88,6 +88,7 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
 	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
 	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
+	if (chunk->oversize && chunk->capacity >= kOwnMemoryBytes) chunk->buffer->SetMemoryGroup(MemoryGroup::MappedLarge);
 	chunk->buffer->Materialize();
 	void* mapped = nullptr;
 	chunk->buffer->GetAPIResource().Map(&mapped, 0, chunk->capacity);
