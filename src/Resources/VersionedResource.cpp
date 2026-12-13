@@ -146,9 +146,9 @@ std::shared_ptr<const BufferVersion> VersionedBuffer::PublishLate(std::shared_pt
     version->number = m_state->published.fetch_add(1, std::memory_order_relaxed) + 1;
     version->declaration = m_state->lateDeclaration;
     const auto standIn = m_state->standIn->GetAPIResource().GetHandle();
-    version->publication = detail::BindLateBacking(backing->GetAPIResource().GetHandle(), standIn);
+    version->publication = detail::BindLateBacking(backing, standIn);
     if (m_state->lateFrameWait) detail::MarkFrameWaitStandIn(standIn);
-    if (!version->publication) throw std::runtime_error("VersionedBuffer: a late version's backing or stand-in is not materialized");
+    if (!version->publication) throw std::runtime_error("VersionedBuffer: a late version's backing or stand-in is not materialized, or its backing is being moved");
     version->owner = std::move(owner);
     version->resource = backing;
     version->buffer = std::move(backing);

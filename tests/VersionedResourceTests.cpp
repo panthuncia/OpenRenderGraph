@@ -59,7 +59,14 @@ int TestAdoptionObserver() {
     CHECK(g_observedNumber.load() == next->number);
     // Late-bound versions are never reported.
     auto late = org::VersionedBuffer::CreateLateBound(makeBuffer());
+    // The planner goes by the late backing's handle, so it stays where it is for as long as the version is used.
+    auto lateBacking = makeBuffer();
+    auto lateVersion = late->PublishLate(lateBacking);
+    CHECK(lateVersion != nullptr && lateBacking->Holds(org::relocation::HoldReason::NativeHandle) == 1);
     CHECK(late->PublishLate(makeBuffer()) != nullptr);
+    CHECK(lateBacking->Held());
+    lateVersion.reset();
+    CHECK(!lateBacking->Held());
     CHECK(g_observedAdoptions.load() == 5);
     // Without an observer nothing is reported.
     org::VersionedResource::SetAdoptionObserver(nullptr);

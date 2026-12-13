@@ -16,13 +16,14 @@ struct BufferVersion : ResourceVersion {
 namespace detail {
 // Late-bound versions' backings, by the stand-in their readers declare (VersionedBuffer::CreateLateBound). The upload planner
 // (RenderGraph::Impl::RecordTakenUploads' queue-scoped uploads) reads it. Any thread.
-// - BindLateBacking: names `backing` as content of `standIn` until the returned token is released. Binding a backing again
+// - BindLateBacking: names `backing` as content of `standIn` until the returned token is released, and keeps it where it is
+//   meanwhile: the planner goes by its handle. Null when it is not materialized, or being moved right now. Binding a backing again
 //   replaces its stand-in, and releasing the older token then keeps the newer entry. Invalid handles bind nothing (null).
 // - LateStandInOf: the stand-in `backing` is bound to, or an invalid handle.
 // - AnyLateBacking: whether anything is bound, so the planner can skip the lookups.
 // - MarkFrameWaitStandIn, IsFrameWaitStandIn: the stand-ins of late-bound buffers whose versions are ready at the frame wait
 //   (LateReady::FrameWait). With scoped frame waits, only the batches that declare one wait for it.
-[[nodiscard]] std::shared_ptr<void> BindLateBacking(rhi::ResourceHandle backing, rhi::ResourceHandle standIn);
+[[nodiscard]] std::shared_ptr<void> BindLateBacking(const std::shared_ptr<Buffer>& backing, rhi::ResourceHandle standIn);
 [[nodiscard]] rhi::ResourceHandle LateStandInOf(rhi::ResourceHandle backing) noexcept;
 [[nodiscard]] bool AnyLateBacking() noexcept;
 void MarkFrameWaitStandIn(rhi::ResourceHandle standIn);

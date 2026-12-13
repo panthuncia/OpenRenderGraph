@@ -64,7 +64,7 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     case IgnoreReason::Stale: return "Stale";
     case IgnoreReason::Unsupported: return "Unsupported";
     case IgnoreReason::Failed: return "Failed";
-    case IgnoreReason::Uploading: return "Uploading";
+    case IgnoreReason::Held: return "Held";
     default: return "Unknown";
     }
 }

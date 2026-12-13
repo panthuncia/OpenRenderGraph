@@ -96,8 +96,8 @@ struct Relocation {
     std::function<bool()> adopt;
     // A re-version whose old resource must not be used once its users have the new one: it is written, so work that still named it would
     // read or write lost contents. copyTarget is prepared first (BackedResource::PrepareBackingVersion). Adopting the move makes it
-    // current and revokes the old version, and recordings that bound the old one are refused from then on. When an upload holds the
-    // resource the move is left for later: the relocation goes back to its source whole (EndCommit), and copyTarget stays prepared.
+    // current and revokes the old version, and recordings that bound the old one are refused from then on. When something holds the
+    // resource (relocation::Hold) the move is left for later: the relocation goes back to its source whole (EndCommit), and copyTarget stays prepared.
     // Any other refusal abandons copyTarget.
     bool strict = false;
     // The heap the new memory lives in, for the mover's placement check (re-versions; the mover reads a new backing's itself).
@@ -342,7 +342,7 @@ private:
     // commit, which retires them behind the frontier it takes. That covers the frame in between. Owner thread.
     struct LeftVersion;
     std::vector<LeftVersion> m_left;
-    // Foreign moves whose wait could not be submitted, or whose resource an upload held. At most one per resource. Owner thread.
+    // Foreign moves whose wait could not be submitted, or whose resource something held. At most one per resource. Owner thread.
     std::vector<Relocation> m_foreignWaiting;
 };
 

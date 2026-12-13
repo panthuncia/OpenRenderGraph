@@ -45,8 +45,13 @@ std::byte* StagedUploadBatch::Allocate(size_t size, size_t alignment, std::share
     return page.mapped + outOffset;
 }
 
+void StagedUploadBatch::HoldTarget(const UploadTarget& target) {
+    if (target.kind == UploadTarget::Kind::PinnedShared) m_holds.emplace_back(target.pinned, relocation::HoldReason::Upload);
+}
+
 std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, size_t size) {
     if (!size) return nullptr;
+    if (m_entries.empty() || m_entries.back().target != target) HoldTarget(target);
     // Copies want 16-byte aligned sources for every backend's fast path.
     const auto aligned = (size + 15) & ~size_t{15};
     std::shared_ptr<Buffer> pageBuffer;
@@ -82,6 +87,7 @@ bool StagedUploadBatch::StageTexture(UploadTarget target, rhi::Format format, ui
     size_t offset = 0;
     std::byte* const staging = Allocate(static_cast<size_t>(plan.totalSize), 512, entry.page, offset);
     rhi::helpers::WriteTextureUploadSubresources(plan, sources, staging, 0);
+    HoldTarget(target);
     entry.target = std::move(target);
     entry.mips = (std::max)(mips, 1u);
     entry.layers = (std::max)(arraySize, 1u);
@@ -105,6 +111,7 @@ void StagedUploadBatch::Reset() {
     m_current = 0;
     m_entries.clear();
     m_textures.clear();
+    m_holds.clear();
     m_bytes = 0;
 }
 
@@ -130,6 +137,11 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
     const std::function<bool(rhi::ResourceHandle)>& a_include) {
     BT_ZONE_SCOPE("ORG.Upload.RecordCopies");
     size_t copies = 0;
+    const auto release = [&] {
+        if (a_include) return;
+        for (const auto& batch : a_batches)
+            if (batch) batch->ReleaseTargets();
+    };
     // Copies in one list are unordered without a barrier. Batches can also overlap. For example, a producer's batch
     // that was never submitted can be followed by its replacement. The later write has to win. So for each backing,
     // track the ranges written since the last barrier, sorted and disjoint. An overlap records a barrier and starts
@@ -261,7 +273,10 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
             toCommon.push_back(barrier);
         }
     }
-    if (toCopy.empty()) return copies;
+    if (toCopy.empty()) {
+        release();
+        return copies;
+    }
     a_list.Barriers({.textures = {toCopy.data(), static_cast<uint32_t>(toCopy.size())}});
     std::unordered_set<uint64_t> textureCells;
     for (const auto& batch : a_batches) {
@@ -290,6 +305,7 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
         }
     }
     a_list.Barriers({.textures = {toCommon.data(), static_cast<uint32_t>(toCommon.size())}});
+    release();
     return copies;
 }
 

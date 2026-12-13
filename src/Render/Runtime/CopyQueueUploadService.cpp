@@ -61,11 +61,10 @@ namespace {
 
 	// The copies that zero one subresource from the zero source, in bands that each fit in it. A band's rows are a multiple of
 	// four, so a block-compressed texture is copied in whole blocks.
-	bool AppendZeroCopies(std::vector<rhi::BufferTextureCopyFootprint>& out, rhi::ResourceHandle texture, rhi::ResourceHandle zero,
+	bool AppendZeroCopies(std::vector<rhi::BufferTextureCopyFootprint>& out, rhi::ResourceHandle zero,
 		uint32_t mip, uint32_t slice, const rhi::CopyableFootprint& footprint, uint64_t zeroBytes) {
 		if (!footprint.rowPitch || !footprint.width || !footprint.height || !footprint.depth) return false;
 		rhi::BufferTextureCopyFootprint copy{};
-		copy.texture = texture;
 		copy.buffer = zero;
 		copy.mip = mip;
 		copy.arraySlice = slice;
@@ -311,8 +310,8 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 
 void CopyQueueUploadService::Enqueue(PendingCopy&& copy) {
 	// Held from here until FinishBatch drops the entry, so a relocation commit leaves both resources where they are meanwhile.
-	if (copy.destination && !copy.destinationHold) copy.destinationHold = relocation::UploadHold(copy.destination);
-	if (copy.source && !copy.sourceHold) copy.sourceHold = relocation::UploadHold(copy.source);
+	if (copy.destination && !copy.destinationHold) copy.destinationHold = relocation::Hold(copy.destination, relocation::HoldReason::Upload);
+	if (copy.source && !copy.sourceHold) copy.sourceHold = relocation::Hold(copy.source, relocation::HoldReason::Upload);
 	m_intake.Push(std::move(copy));
 }
 
@@ -503,15 +502,17 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
-	// The native resource is taken here, so the relocation hold starts here, after any switch in progress.
-	relocation::UploadHold hold(destination.resource);
-	texture.WaitWhileRelocating();
+	// Held before the texture is looked at. A commit may be moving it already, and the commits' thread may be waiting for this one, so
+	// nothing waits here: the copies name their texture when the worker records them.
+	relocation::Hold hold(destination.resource, relocation::HoldReason::Upload);
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
 	const uint32_t mips = texture.GetMipLevels();
 	const uint32_t slices = texture.GetArraySize();
-	const auto handle = texture.GetAPIResource().GetHandle();
+	// The footprints are the same in whichever memory the texture ends up.
+	const auto version = CaptureBackingVersion(texture);
+	const auto handle = version ? version->allocation.resource.GetHandle() : rhi::ResourceHandle{};
 	if (!mips || !slices || !handle.valid()) return {};
 	BT_ZONE_SCOPE("CopyQueueUploadService::QueueTextureZeroFill");
 
@@ -531,7 +532,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 	for (uint32_t slice = 0; slice < slices; ++slice) {
 		for (uint32_t mip = 0; mip < mips; ++mip) {
 			const auto& footprint = footprints[size_t{ slice } * mips + mip];
-			if (!AppendZeroCopies(entry.textureCopies, handle, zeroHandle, mip, slice, footprint, zero->bytes)) return {};
+			if (!AppendZeroCopies(entry.textureCopies, zeroHandle, mip, slice, footprint, zero->bytes)) return {};
 			entry.size += uint64_t{ footprint.rowPitch } * footprint.height * footprint.depth;
 		}
 	}
@@ -561,15 +562,17 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
-	// The native resource is taken here, so the relocation hold starts here, after any switch in progress.
-	relocation::UploadHold hold(destination.resource);
-	texture.WaitWhileRelocating();
+	// Held before the texture is looked at. A commit may be moving it already, and the commits' thread may be waiting for this one, so
+	// nothing waits here: the copies name their texture when the worker records them.
+	relocation::Hold hold(destination.resource, relocation::HoldReason::Upload);
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
 	const uint32_t mips = texture.GetMipLevels();
 	const uint32_t slices = texture.GetArraySize();
-	const auto handle = texture.GetAPIResource().GetHandle();
+	// The footprints are the same in whichever memory the texture ends up.
+	const auto version = CaptureBackingVersion(texture);
+	const auto handle = version ? version->allocation.resource.GetHandle() : rhi::ResourceHandle{};
 	if (!mips || !slices || !handle.valid()) return {};
 	BT_ZONE_SCOPE("CopyQueueUploadService::QueueTextureFill");
 
@@ -611,7 +614,6 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 			written = writer(mip, slice, footprint.width, footprint.height, footprint.depth, footprint.rowPitch,
 				static_cast<std::byte*>(mapped) + footprint.offset);
 			rhi::BufferTextureCopyFootprint copy{};
-			copy.texture = handle;
 			copy.buffer = sourceHandle;
 			copy.mip = mip;
 			copy.arraySlice = slice;
@@ -849,7 +851,11 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 	for (const auto& copy : batch.copies) {
 		if (!copy.destination) continue;
 		if (!copy.textureCopies.empty()) {
-			for (const auto& region : copy.textureCopies) list.CopyBufferToTexture(region);
+			const auto texture = copy.destination->GetAPIResource().GetHandle();
+			for (auto region : copy.textureCopies) {
+				region.texture = texture;
+				list.CopyBufferToTexture(region);
+			}
 			regions += copy.textureCopies.size();
 			continue;
 		}

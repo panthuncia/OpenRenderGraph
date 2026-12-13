@@ -1073,6 +1073,8 @@ void UploadInstance::ProcessUploadsThrough(
 	// Staged batches whose entries this pass records stay alive until its frame slot retires.
 	if (sequenceInclusive == UINT64_MAX && !m_pendingStaged.empty() && m_numFramesInFlight != 0) {
 		auto& retained = FrameStaged(frameIndex);
+		// This pass records their copies, and the graph orders a later move behind it.
+		for (const auto& batch : m_pendingStaged) batch->ReleaseTargets();
 		retained.insert(retained.end(), std::make_move_iterator(m_pendingStaged.begin()), std::make_move_iterator(m_pendingStaged.end()));
 		m_pendingStaged.clear();
 	}

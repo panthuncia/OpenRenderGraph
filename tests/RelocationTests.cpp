@@ -16,6 +16,7 @@
 #include "Render/PublicationBindingBundle.h"
 #include "Render/RenderGraph/RenderGraph.h"
 #include "Render/Runtime/Deleter.h"
+#include "Render/Runtime/StagedUploadBatch.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
 #include "Resources/BackedResource.h"
 #include "Resources/Buffers/Buffer.h"
@@ -23,7 +24,7 @@
 #include "Resources/ExternalBufferResource.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Relocation.h"
-#include "Resources/UploadHold.h"
+#include "Resources/RelocationHold.h"
 #include "Resources/VersionedTexture.h"
 #include "TestSupport.h"
 #include "rhi_helpers.h"
@@ -428,7 +429,7 @@ int RunPrivateDestination(rhi::Device device, const std::shared_ptr<org::Runtime
     if (const int line = Warm(scene, old)) return line;
     CHECK(!scene.Run(fresh).ran);
     {
-        org::relocation::UploadHold hold(first->resource);
+        org::relocation::Hold hold(first->resource, org::relocation::HoldReason::Upload);
         source->offers.push_back(MakeMove(scene.history, second, true));
         scene.Seal();
     }
@@ -462,6 +463,152 @@ int RunPrivateDestination(rhi::Device device, const std::shared_ptr<org::Runtime
         CHECK(scene.Run(fresh).Exact());
         scene.Seal();
     }
+    return 0;
+}
+
+// A client of the scene's runtime on its graphics queue, for work recorded outside the graphs.
+std::unique_ptr<org::ExternalClient> MakeClient(Scene& scene, const std::shared_ptr<org::Runtime>& runtime) {
+    auto& registry = scene.host.Graph()->GetQueueRegistry();
+    org::ExternalClient::Desc desc{.runtime = runtime, .name = "test.outside"};
+    const auto graphics = static_cast<size_t>(org::ToUnderlying(registry.FindGraphicsSlot()));
+    for (size_t index = 0; index < registry.SlotCount(); ++index)
+        desc.queues.push_back({registry.GetQueue(static_cast<org::QueueSlotIndex>(static_cast<uint8_t>(index))),
+            index == graphics ? rhi::QueueKind::Graphics : rhi::QueueKind::Copy});
+    return std::make_unique<org::ExternalClient>(std::move(desc));
+}
+uint32_t GraphicsSlot(Scene& scene) { return static_cast<uint32_t>(org::ToUnderlying(scene.host.Graph()->GetQueueRegistry().FindGraphicsSlot())); }
+
+// A resource pinned after its move was prepared: the owner gives out its handle, so the prepared move is called off.
+int RunLatePin(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto sealed = MakeBuffer(rhi::HeapType::DeviceLocal, "sealed");
+    Backed(sealed).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto generation = Backed(sealed).GetBackingGeneration();
+    auto move = org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Mover);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    Backed(sealed).SetRelocationClass(org::relocation::Class::Pinned);
+    const auto handle = sealed->GetAPIResource().GetHandle();
+    scene.Seal();
+    CHECK(source->results.size() == 1 && source->results[0].skipped);
+    const auto now = sealed->GetAPIResource().GetHandle();
+    CHECK(Backed(sealed).GetBackingGeneration() == generation && now.index == handle.index && now.generation == handle.generation);
+    return 0;
+}
+
+// Work recorded outside the graphs that writes the history, with a boundary between its recording and its submission. The history may
+// not move in between: the copy would miss the write. Dropped unsubmitted, the work lets the history go.
+int RunOutsideWork(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool drop) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    const auto first = scene.history.Current();
+    const auto second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    constexpr uint32_t kOutside = 0x7700;
+    auto staging = MakeBuffer(rhi::HeapType::Upload, "outside.staging");
+    CHECK(Write(*staging, kOutside));
+    const org::ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
+    const std::array<org::ExternalClient::Access, 1> accesses{{{first->resource.get(), {}, copyDest}}};
+    auto recorded = client->Record(GraphicsSlot(scene), accesses, [&](rhi::CommandList& list) {
+        list.CopyBufferRegion(first->resource->GetAPIResource().GetHandle(), 0, staging->GetAPIResource().GetHandle(), 0, kBytes);
+    });
+    source->offers.push_back(MakeMove(scene.history, second, true));
+    scene.Seal();
+    if (drop) {
+        recorded.reset();
+    } else {
+        client->SubmitRecorded(recorded);
+        scene.written = kOutside;
+    }
+    // Back with its source, whole.
+    const bool waited = source->results.size() == 1 && source->results[0].skipped && source->results[0].copyTarget && scene.history.Current() == first;
+    if (waited) {
+        source->results[0].skipped = false;
+        source->offers.push_back(std::move(source->results[0]));
+        // `recorded` is still held here: it is the submission that lets the history go, not the last reference.
+        scene.Seal();
+        CHECK(source->results.size() == 1 && !source->results[0].skipped && scene.history.Current() == second);
+    }
+    ++historyRevision;
+    const auto run = scene.Run();
+    if (!run.Exact()) std::fprintf(stderr, "outside work: read %#x, expected %#x\n", run.read, run.expected);
+    CHECK(run.Exact() && waited);
+    CHECK(device.WaitIdle() == rhi::Result::Ok);
+    return 0;
+}
+
+// Work recorded on another thread while a commit has the resource. It is refused at once, with nothing recorded and nothing held.
+int RunLateOutsideWork(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    const auto history = scene.history.Current()->resource;
+    const org::ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
+    const std::array<org::ExternalClient::Access, 2> accesses{{{scene.counter.get(), {}, {rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy}},
+        {history.get(), {}, copyDest}}};
+    CHECK(history->TryBeginRelocation());
+    bool refused = false, called = false;
+    std::thread([&] {
+        try {
+            (void)client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList&) { called = true; });
+        } catch (const std::exception&) {
+            refused = true;
+        }
+    }).join();
+    history->EndRelocation();
+    CHECK(refused && !called);
+    for (const auto& resource : {history, std::shared_ptr<org::Resource>(scene.counter)}) {
+        CHECK(resource->TryBeginRelocation());
+        resource->EndRelocation();
+    }
+    (void)client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList&) { called = true; });
+    CHECK(called && device.WaitIdle() == rhi::Result::Ok);
+    return 0;
+}
+
+// Bytes staged for the history before a boundary and recorded after it. The history may not be replaced in between: the copy would
+// put them in the resource its readers have left.
+int RunStagedUpload(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    const auto first = scene.history.Current();
+    const auto second = scene.history.Make("history.b");
+    CHECK(Backed(second->resource).PrepareBackingVersion());
+    constexpr uint32_t kStaged = 0x5500;
+    std::array<uint32_t, kCount> payload;
+    payload.fill(kStaged);
+    auto batch = org::runtime::StagedUploadBatch::Create(4096);
+    // In two parts, out of order: they are not one copy.
+    batch->Stage(org::runtime::UploadTarget::FromShared(first->resource), kBytes / 2, payload.data(), kBytes / 2);
+    batch->Stage(org::runtime::UploadTarget::FromShared(first->resource), 0, payload.data(), kBytes / 2);
+    source->offers.push_back(MakeMove(scene.history, second, true));
+    scene.Seal();
+    const bool waited = source->results.size() == 1 && source->results[0].skipped && scene.history.Current() == first;
+    const std::array<std::shared_ptr<org::runtime::StagedUploadBatch>, 1> batches{batch};
+    const org::ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
+    const std::array<org::ExternalClient::Access, 1> accesses{{{first->resource.get(), {}, copyDest}}};
+    client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList& list) {
+        org::runtime::StagedUploadBatch::RecordCopies(list, batches, "test");
+    });
+    scene.written = kStaged;
+    if (waited) {
+        // The batch is kept for its memory. Its entries let go once their copies are recorded.
+        source->results[0].skipped = false;
+        source->offers.push_back(std::move(source->results[0]));
+        scene.Seal();
+        CHECK(source->results.size() == 1 && !source->results[0].skipped && scene.history.Current() == second);
+        ++historyRevision;
+    }
+    const auto run = scene.Run();
+    if (!run.Exact()) std::fprintf(stderr, "staged upload: read %#x, expected %#x\n", run.read, run.expected);
+    CHECK(run.Exact() && waited);
+    CHECK(device.WaitIdle() == rhi::Result::Ok);
     return 0;
 }
 
@@ -823,7 +970,7 @@ int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>
     // An upload may hold the import when the wait goes in at last. The move cannot be called off, so it waits for that too.
     FaultyCommit::failWait = false;
     {
-        org::relocation::UploadHold hold(imported);
+        org::relocation::Hold hold(imported, org::relocation::HoldReason::Upload);
         CHECK(commit() == 0);
         CHECK(!lent.expired() && handle() == original);
     }
@@ -1316,6 +1463,11 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
             run("entry states, touch " + std::to_string(static_cast<int>(touch)) + kind,
                 [&] { return RunEntryStates(device, runtime, texture, touch, texture && traceCheck ? &trace : nullptr); });
     }
+    run("a resource pinned after its move was prepared", [&] { return RunLatePin(device, runtime); });
+    run("work outside the graphs, a boundary before its submission", [&] { return RunOutsideWork(device, runtime, false); });
+    run("work outside the graphs, dropped", [&] { return RunOutsideWork(device, runtime, true); });
+    run("work outside the graphs, recorded during a move", [&] { return RunLateOutsideWork(device, runtime); });
+    run("bytes staged before a boundary", [&] { return RunStagedUpload(device, runtime); });
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });

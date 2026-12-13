@@ -54,7 +54,7 @@ enum class IgnoreReason : uint8_t {
     Stale,           // Its backing changed between the move's preparation and its commit.
     Unsupported,     // A kind of resource the follow path cannot move (multisampled, depth-stencil, exempt, ...).
     Failed,          // Making the new backing or the copy failed.
-    Uploading,       // The copy-queue uploader holds it (Resource::HasUploadHolds).
+    Held,            // Something holds it (relocation::Hold).
     Count
 };
 

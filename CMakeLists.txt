@@ -200,7 +200,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Relocation.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Mover.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/UploadHold.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationHold.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/AllocationRelease.h"
 )
 

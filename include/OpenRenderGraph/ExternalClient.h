@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,11 @@ class CommandListPool;
 // Any thread may call it. Submissions are serialized.
 class ExternalClient {
 public:
+	// Thrown by Record and Submit, with nothing recorded, when a commit is moving one of the resources at that moment. Only on a thread
+	// other than the one that runs the commits. Try again later: the move is short.
+	struct ResourceMoving : std::runtime_error {
+		using std::runtime_error::runtime_error;
+	};
 	struct Queue {
 		rhi::Queue queue;
 		rhi::QueueKind kind = rhi::QueueKind::Graphics;
@@ -103,7 +109,8 @@ public:
 	struct Recorded;
 	// Submit in two steps, for a caller that records on one thread and submits on another. Record runs `record` now, as Submit
 	// does, and takes what the submission needs. SubmitRecorded admits and submits it later, in its place among the runtime's
-	// submissions then. The accesses' backings are the ones current at Record. Takes the same arguments as Submit.
+	// submissions then. The accesses' backings are the ones current at Record. The resources stay where they are from Record until
+	// SubmitRecorded, or until the work is dropped. Takes the same arguments as Submit.
 	std::shared_ptr<Recorded> Record(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
 		std::span<const rhi::TimelinePoint> signals = {}, std::shared_ptr<const void> keepAlive = {},
 		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true);

@@ -17,6 +17,7 @@
 
 #include "Resources/ResourceStateTracker.h"
 #include "Render/QueueKind.h"
+#include "Resources/RelocationHold.h"
 
 class ResourceManager;
 
@@ -445,23 +446,26 @@ public:
 		return m_ecsEntity.ToEntity();
 	}
 
-	// The relocation lock-out (relocation::UploadHold). The copy-queue uploader works outside
-	// the ledgers, so a resource it has a copy queued for must not move, and it must not take a resource's native resource while a
-	// commit switches its backing. One atomic: the queued uploads in the low bits, the relocating bit on top. Any thread.
-	void AddUploadHold() noexcept { m_relocationLockout.fetch_add(1, std::memory_order_acq_rel); }
-	void ReleaseUploadHold() noexcept { m_relocationLockout.fetch_sub(1, std::memory_order_acq_rel); }
-	bool HasUploadHolds() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & ~kRelocatingBit) != 0; }
+	// The relocation lock-out. Whoever works on a resource outside the ledgers holds it (relocation::Hold), so it does not move
+	// meanwhile, and must not take its native resource while a commit switches its backing. One atomic decides who came first: a count
+	// of holds per reason in the low bits, the relocating bit on top. Any thread.
+	void AddHold(relocation::HoldReason reason) noexcept { m_relocationLockout.fetch_add(HoldUnit(reason), std::memory_order_acq_rel); }
+	void DropHold(relocation::HoldReason reason) noexcept { m_relocationLockout.fetch_sub(HoldUnit(reason), std::memory_order_acq_rel); }
+	bool Held() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & ~kRelocatingBit) != 0; }
+	uint32_t Holds(relocation::HoldReason reason) const noexcept {
+		return static_cast<uint32_t>(m_relocationLockout.load(std::memory_order_acquire) / HoldUnit(reason) & kHoldMask);
+	}
 	bool Relocating() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) != 0; }
-	// relocation::Service::Commit, owner thread: marks the resource relocating when no upload holds it. False when one does: the
+	// relocation::Service::Commit, owner thread: marks the resource relocating when nothing holds it. False when something does: the
 	// move is left for a later commit.
 	bool TryBeginRelocation() noexcept {
-		uint32_t expected = 0;
+		uint64_t expected = 0;
 		return m_relocationLockout.compare_exchange_strong(expected, kRelocatingBit, std::memory_order_acq_rel, std::memory_order_acquire);
 	}
 	// After the switch.
 	void EndRelocation() noexcept { m_relocationLockout.fetch_and(~kRelocatingBit, std::memory_order_acq_rel); }
-	// The uploader, before it takes the native resource: waits out a commit's switch, which is short. The commit never waits for the
-	// uploader, so this cannot deadlock.
+	// A holder, before it takes the native resource: waits out a commit's switch, which is short. Only for a thread that the commits'
+	// thread never waits for, such as the copy-queue uploader's worker: the commit then never waits for it either.
 	void WaitWhileRelocating() const noexcept {
 		while (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) std::this_thread::yield();
 	}
@@ -486,8 +490,12 @@ private:
 	std::atomic<uint64_t> m_nextRepresentationGeneration{ 1 };
 	std::atomic<uint64_t> m_publishedRepresentationGeneration{ 0 };
     bool m_uploadInProgress = false;
-	static constexpr uint32_t kRelocatingBit = 0x80000000u;
-	std::atomic<uint32_t> m_relocationLockout{0};
+	static constexpr uint64_t kRelocatingBit = uint64_t{1} << 63;
+	static constexpr uint32_t kHoldBits = 20, kHoldMask = (1u << kHoldBits) - 1;
+	// More holds than a count has room for carry into the next reason's: they are then told apart wrongly, and still keep the resource.
+	static constexpr uint64_t HoldUnit(relocation::HoldReason reason) noexcept { return uint64_t{1} << (kHoldBits * static_cast<uint32_t>(reason)); }
+	static_assert(kHoldBits * static_cast<uint32_t>(relocation::HoldReason::Count) < 63);
+	std::atomic<uint64_t> m_relocationLockout{0};
     inline static std::atomic<uint64_t> globalResourceCount;
 	inline static ECSEntityHooks s_ecsEntityHooks{};
     uint64_t m_globalResourceID;

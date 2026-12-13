@@ -1,6 +1,8 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/RenderGraph/GraphReplay.h"
 #include "GraphReplayRunner.h"
+#include "Resources/Buffers/Buffer.h"
+#include "Resources/RelocationHold.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -25,11 +27,30 @@ void SetAdmission(BindingVersion& binding, uint32_t index, uint32_t generation) 
     binding.identity = (uint64_t{generation} << 32) | (index + 1);
     binding.admission = std::move(state);
 }
+// What one hold costs, taken and dropped, with the reference it keeps: an upload and work recorded outside the graphs take one for
+// each resource they touch.
+int RunHolds(uint32_t frames, uint32_t runs) {
+    constexpr uint32_t kResources = 256;
+    std::vector<std::shared_ptr<org::Resource>> resources;
+    for (uint32_t i = 0; i < kResources; ++i) resources.push_back(org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, 256));
+    std::vector<org::relocation::Hold> holds;
+    holds.reserve(kResources);
+    for (uint32_t run = 0; run < runs; ++run) {
+        const auto begin = std::chrono::steady_clock::now();
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            for (const auto& resource : resources) holds.emplace_back(resource, org::relocation::HoldReason::Upload);
+            holds.clear();
+        }
+        const std::chrono::duration<double, std::nano> took = std::chrono::steady_clock::now() - begin;
+        std::printf("{\"run\":%u,\"scope\":\"relocation_holds\",\"resources\":%u,\"ns_per_hold\":%.2f}\n", run, kResources, took.count() / frames / kResources);
+    }
+    return 0;
+}
 int Run(int argc, char** argv) {
     std::string replayPath, exportPath, sequencePath;
     bool streaming = true;
     bool grouped = false;
-    bool checkTarget = false, passed = true;
+    bool checkTarget = false, passed = true, holds = false;
     // Measured frames per run (after 1000 warm-up frames), and runs. ctest takes fewer: a full run takes about a minute in Debug.
     uint32_t frames = 10000, runs = 5;
     for (int i = 1; i < argc; ++i) {
@@ -39,11 +60,13 @@ int Run(int argc, char** argv) {
         else if (std::string(argv[i]) == "--static") streaming = false;
         else if (std::string(argv[i]) == "--groups") grouped = true;
         else if (std::string(argv[i]) == "--check-target") checkTarget = true;
+        else if (std::string(argv[i]) == "--holds") holds = true;
         else if (i + 1 < argc && std::string(argv[i]) == "--frames") frames = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (i + 1 < argc && std::string(argv[i]) == "--runs") runs = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else { std::fprintf(stderr,"Usage: [--replay FILE] [--write-replay FILE] [--static] [--groups] [--check-target] [--frames N] [--runs N] | --sequence FILE\n"); return 2; }
+        else { std::fprintf(stderr,"Usage: [--replay FILE] [--write-replay FILE] [--static] [--groups] [--check-target] [--frames N] [--runs N] | --sequence FILE | --holds\n"); return 2; }
     }
     if (!frames || !runs) { std::fprintf(stderr,"--frames and --runs must be positive\n"); return 2; }
+    if (holds) return RunHolds(frames, runs);
     if (!sequencePath.empty()) {
         if (!replayPath.empty() || !exportPath.empty() || !streaming || grouped || checkTarget)
             throw std::invalid_argument("Sequence replay must be run without synthetic benchmark options");

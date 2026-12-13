@@ -25,7 +25,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
-#include "Resources/UploadHold.h"
+#include "Resources/RelocationHold.h"
 
 namespace org::relocation {
 
@@ -34,23 +34,33 @@ Relocation::~Relocation() = default;
 Relocation::Relocation(Relocation&&) noexcept = default;
 Relocation& Relocation::operator=(Relocation&&) noexcept = default;
 
-UploadHold::UploadHold(std::shared_ptr<Resource> resource) noexcept : m_resource(std::move(resource)) {
-    if (m_resource) m_resource->AddUploadHold();
+const char* HoldReasonName(HoldReason value) noexcept {
+    switch (value) {
+    case HoldReason::Upload: return "upload";
+    case HoldReason::OutsideWork: return "work outside the graphs";
+    case HoldReason::NativeHandle: return "native handle";
+    default: return "unknown";
+    }
 }
-UploadHold::UploadHold(UploadHold&& other) noexcept : m_resource(std::move(other.m_resource)) { other.m_resource.reset(); }
-UploadHold& UploadHold::operator=(UploadHold&& other) noexcept {
+
+Hold::Hold(std::shared_ptr<Resource> resource, HoldReason reason) noexcept : m_resource(std::move(resource)), m_reason(reason) {
+    if (m_resource) m_resource->AddHold(m_reason);
+}
+Hold::Hold(Hold&& other) noexcept : m_resource(std::exchange(other.m_resource, nullptr)), m_reason(other.m_reason) {}
+Hold& Hold::operator=(Hold&& other) noexcept {
     if (this != &other) {
         Reset();
-        m_resource = std::move(other.m_resource);
-        other.m_resource.reset();
+        m_resource = std::exchange(other.m_resource, nullptr);
+        m_reason = other.m_reason;
     }
     return *this;
 }
-UploadHold::~UploadHold() { Reset(); }
-void UploadHold::Reset() noexcept {
-    if (m_resource) m_resource->ReleaseUploadHold();
+Hold::~Hold() { Reset(); }
+void Hold::Reset() noexcept {
+    if (m_resource) m_resource->DropHold(m_reason);
     m_resource.reset();
 }
+bool Hold::Ready() const noexcept { return !m_resource || !m_resource->Relocating(); }
 
 const char* SourceName(Source value) noexcept {
     switch (value) {
@@ -907,8 +917,13 @@ bool Service::SwitchInPlace(Relocation& relocation, IgnoreReason& why) {
     auto* leftRecord = backed ? backed->CurrentRelocationRecord() : nullptr;
     try {
         left = owner ? owner->CaptureBackingVersion() : nullptr;
-        if (left) adopted = Adopt(relocation, from, why);
-        else why = IgnoreReason::Unsupported;
+        // An owner may have pinned the resource since the move was prepared, or started to write it. Asked under the mutex the class is
+        // set under: whoever pinned it before the switch keeps the backing, and whoever pins it after the switch finds the new one.
+        // Another API's move has happened already, so it is followed whatever the class says.
+        auto* mutex = owner ? owner->BackingMutex() : nullptr;
+        const auto lock = mutex ? std::unique_lock(*mutex) : std::unique_lock<std::recursive_mutex>{};
+        if (!left) why = IgnoreReason::Unsupported;
+        else if (relocation.source == Source::External || !leftRecord || MayMove(leftRecord, &why)) adopted = Adopt(relocation, from, why);
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
     }
@@ -1072,13 +1087,12 @@ size_t Service::Commit(const CommitContext& context) {
         ignore(index, reason);
     };
 
-    // The uploader lock-out. After the drain, so nothing the drain waits for waits on the uploader. A resource the copy-queue
-    // uploader holds a copy of stays where it is. One taken here is marked relocating until the commit ends, and the uploader takes
-    // neither backing meanwhile. Nothing below waits for the uploader: the relocation client has room of its own, and the fence names
-    // only submitted points.
+    // The lock-out. After the drain, so what the host held for submission has let go of its resources. A held resource (relocation::Hold)
+    // stays where it is. One taken here is marked relocating until the commit ends, and whoever comes to hold it meanwhile takes neither
+    // backing. Nothing below waits for a holder: the relocation client has room of its own, and the fence names only submitted points.
     std::vector<Resource*> lockedOut;
     lockedOut.reserve(pending.size());
-    std::vector<uint8_t> postponed(pending.size(), 0);  // strict moves an upload holds back: they go back to their source whole
+    std::vector<uint8_t> postponed(pending.size(), 0);  // strict moves a hold keeps back: they go back to their source whole
     struct LockOut {
         std::vector<Resource*>& resources;
         ~LockOut() {
@@ -1090,10 +1104,10 @@ size_t Service::Commit(const CommitContext& context) {
         if (pending[i].resource->TryBeginRelocation()) {
             lockedOut.push_back(pending[i].resource.get());
         } else if (MustFollow(pending[i])) {
-            keepForeign(i, IgnoreReason::Uploading);
+            keepForeign(i, IgnoreReason::Held);
         } else {
             postponed[i] = pending[i].strict;
-            ignore(i, IgnoreReason::Uploading);
+            ignore(i, IgnoreReason::Held);
         }
     }
 

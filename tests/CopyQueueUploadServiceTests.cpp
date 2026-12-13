@@ -9,7 +9,8 @@
 //    and oversize uploads take a dedicated page that is not recycled;
 //  - a texture zero fill overwrites every mip, in bands where a mip is larger
 //    than the zero source, leaves the texture in Common and says so in its
-//    state tracker, and refuses an exclusive texture.
+//    state tracker, and refuses an exclusive texture;
+//  - a texture fill queued while a commit moves its texture returns at once, and fills the texture's new memory.
 
 #include <Render/Runtime/CopyQueueUploadService.h>
 #include "TestSupport.h"
@@ -24,6 +25,7 @@
 #include <wrl/client.h>
 #include <dxgi1_6.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -246,13 +248,19 @@ int TestSignalEntries(Harness& h) {
     return 0;
 }
 
-std::shared_ptr<org::ExternalTextureResource> MakeTexture(rhi::Device& device, uint32_t width, uint32_t height, uint16_t mips,
-    rhi::QueueSharing sharing, const char* name) {
+rhi::ResourcePtr MakeNativeTexture(rhi::Device& device, uint32_t width, uint32_t height, uint16_t mips, rhi::QueueSharing sharing, const char* name) {
     auto desc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32G32B32A32_Float, rhi::HeapType::DeviceLocal, width, height, mips, 1, 1,
         rhi::ResourceLayout::Undefined, nullptr, {}, name);
     desc.queueSharing = sharing;
     rhi::ResourcePtr resource;
-    if (rhi::Failed(device.CreateCommittedResource(desc, resource)) || !resource) return {};
+    if (rhi::Failed(device.CreateCommittedResource(desc, resource))) return {};
+    return resource;
+}
+
+std::shared_ptr<org::ExternalTextureResource> MakeTexture(rhi::Device& device, uint32_t width, uint32_t height, uint16_t mips,
+    rhi::QueueSharing sharing, const char* name) {
+    auto resource = MakeNativeTexture(device, width, height, mips, sharing, name);
+    if (!resource) return {};
     org::TextureDescription description{};
     description.contentLifetime = rhi::ContentLifetime::Transient;
     description.format = rhi::Format::R32G32B32A32_Float;
@@ -370,6 +378,44 @@ int TestTextureZeroFill(Harness& h) {
     return 0;
 }
 
+// Fills queued while a commit moves their texture. The caller may be a thread the commit's thread waits for, so it returns at once. The
+// copies go to the memory the texture has once the commit is done.
+int TestTextureFillDuringMove(Harness& h) {
+    constexpr uint32_t kSize = 64;
+    for (const bool zero : { true, false }) {
+        auto texture = MakeTexture(h.device.Get(), kSize, kSize, 1, rhi::QueueSharing::Concurrent, "CopyQueueMovedTarget");
+        auto next = MakeNativeTexture(h.device.Get(), kSize, kSize, 1, rhi::QueueSharing::Concurrent, "CopyQueueMovedTarget.next");
+        CHECK(texture && next);
+        const auto nextHandle = next->GetHandle();
+        CHECK(texture->TryBeginRelocation());
+        std::shared_ptr<org::TrackedUploadTicket> ticket;
+        std::atomic<bool> returned{ false };
+        std::thread caller([&] {
+            const org::WorkerOwnedDestination destination{ texture, org::WorkerOwnedDestination::Ownership::FreshTexture };
+            ticket = zero ? h.service.QueueTextureZeroFill(destination)
+                : h.service.QueueTextureFill(destination, [](uint32_t, uint32_t, uint32_t, uint32_t height, uint32_t depth, uint32_t rowPitch, std::byte* staging) {
+                    std::memset(staging, 0x5A, size_t{ rowPitch } * height * depth);
+                    return true;
+                });
+            returned = true;
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!returned && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool atOnce = returned;
+        const auto description = texture->GetDescription();
+        const bool switched = texture->RefreshShared(std::move(next), description, false);
+        texture->EndRelocation();
+        caller.join();
+        CHECK(switched && atOnce && ticket);
+        CHECK(WaitTicket(ticket, org::TrackedUploadTicketState::Completed));
+        CHECK(texture->GetAPIResource().GetHandle().index == nextHandle.index);
+        uint64_t nonZero = 0;
+        if (const auto failure = ReadTexture(h, *texture, 1, rhi::ResourceLayout::Common, 0, ticket.get(), nonZero)) return failure;
+        CHECK(nonZero == (zero ? 0 : uint64_t{ kSize } * kSize * 16));
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -408,6 +454,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestPageReuseAndCancel(h)) return failure;
     if (const auto failure = TestSignalEntries(h)) return failure;
     if (const auto failure = TestTextureZeroFill(h)) return failure;
+    if (const auto failure = TestTextureFillDuringMove(h)) return failure;
 
     h.service.Cleanup();
     CHECK(!h.service.Initialized());

@@ -145,6 +145,9 @@ void ExternalClient::RetireLocked() {
 
 // What Record took for SubmitRecorded.
 struct ExternalClient::Recorded {
+	// From before anything of the accesses' backings is read until the ledgers know the work. A move in between would copy the resources
+	// without its writes, which then go to the memory they left.
+	std::vector<relocation::Hold> holds;
 	uint32_t slot = 0;
 	std::shared_ptr<const persistent::SelectedPublication> publication;
 	CommandListPair body;  // closed
@@ -166,6 +169,14 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits, bool cachePublication) {
 	BT_ZONE_SCOPE("ORG.ExternalClient.RecordWork");
 	std::lock_guard lock(m_mutex);
+	auto recorded = std::make_shared<Recorded>();
+	recorded->holds.reserve(accesses.size());
+	for (const auto& access : accesses) {
+		if (!access.resource) throw std::invalid_argument("ExternalClient access has no resource");
+		// One that no shared_ptr owns has no mover either.
+		const auto& hold = recorded->holds.emplace_back(UnwrapDynamic(access.resource)->weak_from_this().lock(), relocation::HoldReason::OutsideWork);
+		if (!hold.Ready()) throw ResourceMoving("ExternalClient: '" + access.resource->GetName() + "' is being moved");
+	}
 	auto& slot = Slot(slotIndex);
 	std::vector<compiler::CompileQueue> queues;
 	for (const auto& queue : m_desc.queues)
@@ -174,7 +185,6 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	std::vector<uint64_t> key{slotIndex};
 	key.reserve(1 + accesses.size() * 12);
 	for (const auto& access : accesses) {
-		if (!access.resource) throw std::invalid_argument("ExternalClient access has no resource");
 		const auto shape = ShapeOf(*access.resource);
 		const auto range = LowerRange(access.range, shape);
 		if (!range) continue;
@@ -238,7 +248,6 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	{ BT_ZONE_SCOPE("ORG.ExternalClient.Record"); if (record) record(bodyList); }
 	if (bodyList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient command list close failed");
 	body.EndRecording();
-	auto recorded = std::make_shared<Recorded>();
 	recorded->slot = slotIndex;
 	recorded->publication = std::move(publication);
 	recorded->body = std::move(body);
@@ -357,6 +366,8 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		receipt.batches.resize(1);
 		receipt.batches[0].signal = {slot.identity, value};
 		{ BT_ZONE_SCOPE("ORG.ExternalClient.Commit"); m_admission->Commit(admission, receipt); }
+		// The ledgers order a later move behind this work now, whoever keeps `recorded`.
+		recorded->holds.clear();
 		if (entryPair.list) slot.running.emplace_back(value, std::move(entryPair));
 		if (exitPair.list) slot.running.emplace_back(value, std::move(exitPair));
 		slot.running.emplace_back(value, std::move(body));
@@ -365,6 +376,7 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		basic_telemetry::AddCounter("ORG.ExternalClient.Submissions");
 		return {slot.timeline.Get(), value};
 	} catch (...) {
+		recorded->holds.clear();
 		m_admission->Abandon(admission);
 		slot.pool->Recycle(std::move(body), 0);
 		throw;

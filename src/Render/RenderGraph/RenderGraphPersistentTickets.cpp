@@ -1753,6 +1753,8 @@ bool RenderGraph::Impl::RecordTakenUploads(TakenUploads& taken, rhi::CommandList
 				copies += count;
 				if (target != &list) routed += count;
 			}
+			for (const auto& batch : taken.staged)
+				if (batch) batch->ReleaseTargets();
 		}
 		size_t expected = 0;
 		for (const auto count : routing.copies) expected += count;

@@ -18,7 +18,7 @@
 
 #include "Render/Runtime/EventQueue.h"
 #include "Render/Runtime/StreamingUploadTypes.h"
-#include "Resources/UploadHold.h"
+#include "Resources/RelocationHold.h"
 
 namespace org { class Resource; }
 
@@ -192,13 +192,14 @@ private:
         // A wait entry (QueueWait): no copy, the batch waits for these.
         std::vector<std::pair<std::shared_ptr<rhi::TimelinePtr>, uint64_t>> waits;
         // A texture zero fill (QueueTextureZeroFill): `destination` is a texture, and these copies read `zeroSource`.
+        // They name no texture: the worker records them into the memory `destination` has then.
         std::vector<rhi::BufferTextureCopyFootprint> textureCopies;
         std::shared_ptr<const ZeroSource> zeroSource;
         uint32_t textureMips = 0;
         uint32_t textureSlices = 0;
         // The relocation lock-out: neither resource moves from the queueing until the batch finishes (FinishBatch drops the
         // entry). Enqueue takes them.
-        relocation::UploadHold destinationHold, sourceHold;
+        relocation::Hold destinationHold, sourceHold;
     };
 
     // allocator is set only where lists cannot share one (D3D12). Otherwise the list records from m_listAllocator.

@@ -445,9 +445,9 @@ std::unique_ptr<Mover::Batch> Mover::Plan() {
             ++batch->ignored[static_cast<size_t>(IgnoreReason::Stale)];
             continue;
         }
-        // The copy-queue uploader holds it. The commit checks again under the lock-out.
-        if (owner->HasUploadHolds()) {
-            ++batch->ignored[static_cast<size_t>(IgnoreReason::Uploading)];
+        // Something holds it. The commit checks again under the lock-out.
+        if (owner->Held()) {
+            ++batch->ignored[static_cast<size_t>(IgnoreReason::Held)];
             continue;
         }
         IgnoreReason why = IgnoreReason::Failed;

@@ -12,6 +12,7 @@
 #include <rhi_helpers.h>
 
 #include "Render/Runtime/UploadTypes.h"
+#include "Resources/RelocationHold.h"
 
 namespace org {
 class Buffer;
@@ -67,6 +68,10 @@ public:
         uint32_t arraySize, std::span<const rhi::helpers::SubresourceData> subresources);
     // Forgets the entries and keeps the pages, for the next payload.
     void Reset();
+    // Lets the targets move again (relocation::Hold). A staged target may not be replaced before its bytes are copied: they would go to
+    // the resource its users have left. Called once the copies are recorded: from then on the list they are in orders the move
+    // behind them. RecordCopies does it for batches it records whole.
+    void ReleaseTargets() noexcept { m_holds.clear(); }
 
     const std::vector<Entry>& Entries() const noexcept { return m_entries; }
     const std::vector<TextureEntry>& Textures() const noexcept { return m_textures; }
@@ -79,7 +84,8 @@ public:
     // Texture entries follow the buffer copies: every texture goes from Undefined to CopyDest, takes its copies, and goes on to
     // Common.
     // a_include is optional. When given, only the entries whose destination backing it accepts are recorded, in their
-    // original order. Use it to split the batches' copies between lists by destination. Batches with textures cannot be split.
+    // original order. Use it to split the batches' copies between lists by destination, and call ReleaseTargets after the last one.
+    // Batches with textures cannot be split.
     static size_t RecordCopies(rhi::CommandList& a_list, std::span<const std::shared_ptr<StagedUploadBatch>> a_batches, std::string_view a_owner,
         const std::function<bool(rhi::ResourceHandle)>& a_include = {});
     // Appends each entry's destination backing, one per entry in recording order. The backing is the target's buffer as
@@ -101,6 +107,8 @@ private:
     size_t m_current = 0;
     std::vector<Entry> m_entries;
     std::vector<TextureEntry> m_textures;
+    std::vector<relocation::Hold> m_holds;  // one per run of entries with one target
+    void HoldTarget(const UploadTarget& target);
     size_t m_bytes = 0;
     size_t m_pageSize;
 };
