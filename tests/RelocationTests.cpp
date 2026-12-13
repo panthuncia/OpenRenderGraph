@@ -1253,16 +1253,15 @@ int RunViewRef(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime)
     CHECK(after != before && device.HasBufferViewRef(after->allocation.resource.GetHandle()));
     CHECK(after->ViewRef() && after->ViewRef().viewSlot != ref.viewSlot && after->DeviceAddress() != before->DeviceAddress());
     const auto settle = [&] {
-        for (int i = 0; i < 8; ++i) {
-            ENSURE(scene.Run().ran);
-            (void)commit();
-            LetGo(*runtime);
-        }
+        ENSURE(scene.Run().ran);
+        (void)commit();
+        LetGo(*runtime);
     };
-    settle();
+    for (int i = 0; i < 8; ++i) settle();
     CHECK(device.HasBufferViewRef(original) && before->ViewRef() == ref && before->ViewRef(16).byteOffset == ref.byteOffset + 16);
     before.reset();
-    settle();
+    // Poisoned memory is kept for a number of commits more.
+    for (int i = 0; i < 32 && device.HasBufferViewRef(original); ++i) settle();
     CHECK(!device.HasBufferViewRef(original));
     // It has a pair now, and moves again.
     CHECK(org::relocation::MakeGraphRelocation(sealed, org::relocation::Source::Owner));
