@@ -1,5 +1,7 @@
 #include "Resources/ExternalTextureResource.h"
 
+#include "Resources/GoneBackings.h"
+
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Utilities/ORGUtilities.h"
 #include <rhi_interop_dx12.h>
@@ -70,7 +72,7 @@ std::shared_ptr<ExternalTextureResource> ExternalTextureResource::CreateShared(
 		return {};
     auto result = std::shared_ptr<ExternalTextureResource>(new ExternalTextureResource(
         resource.Get().GetHandle(), description.imageDimensions[0].width, description.imageDimensions[0].height));
-    result->m_resource = std::make_shared<rhi::ResourcePtr>(std::move(resource));
+    result->m_resource = ShareResource(std::move(resource));
 	result->m_description = description;
 	// The importer may state the lifetime; otherwise an import's contents are owned outside the graph and persist.
 	if (description.contentLifetime != rhi::ContentLifetime::Unspecified)
@@ -121,7 +123,7 @@ bool ExternalTextureResource::RefreshShared(
 	const auto from = GetBackingGeneration();
 	auto previous = std::move(m_resource);
 	RotateDescriptorSlotsForPublication();
-	m_resource = std::make_shared<rhi::ResourcePtr>(std::move(resource));
+	m_resource = ShareResource(std::move(resource));
 	m_handle = m_resource->Get().GetHandle();
 	m_commonLayoutOnly = commonLayoutOnly;
 	m_description = description;

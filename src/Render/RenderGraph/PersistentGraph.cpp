@@ -1556,6 +1556,17 @@ void ResourceSequencer::RetireTimeline(uint64_t identity) {
     std::lock_guard lock(mutex);
     completed[identity] = UINT64_MAX;
 }
+void ResourceSequencer::RetireGone() {
+    if (!gone) return;
+    BT_ZONE_SCOPE("ORG.Persistent.RetireGone");
+    gone->Take(256, [&](rhi::ResourceHandle resource) {
+        states.Retire(resource);
+        accesses.Retire(resource);
+        aliases.Retire(resource);
+        incomingRevisions.erase((uint64_t{resource.generation} << 32) | resource.index);
+    });
+    BT_PLOT("ORG.Persistent.LedgerBackings", static_cast<int64_t>(states.BackingCount()));
+}
 bool ResourceSequencer::Reached(compiler::ExecutionTimelinePoint point) const {
     const auto found = completed.find(point.timeline);
     return found != completed.end() && found->second >= point.value;
@@ -2095,6 +2106,7 @@ void SynchronousAdmission::Commit(const FrameAdmission& frame, const compiler::G
     }
     ErasePendingOwner(frame.sequence);
     m_pending.erase(pending);
+    m_sequencer->RetireGone();
 }
 void SynchronousAdmission::Abandon(const FrameAdmission& frame) {
     if (!frame.sequence) return;  // a plan (PreparePlan), or never prepared
@@ -2136,6 +2148,7 @@ size_t SynchronousAdmission::RetireCompleted(std::span<const compiler::Execution
         auto& observed = m_sequencer->completed[point.timeline];
         observed = (std::max)(observed, point.value);
     }
+    m_sequencer->RetireGone();
     if (m_retained.empty()) return 0;
     std::vector<std::shared_ptr<const SelectedPublication>> retired;
     std::erase_if(m_retained,[&](RetainedFrame& frame) {

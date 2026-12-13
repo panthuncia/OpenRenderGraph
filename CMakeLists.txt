@@ -206,6 +206,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationHold.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/AllocationRelease.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/GoneBackings.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/GoneBackings.h"
 )
 
 add_library(OpenRenderGraph::OpenRenderGraph ALIAS OpenRenderGraph)
@@ -439,7 +441,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_test(NAME OpenRenderGraphHeadlessBenchmark COMMAND OpenRenderGraphHeadlessBenchmark --runs 1 --frames 1000)
     add_test(NAME OpenRenderGraphHeadlessBenchmark.Sequence COMMAND OpenRenderGraphHeadlessBenchmark
         --sequence "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/binding_rotation_tail.orgsequence")
-    set_tests_properties(OpenRenderGraphHeadlessBenchmark OpenRenderGraphHeadlessBenchmark.Sequence PROPERTIES TIMEOUT 120)
+    # 640000 backings that each live three uploads, beside a steady graph.
+    add_test(NAME OpenRenderGraphHeadlessBenchmark.ShortLived COMMAND OpenRenderGraphHeadlessBenchmark --short-lived 64)
+    set_tests_properties(OpenRenderGraphHeadlessBenchmark OpenRenderGraphHeadlessBenchmark.Sequence
+        OpenRenderGraphHeadlessBenchmark.ShortLived PROPERTIES TIMEOUT 120)
     add_executable(OpenRenderGraphRecordingTests tests/RecordingTests.cpp)
     target_compile_features(OpenRenderGraphRecordingTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphRecordingTests PRIVATE NOMINMAX)

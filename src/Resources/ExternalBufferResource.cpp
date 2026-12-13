@@ -1,5 +1,7 @@
 #include "Resources/ExternalBufferResource.h"
 
+#include "Resources/GoneBackings.h"
+
 #include <cstring>
 
 #include "Managers/Singletons/DescriptorHeapManager.h"
@@ -8,7 +10,7 @@ namespace org {
 
 ExternalBufferResource::ExternalBufferResource(
 	rhi::ResourcePtr resource, uint64_t byteSize, ViewRequirements views)
-	: m_resource(std::make_shared<rhi::ResourcePtr>(std::move(resource))), m_byteSize(byteSize), m_views(std::move(views))
+	: m_resource(ShareResource(std::move(resource))), m_byteSize(byteSize), m_views(std::move(views))
 {
 	m_hasLayout = false;
 	m_mipLevels = 1;
@@ -62,7 +64,7 @@ bool ExternalBufferResource::RefreshShared(
 	const auto from = GetBackingGeneration();
 	auto previous = std::move(m_resource);
 	RotateDescriptorSlotsForPublication();
-	m_resource = std::make_shared<rhi::ResourcePtr>(std::move(resource));
+	m_resource = ShareResource(std::move(resource));
 	m_stateTracker = SymbolicTracker{};
 	runtime::DescriptorViewRequirements requirements{};
 	requirements.views = m_views;

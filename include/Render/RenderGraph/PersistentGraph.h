@@ -4,6 +4,7 @@
 
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
+#include "Resources/GoneBackings.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -536,6 +537,10 @@ public:
     compiler::BackingAccessAdmissionLedger accesses;
     compiler::AliasAccessAdmissionLedger aliases;
     std::map<uint64_t, IncomingRevision> incomingRevisions;
+    // Names the backings that went. Null: their entries stay until a ticket retires them (RetireBackingMetadata).
+    GoneBackings* gone = nullptr;
+    // Takes the entries of backings that went out of every table, a bounded number a call. Caller holds the mutex.
+    void RetireGone();
     // Observed completion per timeline identity. A retired timeline's is UINT64_MAX.
     std::map<uint64_t, uint64_t> completed;
     // The timeline's work has completed and it is never signalled again (its owner is destroying it): its points are reached,

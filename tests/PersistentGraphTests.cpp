@@ -1376,6 +1376,157 @@ int main() {
         CHECK(admission.IncomingRevisionCount() == 0);
         CHECK(admission.RetireBackingMetadata(retirement));
     }
+    {
+        // A backing's entries go when it does (GoneBackings): not while an admission or a kept recording still names it, and not
+        // another backing's at the same index.
+        org::GoneBackings gone;
+        auto sequencer = std::make_shared<ResourceSequencer>();
+        sequencer->gone = &gone;
+        CompileWorkspace workspace;
+        GraphProgram empty;
+        const std::vector<CompileQueue> queues{{}};
+        SynchronousAdmission admission(4, {}, sequencer);
+        uint64_t submitted = 0;
+        const auto make = [&](uint32_t generation) {
+            auto state = std::make_shared<PreparedBackingState>();
+            state->graphResourceID = 1; state->resource = {70,generation}; state->shape = {1,1,false};
+            state->regions = std::make_shared<const std::vector<PreparedStateRegion>>(std::vector<PreparedStateRegion>{{{0,1,0,1},
+                {static_cast<uint64_t>(rhi::ResourceAccessType::Common),0,static_cast<uint64_t>(rhi::ResourceSyncState::All),false}}});
+            auto binding = Binding(70);
+            binding.identity = (uint64_t{generation} << 32) | 70; binding.shape = state->shape; binding.admission = state;
+            binding.backingRevision = generation;
+            binding.owner = std::shared_ptr<const void>(state.get(), [&gone, handle = state->resource](const void*) { gone.Note(handle); });
+            auto snapshot = std::make_shared<org::ResourceBindingSnapshot>();
+            snapshot->resource = rhi::Resource(state->resource);
+            snapshot->backingGeneration = generation;
+            snapshot->allocationOwner = binding.owner;
+            snapshot->descriptorOwner = std::make_shared<const uint32_t>(7);
+            binding.recording = std::move(snapshot);
+            const std::array<ExternalAccess,1> access{{{std::move(binding), {0,1,0,1}, {static_cast<uint64_t>(rhi::ResourceAccessType::CopyDest),
+                0,static_cast<uint64_t>(rhi::ResourceSyncState::Copy),true}}}};
+            return BuildExternalPublication(empty, queues, 0, access, workspace);
+        };
+        const auto submit = [&](const std::shared_ptr<const SelectedPublication>& publication) {
+            const std::array<ExecutionTimelinePoint,1> queue{{{61,submitted}}};
+            auto frame = admission.Prepare(publication, queue);
+            GraphExecutionTimeline receipt; receipt.batches.resize(1); receipt.batches[0].signal = {61,++submitted};
+            admission.Commit(frame, receipt);
+            return frame;
+        };
+        const auto complete = [&] {
+            const std::array<ExecutionTimelinePoint,1> done{{{61,submitted}}};
+            admission.RetireCompleted(done);
+        };
+        const auto holds = [&](uint32_t generation) { return sequencer->states.Holds({70,generation}); };
+        auto first = make(1);
+        auto frame = submit(first);
+        auto recording = first->bindings.At({0,1}).recording;
+        CHECK(recording);
+        first.reset();
+        complete(); complete();
+        CHECK(holds(1) && !gone.Waiting());  // the admission names it
+        frame = {};
+        complete();
+        CHECK(holds(1) && !gone.Waiting());  // the recording does
+        // Its index is another's as soon as it went, before its note is taken.
+        auto second = make(2);
+        recording.reset();
+        CHECK(gone.Waiting() == 1 && holds(1));
+        frame = submit(second);
+        CHECK(!holds(1) && holds(2) && !gone.Waiting());
+        CHECK(admission.StateBackingCount() == 1 && admission.HazardBackingCount() == 1);
+        frame = {}; second.reset();
+        complete();  // lets go of the publication
+        complete();
+        CHECK(admission.StateBackingCount() == 0 && admission.HazardBackingCount() == 0);
+        // Only the listened device's resources are noted, and none once nobody listens.
+        int device = 0, peer = 0;
+        rhi::Resource resource(rhi::ResourceHandle{70,3});
+        resource.impl = &device; gone.Note(resource); CHECK(!gone.Waiting());
+        gone.Listen(&device);
+        gone.Note(resource); CHECK(gone.Waiting() == 1);
+        resource.impl = &peer; gone.Note(resource); CHECK(gone.Waiting() == 1);
+        gone.Listen(nullptr); CHECK(!gone.Waiting());
+        // Notes from several threads, taken meanwhile: each once.
+        std::vector<std::jthread> owners;
+        std::vector<uint8_t> seen(40000);
+        for (uint32_t thread = 0; thread < 4; ++thread) owners.emplace_back([&gone, thread] {
+            for (uint32_t i = 0; i < 10000; ++i) gone.Note(rhi::ResourceHandle{thread * 10000 + i,1});
+        });
+        size_t taken = 0;
+        while (taken < seen.size()) taken += gone.Take(64, [&](rhi::ResourceHandle handle) { ++seen[handle.index]; });
+        CHECK(std::ranges::all_of(seen, [](uint8_t count) { return count == 1; }) && !gone.Waiting());
+    }
+    {
+        // A retired entry's slot is not another's while a resolved set may keep its address.
+        org::compiler::detail::BackingTable<int> table;
+        PreparedBackingState backing; backing.resource = {1,1};
+        table.Emplace((uint64_t{1} << 32) | 1) = 7;
+        int* const entry = table.Resolve(std::span(&backing,1), 5)[0];
+        const auto generation = table.Generation();
+        CHECK(entry && *entry == 7 && table.Retire((uint64_t{1} << 32) | 1) && !table.Retire((uint64_t{1} << 32) | 1));
+        CHECK(table.Generation() == generation && table.Size() == 0 && *entry == 0);
+        for (uint64_t key = 100; key < 200; ++key) CHECK(&table.Emplace(key) != entry);
+        bool reused = false;
+        for (uint64_t key = 1000; key < 40000; ++key) { reused |= &table.Emplace(key) == entry; table.Retire(key); }
+        CHECK(reused && table.Size() == 100);
+    }
+    {
+        // Alias occupants that went: what they overwrote still enters from Undefined, until it is used again, with nothing to wait
+        // for. A heap goes with its last occupant, and a new heap at its address keeps its own occupants.
+        CompileWorkspace workspace;
+        GraphProgram empty;
+        const std::vector<CompileQueue> queues{{}};
+        const auto heapOwner = std::make_shared<const uint64_t>(1);
+        const auto heap = std::shared_ptr<const org::AliasHeapGeneration>(heapOwner, reinterpret_cast<const org::AliasHeapGeneration*>(heapOwner.get()));
+        auto state = std::make_shared<PreparedBackingState>();
+        state->graphResourceID = 1; state->resource = {1,1}; state->shape = {1,1,false};
+        state->regions = std::make_shared<const std::vector<PreparedStateRegion>>(std::vector<PreparedStateRegion>{{{0,1,0,1},
+            {static_cast<uint64_t>(rhi::ResourceAccessType::Common),0,static_cast<uint64_t>(rhi::ResourceSyncState::All),false}}});
+        auto binding = Binding(1); binding.identity = (uint64_t{1} << 32) | 1; binding.admission = state;
+        const std::array<ExternalAccess,1> access{{{std::move(binding), {0,1,0,1}, {static_cast<uint64_t>(rhi::ResourceAccessType::CopyDest),0,
+            static_cast<uint64_t>(rhi::ResourceSyncState::Copy),true}}}};
+        auto graph = *BuildExternalPublication(empty, queues, 0, access, workspace)->executable->graph;
+        graph.aliasFirstResourcesByBatch = {{0}}; graph.aliasFinalResourcesByBatch = {{0}};
+        auto placed = [&](uint32_t index, uint64_t offset) {
+            PreparedBackingState backing;
+            backing.graphResourceID = 1; backing.resource = {index,1}; backing.shape = {1,1,false};
+            backing.aliasHeap = heap; backing.aliasHeapIdentity = heap.get(); backing.aliasOffset = offset; backing.aliasSize = 128;
+            return backing;
+        };
+        AliasAccessAdmissionLedger ledger;
+        uint64_t value = 0;
+        const auto commit = [&](const PreparedBackingState& backing) {
+            GraphExecutionTimeline receipt; receipt.batches.resize(1); receipt.batches[0].signal = {7,++value};
+            ledger.Commit(graph, std::span(&backing,1), receipt);
+        };
+        const auto resolve = [&](const PreparedBackingState& backing) {
+            const std::array<ExecutionTimelinePoint,1> queue{{{8,0}}};
+            std::vector<std::vector<ExecutionTimelinePoint>> waits(1);
+            const bool activated = !ledger.Resolve(graph, std::span(&backing,1), queue, waits).empty();
+            return std::pair{activated, waits[0].size()};
+        };
+        const auto kept = placed(1,0), over = placed(2,64), apart = placed(3,512);
+        commit(kept); commit(apart);
+        CHECK(resolve(kept) == (std::pair{false, size_t{0}}));
+        commit(over);
+        CHECK(resolve(kept) == (std::pair{true, size_t{1}}));
+        ledger.Retire(over.resource);
+        CHECK(resolve(kept) == (std::pair{true, size_t{0}}));
+        CHECK(resolve(apart) == (std::pair{false, size_t{0}}));
+        commit(kept);
+        CHECK(resolve(kept) == (std::pair{false, size_t{0}}));
+        ledger.Retire(over.resource);
+        ledger.Retire(apart.resource);
+        CHECK(ledger.HeapCount() == 1);
+        const auto next = placed(4,0);  // of a new heap at the address, before the last of the old one's was taken
+        commit(next);
+        ledger.Retire(kept.resource);
+        CHECK(ledger.HeapCount() == 1);
+        CHECK(resolve(next) == (std::pair{false, size_t{0}}));
+        ledger.Retire(next.resource);
+        CHECK(ledger.HeapCount() == 0);
+    }
     // Fixed seed and independent checker provide reproducible multi-queue cases.
     {
         GraphProgram views;

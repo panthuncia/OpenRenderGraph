@@ -1,6 +1,7 @@
 #include "OpenRenderGraph/ExternalClient.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/RenderGraph/GraphCompiler.h"
+#include "Render/RenderGraph/PersistentGraph.h"
 #include "Resources/Buffers/Buffer.h"
 #include "TestSupport.h"
 
@@ -111,5 +112,30 @@ int TestExternalClient(rhi::Device device) {
         readback->GetAPIResource().Unmap(0, 0);
     }
     client.Retire();
+    // Buffers that live for one submission each, graph-style and exclusive: the ledgers keep nothing of those that went.
+    {
+        auto& sequencer = *runtime->Sequencer();
+        const auto tracked = [&] {
+            std::lock_guard lock(sequencer.mutex);
+            return sequencer.states.BackingCount();
+        };
+        const auto before = tracked();
+        size_t peak = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            auto brief = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+            const std::array<org::ExternalClient::Access, 1> write{{{brief.get(), {}, copyDest, true}}};
+            const auto copy = [&](rhi::CommandList& list) {
+                list.CopyBufferRegion(brief->GetAPIResource().GetHandle(), 0, source->GetAPIResource().GetHandle(), 0, kBytes);
+            };
+            const auto lease = brief->CaptureBackingAllocation();
+            const auto done = i % 2 ? client.SubmitExclusive(0, write, copy, lease.lease) : client.Submit(0, write, copy, {}, lease.lease, {}, false);
+            CHECK(rhi::Timeline(done.timeline).HostWait(done.value) == rhi::Result::Ok);
+            brief.reset();
+            client.Retire();
+            runtime->Retire();
+            peak = (std::max)(peak, tracked());
+        }
+        CHECK(peak <= before + 8);
+    }
     return 0;
 }

@@ -85,9 +85,43 @@ bool AliasAccessAdmissionLedger::RetireCompleted(const AliasHeapGeneration* heap
         || owner.owner_before(recorded->second) || recorded->second.owner_before(owner)) return false;
     for (const auto& occupant : found->second.occupants)
         for (auto point : occupant.accesses) if (!PointCompleted(point, completed)) return false;
+    for (const auto& [key, slot] : found->second.occupantByHandle) m_heapOf.erase(key);
     m_heaps.erase(found);
     m_heapOwners.erase(heap);
     return true;
+}
+void AliasAccessAdmissionLedger::Retire(rhi::ResourceHandle resource) {
+    const auto key = (uint64_t{resource.generation} << 32) | resource.index;
+    const auto placed = m_heapOf.find(key);
+    if (placed == m_heapOf.end()) return;
+    const auto found = m_heaps.find(placed->second);
+    m_heapOf.erase(placed);
+    if (found == m_heaps.end()) return;
+    auto& heap = found->second;
+    const auto entry = heap.occupantByHandle.find(key);
+    if (entry == heap.occupantByHandle.end()) return;
+    const auto slot = entry->second;
+    heap.occupantByHandle.erase(entry);
+    const auto gone = std::move(heap.occupants[slot]);
+    if (slot + 1 != heap.occupants.size()) {
+        heap.occupants[slot] = std::move(heap.occupants.back());
+        const auto moved = heap.occupants[slot].handle;
+        heap.occupantByHandle[(uint64_t{moved.generation} << 32) | moved.index] = slot;
+    }
+    heap.occupants.pop_back();
+    if (heap.occupants.empty()) {
+        m_heapOwners.erase(found->first);
+        m_heaps.erase(found);
+        return;
+    }
+    for (auto& occupant : heap.occupants)
+        for (auto& range : occupant.ranges)
+            for (const auto& over : gone.ranges)
+                if (over.sequence > range.sequence && (std::max)(over.begin, range.begin) < (std::min)(over.end, range.end))
+                    range.overwritten = true;
+}
+void BackingAccessAdmissionLedger::Retire(rhi::ResourceHandle resource) {
+    m_accesses.Retire((uint64_t{resource.generation} << 32) | resource.index);
 }
 namespace {
 uint64_t Key(rhi::ResourceHandle handle) {
@@ -1144,6 +1178,8 @@ void BackingStateAdmissionLedger::Invalidate(std::span<const rhi::ResourceHandle
     for (const auto resource : resources) if (resource.valid() && m_states.Erase(Key(resource))) ++m_changes;
 }
 
+void BackingStateAdmissionLedger::Retire(rhi::ResourceHandle resource) { m_states.Retire(Key(resource)); }
+
 void BackingStateAdmissionLedger::Capture(StatePrediction& prediction, const Schedule& graph,
     std::span<const PreparedBackingState> initial, uint64_t backingSet) const {
     BT_ZONE_SCOPE("ORG.Execution.CapturePrediction");
@@ -1629,31 +1665,36 @@ bool Overlaps(uint64_t lhsBegin, uint64_t lhsEnd, uint64_t rhsBegin, uint64_t rh
 }
 }
 
-uint64_t AliasAccessAdmissionLedger::OwnSequence(const Heap& heap, const PreparedBackingState& resource) {
+const AliasAccessAdmissionLedger::OccupantRange* AliasAccessAdmissionLedger::OwnRange(
+    const Heap& heap, const PreparedBackingState& resource) {
     const auto found = heap.occupantByHandle.find(Key(resource.resource));
-    if (found == heap.occupantByHandle.end()) return 0;
+    if (found == heap.occupantByHandle.end()) return nullptr;
     const uint64_t end = resource.aliasOffset + resource.aliasSize;
     for (const auto& range : heap.occupants[found->second].ranges)
-        if (range.begin == resource.aliasOffset && range.end == end) return range.sequence;
-    return 0;
+        if (range.begin == resource.aliasOffset && range.end == end) return &range;
+    return nullptr;
 }
 
 template<class Fn>
-void AliasAccessAdmissionLedger::ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const {
-    if (!resource.aliasHeapIdentity || !resource.aliasSize) return;
+bool AliasAccessAdmissionLedger::ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const {
+    if (!resource.aliasHeapIdentity || !resource.aliasSize) return false;
     const auto found = m_heaps.find(resource.aliasHeapIdentity);
-    if (found == m_heaps.end()) return;
+    if (found == m_heaps.end()) return false;
     const auto& heap = found->second;
-    const uint64_t own = OwnSequence(heap, resource);
+    const auto* range = OwnRange(heap, resource);
+    const uint64_t own = range ? range->sequence : 0;
+    bool conflicts = range && range->overwritten;
     const uint64_t end = resource.aliasOffset + resource.aliasSize;
     for (const auto& occupant : heap.occupants) {
         if (SameHandle(occupant.handle, resource.resource)) continue;
         for (const auto& range : occupant.ranges) {
             if (range.sequence <= own || !Overlaps(resource.aliasOffset, end, range.begin, range.end)) continue;
+            conflicts = true;
             fn(occupant);
             break;
         }
     }
+    return conflicts;
 }
 
 std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::Resolve(const Schedule& graph,
@@ -1675,9 +1716,7 @@ std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::Resolve(const Sched
         const auto consumerTimeline = queues[graph.batches[batchIndex].queue].timeline;
         const auto before = incoming[batchIndex].size();
         for (const auto resourceIndex : graph.aliasFirstResourcesByBatch[batchIndex]) {
-            bool conflicts = false;
-            ForEachConflict(ordered[resourceIndex], [&](const Occupant& occupant) {
-                conflicts = true;
+            const bool conflicts = ForEachConflict(ordered[resourceIndex], [&](const Occupant& occupant) {
                 ++overlapsFound;
                 for (const auto point : occupant.accesses)
                     AppendWait(incoming[batchIndex], point, consumerTimeline);
@@ -1691,7 +1730,7 @@ std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::Resolve(const Sched
         const auto& resource = ordered[index];
         if (!resource.aliasHeapIdentity || !resource.aliasSize) continue;
         // A resource no batch uses first still activates when it replaces an occupant.
-        if (seen[index] == kUnseen) ForEachConflict(resource, [&](const Occupant&) { seen[index] = kConflicts; });
+        if (seen[index] == kUnseen && ForEachConflict(resource, [](const Occupant&) {})) seen[index] = kConflicts;
         if (seen[index] == kConflicts) activated.push_back(resource.resource);
     }
     BT_PLOT("ORG.Execution.AliasHazardWaits", static_cast<int64_t>(waitsAdded));
@@ -1727,6 +1766,7 @@ void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
             if (slot == heap.occupantByHandle.end()) {
                 slot = heap.occupantByHandle.emplace(key, static_cast<uint32_t>(heap.occupants.size())).first;
                 heap.occupants.push_back({resource.resource, {}, {}});
+                m_heapOf[key] = resource.aliasHeapIdentity;
             }
             auto& occupant = heap.occupants[slot->second];
             const uint64_t end = resource.aliasOffset + resource.aliasSize;
@@ -1735,7 +1775,7 @@ void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
                 return existing.begin == resource.aliasOffset && existing.end == end;
             });
             if (range == occupant.ranges.end()) occupant.ranges.push_back({resource.aliasOffset, end, sequence});
-            else range->sequence = sequence;
+            else *range = {resource.aliasOffset, end, sequence};
             auto point = std::find_if(occupant.accesses.begin(), occupant.accesses.end(),
                 [&](const auto& existing) { return existing.timeline == signal.timeline; });
             if (point == occupant.accesses.end()) occupant.accesses.push_back(signal);

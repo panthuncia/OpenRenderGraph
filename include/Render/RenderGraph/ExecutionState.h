@@ -224,10 +224,22 @@ public:
         ++m_generation;
         return true;
     }
+    // Erase for a backing that went. No set that names it is used again, so what other sets resolved stands and the generation
+    // stays. Its slot is given out again only once no set keeps an address of it.
+    bool Retire(uint64_t key) {
+        const auto found = m_index.find(key);
+        if (found == m_index.end()) return false;
+        m_entries[found->second] = T{};
+        m_retired.push_back(found->second);
+        m_index.erase(found);
+        if (m_retired.size() >= 16384) DropResolved();
+        return true;
+    }
     void Clear() {
         m_index.clear();
         m_entries.clear();
         m_free.clear();
+        m_retired.clear();
         m_resolved.clear();
         ++m_generation;
     }
@@ -241,7 +253,7 @@ public:
         auto& resolved = backingSet ? m_resolved[backingSet] : m_scratch;
         if (!backingSet || resolved.generation != m_generation || resolved.entries.size() != backings.size()) {
             if (m_resolved.size() > 512) {
-                m_resolved.clear();
+                DropResolved();
                 return Resolve(backings, backingSet);
             }
             resolved.generation = m_generation;
@@ -253,9 +265,15 @@ public:
         return resolved.entries;
     }
 private:
+    void DropResolved() const {
+        m_resolved.clear();
+        m_free.insert(m_free.end(), m_retired.begin(), m_retired.end());
+        m_retired.clear();
+    }
     std::unordered_map<uint64_t, uint32_t> m_index;
     mutable std::deque<T> m_entries;  // stable addresses
-    std::vector<uint32_t> m_free;
+    mutable std::vector<uint32_t> m_free;
+    mutable std::vector<uint32_t> m_retired;  // empty slots a resolved set may still point at (Retire)
     uint64_t m_generation = 1;  // moves when an entry goes (Erase, Clear): an address resolved before may be another's now
     struct Resolved {
         uint64_t generation = 0;
@@ -340,6 +358,8 @@ public:
     // Whether the ledger still holds what the prediction's entries took (its plan stands).
     bool Predicts(const StatePrediction& prediction, std::span<const PreparedBackingState> initial, uint64_t backingSet = 0) const;
     void Invalidate(std::span<const rhi::ResourceHandle> resources);
+    // The backing went (GoneBackings): its state goes, without a change for any other backing.
+    void Retire(rhi::ResourceHandle resource);
     size_t BackingCount() const noexcept { return m_states.Size(); }
 private:
     struct StateGrid {
@@ -405,6 +425,8 @@ public:
         std::span<const PreparedBackingState> resources,
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX, uint64_t backingSet = 0, uint64_t stream = 0);
     bool RetireCompleted(rhi::ResourceHandle resource, const std::map<uint64_t, uint64_t>& completed);
+    // The backing went (GoneBackings), so its accesses completed: they go, without a change for any other backing.
+    void Retire(rhi::ResourceHandle resource);
     // Every access the ledger holds of the backing, its writers and readers in every cell, at their points now. Appended to out,
     // each timeline once at its latest value. What an exclusive access waits for (ExternalClient::SubmitExclusive and the overlap check).
     void CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const;
@@ -484,11 +506,15 @@ public:
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX);
     bool RetireCompleted(const AliasHeapGeneration* heap, const std::weak_ptr<const AliasHeapGeneration>& owner,
         const std::map<uint64_t, uint64_t>& completed);
+    // The backing went (GoneBackings), so its accesses completed. An occupant whose bytes it took over stays overwritten. A heap
+    // goes with its last occupant, which a placed resource's heap outlives: a new heap at the same address starts anew.
+    void Retire(rhi::ResourceHandle resource);
     size_t HeapCount() const noexcept { return m_heaps.size(); }
 private:
     struct OccupantRange {
         uint64_t begin = 0, end = 0;
         uint64_t sequence = 0; // Commit order of the latest submission using this placement.
+        bool overwritten = false; // An occupant that went (Retire) took bytes of it over since.
     };
     struct Occupant {
         rhi::ResourceHandle handle{};
@@ -499,14 +525,16 @@ private:
         std::vector<Occupant> occupants;
         std::unordered_map<uint64_t, uint32_t> occupantByHandle;
     };
-    // Sequence of the query occupant's own commit at exactly this placement,
-    // zero when it never committed there. Ranges committed later conflict.
-    static uint64_t OwnSequence(const Heap& heap, const PreparedBackingState& resource);
+    // The query occupant's own commit at exactly this placement, null when it
+    // never committed there. Ranges committed later conflict.
+    static const OccupantRange* OwnRange(const Heap& heap, const PreparedBackingState& resource);
     // Visits every other occupant with a range overlapping the query placement
-    // that was committed after the query occupant's own commit there.
-    template<class Fn> void ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const;
+    // that was committed after the query occupant's own commit there. True when
+    // one was, or one that went.
+    template<class Fn> bool ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const;
     std::unordered_map<const AliasHeapGeneration*, Heap> m_heaps;
     std::unordered_map<const AliasHeapGeneration*, std::weak_ptr<const AliasHeapGeneration>> m_heapOwners;
+    std::unordered_map<uint64_t, const AliasHeapGeneration*> m_heapOf;  // by occupant handle: a placed resource is in one heap for life
     uint64_t m_sequence = 0;
 };
 

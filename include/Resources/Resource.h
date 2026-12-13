@@ -15,6 +15,7 @@
 #include <rhi.h>
 #include <flecs.h>
 
+#include "Resources/GoneBackings.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Render/QueueKind.h"
 #include "Resources/RelocationHold.h"
@@ -209,6 +210,7 @@ public:
     virtual void SetName(const std::string& newName) { this->name = newName; OnSetName(); }
 	virtual rhi::Resource GetAPIResource() = 0;
 	struct APIRepresentation {
+		~APIRepresentation() { if (resource) GoneBackings::Process().Note(resource.Get()); }
 		// The memory a placed representation lives in. Declared first, so it outlives `resource`.
 		std::shared_ptr<const void> memoryOwner;
 		rhi::ResourcePtr resource;

@@ -11,6 +11,7 @@
 #include <rhi_allocator.h>
 
 #include "Resources/AllocationRelease.h"
+#include "Resources/GoneBackings.h"
 #include "Resources/RelocationRecord.h"
 #include "Resources/ResourceIdentifier.h"
 
@@ -347,6 +348,7 @@ public:
         // An allocation is freed with its record through the release gate, which holds frees off while the mover reads the allocator's blocks.
         if (auto* allocation = std::get_if<rhi::ma::AllocationPtr>(&h_); allocation && *allocation)
             relocation::ReleaseAllocation(std::move(*allocation), std::move(record_));
+        if (auto* resource = std::get_if<rhi::ResourcePtr>(&h_); resource && *resource) GoneBackings::Process().Note(resource->Get());
         std::visit([](auto& v) {
             using V = std::decay_t<decltype(v)>;
             if constexpr (!std::is_same_v<V, std::monostate>) v.Reset();

@@ -622,6 +622,7 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 				sequencer.states.CommitWhole(resource.handle, resource.shape, common, slotIndex);
 				sequencer.accesses.CommitWholeWrite(resource.handle, resource.shape, {slot.identity, value});
 			}
+			sequencer.RetireGone();
 		}
 		slot.running.emplace_back(value, std::move(entry));
 		slot.running.emplace_back(value, std::move(body));

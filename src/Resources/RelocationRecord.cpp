@@ -16,6 +16,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "Resources/BackedResource.h"
 #include "Resources/DynamicResource.h"
+#include "Resources/GoneBackings.h"
 #include "Resources/Relocation.h"
 #include "Resources/Resource.h"
 
@@ -263,6 +264,7 @@ void ReleasePoisoned(PoisonedRelease release) noexcept {
 }
 
 void ReleaseAllocation(rhi::ma::AllocationPtr allocation, std::unique_ptr<RelocationRecord> record) noexcept {
+    if (allocation) GoneBackings::Process().Note(allocation->GetResource());
     auto& gate = Gate();
     if (allocation && record && record->MovedAway() && gate.poison.load(std::memory_order_acquire)) {
         try {

@@ -162,6 +162,8 @@ void Runtime::Initialize() {
 	runtime::SetOpenRenderGraphSettings(settings);
 
 	runtime::InitializeRuntimeDevice(m_desc.device);
+	GoneBackings::Process().Listen(m_desc.device.impl);
+	m_sequencer->gone = &GoneBackings::Process();
 	// ORG has no thread pool of its own. The host brings its job system.
 	if (!m_desc.tasks) throw std::invalid_argument("org::Runtime needs a task service (Desc::tasks)");
 	runtime::SetDefaultTaskService(m_desc.tasks);
@@ -217,6 +219,7 @@ Runtime::~Runtime() {
 	m_descriptors.reset();
 	m_settings.reset();
 	runtime::ShutdownRuntimeDevice();
+	GoneBackings::Process().Listen(nullptr);
 	{
 		std::scoped_lock lock(m_queuesMutex);
 		m_queues.clear();
