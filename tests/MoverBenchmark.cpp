@@ -12,11 +12,13 @@
 //   --lives same|mixed   the further copies live as long as their original, or as long as another buffer of its step
 //   --order game|frees|allocs|<percent>   within a step the frees and allocations are mixed, all frees come first, all allocations come first,
 //                        or that share of the frees comes after the allocations ("game": see kFreesLast)
-//   --layout own|shared  geometry in blocks of its own, or in the shared blocks
+//   --layout own|shared|ranges   geometry in blocks of its own, in the shared blocks, or as ranges in the pages of a range pool, whose compactor
+//                        is off, at work (mover) or always at work (steady). --moves is its batch then, and the figures of "geometry" are its pages
 //   --load off|mover|steady|stress   geometry stays, the mover moves it, or beside the mover every boundary also moves --moves buffers: prepared
 //                        on a thread as the mover's are (steady), or by the commit itself (the service's stress switch)
 //   --series <file>      the blocks every half second, with the trace's time
 //   --moves <n>          a batch, of each of them
+//   --check 0|1          a range pool's checks (on), which add a lock and a search to each new range
 //   --settle <s>         how long the run goes on after a trace's last step
 //   --backend vulkan|d3d12    --seed <n>    --speed <f>    --novsync    --debug
 
@@ -56,6 +58,7 @@
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/ExternalBufferResource.h"
 #include "Resources/Mover.h"
+#include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "TestSupport.h"
 #include "TestTaskService.h"
@@ -71,11 +74,12 @@ constexpr double kFreesLast = 0.1;
 struct Options {
     std::string trace;
     bool d3d12 = false, vsync = true, debug = false, mover = false, steady = false, stress = false;
-    bool shared = false, mixedLives = false;
+    bool shared = false, ranges = false, mixedLives = false;
     uint32_t scale = 1, moves = 64, seed = 1;
     double speed = 1.0, settle = 30.0;
     double freesLast = kFreesLast;  // the share of a step's frees that comes after its allocations; below 0 all come before them
     std::string series;
+    bool check = true;  // a range pool's checks
 };
 
 // Memory whose last user may still be on the GPU, until some frames later.
@@ -160,6 +164,7 @@ struct Item {
     char kind = 'o';
     uint32_t alignment = 0;
     std::shared_ptr<org::Buffer> buffer;                  // geometry
+    std::shared_ptr<org::RangeItem> range;                // the same, in a range pool
     std::shared_ptr<org::memory::AllocatedResource> memory;  // other memory
     std::shared_ptr<Window> window;
 };
@@ -444,7 +449,7 @@ struct Blocks {
     struct Pool {
         uint64_t blocks = 0, committed = 0, used = 0, allocations = 0;
     } shared, windows, geometry;
-    static Blocks Read() {
+    static Blocks Read(const org::RangePool* ranges = nullptr) {
         struct Context {
             Blocks blocks;
             const rhi::ma::Pool* geometry = nullptr;
@@ -460,6 +465,12 @@ struct Blocks {
             pool->used += block.usedBytes;
             pool->allocations += count;
         }, &context);
+        if (ranges) {
+            const auto report = ranges->MakeReport();
+            auto& pages = context.blocks.geometry;
+            pages = {.blocks = report.pages.size(), .committed = report.pages.size() * report.pageBytes + report.ownBytes, .used = report.ownBytes, .allocations = report.moved};
+            for (const auto& page : report.pages) pages.used += page.live;
+        }
         return context.blocks;
     }
 };
@@ -489,6 +500,11 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         for (uint64_t word = 0; word < kPatternBytes / 4; ++word) static_cast<uint32_t*>(mapped)[word] = PatternWord(word);
         pattern->GetAPIResource().Unmap(0, kPatternBytes);
     }
+    std::vector<uint32_t> source;  // the same, for the uploader
+    if (options.ranges) {
+        source.resize(kPatternBytes / 4);
+        for (uint64_t word = 0; word < source.size(); ++word) source[word] = PatternWord(word);
+    }
     org::GraphHost host({.runtime = runtime, .epochOrder = {0}, .submissionThread = true, .queuedSeals = true});
     host.AddExtension("load", [&] { return std::make_unique<LoadExtension>(loadFrom, loadTo); });
     host.SetAsyncEpochs({0});
@@ -507,8 +523,8 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     auto& mover = org::relocation::Mover::Get();
     if (options.stress) service.SetStress(options.moves);
     std::shared_ptr<SteadySource> steady;
-    if (options.steady) service.AddSource(steady = std::make_shared<SteadySource>(options.moves));
-    const bool moving = options.mover || options.steady || options.stress;
+    if (options.steady && !options.ranges) service.AddSource(steady = std::make_shared<SteadySource>(options.moves));
+    const bool moving = !options.ranges && (options.mover || options.steady || options.stress);
     const bool windows = std::ranges::any_of(work.items, [](const Item& item) { return item.kind == 'w'; });
     if (moving || windows) {
         org::relocation::MoverSettings settings;
@@ -519,6 +535,16 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         settings.geometry.on = moving && !options.shared;
         settings.shared.maxMovesPerBatch = settings.geometry.maxMovesPerBatch = options.moves;
         mover.Start(settings);
+    }
+    // What a range pool costs: a commit that switches a batch or queues one, and an object without its staging, by how many there are.
+    Figures commitSwitching, commitQueueing, uploading;
+    std::array<Figures, 12> creating;
+    std::shared_ptr<org::RangePool> pages;
+    if (options.ranges) {
+        pages = org::RangePool::Create({.name = "geometry", .batchRanges = options.moves, .always = options.steady, .check = options.check, .committed = [&](double milliseconds, size_t moved) {
+            (moved ? commitSwitching : commitQueueing).values.push_back(milliseconds);
+        }});
+        pages->SetPaused(!options.mover && !options.steady);
     }
     Retired retired;
     uint64_t windowMoves = 0, noRef = 0, buffers = 0, buffersPeak = 0;
@@ -558,6 +584,8 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
             if (work.events[next].gone) {
                 if (item.buffer) live -= item.bytes, --buffers;
                 item.buffer.reset();
+                if (item.range) live -= item.bytes, --buffers;
+                item.range.reset();
                 if (item.memory) retired.Add(std::move(item.memory));
                 if (item.window) item.window->Retire();
                 item.window.reset();
@@ -576,6 +604,18 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
             }
             live += item.bytes;
             buffersPeak = (std::max)(buffersPeak, ++buffers);
+            if (pages) {
+                const auto* bytes = source.data() + PatternOffset(work.events[next].item, item.bytes) / 4;
+                const auto before = Clock::now();
+                auto range = pages->Allocate(item.bytes, "geometry");
+                const auto staging = Clock::now();
+                runtime->Uploads()->UploadOwned(bytes, item.bytes, range->Size(), org::runtime::UploadTarget::FromShared(range->Resource()), range->Offset(), range);
+                const auto staged = Clock::now();
+                item.range = pages->MakeItem(std::move(range), item.bytes, "geometry");
+                creating[(std::min<uint64_t>)(buffers / 10000, creating.size() - 1)].values.push_back(1000 * (Milliseconds(before, staging) + Milliseconds(staged)));
+                uploading.values.push_back(1000 * Milliseconds(staging, staged));
+                continue;
+            }
             item.buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, item.bytes);
             if (!options.shared) item.buffer->SetMemoryGroup(org::MemoryGroup::Geometry);
             item.buffer->SetName("geometry " + std::to_string(work.events[next].item));
@@ -628,9 +668,9 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         const auto sealStart = Clock::now();
         host.SealSubmitted();
         const double seal = Milliseconds(sealStart);
-        const auto geometryMoves = service.Journal().Head() - head - windowMoves;
+        const auto geometryMoves = pages ? pages->MovesEnd() : service.Journal().Head() - head - windowMoves;
         boundary.values.push_back(seal);
-        if (const auto moved = service.Journal().Head(); moved != lastHead) {
+        if (const auto moved = pages ? pages->MovesEnd() : service.Journal().Head(); moved != lastHead) {
             boundaryMoving.values.push_back(seal);
             if (lastMove != Clock::time_point{}) gaps.values.push_back(Milliseconds(lastMove));
             lastMove = Clock::now();
@@ -644,9 +684,10 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         while (presented.load(std::memory_order_acquire) + 2 < frame) std::this_thread::sleep_for(std::chrono::microseconds(100));
         runtime->RetireDetached();
         runtime->WakeDeleter();
-        (void)org::memory::MemoryGroupStatistics(org::MemoryGroup::Geometry, pool);
+        if (pages) pool.blockBytes = pages->PageBytes(), pool.allocationBytes = live;
+        else (void)org::memory::MemoryGroupStatistics(org::MemoryGroup::Geometry, pool);
         peak = (std::max)(peak, pool.blockBytes);
-        if (now >= work.end && !atLoad.shared.blocks) atLoad = Blocks::Read();
+        if (now >= work.end && !atLoad.shared.blocks) atLoad = Blocks::Read(pages.get());
         if (now < work.end) {
             committedSum += static_cast<double>(pool.blockBytes);
             usedSum += static_cast<double>(pool.allocationBytes);
@@ -658,7 +699,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         frames.values.push_back(Milliseconds(frameStart));
         if (series && now >= nextSample) {
             nextSample = now + 0.5;
-            const auto blocks = Blocks::Read();
+            const auto blocks = Blocks::Read(pages.get());
             std::fprintf(series, "%.0f", work.begin + now * options.speed * 1000);
             for (const auto& part : {blocks.shared, blocks.windows, blocks.geometry})
                 std::fprintf(series, "  %llu %.1f %.1f %llu", part.blocks, static_cast<double>(part.committed) / 1048576.0, static_cast<double>(part.used) / 1048576.0, part.allocations);
@@ -666,9 +707,10 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         }
     }
     if (series) std::fclose(series);
-    const auto atEnd = Blocks::Read();
+    const auto atEnd = Blocks::Read(pages.get());
     const auto timings = service.TakeCommitTimings();
-    const auto moves = service.Journal().Head() - head;
+    const auto moves = (pages ? pages->MakeReport().moved : service.Journal().Head() - head);
+    if (pages) pages->SetPaused(true);
     service.SetStress(0);
     mover.Stop();
     if (steady) service.RemoveSource(steady.get());
@@ -679,12 +721,25 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     }
     const auto megabytes = [](double bytes) { return bytes / (1024.0 * 1024.0); };
     std::printf("\n%s, x%u, load %s, %u moves a batch, vsync %s: %llu frames in %.1f s, geometry at most %.0f MB\n", options.d3d12 ? "D3D12" : "Vulkan", options.scale,
-        options.stress ? "stress" : options.steady ? "steady" : options.mover ? "mover" : "off", options.moves, options.vsync ? "on" : "off", frame, Milliseconds(start) / 1000, megabytes(static_cast<double>(livePeak)));
+        options.ranges ? (options.steady ? "ranges, always" : options.mover ? "ranges" : "ranges, no moves") : options.stress ? "stress" : options.steady ? "steady" : options.mover ? "mover" : "off", options.moves, options.vsync ? "on" : "off", frame, Milliseconds(start) / 1000, megabytes(static_cast<double>(livePeak)));
     boundary.Print("frame boundary, every frame");
     boundaryMoving.Print("frame boundary, moves switched");
     frames.Print("frame");
     gaps.Print("from switch to switch");
     std::printf("  making and dropping buffers took %.1f s\n", churn / 1000);
+    commitSwitching.Print("pool commit that switches");
+    commitQueueing.Print("pool commit that queues");
+    const auto microseconds = [](const std::string& name, Figures& figures) {
+        if (figures.values.empty()) return;
+        std::ranges::sort(figures.values);
+        double sum = 0;
+        for (const double value : figures.values) sum += value;
+        const auto at = [&](double share) { return figures.values[static_cast<size_t>(share * static_cast<double>(figures.values.size() - 1))]; };
+        std::printf("  %-34s n %6zu  mean %7.2f  p50 %7.2f  p95 %7.2f  p99 %7.2f  max %7.0f us\n", name.c_str(), figures.values.size(), sum / static_cast<double>(figures.values.size()),
+            at(0.5), at(0.95), at(0.99), figures.values.back());
+    };
+    for (size_t i = 0; i < creating.size(); ++i) microseconds("a range with " + std::to_string(i * 10) + ",000 alive", creating[i]);
+    microseconds("its staging", uploading);
     const auto part = [](const char* name, const org::relocation::Service::CommitTimings::Part& value) {
         std::printf("  %-34s           mean %7.3f  p50 %7.3f  p95 %7.3f  p99 %7.3f  max %7.3f ms\n", name, value.average, value.p50, value.p95, value.p99, value.max);
     };
@@ -718,16 +773,46 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     // Every buffer left still holds its piece of the pattern.
     CHECK(device.WaitIdle() == rhi::Result::Ok);
     const auto readback = MakeBuffer(rhi::HeapType::Readback, kPatternBytes, "readback");
+    rhi::CommandAllocatorPtr readAllocator;
+    rhi::CommandListPtr readList;
+    rhi::TimelinePtr readDone;
+    uint64_t reads = 0;
+    if (pages) {
+        ENSURE(device.CreateTimeline(readDone, 0, "benchmark readback") == rhi::Result::Ok);
+        ENSURE(device.CreateCommandAllocator(rhi::QueueKind::Graphics, readAllocator) == rhi::Result::Ok);
+        ENSURE(device.CreateCommandList(rhi::QueueKind::Graphics, readAllocator.Get(), readList) == rhi::Result::Ok);
+        readList->End();
+        for (const auto& text : pages->MakeReport().Lines())
+            if (text.find("  page ") != 0) std::printf("  %s\n", text.c_str());
+    }
     uint64_t wrong = 0, checked = 0;
     std::vector<std::pair<uint32_t, uint64_t>> batch;
     uint64_t used = 0;
     const auto flush = [&] {
         if (batch.empty()) return;
+        if (pages) {
+            readAllocator->Recycle();
+            readList->Recycle(readAllocator.Get());
+            const rhi::GlobalBarrier full = rhi::FullMemoryBarrier();
+            readList->Barriers(rhi::BarrierBatch{.globals = {&full, 1}});
+            for (const auto& [item, at] : batch) {
+                const auto range = work.items[item].range->Current();
+                readList->CopyBufferRegion(readback->GetAPIResource().GetHandle(), at, range->Resource()->GetAPIResource().GetHandle(), range->Offset(), work.items[item].bytes);
+            }
+            readList->Barriers(rhi::BarrierBatch{.globals = {&full, 1}});
+            readList->End();
+            const rhi::CommandList lists[] = {readList.Get()};
+            const rhi::TimelinePoint signal{readDone->GetHandle(), ++reads};
+            rhi::SubmitDesc submit{};
+            submit.signals = {&signal, 1};
+            ENSURE(device.GetQueue(rhi::QueueKind::Graphics).Submit(lists, submit) == rhi::Result::Ok);
+            ENSURE(readDone->HostWait(reads) == rhi::Result::Ok);
+        }
         std::vector<org::ExternalClient::Access> accesses;
         accesses.push_back({readback.get(), {}, {rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}});
-        for (const auto& [item, at] : batch)
+        if (!pages) for (const auto& [item, at] : batch)
             accesses.push_back({work.items[item].buffer.get(), {}, {rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy}});
-        (void)client->Submit(static_cast<uint32_t>(graphics), accesses, [&](rhi::CommandList& list) {
+        if (!pages) (void)client->Submit(static_cast<uint32_t>(graphics), accesses, [&](rhi::CommandList& list) {
             for (const auto& [item, at] : batch)
                 list.CopyBufferRegion(readback->GetAPIResource().GetHandle(), at, work.items[item].buffer->GetAPIResource().GetHandle(), 0, work.items[item].bytes);
         }, {}, {}, {}, false);
@@ -749,7 +834,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         used = 0;
     };
     for (uint32_t i = 0; i < work.items.size(); ++i) {
-        if (!work.items[i].buffer) continue;
+        if (!work.items[i].buffer && !work.items[i].range) continue;
         if (used + work.items[i].bytes > kPatternBytes || batch.size() >= 2048) flush();
         batch.emplace_back(i, used);
         used += work.items[i].bytes;
@@ -764,6 +849,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     host.SetAsyncEpochs({});
     host.DestroyGraph();
     CHECK(checked && !wrong);
+    CHECK(!pages || !pages->Misses());
     CHECK(!timings.waits);
     return 0;
 }
@@ -785,7 +871,8 @@ int main(int argc, char** argv) {
             else if (name == "--backend") options.d3d12 = !std::strcmp(value, "d3d12");
             else if (name == "--seed") options.seed = static_cast<uint32_t>(std::atoi(value));
             else if (name == "--speed") options.speed = std::atof(value);
-            else if (name == "--layout") options.shared = !std::strcmp(value, "shared");
+            else if (name == "--layout") options.shared = !std::strcmp(value, "shared"), options.ranges = !std::strcmp(value, "ranges");
+            else if (name == "--check") options.check = std::atoi(value) != 0;
             else if (name == "--lives") options.mixedLives = !std::strcmp(value, "mixed");
             else if (name == "--order") options.freesLast = !std::strcmp(value, "game") ? kFreesLast : !std::strcmp(value, "frees") ? -1.0 : !std::strcmp(value, "allocs") ? 1.0 : std::atof(value) / 100.0;
             else if (name == "--settle") options.settle = std::atof(value);
