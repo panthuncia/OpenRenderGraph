@@ -255,9 +255,11 @@ private:
     // Lock-free MPSC intake: producers push, the submitter pops.
     EventQueue<PendingCopy, 1024> m_intake;
     // Owned by the submitter. The entry that ended the last batch because of a read/write hazard. It goes first in the
-    // next batch. The flag mirrors it for WaitIdle.
+    // next batch.
     std::optional<PendingCopy> m_carried;
-    std::atomic<bool> m_hasCarried{ false };
+    // For WaitIdle: set before the submitter takes an entry from the intake, cleared once it holds none, carried or in flight.
+    // One flag, because an entry moves between those places and a reader of several could miss it on the way.
+    std::atomic<bool> m_holdsEntries{ false };
 
     // Page lists are touched once per page (16 MB), never per upload.
     mutable std::mutex m_pageMutex;

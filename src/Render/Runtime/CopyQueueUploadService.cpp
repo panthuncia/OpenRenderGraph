@@ -735,7 +735,6 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 		if (m_carried) {
 			copy = std::move(*m_carried);
 			m_carried.reset();
-			m_hasCarried.store(false, std::memory_order_release);
 		} else {
 			if (!batch.copies.empty() && m_intake.Count() == 0) break;
 			if (!m_intake.Pop(copy)) break;
@@ -748,7 +747,6 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 				(!copy.textureCopies.empty() && written.contains(copy.destination.get())) ||
 				moving(copy.destination) || moving(copy.source))) {
 			m_carried = std::move(copy);
-			m_hasCarried.store(true, std::memory_order_release);
 			break;
 		}
 		if (copy.ticket) {
@@ -1056,6 +1054,7 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			while (m_inFlight.size() < m_config.maxInFlightBatches &&
 				(m_intake.Count() != 0 || m_carried) && !stopToken.stop_requested()) {
 				Batch batch;
+				m_holdsEntries.store(true, std::memory_order_release);
 				if (!CollectBatch(batch)) break;
 				if (RecordAndSubmit(batch)) {
 					m_inFlight.push_back(std::move(batch));
@@ -1066,8 +1065,9 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			const bool pagesHeld = RetirePages();
 			// A wanted page came back, or none is held any more.
 			if (!pagesHeld) m_pageWanted.store(false, std::memory_order_release);
-			if (m_inFlight.empty() && m_intake.Count() == 0 && !m_carried) {
-				NotifyIdle();
+			if (m_inFlight.empty() && !m_carried) {
+				m_holdsEntries.store(false, std::memory_order_release);
+				if (m_intake.Count() == 0) NotifyIdle();
 			}
 			if (stopToken.stop_requested() && m_inFlight.empty()) break;
 			if (submittedAny) continue;
@@ -1102,8 +1102,8 @@ bool CopyQueueUploadService::WaitIdle(uint32_t timeoutMs) {
 	if (!Initialized()) return true;
 	std::unique_lock lock(m_idleMutex);
 	const auto idle = [this] {
-		return m_intake.Count() == 0 && !m_hasCarried.load(std::memory_order_acquire) &&
-			m_inFlightCount.load(std::memory_order_acquire) == 0;
+		// The intake first: an entry leaves it only after the flag is set.
+		return m_intake.Count() == 0 && !m_holdsEntries.load(std::memory_order_acquire);
 	};
 	if (idle()) return true;
 	// Counted before the wake: the submitter then waits on the GPU for the batches in flight.
@@ -1151,7 +1151,6 @@ void CopyQueueUploadService::Cleanup() {
 		if (m_carried->ticket) m_carried->ticket->Cancel();
 		if (m_carried->page) m_carried->page->pendingRegions.fetch_sub(1, std::memory_order_acq_rel);
 		m_carried.reset();
-		m_hasCarried.store(false, std::memory_order_release);
 	}
 	PendingCopy copy;
 	while (m_intake.Pop(copy)) {
@@ -1161,6 +1160,7 @@ void CopyQueueUploadService::Cleanup() {
 	for (auto& batch : m_inFlight) FinishBatch(batch, true);
 	m_inFlight.clear();
 	m_inFlightCount.store(0, std::memory_order_release);
+	m_holdsEntries.store(false, std::memory_order_release);
 	if (m_timeline && *m_timeline) {
 		const auto last = m_lastSubmittedValue.load(std::memory_order_acquire);
 		if (last != 0) (void)(*m_timeline)->HostWait(last);
