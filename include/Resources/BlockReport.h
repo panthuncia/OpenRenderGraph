@@ -153,6 +153,7 @@ struct BlockReport {
     uint64_t budgetBytes = 0, usageBytes = 0;
     uint64_t unknownBytes = 0;     // of what has a keeper nobody named
     double oldestLeftSeconds = 0;  // the longest that a version left behind has been kept
+    std::vector<std::string> ranges;  // the range pool's own report (RangePool::Report), whose pages are in no block
     double stillMilliseconds = 0;  // the host's threads held still
     double readMilliseconds = 0;   // of them, with frees waiting
     double planMilliseconds = 0;

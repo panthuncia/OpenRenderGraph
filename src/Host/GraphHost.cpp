@@ -42,6 +42,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/BlockReport.h"
 #include "Resources/Mover.h"
+#include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
 #include "../Render/RenderGraph/AliasPacking.h"
@@ -2336,7 +2337,8 @@ size_t GraphHost::Impl::CommitRelocationsNow() {
 			};
 		}
 		const auto superseded = BackingVersion::SupersededSerial();
-		const auto committed = relocation::Service::Get().Commit(context);
+		auto committed = relocation::Service::Get().Commit(context);
+		if (auto* ranges = RangePool::Active()) committed += ranges->Commit(context);
 		// The host's thread lets go of what the moves left behind (DropSuperseded), though nothing else may wake it.
 		if (m_async && BackingVersion::SupersededSerial() != superseded) (void)m_async->completionWake->Notify();
 		return committed;

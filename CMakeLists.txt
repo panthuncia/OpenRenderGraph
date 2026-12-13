@@ -201,6 +201,9 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/BlockReport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/BlockReport.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Mover.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/RangePool.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/RangeCompactor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RangePool.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/DrainPlan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/include/Resources/DrainPlan.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
@@ -564,6 +567,26 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             endif()
         endforeach()
     endif()
+    # The range pool on a device: sizes, uploads, when ranges and pages go, moves, and their end at every moment.
+    add_executable(OpenRenderGraphRangePoolTests tests/RangePoolTests.cpp)
+    target_compile_definitions(OpenRenderGraphRangePoolTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(OpenRenderGraphRangePoolTests PRIVATE src/include)
+    if(MSVC)
+        target_compile_options(OpenRenderGraphRangePoolTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE OpenRenderGraph BasicRHI::BasicRHI)
+    if(BASICRHI_ENABLE_STREAMLINE)
+        target_sources(OpenRenderGraphRangePoolTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+        if(TARGET Streamline::headers)
+            target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE Streamline::headers)
+        endif()
+    endif()
+    if(TARGET Pix::headers)
+        target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+    endif()
+    add_test(NAME OpenRenderGraphRangePoolTests COMMAND OpenRenderGraphRangePoolTests)
+    add_test(NAME OpenRenderGraphRangePoolTestsD3D12 COMMAND OpenRenderGraphRangePoolTests --backend d3d12)
+    set_tests_properties(OpenRenderGraphRangePoolTests OpenRenderGraphRangePoolTestsD3D12 PROPERTIES SKIP_RETURN_CODE 77)
     # What moving buffers costs a frame, on a real device with a window. Run by hand.
     add_executable(OpenRenderGraphMoverBenchmark tests/MoverBenchmark.cpp)
     target_compile_definitions(OpenRenderGraphMoverBenchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

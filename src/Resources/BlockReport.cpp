@@ -16,6 +16,7 @@
 #include "Resources/AllocationRelease.h"
 #include "Resources/BackedResource.h"
 #include "Resources/Mover.h"
+#include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "Resources/Resource.h"
 
@@ -293,6 +294,7 @@ BlockReport ReadBlocks(Keepers& keepers) {
     allocator->GetBudget(&local, &nonLocal);
     report.budgetBytes = local.budgetBytes;
     report.usageBytes = local.usageBytes;
+    if (const auto* pool = RangePool::Active()) report.ranges = pool->MakeReport().Lines();
     return std::move(report);
 }
 
@@ -502,6 +504,7 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
                                 "the host held still {:.2f} ms, frees waited {:.2f} ms, planned in {:.2f} ms",
         blocks.size(), Megabytes(bytes), Megabytes(used), Megabytes(idle), Megabytes(usageBytes), Megabytes(budgetBytes), stillMilliseconds,
         readMilliseconds, planMilliseconds));
+    lines.insert(lines.end(), ranges.begin(), ranges.end());
     const auto released = [](const Released& value) { return fmt::format("{} ({:.0f} MB)", value.blocks, Megabytes(value.bytes)); };
     lines.push_back(fmt::format("blocks that moves would release: {} today; {} if everything written could move; {} if what was left behind were let go; "
                                 "{} if idle storage were trimmed; {} if everything could. Empty already: {}",

@@ -5,6 +5,7 @@
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/ECSManager.h"
 #include "Managers/Singletons/UploadManager.h"
+#include "Resources/RangePool.h"
 
 namespace org::runtime {
 
@@ -26,6 +27,7 @@ void ShutdownRuntimeDevice() noexcept
 	// - Releasing descriptor owners can enqueue another wave of backing releases.
 	// - The upload manager's pages and copy queue go first.
 	//   Left to static destruction, they would outlive the device and wait on its destroyed timelines.
+	if (auto* ranges = RangePool::Active()) ranges->Close();
 	UploadManager::GetInstance().Cleanup();
 	DeletionManager::GetInstance().DrainAll();
 	DescriptorHeapManager::GetInstance().Cleanup();

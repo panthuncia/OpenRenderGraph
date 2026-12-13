@@ -5,7 +5,7 @@
 // - The orders that a wrong protocol fails in, each played through step by step.
 // - Which size goes where, up to sizes that wrap 32 bits.
 
-#include "../src/Resources/RangeAppend.h"
+#include "../src/include/Resources/RangeAppend.h"
 #include "TestSupport.h"
 
 #include <algorithm>

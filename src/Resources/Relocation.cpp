@@ -25,6 +25,7 @@
 #include "Resources/GPUBacking/GPUTextureBacking.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
 #include "Resources/PixelBuffer.h"
+#include "Resources/QueuePoints.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Resources/RelocationHold.h"
@@ -389,22 +390,6 @@ struct Service::Candidates {
     }
 };
 
-// Makes every queue the graphs use wait for the points before its next work. False when one of them could not.
-static bool SubmitWaits(std::span<const rhi::Queue> queues, std::span<const rhi::TimelinePoint> waits) {
-    if (waits.empty()) return true;
-    bool every = true;
-    for (auto queue : queues) {
-        if (!queue) continue;
-        rhi::SubmitDesc submit{};
-        submit.waits = {waits.data(), static_cast<uint32_t>(waits.size())};
-        if (const auto result = queue.Submit({}, submit); result != rhi::Result::Ok) {
-            every = false;
-            spdlog::error("ORG relocation: a queue's wait for moved resources ({} points) failed: {}", waits.size(), rhi::ResultName(result));
-        }
-    }
-    return every;
-}
-
 static bool HasReadyPoint(const Relocation& relocation) noexcept { return relocation.ready.timeline.IsValid() && relocation.ready.value; }
 
 // A move another API made, which it cannot take back: the resource's contents are in the new storage only.
@@ -412,13 +397,6 @@ static bool MustFollow(const Relocation& relocation) noexcept { return relocatio
 
 static std::shared_ptr<const BackingVersion> VersionOf(const std::shared_ptr<Resource>& resource) {
     return resource ? CaptureBackingVersion(*resource) : nullptr;
-}
-
-// The progress (everything submitted so far) of the queue the relocation submission runs on (copySlot, the graphics queue),
-// from the commit's queues, which are in slot order. It lives with the device, unlike the client's timeline.
-static rhi::QueueProgress QueueProgressOf(std::span<const rhi::Queue> queues, uint32_t copySlot) noexcept {
-    if (copySlot >= queues.size() || !queues[copySlot]) return {};
-    return queues[copySlot].Progress();
 }
 
 // Poisoning (SetPoison). Owner thread.
