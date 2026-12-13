@@ -344,8 +344,9 @@ private:
     void PostponeForeign(Relocation& relocation, IgnoreReason reason);
     void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
     // Owner thread. Switches a resource to its new backing in place, with the journal entry. `left` is its current version. What the
-    // relocation is done with stays in it. False with why when it did not switch.
-    bool SwitchInPlace(Relocation& relocation, std::shared_ptr<const BackingVersion> left, IgnoreReason& why);
+    // relocation is done with stays in it. False with why when it did not switch. timesUnsealed: the record's count when the copy was
+    // queued. A resource written since is not moved. Null for a move without such a count.
+    bool SwitchInPlace(Relocation& relocation, std::shared_ptr<const BackingVersion> left, const uint32_t* timesUnsealed, IgnoreReason& why);
     // Owner thread. The re-version at `index`: its owner takes the new resource, and the journal names both. False when it did not.
     bool AdoptReversion(Batch& batch, size_t index);
     // Owner thread, at the start of a commit: the foreign moves earlier commits had to leave. Returns how many were adopted.

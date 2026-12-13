@@ -173,6 +173,12 @@ struct RetiredParts {
           copyTarget(std::move(relocation.copyTarget)), retired(std::move(relocation.retired)), read(std::move(version)) {}
 };
 
+// Ends a resource's switch whatever ends the scope: the uploader waits for that end.
+struct Switching {
+    Resource& resource;
+    ~Switching() { resource.EndRelocation(); }
+};
+
 // One frontier for all of them: taking one is a lock and a look at every queue.
 void Retire(std::vector<RetiredParts>&& parts) {
     if (!parts.empty()) DescriptorHeapManager::GetInstance().RetireRelocated(std::make_shared<std::vector<RetiredParts>>(std::move(parts)));
@@ -1054,7 +1060,7 @@ void Service::LogVerification() noexcept {
     }
 }
 
-bool Service::SwitchInPlace(Relocation& relocation, std::shared_ptr<const BackingVersion> left, IgnoreReason& why) {
+bool Service::SwitchInPlace(Relocation& relocation, std::shared_ptr<const BackingVersion> left, const uint32_t* timesUnsealed, IgnoreReason& why) {
     uint64_t from = 0;
     bool adopted = false;
     auto* owner = dynamic_cast<BackingVersionOwner*>(relocation.resource.get());
@@ -1073,6 +1079,7 @@ bool Service::SwitchInPlace(Relocation& relocation, std::shared_ptr<const Backin
         // Made now if nobody captured it, so it owns what the switch takes away from the resource.
         if (!left && owner) left = owner->CaptureBackingVersion();
         if (!left) why = IgnoreReason::Unsupported;
+        else if (timesUnsealed && (!leftRecord || leftRecord->TimesUnsealed() != *timesUnsealed)) why = IgnoreReason::Written;
         else if (relocation.source == Source::External || !leftRecord || MayMove(leftRecord, &why)) adopted = Adopt(relocation, from, why);
     } catch (const std::exception& error) {
         spdlog::error("ORG relocation: moving '{}' failed: {}", relocation.resource->GetName(), error.what());
@@ -1129,12 +1136,16 @@ size_t Service::AdoptForeignWaiting(const CommitContext& context) {
     if (!SubmitWaits(context.queues, waits)) return 0;
     size_t adopted = 0;
     std::vector<RetiredParts> parts;
+    parts.reserve(m_foreignWaiting.size());
+    m_left.reserve(m_left.size() + m_foreignWaiting.size());
     std::erase_if(m_foreignWaiting, [&](Relocation& relocation) {
         if (!relocation.resource->QueueMove() || !relocation.resource->TryBeginRelocation()) return false;
-        IgnoreReason why = IgnoreReason::Failed;
-        if (SwitchInPlace(relocation, nullptr, why)) ++adopted;
-        else detail::NoteIgnored(why);
-        relocation.resource->EndRelocation();
+        {
+            const Switching switching{*relocation.resource};
+            IgnoreReason why = IgnoreReason::Failed;
+            if (SwitchInPlace(relocation, nullptr, nullptr, why)) ++adopted;
+            else detail::NoteIgnored(why);
+        }
         parts.emplace_back(relocation);
         return true;
     });
@@ -1281,6 +1292,28 @@ bool Service::AdoptReversion(Batch& batch, size_t index) {
 
 size_t Service::SwitchBatch(Batch& batch) {
     BT_ZONE_SCOPE("ORG.Relocation.Switch");
+    // The sources learn what became of their moves, also when the switch fails: the moves it didn't come to didn't happen.
+    struct Tell {
+        Service& service;
+        Batch& batch;
+        size_t next = 0;  // the first move not done with
+        ~Tell() {
+            for (; next < batch.moves.size(); ++next) {
+                if (next < batch.standing.size()) {
+                    if (batch.standing[next].marked) service.m_underWay.erase(batch.moves[next].resourceID);
+                    batch.Refuse(next, IgnoreReason::Failed);
+                } else {
+                    batch.moves[next].skipped = true;
+                }
+            }
+            for (const auto& entry : batch.polled)
+                try {
+                    entry.source->EndCommit(std::span<Relocation>(batch.moves.data() + entry.first, entry.last - entry.first));
+                } catch (const std::exception& error) {
+                    spdlog::error("ORG relocation: a source failed on the end of its moves: {}", error.what());
+                }
+        }
+    } tell{*this, batch};
     batch.standing.resize(batch.moves.size());
     batch.taken.reset();  // it holds the resources too
     if (batch.timerSlot < GpuTimer::kSlots) m_gpuTimer->Submitted(batch.timerSlot, batch.progress);
@@ -1288,8 +1321,10 @@ size_t Service::SwitchBatch(Batch& batch) {
         if (copy.leftOut) batch.Refuse(copy.move, IgnoreReason::Held);
     std::vector<RetiredParts> parts;
     parts.reserve(batch.moves.size());
+    m_left.reserve(m_left.size() + batch.moves.size());
     size_t switched = 0;
     for (size_t i = 0; i < batch.moves.size(); ++i) {
+        tell.next = i;
         auto& relocation = batch.moves[i];
         auto& standing = batch.standing[i];
         IgnoreReason why = IgnoreReason::Count;
@@ -1305,21 +1340,22 @@ size_t Service::SwitchBatch(Batch& batch) {
         } else if (standing.live) {
             // From here to the end of the switch, whoever comes to hold the resource takes neither backing.
             bool adopted = false;
-            why = IgnoreReason::Written;
-            if (!standing.record || standing.record->TimesUnsealed() == standing.timesUnsealed) {
-                if (relocation.adopt) {
+            {
+                const Switching switching{*relocation.resource};
+                if (!relocation.adopt) {
+                    why = IgnoreReason::Failed;
+                    adopted = SwitchInPlace(relocation, standing.read, standing.record ? &standing.timesUnsealed : nullptr, why);
+                } else if (standing.record && standing.record->TimesUnsealed() != standing.timesUnsealed) {
+                    why = IgnoreReason::Written;
+                } else {
                     why = IgnoreReason::Stale;
                     try {
                         adopted = AdoptReversion(batch, i);
                     } catch (const std::exception& error) {
                         spdlog::error("ORG relocation: re-versioning '{}' failed: {}", relocation.resource->GetName(), error.what());
                     }
-                } else {
-                    why = IgnoreReason::Failed;
-                    adopted = SwitchInPlace(relocation, standing.read, why);
                 }
             }
-            relocation.resource->EndRelocation();
             if (adopted) {
                 ++switched;
                 why = IgnoreReason::Count;
@@ -1342,11 +1378,9 @@ size_t Service::SwitchBatch(Batch& batch) {
         }
         parts.emplace_back(relocation, std::move(standing.read));
     }
+    tell.next = batch.moves.size();
     // The frontier taken here covers the copies, which were submitted before.
     Retire(std::move(parts));
-    // The sources learn what became of their moves.
-    for (const auto& entry : batch.polled)
-        entry.source->EndCommit(std::span<Relocation>(batch.moves.data() + entry.first, entry.last - entry.first));
     detail::NoteJournalHead(m_journal.Head());
     basic_telemetry::AddCounter("ORG.Relocation.Moved", static_cast<int64_t>(switched));
     if (batch.submitMs > 0) m_timings->submit.Add(batch.submitMs);
@@ -1406,15 +1440,17 @@ size_t Service::Commit(const CommitContext& context) {
         const auto pollStart = Clock::now();
         for (const auto& source : sources) source->BeginCommit();
         for (const auto& source : sources) {
-            const size_t first = pending.size();
+            // Named before it gives anything out, so it hears about every move it gave, whatever fails below.
+            batch.polled.push_back({source, pending.size(), pending.size()});
             for (;;) {
                 const size_t base = pending.size();
                 pending.resize(base + kPollBatch);
                 const size_t written = (std::min)(source->Poll(std::span<Relocation>(pending.data() + base, kPollBatch)), kPollBatch);
                 pending.resize(base + written);
+                batch.polled.back().last = pending.size();
                 if (written < kPollBatch) break;
             }
-            if (pending.size() > first) batch.polled.push_back({source, first, pending.size()});
+            if (batch.polled.back().first == batch.polled.back().last) batch.polled.pop_back();
         }
         if (const auto stress = Stress()) MakeStressRelocations(stress, pending);
         pollMs = MsSince(pollStart);
@@ -1447,6 +1483,14 @@ size_t Service::Commit(const CommitContext& context) {
                         NoteOverlapMiss("a commit runs with {} submissions held ahead of it{}", std::to_string(ahead));
             }
             const auto queueStart = Clock::now();
+            const auto enqueue = [&] {
+                try {
+                    return context.enqueue([this, &batch] { RunBatch(batch); });
+                } catch (const std::exception& error) {
+                    spdlog::error("ORG relocation: queuing a batch failed: {}", error.what());
+                    return false;
+                }
+            };
             CheckMoves(batch);
             queued = batch.copies.size();
             // From here it is in m_batches until it switched. The closure below uses it meanwhile.
@@ -1455,7 +1499,7 @@ size_t Service::Commit(const CommitContext& context) {
                 batch.state.store(Batch::State::Submitted, std::memory_order_release);
             } else if (now) {
                 RunBatch(batch);
-            } else if (batch.state.store(Batch::State::Queued, std::memory_order_release); !context.enqueue([this, &batch] { RunBatch(batch); })) {
+            } else if (batch.state.store(Batch::State::Queued, std::memory_order_release); !enqueue()) {
                 for (size_t i = 0; i < batch.moves.size(); ++i) batch.Refuse(i, IgnoreReason::Busy);
                 queued = 0;
                 batch.state.store(Batch::State::Submitted, std::memory_order_release);
