@@ -102,6 +102,8 @@ bool WaitTicket(const std::shared_ptr<org::TrackedUploadTicket>& ticket, org::Tr
         if (state == org::TrackedUploadTicketState::Completed) (void)ticket->Complete();
         const auto current = ticket->state.load(std::memory_order_acquire);
         if (current == state) return true;
+        // A short copy can complete between two looks.
+        if (state == org::TrackedUploadTicketState::Submitted && current == org::TrackedUploadTicketState::Completed) return true;
         if (current == org::TrackedUploadTicketState::Cancelled) return state == org::TrackedUploadTicketState::Cancelled;
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
