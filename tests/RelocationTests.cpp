@@ -18,10 +18,13 @@
 #include "Render/Runtime/Deleter.h"
 #include "Render/Runtime/StagedUploadBatch.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
+#include "OpenRenderGraph/DeviceMemory.h"
 #include "Resources/BackedResource.h"
+#include "Resources/BlockReport.h"
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Resources/ExternalBufferResource.h"
+#include "Resources/Mover.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Relocation.h"
 #include "Resources/RelocationHold.h"
@@ -29,6 +32,7 @@
 #include "TestSupport.h"
 #include "rhi_helpers.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -609,6 +613,194 @@ int RunStagedUpload(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     if (!run.Exact()) std::fprintf(stderr, "staged upload: read %#x, expected %#x\n", run.read, run.expected);
     CHECK(run.Exact() && waited);
     CHECK(device.WaitIdle() == rhi::Result::Ok);
+    return 0;
+}
+
+void LetGo(org::Runtime& runtime);
+
+using org::relocation::BlockReport;
+// The allocation of that name in the report, and its block. Null without one.
+struct Found {
+    const BlockReport::Resident* resident = nullptr;
+    size_t block = SIZE_MAX;
+    explicit operator bool() const { return resident != nullptr; }
+    bool KeptBy(std::string_view who) const {
+        return resident && std::ranges::any_of(resident->keepers, [&](const auto& keeper) { return keeper.who.find(who) != std::string::npos; });
+    }
+};
+Found Find(const BlockReport& report, std::string_view name) {
+    for (size_t block = 0; block < report.blocks.size(); ++block)
+        for (const auto& resident : report.blocks[block].residents)
+            if (resident.name == name) return {&resident, block};
+    return {};
+}
+void Print(const BlockReport& report) {
+    for (const auto& line : report.Lines()) std::fprintf(stderr, "  %s\n", line.c_str());
+}
+
+// An old version of the history that only sleeping recordings keep: the report names them, and no keeper stays unnamed.
+int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions) {
+    SourceScope source;
+    Scene scene(device, runtime, {.revisions = revisions, .reuse = true, .touch = Touch::CopyOnGraphics});
+    auto first = scene.history.Current();
+    std::shared_ptr<const org::GraphHost::EpochRecording> recording;
+    if (revisions) {
+        recording = scene.Record(first);
+        CHECK(recording);
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK(scene.Run(recording).ran);
+        scene.RunTouch();
+        scene.Seal();
+    }
+    {
+        const auto report = scene.host.ReportBlocks();
+        const auto current = Find(report, "history.a");
+        CHECK(current && current.resident->stays == BlockReport::Stays::Written && current.resident->keepers.empty());
+    }
+    source->offers.push_back(MakeMove(scene.history, scene.history.Make("history.b"), false));
+    first.reset();
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    // The source lets go of the resource the move left.
+    source->results.clear();
+    // The epoch that only reads the history stops. Its ticket prepared ahead bound the old memory.
+    for (int i = 0; i < 3; ++i) {
+        if (revisions) scene.RunTouch();
+        scene.Seal();
+        LetGo(*runtime);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto report = scene.host.ReportBlocks();
+    const auto old = Find(report, "history.a");
+    const bool named = old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
+        && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "epoch 1's next run (not run for");
+    if (!named) Print(report);
+    CHECK(named);
+    CHECK(report.ifAll.blocks >= report.now.blocks && report.oldestLeftSeconds > 0);
+    return 0;
+}
+
+// Blocks shaped like a game's: full ones, sparse ones, and in each sparse one something else that keeps it. The report names what does,
+// and says what would be released. Then the mover and the pool do as it said, and the blocks go.
+int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    using Stays = BlockReport::Stays;
+    using Fate = BlockReport::Fate;
+    constexpr uint64_t kSize = 4ull << 20;
+    const auto make = [&](org::MemoryGroup group) {
+        auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kSize);
+        buffer->SetMemoryGroup(group);
+        buffer->Materialize();
+        Backed(buffer).SetRelocationClass(org::relocation::Class::Written);
+        Backed(buffer).NoteRelocationOwner();
+        return buffer;
+    };
+    enum Block { Full, Geometry, Window, Pinned, Cache, Handle, kBlocks };
+    // Fills blocks of the allocator's own until enough of them hold nothing else. Their sizes and their order are the allocator's to
+    // choose, so the report says which buffer lies where.
+    std::array<std::vector<std::shared_ptr<org::Buffer>>, kBlocks> buffers;
+    {
+        std::vector<std::shared_ptr<org::Buffer>> made;
+        std::vector<std::vector<std::shared_ptr<org::Buffer>>> full;
+        while (full.size() < kBlocks && made.size() < 256) {
+            const auto label = "family " + std::to_string(made.size() / 8);
+            rhi::ma::AllocationOwnerScope scope(label.c_str());
+            for (int i = 0; i < 8; ++i) {
+                made.push_back(make(org::MemoryGroup::Default));
+                made.back()->SetName("w" + std::to_string(made.size() - 1));
+            }
+            full.clear();
+            for (const auto& block : scene.host.ReportBlocks().blocks) {
+                if (block.used != block.size || block.residents.size() < 8) continue;
+                auto& ours = full.emplace_back();
+                for (const auto& resident : block.residents)
+                    for (const auto& buffer : made)
+                        if (buffer->GetName() == resident.name) ours.push_back(buffer);
+                if (ours.size() != block.residents.size()) full.pop_back();
+            }
+        }
+        CHECK(full.size() == kBlocks);
+        constexpr std::array<size_t, kBlocks> kKept{5, 2, 1, 1, 1, 1};
+        for (size_t block = 0; block < kBlocks; ++block) {
+            buffers[block].assign(full[block].begin(), full[block].begin() + kKept[block]);
+            for (size_t i = 0; i < buffers[block].size(); ++i) buffers[block][i]->SetName("w" + std::to_string(block) + "." + std::to_string(i));
+        }
+    }
+    // No move can take these two, whatever their class.
+    const auto perFrame = make(org::MemoryGroup::PerFrame);
+    perFrame->SetName("per frame");
+    Backed(perFrame).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto immutable = make(org::MemoryGroup::Default);
+    immutable->SetName("immutable");
+    immutable->SetGraphOwnership(org::Resource::GraphOwnership::ExternalImmutableShaderResource);
+    LetGo(*runtime);
+    scene.Seal();
+    LetGo(*runtime);
+    for (const auto block : {Window, Cache, Handle}) Backed(buffers[block][0]).SetRelocationClass(org::relocation::Class::ReadOnly);
+    Backed(buffers[Pinned][0]).SetRelocationClass(org::relocation::Class::Pinned);
+    auto upload = org::relocation::Hold(buffers[Window][0], org::relocation::HoldReason::Upload);
+    const auto handle = org::relocation::Hold(buffers[Handle][0], org::relocation::HoldReason::NativeHandle);
+    const org::relocation::KeeperListing pool([&](org::relocation::Keepers& keepers) {
+        if (!buffers[Cache].empty()) keepers.Add("the window pool", *buffers[Cache][0], org::relocation::Keep::Idle);
+    });
+
+    const auto check = [&](const BlockReport& report) -> int {
+        std::array<Found, kBlocks> found;
+        for (size_t block = 0; block < kBlocks; ++block) {
+            found[block] = Find(report, "w" + std::to_string(block) + ".0");
+            CHECK(found[block] && report.FamilyOf(*found[block].resident).name.starts_with("family "));
+            for (size_t other = 0; other < block; ++other) CHECK(found[other].block != found[block].block);
+        }
+        CHECK(found[Window].resident->stays == Stays::Held && found[Window].resident->holds[static_cast<size_t>(org::relocation::HoldReason::Upload)] == 1);
+        CHECK(report.blocks[found[Window].block].now == Fate::Released);
+        CHECK(found[Pinned].resident->stays == Stays::Pinned && report.blocks[found[Pinned].block].ifWritten == Fate::Blocked);
+        CHECK(found[Handle].resident->stays == Stays::NativeHandle && report.blocks[found[Handle].block].ifWritten == Fate::Blocked);
+        CHECK(found[Cache].resident->stays == Stays::Idle && found[Cache].KeptBy("the window pool"));
+        CHECK(report.ifIdleTrimmed.blocks == report.now.blocks + 1);
+        CHECK(found[Geometry].resident->stays == Stays::Written && report.blocks[found[Geometry].block].now == Fate::Blocked);
+        CHECK(report.blocks[found[Geometry].block].ifWritten == Fate::Released && report.FamilyOf(*found[Geometry].resident).releasedIfWritten == 1);
+        const auto frame = Find(report, "per frame"), fixed = Find(report, "immutable");
+        CHECK(frame && frame.resident->stays == Stays::Pinned);
+        CHECK(fixed && fixed.resident->stays == Stays::NoWay);
+        return 0;
+    };
+    const auto report = scene.host.ReportBlocks();
+    const int line = check(report);
+    if (line) Print(report);
+    std::printf("block report: the host held still %.2f ms, frees waited %.2f ms, planned in %.2f ms\n", report.stillMilliseconds, report.readMilliseconds,
+        report.planMilliseconds);
+    if (line) return line;
+
+    // The upload ends, the pool lets its storage go, and the window moves.
+    upload.Reset();
+    const auto released = report.ifIdleTrimmed.bytes;
+    CHECK(released == report.blocks[Find(report, "w2.0").block].size + report.blocks[Find(report, "w4.0").block].size);
+    const auto poolBytes = [](const BlockReport& from) {
+        uint64_t bytes = 0;
+        const auto pool = from.blocks[Find(from, "w0.0").block].pool;
+        for (const auto& block : from.blocks)
+            if (block.pool == pool && !block.residents.empty()) bytes += block.size;
+        return bytes;
+    };
+    const auto before = poolBytes(report);
+    buffers[Cache].clear();
+    const auto generation = Backed(buffers[Window][0]).GetBackingGeneration();
+    auto& mover = org::relocation::Mover::Get();
+    mover.Start({.periodMilliseconds = 10, .minSlackBytes = 0, .minSlackFraction = 0, .moveBuffers = true});
+    uint64_t after = before;
+    for (int i = 0; i < 200 && after + released > before; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        scene.Seal();
+        LetGo(*runtime);
+        rhi::ma::ReleasedBlocks trimmed;
+        (void)org::memory::ReleaseEmptyBlocks(rhi::MemorySegmentGroup::Local, trimmed);
+        after = poolBytes(scene.host.ReportBlocks());
+    }
+    mover.Stop();
+    if (after + released != before) Print(scene.host.ReportBlocks());
+    CHECK(Backed(buffers[Window][0]).GetBackingGeneration() != generation && after + released == before);
     return 0;
 }
 
@@ -1468,6 +1660,9 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("work outside the graphs, dropped", [&] { return RunOutsideWork(device, runtime, true); });
     run("work outside the graphs, recorded during a move", [&] { return RunLateOutsideWork(device, runtime); });
     run("bytes staged before a boundary", [&] { return RunStagedUpload(device, runtime); });
+    run("a report names a sleeping live epoch", [&] { return RunReportDormant(device, runtime, false); });
+    run("a report names a sleeping revision's recordings", [&] { return RunReportDormant(device, runtime, true); });
+    run("a report of a game's blocks, and what it foretold", [&] { return RunReportWorkload(device, runtime); });
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
