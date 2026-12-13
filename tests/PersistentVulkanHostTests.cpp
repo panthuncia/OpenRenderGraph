@@ -75,6 +75,7 @@ struct HostDevice {
 	VkDevice device = VK_NULL_HANDLE;
 	VkQueue queue = VK_NULL_HANDLE;
 	VkQueue spare = VK_NULL_HANDLE;  // A second queue of the family, if it has one. It is offered to BasicRHI as a spare queue.
+	VkQueue uploads = VK_NULL_HANDLE;  // A third one, which the relocation tests give the uploader.
 	uint32_t family = 0;
 	std::vector<const char*> extensions;
 	VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -181,10 +182,10 @@ int CreateHostDevice(HostDevice& host) {
 	host.features.pNext = &host.vulkan12;
 	host.vulkan12.pNext = &host.vulkan13;
 	host.vulkan13.pNext = host.bufferModel ? static_cast<void*>(&host.descriptorBuffer) : &host.descriptorHeap;
-	const float priorities[2] = {1.0f, 1.0f};
+	const float priorities[3] = {1.0f, 1.0f, 1.0f};
 	VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	qci.queueFamilyIndex = host.family;
-	qci.queueCount = host.family < familyCount && families[host.family].queueCount > 1 ? 2u : 1u;
+	qci.queueCount = host.family < familyCount ? (std::min)(families[host.family].queueCount, 3u) : 1u;
 	qci.pQueuePriorities = priorities;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
 	dci.pNext = &host.features;
@@ -197,6 +198,8 @@ int CreateHostDevice(HostDevice& host) {
 	vkGetDeviceQueue(host.device, host.family, 0, &host.queue);
 	if (qci.queueCount > 1)
 		vkGetDeviceQueue(host.device, host.family, 1, &host.spare);
+	if (qci.queueCount > 2)
+		vkGetDeviceQueue(host.device, host.family, 2, &host.uploads);
 	return 0;
 }
 
@@ -807,7 +810,7 @@ static int Run(int argc, char** argv) {
 		info.enabledFeatureChain = &host.features;
 		info.queues[0] = {host.queue, host.family, 0};
 		const bool spareQueue = host.spare != VK_NULL_HANDLE;
-		const rhi::vulkan::AdoptedQueue spare{host.spare, host.family, 1};
+		const rhi::vulkan::AdoptedQueue spare{host.spare, host.family, 1}, uploads{host.uploads, host.family, 2};
 		if (stream) {
 			if (!host.spare) {
 				std::puts("SKIP: stream needs a second queue in the family");
@@ -816,6 +819,10 @@ static int Run(int argc, char** argv) {
 			info.queues[1] = spare;  // the compute queue
 		} else if ((arena || relocation) && host.spare) {
 			info.queues[1] = spare;  // the compute queue
+			if (relocation && host.uploads) {
+				info.spareQueues = &uploads;  // the uploader's own
+				info.spareQueueCount = 1;
+			}
 		} else if (host.spare) {
 			info.spareQueues = &spare;
 			info.spareQueueCount = 1;

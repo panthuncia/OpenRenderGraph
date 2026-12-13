@@ -1369,8 +1369,188 @@ int RunUploadRoutes(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     return 0;
 }
 
-// Every boundary moves sealed buffers on a host with a submission thread, while two other threads write some of them and take the
-// handles of others for good. No write is lost, and a handle handed out stays the buffer's.
+// Uploads one value into a whole buffer through the copy-queue uploader's thread.
+std::shared_ptr<org::TrackedUploadTicket> Stream(org::runtime::IUploadService& uploads, const std::shared_ptr<org::Buffer>& buffer, uint32_t value) {
+    std::array<uint32_t, kCount> words;
+    words.fill(value);
+    const org::StreamingUploadSegment segment{words.data(), kBytes};
+    return uploads.QueueTrackedStreamingUploadSegments({&segment, 1}, kBytes, {buffer, org::WorkerOwnedDestination::Ownership::PooledBackingLease});
+}
+bool WaitFor(const std::shared_ptr<org::TrackedUploadTicket>& ticket) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (ticket && std::chrono::steady_clock::now() < deadline) {
+        (void)ticket->Complete();
+        const auto state = ticket->state.load(std::memory_order_acquire);
+        if (state == org::TrackedUploadTicketState::Completed) return true;
+        if (state == org::TrackedUploadTicketState::Cancelled) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return false;
+}
+
+// A move switched while its copy still waits on the graphics queue, which waits for an upload queued later. Uploads on the copy
+// queue's thread and reads on the other queues then meet a new memory without its contents. The uploads that come before the moved
+// buffer's go ahead, its own lands behind the copy, and the reads see the copy.
+int RunOthersDuringCopy(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    using org::relocation::Class;
+    SourceScope source;
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    Contents contents{device, *client, GraphicsSlot(scene)};
+    auto& registry = scene.host.Graph()->GetQueueRegistry();
+    auto& uploads = *scene.host.Graph()->GetUploadService();
+    // Once anything streamed, the service knows whether the device gave it a queue.
+    CHECK(WaitFor(Stream(uploads, MakeBuffer(rhi::HeapType::DeviceLocal, "during copy, first"), 1)));
+    if (!uploads.HasDedicatedStreamingQueue()) {
+        std::puts("others during a copy: skipped, the uploader has no queue of its own");
+        return 0;
+    }
+    const auto written = MakeBuffer(rhi::HeapType::DeviceLocal, "during copy, written"), read = MakeBuffer(rhi::HeapType::DeviceLocal, "during copy, read"),
+               other = MakeBuffer(rhi::HeapType::DeviceLocal, "during copy, other");
+    contents.Fill(*written, 0x9000);
+    contents.Fill(*read, 0x9001);
+    const auto makeTimeline = [&](const char* name) {
+        auto timeline = std::make_shared<rhi::TimelinePtr>();
+        ENSURE(device.CreateTimeline(*timeline, 0, name) == rhi::Result::Ok);
+        return timeline;
+    };
+    const auto uploaded = makeTimeline("test.uploaded"), gate = makeTimeline("test.gate");
+    auto graphics = registry.GetQueue(registry.FindGraphicsSlot());
+    const rhi::TimelinePoint stall{(*uploaded)->GetHandle(), 1};
+    CHECK(graphics.Submit({}, {.waits = {&stall, 1}}) == rhi::Result::Ok);
+    for (const auto& buffer : {written, read}) {
+        Backed(buffer).SetRelocationClass(Class::ReadOnly);
+        auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+        CHECK(move);
+        source->offers.push_back(std::move(*move));
+    }
+    scene.Seal();
+    scene.host.DrainSubmissions("test");
+    scene.Seal();
+    CHECK(source->results.size() == 2 && !source->results[0].skipped && !source->results[1].skipped);
+
+    // Reads that no graph and no client knows of: only the queue's own wait puts them behind the copy.
+    struct Reader {
+        rhi::CommandAllocatorPtr allocator;
+        rhi::CommandListPtr list;
+        std::shared_ptr<org::Buffer> to;
+    };
+    std::vector<Reader> readers;
+    for (size_t slot = 0; slot < registry.SlotCount(); ++slot) {
+        const auto index = static_cast<org::QueueSlotIndex>(static_cast<uint8_t>(slot));
+        if (index == registry.FindGraphicsSlot()) continue;
+        auto queue = registry.GetQueue(index);
+        auto& reader = readers.emplace_back();
+        reader.to = MakeBuffer(rhi::HeapType::Readback, "during copy, readback");
+        CHECK(device.CreateCommandAllocator(queue, reader.allocator) == rhi::Result::Ok);
+        CHECK(device.CreateCommandList(queue.GetKind(), reader.allocator.Get(), reader.list) == rhi::Result::Ok);
+        reader.list->CopyBufferRegion(reader.to->GetAPIResource().GetHandle(), 0, read->GetAPIResource().GetHandle(), 0, kBytes);
+        reader.list->End();
+        const rhi::CommandList lists[]{reader.list.Get()};
+        CHECK(queue.Submit({lists, 1}, {}) == rhi::Result::Ok);
+    }
+    CHECK(!readers.empty());
+
+    // The gate keeps the uploader at its first entry, so it finds the others together.
+    const std::pair<std::shared_ptr<rhi::TimelinePtr>, uint64_t> wait{gate, 1};
+    CHECK(uploads.QueueStreamingWait({&wait, 1}));
+    const auto first = Stream(uploads, other, 0x9100);
+    CHECK(first && uploads.QueueStreamingSignal(uploaded, 1));
+    const auto second = Stream(uploads, written, 0x9101);
+    CHECK(second && (*gate)->HostSignal(1) == rhi::Result::Ok);
+    const bool went = (*uploaded)->HostWait(1, 5000) == rhi::Result::Ok;
+    if (!went) {
+        std::fprintf(stderr, "others during a copy: the uploader waits for the copy, and the copy for the uploader\n");
+        (void)(*uploaded)->HostSignal(1);
+    }
+    CHECK(WaitFor(first) && WaitFor(second));
+    CHECK(device.WaitIdle() == rhi::Result::Ok && went);
+    CHECK(contents.Value(*other) == 0x9100);
+    const auto held = contents.Value(*written);
+    if (held != 0x9101) std::fprintf(stderr, "others during a copy: the upload is lost: %#x\n", held);
+    CHECK(held == 0x9101 && contents.Value(*read) == 0x9001);
+    for (auto& reader : readers) CHECK(Read(*reader.to) == 0x9001);
+    source->results.clear();
+
+    // An upload that comes while a buffer is switched takes neither memory before the switch is over.
+    // The uploader lets go of a finished upload's resource when it next has something to do.
+    while (written->Held()) CHECK(WaitFor(Stream(uploads, other, 0x9100)));
+    CHECK(written->QueueMove() && written->TryBeginRelocation());
+    auto next = written->MakeRelocationBacking();
+    const auto during = Stream(uploads, written, 0x9102);
+    CHECK(during);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool waited = during->state.load(std::memory_order_acquire) != org::TrackedUploadTicketState::Submitted;
+    const bool adopted = written->AdoptRelocatedBacking(next, written->GetBackingGeneration());
+    written->EndRelocation();
+    CHECK(WaitFor(during) && waited && adopted && contents.Value(*written) == 0x9102);
+    CHECK(device.WaitIdle() == rhi::Result::Ok);
+    return 0;
+}
+
+// The memory a move left stays while a ticket from before the switch is still queued, however many boundaries pass: the ticket may
+// read it through an index that no list names.
+int RunQueuedReader(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(scene)) return line;
+    const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, "queued reader");
+    Backed(buffer).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const std::weak_ptr<const org::BackingVersion> old = Backed(buffer).CaptureBackingVersion();
+    auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    scene.Seal();
+    scene.host.DrainSubmissions("test");
+    BusyThread thread(scene.host);
+    ENSURE(Write(*scene.counter, 1));
+    scene.host.SubmitEpoch(kHistoryEpoch, {});
+    scene.Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped);
+    for (int i = 0; i < 16; ++i) {
+        scene.Seal();
+        LetGo(*runtime);
+        CHECK(!old.expired());
+    }
+    CHECK(!thread.forced.load());
+    thread.open.store(true, std::memory_order_release);
+    scene.host.DrainSubmissions("test");
+    for (int i = 0; i < 200 && !old.expired(); ++i) {
+        CHECK(device.WaitIdle() == rhi::Result::Ok);
+        scene.Seal();
+        LetGo(*runtime);
+    }
+    CHECK(old.expired());
+    return 0;
+}
+
+// The graphs go while a move's copy is queued, on a host without async epochs: the copy goes through a graph's client.
+int RunDestroyedWithMove(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {.submissionThread = true});
+    if (const int line = Warm(scene)) return line;
+    const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, "destroyed with move");
+    Backed(buffer).SetRelocationClass(org::relocation::Class::ReadOnly);
+    scene.host.SetAsyncEpochs({});
+    BusyThread thread(scene.host);
+    auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+    CHECK(move);
+    source->offers.push_back(std::move(*move));
+    (void)scene.host.CommitRelocations();
+    std::thread opener([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        thread.open.store(true, std::memory_order_release);
+    });
+    scene.host.DestroyGraph();
+    const bool queued = !thread.open.load() || scene.host.DrainSubmissions("test");
+    opener.join();
+    CHECK(!queued);
+    return 0;
+}
+
+// Every boundary moves sealed buffers on a host with a submission thread, while other threads write some of them, through a client and
+// through the uploader, and take the handles of others for good. No write is lost, and a handle handed out stays the buffer's.
 int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
     if (const int line = Warm(scene)) return line;
@@ -1381,7 +1561,7 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
     } stress{16};
     auto client = MakeClient(scene, runtime);
     Contents contents{device, *client, GraphicsSlot(scene)};
-    constexpr size_t kWritten = 12, kPinned = 64;
+    constexpr size_t kByClient = 12, kWritten = 24, kPinned = 64;
     std::vector<std::shared_ptr<org::Buffer>> written, pinned;
     std::vector<uint32_t> expected;
     for (size_t i = 0; i < kWritten + kPinned; ++i) {
@@ -1400,7 +1580,7 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
         auto own = MakeClient(scene, runtime);
         Contents mine{device, *own, GraphicsSlot(scene)};
         for (uint32_t i = 0; !stop.load(std::memory_order_acquire); ++i) {
-            const size_t which = i % kWritten;
+            const size_t which = i % kByClient;
             try {
                 mine.Fill(*written[which], 0x10000 + i);
                 expected[which] = 0x10000 + i;
@@ -1408,6 +1588,16 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
             } catch (const org::ExternalClient::ResourceMoving&) {
             }
             std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    std::atomic<uint32_t> streamed{0};
+    std::thread streamer([&] {
+        auto& uploads = *scene.host.Graph()->GetUploadService();
+        for (uint32_t i = 0; !stop.load(std::memory_order_acquire); ++i) {
+            const size_t which = kByClient + i % (kWritten - kByClient);
+            if (!WaitFor(Stream(uploads, written[which], 0x20000 + i))) return;
+            expected[which] = 0x20000 + i;
+            streamed.fetch_add(1, std::memory_order_relaxed);
         }
     });
     std::vector<rhi::ResourceHandle> handles(kPinned);
@@ -1430,6 +1620,7 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
     }
     stop.store(true, std::memory_order_release);
     writer.join();
+    streamer.join();
     keeper.join();
     for (int i = 0; i < 4; ++i) {
         scene.Seal();
@@ -1437,7 +1628,7 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
     }
     const auto moves = service.Journal().Head() - moved;
     if (writes.load() < 50 || moves < 300) std::fprintf(stderr, "moves against threads: only %u writes and %llu moves\n", writes.load(), moves);
-    CHECK(exact && writes.load() >= 50 && moves >= 300);
+    CHECK(exact && writes.load() >= 50 && streamed.load() >= 50 && moves >= 300);
     for (size_t i = 0; i < kPinned; ++i) {
         const auto now = pinned[i]->GetAPIResource().GetHandle();
         CHECK(now.index == handles[i].index && now.generation == handles[i].generation);
@@ -1492,6 +1683,50 @@ void LetGo(org::Runtime& runtime) {
     // Its thread has a low priority: on a busy PC no fixed time is long enough.
     org::runtime::Deleter::Shared()->Drain();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// A host whose queue throws, and then a source that fails once another one gave its moves: the sources hear that nothing moved, and
+// nothing stays marked.
+int RunFailedQueue(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    struct Failing final : org::relocation::IRelocationSource {
+        size_t Poll(std::span<org::relocation::Relocation>) override { throw std::runtime_error("test"); }
+    };
+    SourceScope source;
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    FaultyCommit commit(scene.host);
+    const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, "failed queue");
+    Backed(buffer).SetRelocationClass(org::relocation::Class::ReadOnly);
+    const auto generation = Backed(buffer).GetBackingGeneration();
+    const auto offer = [&] {
+        source->results.clear();
+        auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+        if (move) source->offers.push_back(std::move(*move));
+        return static_cast<bool>(move);
+    };
+    const auto refused = [&] {
+        return source->results.size() == 1 && source->results[0].skipped && Backed(buffer).GetBackingGeneration() == generation && !buffer->Relocating();
+    };
+    CHECK(offer());
+    commit.context.enqueue = [](std::function<void()>) -> bool { throw std::bad_alloc(); };
+    CHECK(commit() == 0);
+    commit.context.enqueue = {};
+    CHECK(commit() == 0 && refused());
+
+    CHECK(offer());
+    const auto failing = std::make_shared<Failing>();
+    org::relocation::GetService().AddSource(failing);
+    bool threw = false;
+    try {
+        (void)commit();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    org::relocation::GetService().RemoveSource(failing.get());
+    CHECK(threw && refused());
+    CHECK(offer());
+    CHECK(commit() == 1 && Backed(buffer).GetBackingGeneration() != generation);
+    return 0;
 }
 
 enum class Fault { Wait, Progress };
@@ -2187,6 +2422,9 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("moves queued on a busy submission thread", [&] { return RunQueuedMoves(device, runtime); });
     run("an upload by each route, sealed and moved", [&] { return RunUploadRoutes(device, runtime); });
+    run("uploads and reads during a move's copy", [&] { return RunOthersDuringCopy(device, runtime); });
+    run("a queued ticket keeps the memory a move left", [&] { return RunQueuedReader(device, runtime); });
+    run("the graphs go with a move queued", [&] { return RunDestroyedWithMove(device, runtime); });
     run("moves against writes and handles of other threads", [&] { return RunMovesAgainstThreads(device, runtime); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
@@ -2208,6 +2446,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a moved buffer gets a pair of its own", [&] { return RunViewRef(device, runtime); });
     run("failed wait", [&] { return RunFailedWait(device, runtime, Fault::Wait); });
     run("failed wait, no graphics progress", [&] { return RunFailedWait(device, runtime, Fault::Progress); });
+    run("a move that can't be queued, and a source that fails", [&] { return RunFailedQueue(device, runtime); });
     run("failed wait, foreign move", [&] { return RunForeignFailedWait(device, runtime, false); });
     run("failed wait, foreign move replaced by a newer one", [&] { return RunForeignFailedWait(device, runtime, true); });
     return failed;
