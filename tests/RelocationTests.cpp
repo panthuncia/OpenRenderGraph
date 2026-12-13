@@ -282,14 +282,15 @@ struct Scene {
     uint32_t written = 0x100;  // what the last run that counted wrote
 
     struct Options {
-        bool texture = false, revisions = false, reuse = false, submissionThread = false, queuedSeals = false;
+        bool texture = false, revisions = false, reuse = false, submissionThread = false, queuedSeals = false, queuedRelocations = true;
         Touch touch = Touch::None;
     };
     Scene(rhi::Device a_device, const std::shared_ptr<org::Runtime>& runtime, const Options& options)
         : device(a_device), history(History::Create(options.texture)),
           host({.runtime = runtime, .epochOrder = options.touch == Touch::None ? std::vector<uint32_t>{kHistoryEpoch}
                   : std::vector<uint32_t>{kHistoryEpoch, kTouchEpoch},
-              .reuseRecordings = options.reuse || options.revisions, .submissionThread = options.submissionThread, .queuedSeals = options.queuedSeals}),
+              .reuseRecordings = options.reuse || options.revisions, .submissionThread = options.submissionThread, .queuedSeals = options.queuedSeals,
+              .queuedRelocations = options.queuedRelocations}),
           revisions(options.revisions), touch(options.touch) {
         host.AddExtension("test.history", [this] { return std::make_unique<HistoryExtension>(history, counter, readback, touch); });
         std::vector<uint32_t> epochs{kHistoryEpoch};
@@ -1525,6 +1526,29 @@ int RunQueuedReader(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     return 0;
 }
 
+// A host whose graphics work only the owner thread may submit: the commit submits the copy itself and switches, though other work
+// waits on the submission thread.
+int RunOwnerThreadMove(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    SourceScope source;
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true, .queuedRelocations = false});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    Contents contents{device, *client, GraphicsSlot(scene)};
+    const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, "owner thread move");
+    contents.Fill(*buffer, 0xA000);
+    Backed(buffer).SetRelocationClass(org::relocation::Class::ReadOnly);
+    auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+    CHECK(move && move->unwritten);
+    source->offers.push_back(std::move(*move));
+    const auto generation = Backed(buffer).GetBackingGeneration();
+    bool earlierRan = false;
+    scene.host.EnqueueOnSubmitThread([&] { earlierRan = true; });
+    CHECK(scene.host.CommitRelocations() == 1);
+    CHECK(earlierRan && Backed(buffer).GetBackingGeneration() != generation);
+    CHECK(contents.Value(*buffer) == 0xA000);
+    return 0;
+}
+
 // The graphs go while a move's copy is queued, on a host without async epochs: the copy goes through a graph's client.
 int RunDestroyedWithMove(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
     SourceScope source;
@@ -2424,6 +2448,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("an upload by each route, sealed and moved", [&] { return RunUploadRoutes(device, runtime); });
     run("uploads and reads during a move's copy", [&] { return RunOthersDuringCopy(device, runtime); });
     run("a queued ticket keeps the memory a move left", [&] { return RunQueuedReader(device, runtime); });
+    run("moves submitted by the owner thread", [&] { return RunOwnerThreadMove(device, runtime); });
     run("the graphs go with a move queued", [&] { return RunDestroyedWithMove(device, runtime); });
     run("moves against writes and handles of other threads", [&] { return RunMovesAgainstThreads(device, runtime); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });

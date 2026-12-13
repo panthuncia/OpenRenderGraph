@@ -689,6 +689,7 @@ public:
 	 * queue the graphs use waits for the batch, and for the ready points of data another API copied, before its next work. The
 	 * moves switch at the first later call that finds all this submitted. So the call waits for no other thread, unless a source
 	 * has moves that must switch at once (Relocation::unwritten is false): those are submitted here, after a drain of the thread.
+	 * With Desc::queuedRelocations off, all of them are.
 	 * @return How many relocations were switched. 0 before the first graph is built.
 	 */
 	size_t CommitRelocations();

@@ -91,6 +91,10 @@ struct HostDesc {
 	// off-stream queues waiting for stream points) turns it off: there the batch could wait on itself. The second half, each
 	// graph queue waiting for the batch before its next work, is always on.
 	bool relocationFence = true;
+	// With a submission thread: relocation batches are queued on it and switch at a later commit. A host whose graphics work may only
+	// be submitted by the owner thread (a guest, which puts it in another API's stream) turns it off: each commit then drains the
+	// thread, submits its copies itself and switches.
+	bool queuedRelocations = true;
 };
 
 }  // namespace org

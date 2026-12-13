@@ -2306,7 +2306,7 @@ size_t GraphHost::Impl::CommitRelocationsNow() {
 		context.copySlot = static_cast<uint32_t>(ToUnderlying(queues.FindGraphicsSlot()));
 		for (size_t index = 0; index < queues.SlotCount(); ++index)
 			context.queues.push_back(queues.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(index))));
-		if (m_submitQueue) context.enqueue = [this](std::function<void()> closure) { return m_host.TryEnqueueOnSubmitThread(std::move(closure)); };
+		if (m_submitQueue && m_desc.queuedRelocations) context.enqueue = [this](std::function<void()> closure) { return m_host.TryEnqueueOnSubmitThread(std::move(closure)); };
 		context.beforeSubmit = [this] { return m_host.DrainSubmissions("relocation commit"); };
 		context.submissionsAhead = [this]() -> size_t {
 			auto* queue = m_submitQueue.get();
