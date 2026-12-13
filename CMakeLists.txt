@@ -350,6 +350,35 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_definitions(OpenRenderGraphEpochRecordingsTests PRIVATE NOMINMAX)
     target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
+    # The headers an application includes on their own compile on their own, each in a file of its own.
+    file(GLOB _org_narrow_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Host/*.h")
+    list(APPEND _org_narrow_headers
+        OpenRenderGraph/EpochRecordings.h
+        OpenRenderGraph/GraphHost.h
+        OpenRenderGraph/Runtime.h
+        Render/FrameArena.h
+        Render/LatchBlock.h
+        Render/RenderGraph/RenderGraph.h
+        Render/RenderGraph/RenderGraphExtension.h
+        Render/RenderGraph/RenderGraphTypes.h
+        RenderPasses/Base/TypedRenderGraphPass.h
+        Resources/Buffers/Buffer.h
+        Resources/ExternalTextureResource.h)
+    set(_org_narrow_sources)
+    foreach(_header IN LISTS _org_narrow_headers)
+        string(MAKE_C_IDENTIFIER "${_header}" _name)
+        set(_source "${CMAKE_CURRENT_BINARY_DIR}/narrow-headers/${_name}.cpp")
+        file(CONFIGURE OUTPUT "${_source}" CONTENT "#include \"${_header}\"\n" @ONLY)
+        list(APPEND _org_narrow_sources "${_source}")
+    endforeach()
+    add_library(OpenRenderGraphNarrowHeaders OBJECT ${_org_narrow_sources})
+    target_compile_features(OpenRenderGraphNarrowHeaders PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphNarrowHeaders PRIVATE OpenRenderGraph)
+    # The headers most files include do not reach the graph's or the host's class (no device).
+    add_executable(OpenRenderGraphHeaderReachTests tests/HeaderReachTests.cpp)
+    target_compile_features(OpenRenderGraphHeaderReachTests PRIVATE cxx_std_23)
+    add_test(NAME OpenRenderGraphHeaderReachTests COMMAND OpenRenderGraphHeaderReachTests "${CMAKE_CURRENT_SOURCE_DIR}/include")
     # Recording tags keyed per extension (no device).
     add_executable(OpenRenderGraphRecordingTagTests tests/RecordingTagTests.cpp)
     target_compile_features(OpenRenderGraphRecordingTagTests PRIVATE cxx_std_23)
