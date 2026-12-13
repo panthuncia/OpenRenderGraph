@@ -1,6 +1,7 @@
 #include "Resources/RelocationRecord.h"
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -354,8 +355,17 @@ bool BackingVersion::Advance(VersionState next) const noexcept {
     }
     // After the state, so a check that read the new serial reads the new state too.
     if (next == VersionState::Abandoned) s_strictSerial.fetch_add(1, std::memory_order_acq_rel);
-    if (next != VersionState::Current) s_supersededSerial.fetch_add(1, std::memory_order_acq_rel);
+    if (next != VersionState::Current) {
+        m_leftAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        s_supersededSerial.fetch_add(1, std::memory_order_acq_rel);
+    }
     return true;
+}
+
+double BackingVersion::LeftSeconds() const noexcept {
+    const auto at = m_leftAt.load(std::memory_order_relaxed);
+    if (!at) return 0;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(at)).count();
 }
 
 void BackingVersion::Join(std::shared_ptr<const CompatibilityGeneration> compatibility) const {
@@ -414,6 +424,15 @@ CapturedBacking BackingVersionOwner::CaptureBacking() {
     if (views.slots && (slots.empty() || slots.back() != views.slots)) slots.push_back(std::move(views.slots));
     captured.views = std::move(views.views);
     return captured;
+}
+
+BackingVersionOwner::KnownVersion BackingVersionOwner::GetKnownVersion() {
+    const auto backing = LockBacking(*this);
+    const auto generation = GetBackingGeneration();
+    std::scoped_lock lock(m_publicationMutex);
+    KnownVersion known{.version = PublishedVersion(generation)};
+    known.kept = known.version && m_keptVersion == known.version;
+    return known;
 }
 
 void BackingVersionOwner::ForgetPublishedAllocation() {

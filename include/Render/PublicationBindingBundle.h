@@ -33,6 +33,8 @@ struct ResourceBindingSnapshot {
     uint64_t aliasPoolID = 0, aliasOffset = 0, aliasSize = 0;
     // The resource is GraphOwnership::ExternalImmutableShaderResource: safe to read through an undeclared descriptor.
     bool externallyImmutable = false;
+    // How many of the references to backingVersion are this snapshot's own.
+    uint32_t VersionReferences() const noexcept;
     // For a resource shared across devices: its representation on each device instance, by index. The primary device's
     // representation is `resource`. Empty for a resource that only the primary device uses.
     std::vector<rhi::Resource> representations;

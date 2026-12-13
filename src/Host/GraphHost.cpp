@@ -39,6 +39,7 @@
 #include "HostUploadExtension.h"
 #include "FramePlacement.h"
 #include "Resources/PixelBuffer.h"
+#include "Resources/BlockReport.h"
 #include "Resources/Mover.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
@@ -646,6 +647,7 @@ GraphHost::GraphHost(Desc desc) : m_impl(std::make_unique<Impl>(*this, std::move
 		LatchBlock::SetStableRunProbe(&LatchPointsReached);
 		spdlog::info("[ORG] latch write check on (ORG_LATCH_WRITE_CHECK): host writes into stable runs' regions are checked against their last submission");
 	}
+	if (const auto* value = std::getenv("ORG_BLOCK_REPORT")) m_impl->m_blockReportSeconds = std::strtod(value, nullptr);
 	// A graph per epoch, in the frame's order; one of every pass without epochs.
 	if (m_impl->m_desc.epochOrder.empty()) m_impl->m_instances.emplace_back();
 	for (const auto epoch : m_impl->m_desc.epochOrder) {
@@ -2254,6 +2256,7 @@ void GraphHost::SealSubmitted() {
 	if (const auto& arena = m_impl->m_desc.runtime->Arena()) arena->Trim();
 	// The frame boundary: relocations switch here, before the next frame prepares anything.
 	(void)m_impl->CommitRelocationsNow();
+	if (m_impl->m_blockReportSeconds > 0) m_impl->LogBlockReport();
 	// Now and then, where alias memory goes (FramePlacementSettings::memoryLogSeconds). The owner thread reads the instances.
 	if (m_impl->m_framePlacement && IsOwnerThread() && m_impl->m_framePlacement->MemoryLogDue()) m_impl->LogFramePlacementMemory();
 }
@@ -2330,6 +2333,84 @@ size_t GraphHost::Impl::CommitRelocationsNow() {
 	} catch (const std::exception& error) {
 		spdlog::error("GraphHost: committing relocations failed: {}", error.what());
 		return 0;
+	}
+}
+
+void GraphHost::Impl::ListKept(relocation::Keepers& keepers) {
+	const auto named = [](uint32_t epoch) { return epoch == persistent::AllEpochs ? std::string("the frame") : "epoch " + std::to_string(epoch); };
+	for (const auto& instance : m_instances) {
+		if (instance.graph) instance.graph->Internals().ListKept(named(instance.epoch), keepers);
+		if (instance.staged && instance.staged->Graph()) instance.staged->Graph()->Internals().ListKept(named(instance.epoch) + " (staged)", keepers);
+	}
+	for (const auto& retired : m_retiredGraphs)
+		if (retired.graph) retired.graph->Internals().ListKept(named(retired.epoch) + " (replaced)", keepers);
+	if (m_chosenRecording)
+		for (const auto& copy : m_chosenRecording->copies)
+			if (copy) RenderGraph::Impl::ListKept("the next submission", *copy, keepers);
+	if (!m_async) return;
+	const auto& async = *m_async;
+	const auto seals = m_seals.load(std::memory_order_acquire);
+	for (uint32_t index = 0; index < async.epochs.size(); ++index) {
+		const auto name = named(async.epochs[index]);
+		const auto idle = seals - (std::min)(seals, async.lastSeal[index]);
+		const auto asleep = idle > 1 ? " (not run for " + std::to_string(idle) + " frames)" : std::string();
+		for (const auto& kept : async.liveKept[index])
+			if (kept.recording) RenderGraph::Impl::ListKept(name + "'s kept recordings" + asleep, *kept.recording, keepers);
+		for (const auto* recordings : {&async.liveRecordings[index], &async.stagedRecordings[index]})
+			for (const auto& weak : *recordings)
+				if (const auto recording = weak.lock())
+					for (const auto& copy : recording->copies)
+						if (copy) RenderGraph::Impl::ListKept(name + "'s recordings, which the application holds" + asleep, *copy, keepers);
+		const auto ticket = [&](const std::shared_ptr<Async::Ticket>& entry) {
+			if (entry) RenderGraph::Impl::ListKept(name + "'s next run" + asleep, *entry, keepers);
+		};
+		ticket(async.outstanding[index]);
+		auto& queue = async.queues[index];
+		std::scoped_lock lock(queue.mutex);
+		for (const auto& entry : queue.ready) ticket(entry);
+		ticket(queue.reprepared);
+	}
+	for (const auto& request : async.pendingRequests)
+		if (request->result)
+			for (const auto& copy : request->result->copies)
+				if (copy) RenderGraph::Impl::ListKept(named(async.epochs[request->epochIndex]) + "'s recording under way", *copy, keepers);
+}
+
+relocation::BlockReport GraphHost::Impl::ReportBlocksNow() {
+	BT_ZONE_SCOPE("ORG.Host.ReportBlocks");
+	const auto begin = std::chrono::steady_clock::now();
+	relocation::BlockReport report;
+	{
+		relocation::Keepers keepers;
+		const auto read = [&] {
+			ListKept(keepers);
+			report = relocation::ReadBlocks(keepers);
+		};
+		if (m_async && !m_async->holding) HoldAsync({}, read);
+		else read();
+	}
+	report.stillMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+	for (auto& point : m_desc.runtime->Frontier()) {
+		if (!point.timeline.IsValid() || m_desc.runtime->Reached(point)) continue;
+		report.pending.push_back({fmt::format("{} {}", point.source ? point.source : "timeline", point.sourceIndex), point.timeline.GetCompletedValue(), point.value});
+	}
+	relocation::PlanReleases(report);
+	return report;
+}
+
+relocation::BlockReport GraphHost::ReportBlocks() {
+	m_impl->CheckOwner("ReportBlocks");
+	return m_impl->ReportBlocksNow();
+}
+
+void GraphHost::Impl::LogBlockReport() {
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_blockReportAt || !AnyGraph()) return;
+	m_blockReportAt = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(m_blockReportSeconds));
+	try {
+		for (const auto& line : ReportBlocksNow().Lines()) spdlog::info("ORG blocks: {}", line);
+	} catch (const std::exception& error) {
+		spdlog::error("ORG blocks: no report: {}", error.what());
 	}
 }
 

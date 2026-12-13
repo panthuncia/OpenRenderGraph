@@ -30,6 +30,7 @@
 #include "Interfaces/IDynamicDeclaredResources.h"
 #include "Resources/DynamicResource.h"
 #include "Resources/BackedResource.h"
+#include "Resources/BlockReport.h"
 #include "Resources/GloballyIndexedResource.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Buffers/DynamicBufferBase.h"
@@ -208,6 +209,10 @@ using namespace persistent_impl;
 // ---------------------------------------------------------------------------
 
 namespace persistent {
+// For a block report: every backing a publication and a frame's rebindings bind.
+void ListKept(std::string_view who, const std::shared_ptr<const SelectedPublication>& publication, const SharedFrameRebindings& rebindings,
+	relocation::Keepers& keepers, relocation::Keep keep = relocation::Keep::UntilDropped);
+
 // The versions that the versioned slots of one preparation bound, by number. Its ticket and its recording share them.
 struct BoundVersions {
 	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> numbers;

@@ -79,9 +79,17 @@ ExternalClient::ExternalClient(Desc desc) : m_desc(std::move(desc)) {
 	m_workspace->SetScheduleCache(m_desc.runtime->Schedules());
 	m_slots.resize(m_desc.queues.size());
 	m_publications = std::make_unique<PublicationCache>();
+	m_kept = std::make_unique<relocation::KeeperListing>([this](relocation::Keepers& keepers) {
+		std::lock_guard lock(m_mutex);
+		for (const auto& entry : m_publications->entries) persistent::ListKept(m_desc.name + "'s cache", entry.publication, {}, keepers);
+		m_admission->ForEachRetained([&](const auto& publication) {
+			persistent::ListKept(m_desc.name + "'s work on the GPU", publication, {}, keepers, relocation::Keep::UntilGpuDone);
+		});
+	});
 }
 
 ExternalClient::~ExternalClient() {
+	m_kept.reset();  // without the lock below, which a report takes inside its own
 	std::lock_guard lock(m_mutex);
 	for (auto& slot : m_slots) {
 		if (!slot || !slot->timeline || slot->next == 1) continue;

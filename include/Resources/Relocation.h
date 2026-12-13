@@ -39,6 +39,8 @@ class GpuBufferBacking;
 // 5. appends an entry to the journal, which clients that cache bindless indices read once a frame.
 namespace org::relocation {
 
+class Keepers;  // Resources/BlockReport.h
+
 // Who produced a relocation.
 enum class Source : uint8_t {
     External,  // Another API moved a resource it owns, which ORG imported, and already copied the data.
@@ -130,9 +132,10 @@ public:
 // Whether a backing with this record may move now. When it may not, why says why.
 bool MayMove(const RelocationRecord* record, IgnoreReason* why = nullptr) noexcept;
 
-// The rule a buffer adds to MayMove: a PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). Whoever keeps a buffer's
+// What the resource itself adds to MayMove. A PerFrame or Mapped buffer (MemoryGroup) never moves (Pinned). A depth-stencil or
+// multisampled texture and an externally immutable resource can't be copied by the follow path (Unsupported). Whoever keeps a buffer's
 // address or view ref without following its moves must say so with the buffer's class: a ref names the memory it was taken from.
-bool BufferMayMove(BufferBase& buffer, IgnoreReason* why = nullptr);
+bool KindMayMove(Resource& resource, IgnoreReason* why = nullptr);
 
 // The journal of committed relocations: what moved, and to which backing generation. Clients that cache a resource's bindless
 // index or raw handle read it once a frame with a cursor of their own and refresh what moved. An entry only names things, so it keeps
@@ -275,6 +278,9 @@ public:
     // Any thread.
     const RelocationJournal& Journal() const noexcept { return m_journal; }
 
+    // Owner thread, for a report: the old versions it has not let go of yet, and the poisoned memory.
+    void ListKept(Keepers& keepers) const;
+
     // The ORG_RELOCATION_STRESS debug switch: each commit makes this many ReadOnly graph backings again at a new
     // allocation, copies them in the relocation batch and commits the moves. The environment variable is read
     // once; SetStress overrides it. 0 is off. Any thread.
@@ -342,6 +348,7 @@ private:
     // commit, which retires them behind the frontier it takes. That covers the frame in between. Owner thread.
     struct LeftVersion;
     std::vector<LeftVersion> m_left;
+    std::vector<std::weak_ptr<const std::vector<LeftVersion>>> m_retiring;  // what earlier commits retired, until the GPU is past it
     // Foreign moves whose wait could not be submitted, or whose resource something held. At most one per resource. Owner thread.
     std::vector<Relocation> m_foreignWaiting;
 };

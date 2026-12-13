@@ -224,6 +224,12 @@ struct GraphHost::Impl {
 	void PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker);
 	// CommitRelocations without the owner check, for SealSubmitted.
 	size_t CommitRelocationsNow();
+	// ReportBlocks: the memory the graphs, the tickets and the recordings keep. Owner thread, the host's thread held still.
+	void ListKept(relocation::Keepers& keepers);
+	relocation::BlockReport ReportBlocksNow();
+	void LogBlockReport();
+	double m_blockReportSeconds = 0;  // ORG_BLOCK_REPORT, 0 without it
+	std::chrono::steady_clock::time_point m_blockReportAt{};  // the next one
 	// Submitting thread: an admitted ticket of a_segment, and the frame's end (the seal).
 	uint64_t m_buildGeneration = 0;
 	std::unique_ptr<Async> m_async;

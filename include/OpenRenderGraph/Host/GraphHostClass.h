@@ -25,6 +25,8 @@
 #include "Render/RenderGraph/RenderGraphTypes.h"
 #include "Render/RunRef.h"
 
+namespace org::relocation { struct BlockReport; }
+
 namespace org::runtime {
 class IDescriptorService;
 class IStatisticsService;
@@ -690,6 +692,10 @@ public:
 	 * @return How many relocations were committed. 0 before the first graph is built.
 	 */
 	size_t CommitRelocations();
+	// Owner thread, at a frame boundary: what is in the blocks of video memory, what keeps it there, and which blocks would be released if
+	// more of it could move (Resources/BlockReport.h). The host's other threads stand still while it reads. A development tool: the
+	// frame that asks for it pays for it. SealSubmitted logs one every ORG_BLOCK_REPORT seconds when that environment variable is set.
+	relocation::BlockReport ReportBlocks();
 	// Any thread: the SealSubmitted calls so far, queued seals included.
 	uint64_t Seals() const noexcept;
 	// Any thread: the point SealSubmitted last captured (none before the first). It names only work already on the device, and

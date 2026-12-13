@@ -70,6 +70,9 @@ public:
     size_t Poll(std::span<Relocation> out) override;
     void EndCommit(std::span<Relocation> polled) override;
 
+    // Owner thread, for a report: the new memory of the moves it prepared.
+    void ListKept(Keepers& keepers);
+
     ~Mover() override;
 
 private:

@@ -304,6 +304,51 @@ std::string DescribeBacking(const ResourceBindingSnapshot& snapshot) {
 }
 }
 
+namespace persistent {
+void ListKept(std::string_view who, const std::shared_ptr<const SelectedPublication>& publication, const SharedFrameRebindings& rebindings,
+	relocation::Keepers& keepers, relocation::Keep keep) {
+	if (publication) {
+		const auto& table = publication->bindings;
+		for (uint32_t index = 0; index < table.Size(); ++index)
+			if (const auto* binding = table.TryAt(index); binding && binding->bound) keepers.Add(who, binding->recording, keep);
+	}
+	for (const auto& rebinding : RebindingsOf(rebindings)) keepers.Add(who, rebinding.recording, keep);
+}
+}
+
+void RenderGraph::Impl::ListKept(std::string_view graph, relocation::Keepers& keepers) const {
+	if (!m_compilerState || !m_compilerState->persistent) return;
+	const auto& state = *m_compilerState->persistent;
+	const std::string name(graph);
+	persistent::ListKept(name + "'s graph", state.program.Select(), {}, keepers);
+	for (const auto& entry : state.entries)
+		if (entry.frameBinding) keepers.Add(name + "'s graph", entry.frameBinding->rebinding.recording);
+	if (state.pending) {
+		persistent::ListKept(name + "'s build", state.pending->base, {}, keepers);
+		if (state.pending->phase.load(std::memory_order_acquire) == 3) persistent::ListKept(name + "'s build", state.pending->result, {}, keepers);
+	}
+	if (state.admission)
+		state.admission->ForEachRetained([&](const auto& publication) {
+			persistent::ListKept(name + "'s work on the GPU", publication, {}, keepers, relocation::Keep::UntilGpuDone);
+		});
+}
+
+void RenderGraph::Impl::ListKept(std::string_view who, const PersistentRecording& recording, relocation::Keepers& keepers) {
+	persistent::ListKept(who, recording.publication, recording.rebindings, keepers);
+}
+
+void RenderGraph::Impl::ListKept(std::string_view who, const PersistentTicket& ticket, relocation::Keepers& keepers) {
+	const auto list = [&](const PersistentTicket::Segment& segment) {
+		persistent::ListKept(who, segment.admission.publication, segment.rebindings, keepers);
+		if (segment.recording) ListKept(who, *segment.recording, keepers);
+	};
+	for (const auto& segment : ticket.segments) list(segment);
+	for (const auto& segment : ticket.displaced) list(segment);
+	for (const auto* candidate = ticket.candidates.load(std::memory_order_acquire); candidate; candidate = candidate->next) list(candidate->segment);
+	for (const auto& recording : ticket.replaced)
+		if (recording) ListKept(who, *recording, keepers);
+}
+
 bool RenderGraph::Impl::PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept {
 	try {
 		const auto serial = BackingVersion::SupersededSerial();

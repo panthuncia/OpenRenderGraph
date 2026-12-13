@@ -198,6 +198,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationRecord.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Relocation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Relocation.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/BlockReport.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/BlockReport.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Mover.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationHold.h"
@@ -350,6 +352,11 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_definitions(OpenRenderGraphEpochRecordingsTests PRIVATE NOMINMAX)
     target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
+    # What a block report says would be released (no device).
+    add_executable(OpenRenderGraphBlockReportTests tests/BlockReportTests.cpp)
+    target_compile_features(OpenRenderGraphBlockReportTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
     # The headers an application includes on their own compile on their own, each in a file of its own.
     file(GLOB _org_narrow_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Host/*.h")

@@ -95,6 +95,8 @@ public:
         const auto* compatibility = m_compatibility.load(std::memory_order_acquire);
         return compatibility ? compatibility->number : 0;
     }
+    // Since it stopped being current or was called off. 0 while it has not, and for a version first captured after that.
+    double LeftSeconds() const noexcept;
     // Moves the state on. False, and nothing changes, when the state cannot follow the one it has: a prepared version is published
     // or abandoned, and a current one becomes a replica. A version is revoked only with its whole compatibility generation.
     bool Advance(VersionState next) const noexcept;
@@ -108,6 +110,7 @@ private:
     friend class BackingVersionOwner;
     void Join(std::shared_ptr<const CompatibilityGeneration> compatibility) const;
     mutable std::atomic<VersionState> m_state;
+    mutable std::atomic<int64_t> m_leftAt{0};  // steady clock
     mutable std::atomic<const CompatibilityGeneration*> m_compatibility{nullptr};  // held by m_held
     // The slots of every set of views this backing had. A backing gets a view it lacked by a new set, and readers of the older set
     // go on using its slots. Changed only by the owner, under its locks.
@@ -140,6 +143,12 @@ public:
     // stable backing generation returns the same version. Empty without a backing. Any thread.
     CapturedBacking CaptureBacking();
     std::shared_ptr<const BackingVersion> CaptureBackingVersion() { return CaptureBacking().version; }
+    // The current backing's version if one was made, and whether this owner holds a reference to it. Makes none: for a report. Any thread.
+    struct KnownVersion {
+        std::shared_ptr<const BackingVersion> version;
+        bool kept = false;
+    };
+    KnownVersion GetKnownVersion();
     // The current version's allocation snapshot, sharing the version's ownership.
     std::shared_ptr<const BackingAllocationSnapshot> CapturePublishedBackingAllocation() {
         auto version = CaptureBackingVersion();

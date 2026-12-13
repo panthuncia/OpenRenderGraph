@@ -631,6 +631,12 @@ public:
     uint64_t Submitted(uint64_t timeline) const noexcept;
     size_t RetireCompleted(std::span<const compiler::ExecutionTimelinePoint> completed);
     size_t RetainedFrames() const noexcept { return m_retained.size(); }
+    // The publications it keeps for work that the GPU has not finished, or that nothing has retired since.
+    template <typename Visit>
+    void ForEachRetained(Visit visit) const {
+        std::lock_guard lock(m_sequencer->mutex);
+        for (const auto& frame : m_retained) visit(frame.publication);
+    }
     // Lowers lowest[i] to the lowest completion any retained frame waits for on timelines[i]. RetireCompleted releases no frame
     // while each timeline's completed value is below its entry. False when a frame has no completion, or waits for a timeline
     // that is not in `timelines`: then nothing can be ruled out.

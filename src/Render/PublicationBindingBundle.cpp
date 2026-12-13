@@ -42,6 +42,14 @@ const PublicationBindingBundle::Snapshot* PublicationBindingBundle::FindNative(r
         if (const auto* binding = parent->FindNative(resource, views)) return binding;
     return nullptr;
 }
+uint32_t ResourceBindingSnapshot::VersionReferences() const noexcept {
+    if (!backingVersion) return 0;
+    const auto same = [&](const std::shared_ptr<const void>& other) { return other && !other.owner_before(backingVersion) && !backingVersion.owner_before(other); };
+    const uint32_t owners = (same(allocationOwner) ? 1u : 0u) + (same(descriptorOwner) ? 1u : 0u);
+    // The recording owner is the version itself, or holds both owners (Capture).
+    return 1 + owners + (same(recordingOwner) ? 1u : recordingOwner ? owners : 0u);
+}
+
 PublicationBindingBundle::Snapshot PublicationBindingBundle::Capture(Resource& resource) {
     if (auto* dynamic = dynamic_cast<DynamicResource*>(&resource)) {
         auto concrete = dynamic->GetResource();

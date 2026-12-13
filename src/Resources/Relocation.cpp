@@ -17,6 +17,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "OpenRenderGraph/ExternalClient.h"
 #include "Resources/Buffers/DynamicBufferBase.h"
+#include "Resources/BlockReport.h"
 #include "Resources/ExternalBackingResource.h"
 #include "Resources/ExternalBufferResource.h"
 #include "Resources/ExternalTextureResource.h"
@@ -82,11 +83,20 @@ bool MayMove(const RelocationRecord* record, IgnoreReason* why) noexcept {
     return false;
 }
 
-bool BufferMayMove(BufferBase& buffer, IgnoreReason* why) {
+bool KindMayMove(Resource& resource, IgnoreReason* why) {
     IgnoreReason reason = IgnoreReason::Count;
-    if (buffer.GetMemoryGroup() == MemoryGroup::PerFrame || buffer.GetMemoryGroup() == MemoryGroup::Mapped) {
-        reason = IgnoreReason::Pinned;
-    } else if (!buffer.IsMaterialized()) {
+    // An externally immutable resource gets no barriers from the ledgers, so the copy could not move it to CopySource.
+    if (resource.GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource
+        || resource.GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) {
+        reason = IgnoreReason::Unsupported;
+    } else if (auto* texture = dynamic_cast<PixelBuffer*>(&resource)) {
+        // A copy cannot carry a multisampled texture. On D3D12 it copies one plane, so a depth-stencil texture would lose its stencil.
+        const auto& description = texture->GetDescription();
+        if (description.sampleCount > 1 || description.hasDSV) reason = IgnoreReason::Unsupported;
+    } else if (auto* buffer = dynamic_cast<BufferBase*>(&resource)) {
+        if (buffer->GetMemoryGroup() == MemoryGroup::PerFrame || buffer->GetMemoryGroup() == MemoryGroup::Mapped) reason = IgnoreReason::Pinned;
+        else if (!buffer->IsMaterialized()) reason = IgnoreReason::Unsupported;
+    } else {
         reason = IgnoreReason::Unsupported;
     }
     if (reason == IgnoreReason::Count) return true;
@@ -308,15 +318,10 @@ std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>&
     if (!resource) return fail(IgnoreReason::Expired);
     auto* backed = dynamic_cast<BackedResource*>(resource.get());
     if (!backed) return fail(IgnoreReason::Unsupported);
-    // An externally immutable resource gets no barriers from the ledgers, so the copy could not move it to CopySource.
-    if (resource->GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource
-        || resource->GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
-        return fail(IgnoreReason::Unsupported);
     IgnoreReason reason = IgnoreReason::Failed;
     // Placed backings have no record of their own, so they stop here as NoRecord.
     if (!MayMove(backed->CurrentRelocationRecord(), &reason)) return fail(reason);
-    auto* movingBuffer = dynamic_cast<BufferBase*>(resource.get());
-    if (movingBuffer && !BufferMayMove(*movingBuffer, &reason)) return fail(reason);
+    if (!KindMayMove(*resource, &reason)) return fail(reason);
     auto relocation = std::make_unique<Relocation>();
     relocation->resource = resource;
     relocation->resourceID = resource->GetGlobalResourceID();
@@ -326,10 +331,6 @@ std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>&
         // The copy target is a short-lived wrapper. It needs no memory statistics entity.
         Resource::ScopedECSRegistrationSuppression noEntity;
         if (auto* texture = dynamic_cast<PixelBuffer*>(resource.get())) {
-            const auto& description = texture->GetDescription();
-            // A copy cannot carry a multisampled texture. On D3D12 it copies one plane, so a depth-stencil texture would
-            // lose its stencil.
-            if (description.sampleCount > 1 || description.hasDSV) return fail(IgnoreReason::Unsupported);
             auto next = texture->MakeRelocationBacking();
             if (!next) return fail(IgnoreReason::NoRecord);
             relocation->copyTarget = std::make_shared<CopyTarget>(next->GetAPIResource(), *resource, next->CaptureAllocationLease());
@@ -594,6 +595,16 @@ void Service::ReleasePoisoned() noexcept {
     if (poison.filled || poison.unfilled)
         spdlog::info("ORG relocation: poisoned {} freed allocations ({} MB), {} could not be filled", poison.filled,
             poison.filledBytes >> 20, poison.unfilled);
+}
+
+void Service::ListKept(Keepers& keepers) const {
+    // The next commit retires these, and then they wait for the GPU.
+    for (const auto& left : m_left) keepers.Add("the last commit", left.version, Keep::UntilGpuDone);
+    for (const auto& batch : m_retiring)
+        if (const auto retiring = batch.lock())
+            for (const auto& left : *retiring) keepers.Add("an earlier commit", left.version, Keep::UntilGpuDone);
+    for (const auto& kept : m_poison->kept)
+        if (kept.release.allocation) keepers.Add("poisoning", *kept.release.allocation.Get(), Keep::UntilGpuDone);
 }
 
 Service::~Service() = default;
@@ -985,7 +996,12 @@ size_t Service::AdoptForeignWaiting(const CommitContext& context) {
 
 size_t Service::Commit(const CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Relocation.Commit");
-    if (!m_left.empty()) DescriptorHeapManager::GetInstance().RetireRelocated(std::make_shared<std::vector<LeftVersion>>(std::exchange(m_left, {})));
+    if (!m_left.empty()) {
+        auto retiring = std::make_shared<std::vector<LeftVersion>>(std::exchange(m_left, {}));
+        std::erase_if(m_retiring, [](const auto& earlier) { return earlier.expired(); });
+        m_retiring.push_back(retiring);
+        DescriptorHeapManager::GetInstance().RetireRelocated(std::move(retiring));
+    }
     // What earlier batches held for the GPU goes now: the next batch may be a long time away.
     if (context.client) context.client->Retire();
     ProcessPoison(context);

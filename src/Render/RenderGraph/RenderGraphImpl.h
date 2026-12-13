@@ -59,6 +59,7 @@ class IVersionedResource;
 class PersistentAliasArena;
 
 namespace persistent { class GraphEditTransaction; class SelectedPublication; struct ExecutableGeneration; }
+namespace relocation { class Keepers; }
 
 struct RenderGraph::Impl {
 	Impl(RenderGraph& graph, std::shared_ptr<Runtime> runtime);
@@ -229,6 +230,11 @@ struct RenderGraph::Impl {
 	// The owner thread, of a ticket not handed out: whether its recordings or candidates do. It may still be submitted, and holds that
 	// memory until it is.
 	static bool PersistentTicketSuperseded(const PersistentTicket& ticket);
+	// For a block report (relocation::ReadBlocks): the memory the graph itself keeps, a recording's and a ticket's. The owner thread, with
+	// the thread that prepares the graph held still. graph: what to call it.
+	void ListKept(std::string_view graph, relocation::Keepers& keepers) const;
+	static void ListKept(std::string_view who, const PersistentRecording& recording, relocation::Keepers& keepers);
+	static void ListKept(std::string_view who, const PersistentTicket& ticket, relocation::Keepers& keepers);
 	// Any thread: the first resource whose bound backing moved, by global ID. Empty when every backing is current.
 	static std::string PersistentRecordingStaleBacking(const PersistentRecording& recording);
 	// Submitting thread: binds a recording made ahead (PreparePersistentTicket for the same epoch and slot) to an admission-only

@@ -16,6 +16,7 @@
 
 namespace org::persistent { class GraphProgram; class SynchronousAdmission; }
 namespace org::compiler { class CompileWorkspace; struct ExecutionTimelinePoint; }
+namespace org::relocation { class KeeperListing; }
 
 namespace org {
 
@@ -154,6 +155,7 @@ private:
 		uint64_t value = 0;
 	};
 	std::deque<InFlight> m_inFlight;
+	std::unique_ptr<relocation::KeeperListing> m_kept;  // for block reports: the publications above
 };
 
 } // namespace org

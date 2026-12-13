@@ -17,6 +17,7 @@
 #include "OpenRenderGraph/ThreadIdentity.h"
 #include "Resources/AllocationRelease.h"
 #include "Resources/BackedResource.h"
+#include "Resources/BlockReport.h"
 #include "Resources/Buffers/DynamicBufferBase.h"
 #include "Resources/GPUBacking/GPUTextureBacking.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
@@ -536,6 +537,25 @@ void Mover::EndCommit(std::span<Relocation> polled) {
     }
     m_taken.reset();
     m_inFlight.store(false, std::memory_order_release);
+}
+
+void Mover::ListKept(Keepers& keepers) {
+    const auto list = [&](Batch& batch) {
+        constexpr std::string_view who = "the mover's batch";
+        for (auto& move : batch.moves) {
+            if (move.copyTarget) keepers.Add(who, *move.copyTarget, Keep::ForAMove);
+            if (auto* allocation = move.nextTexture ? move.nextTexture->GetAllocation() : move.nextBuffer ? move.nextBuffer->GetAllocation() : nullptr)
+                keepers.Add(who, *allocation, Keep::ForAMove);
+        }
+    };
+    if (m_taken) list(*m_taken);
+    // Taken for a moment as Poll takes it. The worker plans and publishes nothing while a batch is in flight, so it can be put back.
+    const bool inFlight = m_inFlight.exchange(true, std::memory_order_acq_rel);
+    if (auto* ready = m_ready.exchange(nullptr, std::memory_order_acq_rel)) {
+        list(*ready);
+        m_ready.store(ready, std::memory_order_release);
+    }
+    m_inFlight.store(inFlight, std::memory_order_release);
 }
 
 void Mover::LogTotals(bool force) {
