@@ -140,6 +140,8 @@ public:
         // - check: keeps a list of all live ranges and tests each new range and each copy against it.
         // - poison: fills the bytes of a range that went with 0x7FC00000 before its page is used again.
         std::optional<bool> check, poison;
+        // For measurements: how long a commit took that switched a batch, or queued one (0 moved).
+        std::function<void(double milliseconds, size_t moved)> committed;
     };
 
     // The process's pool. One at a time. After the runtime is made. Any thread.

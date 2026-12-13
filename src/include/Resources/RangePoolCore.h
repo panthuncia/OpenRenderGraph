@@ -59,6 +59,7 @@ struct CompactionRule {
 // The pages to empty, those with the least in them first, until what is left of the holes is within the rule.
 // - A page without objects isn't counted. Its ranges are only held by others, and it goes with them. No move makes that faster.
 // - The same for a blocked page: nothing can be won there.
+// - The open page and the reserve count with their empty space, though they can't be chosen.
 // - What objects left behind in a page counts as a hole, since it goes by itself.
 std::vector<uint32_t> PagesToEmpty(std::span<const PageLoad> pages, const CompactionRule& rule);
 

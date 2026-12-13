@@ -45,6 +45,7 @@ std::vector<uint32_t> PagesToEmpty(std::span<const PageLoad> pages, const Compac
     std::vector<const PageLoad*> candidates;
     for (const auto& page : pages) {
         listed += page.listed;
+        if (!page.full) holes += rule.pageBytes - page.listed;
         if (!page.full || page.blocked || !page.listed || (page.listed >= rule.pageBytes && !rule.always)) continue;
         holes += rule.pageBytes - page.listed;
         candidates.push_back(&page);
@@ -260,10 +261,22 @@ bool Submission::Submit() {
 
 size_t Core::Commit(const relocation::CommitContext& context) {
     BT_ZONE_SCOPE("ORG.Ranges.Commit");
+    struct Timer {
+        const std::function<void(double, size_t)>& tell;
+        int64_t start = 0;
+        size_t moved = 0;
+        bool worked = false;
+        ~Timer() {
+            using Period = std::chrono::steady_clock::period;
+            if (tell && worked) tell(static_cast<double>(Now() - start) * 1000 * Period::num / Period::den, moved);
+        }
+    } timer{desc.committed};
+    if (desc.committed) timer.start = Now();
     if (closed.load(std::memory_order_relaxed)) return 0;
     if (!filled.empty()) AgePoisoned();
     if (!busy.load(std::memory_order_acquire)) return 0;
     size_t switched = 0;
+    timer.worked = batch->state.load(std::memory_order_relaxed) != Batch::State::Queued;
     switch (batch->state.load(std::memory_order_acquire)) {
     case Batch::State::Ready: {
         auto submission = std::make_shared<Submission>();
@@ -285,7 +298,7 @@ size_t Core::Commit(const relocation::CommitContext& context) {
         return 0;
     }
     case Batch::State::Queued: return 0;
-    case Batch::State::Submitted: switched = Switch(*batch); break;
+    case Batch::State::Submitted: switched = timer.moved = Switch(*batch); break;
     default:
         // Nobody saw the new ranges. They become holes.
         failedBatches.fetch_add(1, std::memory_order_relaxed);

@@ -228,9 +228,11 @@ int RunChoice(rhi::Device) {
     // A page nobody's object is in, though ranges are held in it, is neither chosen nor counted.
     const std::vector<PageLoad> held{{0, 0, true}, {1, 0, true}, {2, 90, true}};
     CHECK(PagesToEmpty(held, rule).empty());
-    // The open page, the reserve and pages with an address outside aren't either.
-    const std::vector<PageLoad> others{{0, 1, false}, {1, 1, true, true}, {2, 90, true}};
-    CHECK(PagesToEmpty(others, rule).empty());
+    // Nor is a page with an address outside.
+    CHECK(PagesToEmpty(std::vector<PageLoad>{{1, 1, true, true}, {2, 90, true}}, rule).empty());
+    // The open page isn't chosen either, but its empty space is memory like any other.
+    CHECK(PagesToEmpty(std::vector<PageLoad>{{0, 55, false}, {2, 90, true}}, rule).empty());
+    CHECK(PagesToEmpty(std::vector<PageLoad>{{0, 1, false}, {2, 90, true}}, rule) == std::vector<uint32_t>{2});
     // Pages that are nearly full are emptied as well when the holes are too many together.
     std::vector<PageLoad> dense;
     for (uint32_t i = 0; i < 20; ++i) dense.push_back({i, 80, true});
@@ -272,17 +274,22 @@ int RunSizes(rhi::Device device) {
     }
     // The page is memory of its own: the allocator's blocks know nothing of it.
     struct Pages {
-        size_t seen = 0, named = 0;
+        size_t seen = 0, found = 0;
+        rhi::ResourceHandle page, own;
     } pages;
+    pages.page = items[0]->Current()->Resource()->GetAPIResource().GetHandle();
+    pages.own = items[6]->Current()->Resource()->GetAPIResource().GetHandle();  // one that is in a block, to see that the search works
     org::DeviceManager::GetInstance().GetAllocator()->VisitBlocks(rhi::MemorySegmentGroup::Local,
         [](void* to, const rhi::ma::BlockVisit&, const rhi::ma::BlockAllocationVisit* allocations, uint32_t count) {
             for (uint32_t i = 0; i < count; ++i) {
-                ++static_cast<Pages*>(to)->seen;
-                const auto* name = allocations[i].allocation ? allocations[i].allocation->GetName() : nullptr;
-                if (allocations[i].size == 16 * kMB && name && std::strstr(name, " page ")) ++static_cast<Pages*>(to)->named;
+                auto& pages = *static_cast<Pages*>(to);
+                if (!allocations[i].allocation) continue;
+                const auto handle = allocations[i].allocation->GetResource().GetHandle();
+                pages.seen += handle.index == pages.own.index && handle.generation == pages.own.generation;
+                pages.found += handle.index == pages.page.index && handle.generation == pages.page.generation;
             }
         }, &pages);
-    CHECK(pages.seen && !pages.named);
+    CHECK(pages.seen == 1 && !pages.found);
 
     const auto refused = [&](uint64_t bytes) {
         const auto before = world.pool->PageBytes();
@@ -418,6 +425,13 @@ int RunDroppedUpload(rhi::Device device) {
     }
     CHECK(world.Until([&] { return world.Empty(); }));
 
+    // The memory of the batch is used again, so what is behind an object has to be cleared.
+    {
+        const auto full = world.pool->Allocate(1024, "staged");
+        const auto data = BytesOf(9, 1024);
+        batch->StageOwned(org::runtime::UploadTarget::FromShared(full->Resource()), full->Offset(), data.data(), 1024, 1024, full);
+        batch->Reset();
+    }
     // Submitted: held until the GPU is done, and written then.
     const auto first = world.pool->Allocate(100, "staged"), second = world.pool->Allocate(100, "staged");
     stage(*batch, first, 3);
@@ -440,6 +454,10 @@ int RunDrain(rhi::Device device) {
     world.Run(4);
     CHECK(world.pool->MakeReport().pages.size() > 4);
     CHECK(device.WaitIdle() == rhi::Result::Ok);
+    // A range without a holder still waits for the frames that may read it.
+    const auto live = world.LiveBytes();
+    items.front().reset();
+    CHECK(world.LiveBytes() == live);
     items.clear();
     org::DeletionManager::GetInstance().DrainAll();
     CHECK(world.Empty());
@@ -550,7 +568,8 @@ int RunSettles(rhi::Device device) {
         if (i % 10 == 5 && (i > 64 || i == 5)) kept.push_back(std::move(objects[i]));
     objects.clear();
     const auto held = kept[0].item->Current();        // of the first page
-    const auto outside = kept[20].item->Current();
+    const auto outside = kept[20].item->Current(), beside = kept[15].item->Current();
+    CHECK(beside->Resource() == outside->Resource());
     outside->HandOut();
     const auto ownRange = own->Current();
     world.Run(6);
@@ -564,7 +583,7 @@ int RunSettles(rhi::Device device) {
     world.Run(30);
     CHECK(world.pool->MakeReport().batches == batches);  // at rest
     std::printf("  %llu MB of pages before, %llu after, %llu batches\n", before / kMB, world.pool->PageBytes() / kMB, batches);
-    CHECK(kept[0].item->Current() != held && kept[20].item->Current() == outside && own->Current() == ownRange);
+    CHECK(kept[0].item->Current() != held && kept[20].item->Current() == outside && kept[15].item->Current() == beside && own->Current() == ownRange);
     const auto report = world.pool->MakeReport();
     CHECK(report.left.size() == 1 && report.left[0].seconds > 0 && !report.left[0].handedOut);
     CHECK(std::ranges::count_if(report.pages, [](const auto& page) { return page.handedOut == 1; }) == 1);
