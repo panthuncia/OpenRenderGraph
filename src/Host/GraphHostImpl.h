@@ -3,6 +3,7 @@
 // GraphHost's state and what works on it. Private to GraphHost.cpp.
 
 #include "OpenRenderGraph/GraphHost.h"
+#include "../Render/RenderGraph/RenderGraphImpl.h"
 
 namespace org {
 
@@ -44,7 +45,7 @@ struct GraphHost::Impl {
 	// Owner thread, the instance not in the host's thread's hands: swaps its staged graph in, with the recordings made on it.
 	bool SwapStagedIn(size_t index);
 	// Owner thread, without async epochs: the attached graph places the transients its detached build left to its first
-	// preparation (RenderGraph::PlaceDeferredAliasesNow). A failure marks the epoch failed, as a failed preparation does.
+	// preparation (RenderGraph::Impl::PlaceDeferredAliasesNow). A failure marks the epoch failed, as a failed preparation does.
 	void PlaceAttachedAliases(size_t index);
 	// Owner thread: publishes what the instance's attached and staged graphs declare, for EpochsDeclaring, and their build
 	// generations, for BuildsOf. Every change of either graph calls it.
@@ -106,7 +107,7 @@ struct GraphHost::Impl {
 	struct BuildInputs;
 	BuildInputs SnapshotBuildInputs(size_t index);
 	// Any thread: makes the instance's graph from a snapshot, through Setup. With detached it also runs the first build
-	// (RenderGraph::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
+	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
 	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads);
 	// Owner thread, the instance not in the host's thread's hands: the graph replaces the instance's. The old one is retired by
 	// the work submitted so far.
@@ -259,7 +260,7 @@ struct GraphHost::Impl {
 	// group when it goes.
 	struct FrameTransients;
 	std::shared_ptr<FrameTransients> m_frameTransients;  // made by SetFramePositions, under m_configMutex
-	// A graph's plan reports what its passes use (RenderGraph::SetFrameTransientObserver). lane: the epoch's lane in the frame
+	// A graph's plan reports what its passes use (RenderGraph::Impl::SetFrameTransientObserver). lane: the epoch's lane in the frame
 	// arena (its own transients' ranges), 0 for none.
 	void NoteFrameTransientUses(uint32_t epoch, uint32_t position, uint32_t lane, std::span<Resource* const> resources);
 	// SetFramePlacement's settings, under m_configMutex. The repeated epochs given to m_framePlacement add the epochs with
@@ -275,7 +276,7 @@ struct GraphHost::Impl {
 	std::shared_ptr<ExternalEpochExecution> m_externalExecution;  // submitting thread: the last external SubmitEpoch's
 	std::shared_ptr<const EpochRecording> m_chosenRecording;  // submitting thread: UseEpochRecording's, until SubmitEpoch takes it
 	// Submitting thread, during SubmitTicket's beforeSubmit: the ticket being submitted.
-	const RenderGraph::PersistentTicket* m_submittingTicket = nullptr;
+	const RenderGraph::Impl::PersistentTicket* m_submittingTicket = nullptr;
 	// Submitting thread, during ExecuteFrame's beforePrepare.
 	bool m_inBeforePrepare = false;
 	// CurrentRun() outside every run window: logs it (rate-limited).
@@ -304,7 +305,7 @@ struct GraphHost::Impl {
 	// may not come. Two loads while nothing was left behind.
 	void DropSuperseded(Async& state);
 	// Host thread: gives up tickets taken out of the epoch's queue, with their leases.
-	void AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::PersistentTicket>> tickets);
+	void AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::Impl::PersistentTicket>> tickets);
 	// Host thread: the published copy a revision-driven epoch's next ticket takes: an idle one, else the least recently submitted
 	// one whose last run is done or sealed (waited for here: never a run that may still be in the host's stream). Null when every
 	// copy holds an unsealed run that is not done: the copies are busy until the next seal or one of their runs completes.
@@ -315,8 +316,8 @@ struct GraphHost::Impl {
 	RunLease* TakeLiveCopy(Async& state, uint32_t epochIndex);
 	bool AdvanceRecordingRequests(Async& state);
 	// Host thread: admits the recording's copy for the ticket's run as one of the revision ticket's candidates.
-	void AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::PersistentTicket& ticket, const EpochRecording& recording);
-	void SubmitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+	void AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::Impl::PersistentTicket& ticket, const EpochRecording& recording);
+	void SubmitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 		const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner = {}, std::shared_ptr<const EpochRecording> recording = {});
 	// A submission in two parts. CommitTicket runs on the render thread: the caller's commit (beforeSubmit), the recording
 	// choice, and the revision check with its re-preparation, which all read the caller's state. An external ticket's execution
@@ -324,20 +325,20 @@ struct GraphHost::Impl {
 	// lists, the admission, the submission (an external ticket's segments added to its execution) and the post to the host's
 	// thread.
 	struct TicketCommit;
-	TicketCommit CommitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+	TicketCommit CommitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 		const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording);
 	// timings and stats: where its times and counts go (the render thread's own, or the submission thread's).
-	// carry and carryOut: the submission thread's group of tickets (RenderGraph::SubmitPersistentTicket's). posts: the ticket's
+	// carry and carryOut: the submission thread's group of tickets (RenderGraph::Impl::SubmitPersistentTicket's). posts: the ticket's
 	// completion message goes there instead of to the host's thread, for the caller to post once the group's held submission is
 	// on its queue.
 	struct DeferredPosts;
-	void FinishTicket(Async& state, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::SubmitCarry* carry = nullptr,
+	void FinishTicket(Async& state, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::Impl::SubmitCarry* carry = nullptr,
 		bool carryOut = false, DeferredPosts* posts = nullptr);
 	// The submission thread (Desc::submissionThread): its queue, made with the host and stopped first by its destructor.
 	struct SubmitQueue;
 	std::unique_ptr<SubmitQueue> m_submitQueue;
-	// The submission thread's held group of batches (RenderGraph::SubmitCarry), across the tickets of one group.
-	std::shared_ptr<RenderGraph::SubmitCarry> m_submitCarry;
+	// The submission thread's held group of batches (RenderGraph::Impl::SubmitCarry), across the tickets of one group.
+	std::shared_ptr<RenderGraph::Impl::SubmitCarry> m_submitCarry;
 	// SubmittedPoint's values now: every queue's last value handed out.
 	GpuPoint SubmittedPointNow() const;
 	// The thread's counts (FinishTicket's stats there), added to TakeAsyncStats.

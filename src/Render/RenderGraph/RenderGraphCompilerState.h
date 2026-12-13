@@ -1,7 +1,7 @@
 #pragma once
 #include <map>
 
-#include "Render/RenderGraph/RenderGraph.h"
+#include "RenderGraphImpl.h"
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
 #include "FrameRecording.h"
@@ -12,7 +12,7 @@
 // narrow incremental-build footprint.
 namespace org {
 
-struct RenderGraph::CompilerState {
+struct RenderGraph::Impl::CompilerState {
     compiler::CompileWorkspace synchronousCompileWorkspace;
     std::map<uint32_t, std::shared_ptr<PreparedInvocationArena>> invocationArenas;
     std::shared_ptr<runtime::ITaskScope> ownershipRetirementScope;

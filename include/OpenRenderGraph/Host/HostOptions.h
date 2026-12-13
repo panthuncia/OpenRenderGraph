@@ -25,14 +25,14 @@ struct HostDesc {
 	// theirs with ExternalPassDesc::Epoch (untagged ones run in every epoch); ExecuteFrame and SubmitEpoch name the one
 	// to run.
 	std::vector<uint32_t> epochOrder;
-	// RenderGraph::SetPersistentExternalHomeStates, an interop option: every execution gives each host-owned texture it
+	// RenderGraph::Impl::SetPersistentExternalHomeStates, an interop option: every execution gives each host-owned texture it
 	// touches (ExternalTextureResource) back in its home state on the graphics queue, so the host finds its own resources
 	// where it left them. Everything else flows through the ledgers.
 	bool externalHomeStates = false;
-	// One alias arena for every epoch's graph (RenderGraph::SetPersistentAliasArena): their transients share the same pools,
+	// One alias arena for every epoch's graph (RenderGraph::Impl::SetPersistentAliasArena): their transients share the same pools,
 	// ordered by the runtime's alias ledger. Off: each graph has pools of its own.
 	bool sharedAliasArena = true;
-	// Async epochs: tickets record replayable recordings (RenderGraph::SetPersistentRecordingReuse), which revision-driven
+	// Async epochs: tickets record replayable recordings (RenderGraph::Impl::SetPersistentRecordingReuse), which revision-driven
 	// epochs need: their published copies are submitted again and again. A live ticket's recording is used once and
 	// nothing keeps it. Replayable recordings carry no profiler GPU zones.
 	bool reuseRecordings = false;
@@ -68,7 +68,7 @@ struct HostDesc {
 	bool submissionThread = false;
 	// With a submission thread: the tickets queued together are finished as one group, and a
 	// ticket's first queue submission joins the one the ticket before it left held, when both are on one queue and it waits
-	// for nothing new (RenderGraph::SubmitCarry). Only what is already queued is grouped: the thread never waits for more.
+	// for nothing new (RenderGraph::Impl::SubmitCarry). Only what is already queued is grouped: the thread never waits for more.
 	bool mergeTicketSubmissions = false;
 	// With mergeTicketSubmissions: the thread keeps a group open for further tickets while every queue the group submits to still
 	// has work ahead on the GPU, so no queue runs dry for it. The group also ends when anything else is queued behind the

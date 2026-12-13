@@ -380,7 +380,7 @@ public:
 	// access and sync.
 	virtual bool CommonLayoutOnly() const noexcept { return false; }
 	// The host owns it: it allocated it and uses it between the graph's executions. With external home states
-	// (RenderGraph::SetPersistentExternalHomeStates), every execution gives it back in its home state, on the graphics queue.
+	// (RenderGraph::Impl::SetPersistentExternalHomeStates), every execution gives it back in its home state, on the graphics queue.
 	virtual bool HostOwned() const noexcept { return false; }
 	// A graph-owned resource the host still touches between the graph's executions (an interop bridge, until the host's own
 	// uses become passes). With external home states it goes home as a host-owned texture does: every execution gives it back

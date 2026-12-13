@@ -63,7 +63,7 @@ struct BackingViews {
 // One backing of a resource, as its users pin it: the allocation snapshot of one backing generation, immutable once made, with the
 // descriptor slots, the device address and the view ref pair that go with it. A publication or recording holds it (a shared_ptr),
 // which keeps all of them alive. Holding it is no permission to submit: the state says whether work that bound it may still run
-// (RenderGraph::PersistentTicketEligible).
+// (RenderGraph::Impl::PersistentTicketEligible).
 struct BackingVersion {
 private:
     mutable std::shared_ptr<const void> m_lentStorage;  // before the allocation, so it goes after it

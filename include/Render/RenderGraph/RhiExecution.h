@@ -417,8 +417,8 @@ public:
     // Makes a late batch, whose passes are recorded at execution (CompilePass::recordAtExecution). It has no lists yet.
     // - Of an external epoch: its recording is kept for RecordDeferred, which the host's execution calls once, into the
     //   host's list. The graph never submits it.
-    // - Inline (OwnedRecordingList::inlineAtExecution, RenderGraph::SetInlineAtExecution): the thread that commits its run records
-    //   it into a primary list of the recording's pool (RecordAhead, RenderGraph::RecordPersistentTicketLate), and Submit submits
+    // - Inline (OwnedRecordingList::inlineAtExecution, RenderGraph::Impl::SetInlineAtExecution): the thread that commits its run records
+    //   it into a primary list of the recording's pool (RecordAhead, RenderGraph::Impl::RecordPersistentTicketLate), and Submit submits
     //   that list as it submits any other batch's.
     PreparedRhiExecutionBatch(uint32_t queueSlot, rhi::Queue queue, OwnedRecordingList deferred,
         std::vector<PreparedTimelineBinding> timelines, std::shared_ptr<const void> lease);
@@ -427,7 +427,7 @@ public:
     std::span<rhi::CommandList> Lists() const noexcept { return {m_lists.data(), m_lists.size()}; }
     // A late batch: an external epoch's (its host records it) or an inline one (Submit records it).
     bool Deferred() const noexcept { return static_cast<bool>(m_deferred); }
-    // A late batch recorded after its run's commit into a primary list of its own (RenderGraph::SetInlineAtExecution).
+    // A late batch recorded after its run's commit into a primary list of its own (RenderGraph::Impl::SetInlineAtExecution).
     bool Inline() const noexcept { return m_inline; }
     // An inline late batch, on the thread that committed its run, before its ticket goes to the submitting thread: takes the kept
     // list these answers and untouched resources match, or records one. Gather submits it. A_skips are the passes' answers for this
@@ -848,11 +848,11 @@ struct OwnedRecordingList {
     // pass / after the last pass of this command list.
     bool externalEntryBarrier = false;
     bool externalExitBarrier = false;
-    // Set for an external epoch (RenderGraph::SetExternalPersistentEpochs). The list is recorded into a secondary list
+    // Set for an external epoch (RenderGraph::Impl::SetExternalPersistentEpochs). The list is recorded into a secondary list
     // from its pool, or at execution into the host's list (a late batch). The graph never submits it. It has no Tracy
     // GPU zones, because their state is queue-scoped.
     bool external = false;
-    // A late batch of an epoch that is not external, under RenderGraph::SetInlineAtExecution. Its packet records it at
+    // A late batch of an epoch that is not external, under RenderGraph::Impl::SetInlineAtExecution. Its packet records it at
     // submission, on the submitting thread, into a primary list from allocation->pool, and submits that list in the
     // batch's place. It has no Tracy GPU zones: the submitting thread records it while the recording workers may record
     // other lists for the same queue. A replayable packet whose passes are all keyed by their skip answers

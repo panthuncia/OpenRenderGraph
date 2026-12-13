@@ -60,7 +60,7 @@ size_t DescriptionKey(const rhi::ResourceDesc& desc) {
 }
 }
 
-void RenderGraph::EnsurePersistentRepresentations(Resource& resource) {
+void RenderGraph::Impl::EnsurePersistentRepresentations(Resource& resource) {
 	auto* concrete = UnwrapDynamic(&resource);
 	if (!concrete) return;
 	DeviceRegistryEntry* d3d12 = nullptr;
@@ -152,7 +152,7 @@ void RenderGraph::EnsurePersistentRepresentations(Resource& resource) {
 	spdlog::info("Persistent multi-device representations: '{}' ({})", concrete->GetName(), texture ? "texture" : "buffer");
 }
 
-void RenderGraph::PlaceSharedRepresentations(Resource& concrete, const std::shared_ptr<const AliasHeapGeneration>& heap,
+void RenderGraph::Impl::PlaceSharedRepresentations(Resource& concrete, const std::shared_ptr<const AliasHeapGeneration>& heap,
 	uint64_t poolID, uint64_t offset, uint64_t size) {
 	const auto* shared = heap ? heap->Shared() : nullptr;
 	if (!shared) throw std::logic_error("Shared placement of '" + concrete.GetName() + "' without a shared alias heap");
@@ -173,7 +173,7 @@ void RenderGraph::PlaceSharedRepresentations(Resource& concrete, const std::shar
 	spdlog::info("Persistent shared alias placement: '{}' pool={:#x} offset={} size={}", concrete.GetName(), poolID, offset, size);
 }
 
-bool RenderGraph::IsSharedAliasEligible(Resource* concrete) const {
+bool RenderGraph::Impl::IsSharedAliasEligible(Resource* concrete) const {
 	if (!concrete || !m_compilerState->persistent) return false;
 	const DeviceRegistryEntry* vulkan = nullptr;
 	bool hasD3D12 = false;
@@ -198,7 +198,7 @@ bool RenderGraph::IsSharedAliasEligible(Resource* concrete) const {
 	return eligible;
 }
 
-rhi::ResourceAllocationInfo RenderGraph::SharedAliasAllocationInfo(Resource* concrete) const {
+rhi::ResourceAllocationInfo RenderGraph::Impl::SharedAliasAllocationInfo(Resource* concrete) const {
 	rhi::ResourceAllocationInfo result{};
 	result.alignment = 64ull * 1024ull; // the placement granularity of a D3D12 heap
 	rhi::ResourceDesc desc{};
@@ -214,7 +214,7 @@ rhi::ResourceAllocationInfo RenderGraph::SharedAliasAllocationInfo(Resource* con
 	return result;
 }
 
-void RenderGraph::MaterializePersistentStandalone(std::span<Resource* const> resources, bool skipAliasCandidates) {
+void RenderGraph::Impl::MaterializePersistentStandalone(std::span<Resource* const> resources, bool skipAliasCandidates) {
 	for (auto* resource : resources) {
 		auto* concrete = UnwrapDynamic(resource);
 		auto* backed = concrete ? dynamic_cast<BackedResource*>(concrete) : nullptr;
@@ -228,7 +228,7 @@ void RenderGraph::MaterializePersistentStandalone(std::span<Resource* const> res
 	}
 }
 
-bool RenderGraph::IsPersistentAliasCandidate(Resource* concrete) const {
+bool RenderGraph::Impl::IsPersistentAliasCandidate(Resource* concrete) const {
 	if (!concrete) return false;
 	// A resource a pass on another device uses is placed only in a shared pool, and only when it qualifies for one.
 	if (m_compilerState->persistent && m_compilerState->persistent->multiDeviceResources.contains(concrete)
@@ -250,7 +250,7 @@ bool RenderGraph::IsPersistentAliasCandidate(Resource* concrete) const {
 // placeholder identities and would not canonicalize, so the schedule would miss
 // their dependencies. Those (and group members) are realized standalone here;
 // the planner may still re-place a standalone candidate afterwards.
-void RenderGraph::BindUnboundPersistentEntries(persistent::GraphEditTransaction& edit) {
+void RenderGraph::Impl::BindUnboundPersistentEntries(persistent::GraphEditTransaction& edit) {
 	auto& state = *m_compilerState->persistent;
 	std::unordered_map<Resource*, uint32_t> unboundSlotsByConcrete;
 	for (const auto& entry : state.entries)
@@ -285,7 +285,7 @@ void RenderGraph::BindUnboundPersistentEntries(persistent::GraphEditTransaction&
 	edit.SetTransients(std::move(transients));
 }
 
-std::shared_ptr<const persistent::SelectedPublication> RenderGraph::BuildPersistentStructural(persistent::GraphEditTransaction& edit) {
+std::shared_ptr<const persistent::SelectedPublication> RenderGraph::Impl::BuildPersistentStructural(persistent::GraphEditTransaction& edit) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
 	BindUnboundPersistentEntries(edit);
@@ -327,7 +327,7 @@ std::shared_ptr<const persistent::SelectedPublication> RenderGraph::BuildPersist
 	return ready;
 }
 
-void RenderGraph::RunPersistentStructuralBuildPhase(bool validated) {
+void RenderGraph::Impl::RunPersistentStructuralBuildPhase(bool validated) {
 	auto& compiler = *m_compilerState;
 	auto pending = compiler.persistent->pending;
 	auto run = [pending, validated] {
@@ -361,7 +361,7 @@ void RenderGraph::RunPersistentStructuralBuildPhase(bool validated) {
 		run();
 }
 
-void RenderGraph::SubmitPersistentStructuralBuild(const std::vector<uint32_t>& structural, const std::vector<uint32_t>& growGroups, rhi::Backend primaryBackend,
+void RenderGraph::Impl::SubmitPersistentStructuralBuild(const std::vector<uint32_t>& structural, const std::vector<uint32_t>& growGroups, rhi::Backend primaryBackend,
 	bool forceInline) {
 	BT_ZONE_SCOPE("ORG.Persistent.SubmitStructuralBuild");
 	auto& compiler = *m_compilerState;
@@ -378,7 +378,7 @@ void RenderGraph::SubmitPersistentStructuralBuild(const std::vector<uint32_t>& s
 		std::visit([&](auto& value) {
 			using T = std::decay_t<decltype(value)>;
 			if constexpr (!std::is_same_v<T, std::monostate>) {
-				auto lowered = lowering::LowerPass(*this, _registry, m_queueRegistry, primaryBackend, value, any.type);
+				auto lowered = lowering::LowerPass(m_graph, _registry, m_queueRegistry, primaryBackend, value, any.type);
 				const auto* dynamic = dynamic_cast<const IDynamicDeclaredResources*>(value.pass.get());
 				UseRebindSlots(main, lowered, dynamic);
 				if (!(dynamic && dynamic->PreparesOnlyDeclaredWork()) && LoweringAddsDeclarations(main, lowered)) {
@@ -422,7 +422,7 @@ void RenderGraph::SubmitPersistentStructuralBuild(const std::vector<uint32_t>& s
 				auto preparedUses = main.preparedResourceUses;
 				auto preparedBindings = main.preparedBindings;
 				const auto preparedDevice = main.device;
-				InstallMainPass(*this, state, transaction, main, std::move(lowered), mainIndex, true, std::nullopt,
+				InstallMainPass(m_graph, state, transaction, main, std::move(lowered), mainIndex, true, std::nullopt,
 					inlineRequired ? nullptr : &pending->touchedGroups);
 				if (!inlineRequired) {
 					// Frames keep preparing against the current publication until the install.
@@ -461,7 +461,7 @@ void RenderGraph::SubmitPersistentStructuralBuild(const std::vector<uint32_t>& s
 	basic_telemetry::AddCounter("ORG.Persistent.StructuralBuildsSubmitted");
 }
 
-void RenderGraph::AdvancePersistentStructuralBuild(std::vector<uint32_t>& structural) {
+void RenderGraph::Impl::AdvancePersistentStructuralBuild(std::vector<uint32_t>& structural) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
 	auto pending = state.pending;
@@ -526,7 +526,7 @@ void RenderGraph::AdvancePersistentStructuralBuild(std::vector<uint32_t>& struct
 	state.pending.reset();
 }
 
-void RenderGraph::DrainPersistentStructuralBuild(std::vector<uint32_t>& structural) {
+void RenderGraph::Impl::DrainPersistentStructuralBuild(std::vector<uint32_t>& structural) {
 	BT_ZONE_SCOPE("ORG.Persistent.DrainStructuralBuild");
 	auto& state = *m_compilerState->persistent;
 	while (state.pending) {
@@ -542,7 +542,7 @@ void RenderGraph::DrainPersistentStructuralBuild(std::vector<uint32_t>& structur
 // same greedy sweep-line as the per-frame planner. Overlapping placements get
 // pairwise placement orderings between all their users, so any schedule of the
 // rebuilt executable keeps them disjoint in time (ValidateAliasOrder checks it).
-void RenderGraph::RetireIdlePersistentAliasPools(PersistentExecutionState& state) {
+void RenderGraph::Impl::RetireIdlePersistentAliasPools(PersistentExecutionState& state) {
 	const uint64_t retireFrames = m_getAutoAliasPoolRetireIdleFrames ? (std::max)(1u, m_getAutoAliasPoolRetireIdleFrames()) : 120u;
 	if (!state.aliasArena) return;
 	std::lock_guard arenaLock(state.aliasArena->mutex);
@@ -761,7 +761,7 @@ void persistent_impl::ReleaseOwnAliasPlacements(const std::unordered_map<Resourc
 	if (released) spdlog::info("Persistent alias placements given back at a graph's end: {}", released);
 }
 
-void RenderGraph::ReportFrameTransientUses(const persistent::SelectedPublication& scheduled) {
+void RenderGraph::Impl::ReportFrameTransientUses(const persistent::SelectedPublication& scheduled) {
 	if (!m_frameTransientObserver || !scheduled.executable) return;
 	const auto& state = *m_compilerState->persistent;
 	const auto& executable = *scheduled.executable;
@@ -794,7 +794,7 @@ void RenderGraph::ReportFrameTransientUses(const persistent::SelectedPublication
 	m_frameTransientObserver(used);
 }
 
-void RenderGraph::CheckSealedWrites(const persistent::SelectedPublication& scheduled) {
+void RenderGraph::Impl::CheckSealedWrites(const persistent::SelectedPublication& scheduled) {
 	if (!scheduled.executable) return;
 	const auto& state = *m_compilerState->persistent;
 	const auto& executable = *scheduled.executable;
@@ -816,7 +816,7 @@ void RenderGraph::CheckSealedWrites(const persistent::SelectedPublication& sched
 		}
 }
 
-bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction& edit, const persistent::SelectedPublication& scheduled) {
+bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransaction& edit, const persistent::SelectedPublication& scheduled) {
 	BT_ZONE_SCOPE("ORG.Persistent.PlanAliases");
 	auto& state = *m_compilerState->persistent;
 	const auto& executable = *scheduled.executable;
@@ -1824,7 +1824,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 			"orderings={} rematerialized={} standalone={} independentMB={:.2f} requiredMB={:.2f} reservedMB={:.2f} rebuild={} "
 			"framePlacement={} framePlaced={} framePlacedMB={:.2f} frameWithheld={} frameOwnPath={} frameMoved={} frameFitted={} "
 			"passes={} batches={} waitGroups={} orderPeakMB={:.2f}/{:.2f}",
-			state.aliasPlans, m_passEpochFilter, PassEpochInHostStream(), candidates.size(), placed, excludedCount, byPool.size(),
+			state.aliasPlans, m_passEpochFilter, m_graph.PassEpochInHostStream(), candidates.size(), placed, excludedCount, byPool.size(),
 			overlapPairs, edges.size(), rematerialized, standalone, independentBytes / (1024.0 * 1024.0), requiredBytes / (1024.0 * 1024.0),
 			reservedBytes / (1024.0 * 1024.0), changed, framePlacement ? framePlacement->Id() : 0, framePlacedCount,
 			framePlacedBytes / (1024.0 * 1024.0), frameWithheld, frameOwnPath, frameMoved, frameFitted,
@@ -1837,7 +1837,7 @@ bool RenderGraph::PlanPersistentAliasPlacement(persistent::GraphEditTransaction&
 		std::string list;
 		for (const auto queue : queues) list += (list.empty() ? "" : ",") + std::to_string(queue);
 		spdlog::info("Persistent alias epoch {}: batches={} queue slots={} inHostStream={}", m_passEpochFilter, graph.batches.size(), list,
-			PassEpochInHostStream());
+			m_graph.PassEpochInHostStream());
 	}
 	if (logging) for (const auto& c : candidates) if (c.exclusion)
 		spdlog::info("Persistent alias exclusion: '{}' reason='{}' bytes={}", c.concrete->GetName(), c.exclusion, c.sizeBytes);

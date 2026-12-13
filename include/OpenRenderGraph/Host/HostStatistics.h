@@ -66,8 +66,8 @@ struct HostFrameTimings {
 	double waitUs = 0.0;           // the frame-pacing wait for the run framesInFlight frames back, and its retirement
 	double releaseUs = 0.0;        // deferred upload and descriptor releases
 	double beforePrepareUs = 0.0;  // the host's callback (its uploads and inputs)
-	double updateUs = 0.0;         // RenderGraph::Update: pass updates and frame preparation
-	double executeUs = 0.0;        // RenderGraph::Execute: admission, recording, submission
+	double updateUs = 0.0;         // RenderGraph::Impl::Update: pass updates and frame preparation
+	double executeUs = 0.0;        // RenderGraph::Impl::Execute: admission, recording, submission
 	double signalUs = 0.0;         // recording the frame's completion points
 	// SubmitEpoch (async epochs) fills these instead.
 	bool async = false;

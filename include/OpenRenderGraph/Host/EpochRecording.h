@@ -18,7 +18,7 @@ struct PersistentRecording;
 // An epoch recorded for one revision: its published copies, one per copy of the epoch (Desc::framesInFlight of them). Copy i is
 // recorded for the run RunRef::Copy(its copy lease, i), so what it reads per run (LatchBlock regions) stays in place for every
 // submission of it. A list cannot be pending twice, so each submission takes a copy whose last run is done. Immutable.
-// While the caller holds it, the epoch's tickets admit it as a candidate (RenderGraph::PrepareRevisionTicket), so it can be
+// While the caller holds it, the epoch's tickets admit it as a candidate (RenderGraph::Impl::PrepareRevisionTicket), so it can be
 // submitted at any frame; released, it is never admitted again.
 struct EpochRecording {
 	uint32_t epoch = 0;

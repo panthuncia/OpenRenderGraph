@@ -160,7 +160,7 @@ struct GraphHost::Impl::RunLease {
 // Defined before the constructor: a throwing constructor destroys m_async, and clang instantiates
 // ~unique_ptr<Async> there.
 struct GraphHost::Impl::Async {
-	using Ticket = RenderGraph::PersistentTicket;
+	using Ticket = RenderGraph::Impl::PersistentTicket;
 	struct Message {
 		// Detach: the host's thread lets go of instances (their epochs' tickets abandoned, their recording requests dropped), says
 		// so (detached) and holds still until the owner thread has built them (holding). The instances built again are the host's
@@ -168,7 +168,7 @@ struct GraphHost::Impl::Async {
 		// (ReleaseRetiredGraphs). The host's thread gives back their alias placements and hands them to the runtime's deleter thread.
 		enum class Kind : uint8_t { Submitted, Discard, Detach, Release, Stop } kind = Kind::Stop;
 		std::shared_ptr<Ticket> ticket;
-		RenderGraph::PersistentTicketSubmission submission;
+		RenderGraph::Impl::PersistentTicketSubmission submission;
 		uint32_t epochIndex = 0;
 		std::vector<std::pair<size_t, uint64_t>> instances;  // Detach: the instances
 		uint64_t hold = 0;  // Detach: the hold it starts, which lasts until released reaches it
@@ -223,7 +223,7 @@ struct GraphHost::Impl::Async {
 	// Host thread, per epoch index: the revision recordings made (admitted by each ticket while their callers hold them), and the
 	// ticket prepared and not yet submitted or discarded, which a recording finished meanwhile is added to before its callback.
 	std::vector<std::vector<std::weak_ptr<const GraphHost::EpochRecording>>> liveRecordings;
-	std::vector<std::shared_ptr<RenderGraph::PersistentTicket>> outstanding;
+	std::vector<std::shared_ptr<RenderGraph::Impl::PersistentTicket>> outstanding;
 	std::atomic<uint64_t> revisionCopiesRecorded{0}, revisionRecordings{0};
 	// Per epoch index: its staged graph (GraphHost::StageEpochGraph) and the generation it takes at its attach (0: none), and the
 	// recordings made on it, which become liveRecordings at the attach. Written by the owner thread while this thread holds still.
@@ -414,8 +414,8 @@ struct GraphHost::Impl::Async {
 	// Every pass it prepared would prepare the same invocation, every backing it bound may be submitted, and every versioned slot still
 	// has the version it bound.
 	static bool Current(const Ticket& ticket) {
-		return RenderGraph::PersistentTicketCurrent(ticket) && RenderGraph::PersistentTicketEligible(ticket)
-			&& RenderGraph::PersistentTicketVersionsCurrent(ticket);
+		return RenderGraph::Impl::PersistentTicketCurrent(ticket) && RenderGraph::Impl::PersistentTicketEligible(ticket)
+			&& RenderGraph::Impl::PersistentTicketVersionsCurrent(ticket);
 	}
 	void ThrowIfFailed() const {
 		if (failed.load(std::memory_order_acquire)) throw std::runtime_error("Async epochs failed: " + error);
@@ -446,9 +446,9 @@ struct GraphHost::Impl::Async {
 // render thread's state that the rest of the submission needs.
 struct GraphHost::Impl::TicketCommit {
 	uint32_t index = 0;  // the epoch's index in the async state
-	std::shared_ptr<RenderGraph::PersistentTicket> ticket;
+	std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket;
 	RunRef run{};
-	bool external = false;  // an external epoch's ticket (RenderGraph::IsExternalPersistentEpoch)
+	bool external = false;  // an external epoch's ticket (RenderGraph::Impl::IsExternalPersistentEpoch)
 	// What retired at the commit (the runtime's deletion queues, external runs' releases), destroyed on the host's thread once
 	// the submission completes.
 	std::shared_ptr<void> retired;
@@ -456,9 +456,9 @@ struct GraphHost::Impl::TicketCommit {
 	uint64_t number = 0;     // the submission's number (SubmissionsMade)
 	uint64_t seal = 0;       // the seals before it (Seals)
 	uint64_t frameWait = 0;  // what its batches wait for (SetFrameWaitValue), as it was at the commit
-	// The uploads the commit queued, taken from the upload service at its end (RenderGraph::TakePendingUploads). Uploads the render
+	// The uploads the commit queued, taken from the upload service at its end (RenderGraph::Impl::TakePendingUploads). Uploads the render
 	// thread queues later belong to later tickets, so a ticket finished on the submission thread records only its own.
-	RenderGraph::TakenUploads uploads;
+	RenderGraph::Impl::TakenUploads uploads;
 	// Open from the commit until FinishTicket publishes the ticket's queue values. Meanwhile the frontier misses the ticket's work,
 	// so deferred deletions, descriptor releases and freed pinned regions made on the render thread wait for a settled frontier
 	// (Runtime::AssignmentScope).
@@ -659,7 +659,7 @@ GraphHost::GraphHost(Desc desc) : m_impl(std::make_unique<Impl>(*this, std::move
 	m_impl->m_framePlacement = std::make_shared<FramePlacement>(m_impl->m_desc.epochOrder, m_impl->m_desc.runtime->Tasks());
 	// Made with the host, so the queue's pointer never changes while another thread drains it.
 	if (m_impl->m_desc.submissionThread) {
-		if (m_impl->m_desc.mergeTicketSubmissions) m_impl->m_submitCarry = RenderGraph::MakeSubmitCarry();
+		if (m_impl->m_desc.mergeTicketSubmissions) m_impl->m_submitCarry = RenderGraph::Impl::MakeSubmitCarry();
 		m_impl->m_submitQueue = std::make_unique<Impl::SubmitQueue>();
 		if (m_impl->m_desc.holdTicketSubmissions && m_impl->m_submitCarry && m_impl->m_device.CreateCompletionWait(m_impl->m_submitQueue->holdWake) != rhi::Result::Ok)
 			throw std::runtime_error("GraphHost could not create the submission thread's completion wait");
@@ -1013,7 +1013,7 @@ bool GraphHost::EpochRecordingCurrent(const EpochRecording& recording) const noe
 }
 
 bool GraphHost::EpochRecordingBackingsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
-	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::PersistentRecordingBackingsCurrent(*recording.copies[copy]);
+	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::Impl::PersistentRecordingBackingsCurrent(*recording.copies[copy]);
 }
 
 GraphHost::Builds GraphHost::BuildsOf(uint32_t epoch) const noexcept {
@@ -1521,19 +1521,19 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 	auto graph = std::make_unique<RenderGraph>(m_desc.runtime);
 	try {
 		// A detached build may be staged ahead of a new slice count, so it lowers for the pending version.
-		if (detached) graph->SetBuildCaptureContext(inputs.captureContext ? inputs.captureContext : ReshapedCaptureContext());
+		if (detached) graph->Internals().SetBuildCaptureContext(inputs.captureContext ? inputs.captureContext : ReshapedCaptureContext());
 		graph->SetSharedQueueTimelines(inputs.timelines);
 		graph->SetPassEpochFilter(inputs.epoch);
 		// Before the extensions gather their passes: one may record a pass at execution when the epoch is external
 		// (RenderGraph::PassEpochInHostStream).
-		graph->SetExternalPersistentEpochs(inputs.externalEpochs);
+		graph->Internals().SetExternalPersistentEpochs(inputs.externalEpochs);
 		// Likewise for a pass recorded at execution inline (RenderGraph::PassEpochRecordsAtExecution).
-		graph->SetInlineAtExecution(inputs.inlineAtExecution);
-		// A detached graph sets up nothing other graphs share until it is attached (RenderGraph::DeferSharedSetup): the upload
+		graph->Internals().SetInlineAtExecution(inputs.inlineAtExecution);
+		// A detached graph sets up nothing other graphs share until it is attached (RenderGraph::Impl::DeferSharedSetup): the upload
 		// service's registry, the shared upload pass and the statistics query heap.
 		auto hostUploads = std::make_unique<HostUploadExtension>(graph->GetUploadService(), detached);
 		if (uploads) *uploads = hostUploads.get();
-		if (detached) graph->DeferSharedSetup({detail::kUploadPassName});
+		if (detached) graph->Internals().DeferSharedSetup({detail::kUploadPassName});
 		graph->RegisterExtension(std::move(hostUploads), "org.host.io");
 		// The factories run here, on the building thread.
 		for (const auto& [id, factory] : inputs.factories)
@@ -1542,42 +1542,42 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 		graph->PrepareExtensionsForBuild();
 		// The graph's memory snapshots (its VRAM dump, a host's memory UI): ORG's tracking world, as the contributor host's.
 		graph->GetMemorySnapshotProvider().SetProvider(memory::CreateECSMemorySnapshotProvider());
-		graph->CompileStructural();
-		if (inputs.epoch != persistent::AllEpochs) graph->SetPersistentEpochOrder({inputs.epoch});
-		graph->SetPersistentExternalHomeStates(m_desc.externalHomeStates);
-		if (inputs.aliasArena) graph->SetPersistentAliasArena(inputs.aliasArena);
+		graph->Internals().CompileStructural();
+		if (inputs.epoch != persistent::AllEpochs) graph->Internals().SetPersistentEpochOrder({inputs.epoch});
+		graph->Internals().SetPersistentExternalHomeStates(m_desc.externalHomeStates);
+		if (inputs.aliasArena) graph->Internals().SetPersistentAliasArena(inputs.aliasArena);
 		// Lane: the epoch plus one, so the epoch's builds may share bytes (lane 0 shares with nothing whose span overlaps).
-		if (inputs.frameArena) graph->SetFrameAliasRegion(inputs.frameArena, inputs.frameSpan, inputs.epoch + 1);
+		if (inputs.frameArena) graph->Internals().SetFrameAliasRegion(inputs.frameArena, inputs.frameSpan, inputs.epoch + 1);
 		// The frame transients' spans grow to this graph's position before it runs (its alias plan reports its resources).
 		if (inputs.frameTransients)
-			graph->SetFrameTransientObserver([this, epoch = inputs.epoch, position = inputs.framePosition, lane = inputs.frameArena ? inputs.epoch + 1 : 0u](
+			graph->Internals().SetFrameTransientObserver([this, epoch = inputs.epoch, position = inputs.framePosition, lane = inputs.frameArena ? inputs.epoch + 1 : 0u](
 												 std::span<Resource* const> resources) { NoteFrameTransientUses(epoch, position, lane, resources); });
 		// Each alias plan publishes the graph's usage summary to the frame placement, with where its own transients go today.
 		{
 			const auto memory = inputs.frameArena ? PlacementMemory::FrameArena
 				: inputs.aliasArena ? PlacementMemory::SharedArena : PlacementMemory::PrivatePools;
-			graph->SetPlacementSummaryObserver([placement = std::weak_ptr<FramePlacement>(m_framePlacement), memory](PlacementSummary summary) {
+			graph->Internals().SetPlacementSummaryObserver([placement = std::weak_ptr<FramePlacement>(m_framePlacement), memory](PlacementSummary summary) {
 				summary.memory = memory;
 				summary.Finish();
 				if (const auto locked = placement.lock()) locked->Publish(std::move(summary));
 			});
 			// The version the graph's first plan takes: null while the frame placement is off.
-			graph->SetFramePlacementSource([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> std::shared_ptr<const FramePlacementVersion> {
+			graph->Internals().SetFramePlacementSource([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> std::shared_ptr<const FramePlacementVersion> {
 				const auto locked = placement.lock();
 				return locked ? locked->Current() : nullptr;
 			});
-			graph->SetFramePlacementProbe([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> uint64_t {
+			graph->Internals().SetFramePlacementProbe([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> uint64_t {
 				const auto locked = placement.lock();
 				return locked ? locked->CurrentId() : 0;
 			});
 			// Versioned slots are candidates only while the frame placement is on.
-			graph->SetFramePlacementEnabled([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> bool {
+			graph->Internals().SetFramePlacementEnabled([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> bool {
 				const auto locked = placement.lock();
 				return locked && locked->Enabled();
 			});
 		}
-		graph->SetPersistentRecordingReuse(m_desc.reuseRecordings);
-		graph->SetPersistentRecordingTimestampMode(inputs.recordingTimestamps);
+		graph->Internals().SetPersistentRecordingReuse(m_desc.reuseRecordings);
+		graph->Internals().SetPersistentRecordingTimestampMode(inputs.recordingTimestamps);
 		graph->SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
 		{
 			auto boundary = m_desc.queueBoundary;
@@ -1589,10 +1589,10 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 		}
 		graph->SetFrameWaitTimeline(inputs.frameWaitTimeline);
 		graph->SetScopedFrameWait(m_desc.scopedFrameWait);
-		graph->Setup();
+		graph->Internals().Setup();
 		graph->SetGpuPassRangeCallbacks(inputs.gpuPassRangeBegin, inputs.gpuPassRangeEnd);
 		// The lowering, pipelines and first schedule the first preparation would otherwise build inline on the host's thread.
-		if (detached) graph->PrepareFirstPersistentBuild();
+		if (detached) graph->Internals().PrepareFirstPersistentBuild();
 		graph->FinishExtensionsBuild();
 	} catch (...) {
 		// The half-built graph goes now: nothing was submitted with it.
@@ -1741,7 +1741,7 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		// The steps the build left out because other graphs share their objects. Nothing else uses them now: the host's thread
 		// holds still. A failure here leaves the epoch its old graph.
 		try {
-			graph.FinishSharedSetup();
+			graph.Internals().FinishSharedSetup();
 			if (built->m_uploads) built->m_uploads->ApplyResolveContext();
 		} catch (const std::exception& e) {
 			failure = std::string("its shared setup failed: ") + e.what();
@@ -1778,9 +1778,9 @@ std::vector<uint32_t> GraphHost::StaleAliasPlacementEpochs() const {
 	std::vector<uint32_t> stale;
 	// An epoch with a staged graph is not stale: the staged graph's placement grew the pool, and it replaces the attached one.
 	// A graph placed from an older frame placement is not stale either: it places again from the current one in place, at its
-	// next preparation, before it records (RenderGraph::SetFramePlacementProbe).
+	// next preparation, before it records (RenderGraph::Impl::SetFramePlacementProbe).
 	for (const auto& instance : m_impl->m_instances)
-		if (instance.graph && !instance.staged && !instance.graph->PersistentAliasPlacementsCurrent()) stale.push_back(instance.epoch);
+		if (instance.graph && !instance.staged && !instance.graph->Internals().PersistentAliasPlacementsCurrent()) stale.push_back(instance.epoch);
 	return stale;
 }
 
@@ -1845,7 +1845,7 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		// The shared setup steps but the upload service's registry, which the attach points at the new graph: the running graphs'
 		// uploads keep resolving as before until then.
 		try {
-			graph.FinishSharedSetup();
+			graph.Internals().FinishSharedSetup();
 		} catch (const std::exception& e) {
 			failure = std::string("its shared setup failed: ") + e.what();
 			return;
@@ -2039,7 +2039,7 @@ void GraphHost::Impl::PlaceAttachedAliases(size_t index) {
 	auto& instance = m_instances[index];
 	if (m_async || !instance.graph) return;
 	try {
-		instance.graph->PlaceDeferredAliasesNow();
+		instance.graph->Internals().PlaceDeferredAliasesNow();
 	} catch (const std::exception& e) {
 		instance.failed = true;
 		instance.failure = std::string("its alias placement at the attach failed: ") + e.what();
@@ -2111,7 +2111,7 @@ bool GraphHost::Impl::BuildDueInstances(bool all) {
 		// the pool's memory again, and the old generation is freed.
 		// With Desc::reportStaleAliasPlacements the application rebuilds them instead (StaleAliasPlacementEpochs).
 		if (!m_desc.reportStaleAliasPlacements && instance.graph && !instance.rebuildRequested && !instance.staged
-			&& !instance.graph->PersistentAliasPlacementsCurrent()) {
+			&& !instance.graph->Internals().PersistentAliasPlacementsCurrent()) {
 			MarkRebuild(instance, "its alias placements are in a pool another epoch's build grew");
 			basic_telemetry::AddCounter("ORG.Host.AliasArenaRebuilds");
 		}
@@ -2265,7 +2265,7 @@ void GraphHost::Impl::LogFramePlacementMemory() const {
 	size_t unplanned = 0;
 	for (const auto& instance : m_instances) {
 		if (!instance.graph) continue;
-		const auto use = instance.graph->FramePlacementInUse();
+		const auto use = instance.graph->Internals().FramePlacementInUse();
 		if (!use.planned) {
 			++unplanned;
 			continue;
@@ -2523,7 +2523,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 	if (auto* uploads = graph.GetUploadService()) uploads->ProcessDeferredReleases(slot);
 	m_impl->m_desc.runtime->Retire();
 	lap(m_impl->m_lastTimings.releaseUs);
-	graph.SetPersistentEpoch(epoch);
+	graph.Internals().SetPersistentEpoch(epoch);
 	graph.SetFrameWaitValue(m_impl->m_frameWaitValue);
 	// The shared upload service resolves registry handles in one registry. A pass queues an upload by a handle of its own graph's
 	// registry in its Update, and this graph's upload pass records it in Execute below, so the service resolves in this graph's
@@ -2554,7 +2554,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		update.beforeCompileFrame = m_impl->m_frameContext->beforeCompileFrame;
 	}
 	try {
-		graph.Update(update, m_impl->m_device);
+		graph.Internals().Update(update, m_impl->m_device);
 	} catch (const std::exception& e) {
 		throw failEpoch(e.what());
 	}
@@ -2572,7 +2572,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 	try {
 		// Execute takes and publishes the queues' values: deferred deletions are not sealed meanwhile.
 		Runtime::AssignmentScope assigning(*m_impl->m_desc.runtime);
-		graph.Execute(execute);
+		graph.Internals().Execute(execute);
 	} catch (const std::exception& e) {
 		// Some of its batches may have been accepted: the lease waits for every queue's current value.
 		auto& queues = graph.GetQueueRegistry();
@@ -2928,7 +2928,7 @@ GraphHost::FramePlacementUse GraphHost::FramePlacementInUse(uint32_t epoch) cons
 	m_impl->CheckOwner("FramePlacementInUse");
 	for (const auto& instance : m_impl->m_instances) {
 		if (instance.epoch != epoch || !instance.graph) continue;
-		const auto use = instance.graph->FramePlacementInUse();
+		const auto use = instance.graph->Internals().FramePlacementInUse();
 		return {use.planned, use.version, use.placed};
 	}
 	return {};
@@ -3070,13 +3070,13 @@ void GraphHost::Impl::StartAsync() {
 		if (!pool) pool = std::make_shared<CommandListPool>(m_device, queueKind);
 	}
 	async->queueLists.resize(queues.SlotCount());
-	// Staged uploads go straight into each submission's upload list (RenderGraph::RecordTakenUploads).
+	// Staged uploads go straight into each submission's upload list (RenderGraph::Impl::RecordTakenUploads).
 	if (auto* uploads = firstGraph->GetUploadService()) uploads->SetStagedUploadsRecordedDirectly(true);
 	auto* state = async.get();
 	state->thread = std::thread([this, state] {
 		NameCurrentThread(L"ORG async epochs");
 		const auto graphOf = [&](uint32_t epochIndex) -> RenderGraph& { return *m_instances[state->instanceOf[epochIndex]].graph; };
-		RenderGraph::CompletedTimelineValues completedValues;
+		RenderGraph::Impl::CompletedTimelineValues completedValues;
 		try {
 			for (;;) {
 				const auto seen = state->completionWake->WakeVersion();
@@ -3088,10 +3088,10 @@ void GraphHost::Impl::StartAsync() {
 					switch (message.kind) {
 					case Async::Message::Kind::Submitted: {
 						auto& graph = graphOf(message.epochIndex);
-						auto& lease = *m_leaseTable[RenderGraph::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
+						auto& lease = *m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
 						state->uncertainUploadOwner = std::move(message.keepAlive);
 						state->uncertainResourceOwner = std::move(message.resourceOwner);
-						auto completion = graph.CompletePersistentTicket(*message.ticket, message.submission);
+						auto completion = graph.Internals().CompletePersistentTicket(*message.ticket, message.submission);
 						if (message.uploadSignal.first != UINT32_MAX) {
 							auto found = std::ranges::find(completion, message.uploadSignal.first, &std::pair<uint32_t, uint64_t>::first);
 							if (found == completion.end()) completion.push_back(message.uploadSignal);
@@ -3100,7 +3100,7 @@ void GraphHost::Impl::StartAsync() {
 						lease.points.clear();
 						for (const auto& [queue, value] : completion)
 							lease.points.emplace_back(graph.GetQueueRegistry().GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queue))), value);
-						lease.hostFrame = RenderGraph::PersistentTicketHostFrame(*message.ticket);
+						lease.hostFrame = RenderGraph::Impl::PersistentTicketHostFrame(*message.ticket);
 						lease.submission = message.number;
 						NoteLatchPoints(lease.index, lease.points, message.number);
 						lease.seal = message.seal;
@@ -3129,9 +3129,9 @@ void GraphHost::Impl::StartAsync() {
 						break;
 					}
 					case Async::Message::Kind::Discard: {
-						auto& lease = *m_leaseTable[RenderGraph::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
+						auto& lease = *m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
 						if (state->outstanding[message.epochIndex] == message.ticket) state->outstanding[message.epochIndex].reset();
-						(void)graphOf(message.epochIndex).CompletePersistentTicket(*message.ticket, {});
+						(void)graphOf(message.epochIndex).Internals().CompletePersistentTicket(*message.ticket, {});
 						// A reprepare is a stale ticket's: its replacement is prepared here, in the same step, into the run lease whose
 						// latch regions the render thread wrote and whose upload lists it records next. Marking the epoch as needing a
 						// ticket instead would let the proactive pass below prepare one into a new lease.
@@ -3160,8 +3160,8 @@ void GraphHost::Impl::StartAsync() {
 							state->paused[index] = 1;
 							// The render thread holds none of them: it waits for this detach.
 							for (const auto& ticket : state->TakeAll(index)) {
-								(void)graphOf(index).CompletePersistentTicket(*ticket, {});
-								ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), state);
+								(void)graphOf(index).Internals().CompletePersistentTicket(*ticket, {});
+								ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), state);
 							}
 							state->inHand[index] = 0;
 							state->outstanding[index].reset();
@@ -3252,7 +3252,7 @@ void GraphHost::Impl::StartAsync() {
 				// whose work the GPU has reached returns at once.
 				completedValues.Clear();
 				for (uint32_t index = 0; index < state->epochs.size(); ++index)
-					if (!state->paused[index]) graphOf(index).RetirePersistentExecutions(&completedValues);
+					if (!state->paused[index]) graphOf(index).Internals().RetirePersistentExecutions(&completedValues);
 				// Every run whose GPU work is done retires: its statistics are read, and its lists, arena regions, upload staging and
 				// owners are freed, even if no later run takes its lease again.
 				(void)RetireReachedLeases(state);
@@ -3522,12 +3522,12 @@ bool GraphHost::Impl::AdvanceRecordingRequests(Async& state) {
 				std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 				{
 					Async::Preparation preparation;
-					auto ticket = graph.PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, request.hostData);
-					recording = RenderGraph::PersistentTicketRecording(*ticket);
+					auto ticket = graph.Internals().PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, request.hostData);
+					recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
 					// Recorded only: its admission is abandoned, never submitted.
-					(void)graph.CompletePersistentTicket(*ticket, {});
+					(void)graph.Internals().CompletePersistentTicket(*ticket, {});
 				}
-				if (!recording || !RenderGraph::PersistentRecordingReplayable(*recording))
+				if (!recording || !RenderGraph::Impl::PersistentRecordingReplayable(*recording))
 					throw std::logic_error("A revision-driven epoch's recording is not replayable (a pass with lifecycle effects, or a late-bound slot)");
 				request.result->copies[copy] = std::move(recording);
 				request.recorded[copy] = 1;
@@ -3707,7 +3707,7 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 	try {
 		if (state.revisionDriven[epochIndex]) {
 			// Nothing from live state: the ticket admits the revisions' recordings' copies for its run, the ones still held.
-			ticket = graph.PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
+			ticket = graph.Internals().PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
 			auto& live = state.liveRecordings[epochIndex];
 			std::erase_if(live, [](const auto& a_recording) { return a_recording.expired(); });
 			for (const auto& weak : live)
@@ -3719,7 +3719,7 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 			// A kept recording that bound a backing that moved since goes too (DropSuperseded).
 			if (keepsLive)
 				for (auto& entry : state.liveKept[epochIndex])
-					if (entry.recording && (entry.generation != state.generation[epochIndex] || RenderGraph::PersistentRecordingSuperseded(*entry.recording)))
+					if (entry.recording && (entry.generation != state.generation[epochIndex] || RenderGraph::Impl::PersistentRecordingSuperseded(*entry.recording)))
 						entry = {};
 			// A live epoch's kept copy.
 			const bool liveCopy = keepsLive && lease->copy != RunRef::kNoCopy;
@@ -3734,10 +3734,10 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 					// The kept recording, bound now. It is checked again at submission, after the commit, like any ticket.
 					if (entry.generation == state.generation[epochIndex]) {
 						// The host's loop retires every graph's finished executions on each pass: no retirement here.
-						auto reuse = graph.PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++, false);
-						graph.AddPersistentTicketCandidate(*reuse, entry.recording);
-						if (RenderGraph::BindPersistentTicketRecording(*reuse, entry.recording) && state.Current(*reuse)) ticket = std::move(reuse);
-						if (reuse) (void)graph.CompletePersistentTicket(*reuse, {});
+						auto reuse = graph.Internals().PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++, false);
+						graph.Internals().AddPersistentTicketCandidate(*reuse, entry.recording);
+						if (RenderGraph::Impl::BindPersistentTicketRecording(*reuse, entry.recording) && state.Current(*reuse)) ticket = std::move(reuse);
+						if (reuse) (void)graph.Internals().CompletePersistentTicket(*reuse, {});
 					}
 					if (ticket) state.liveReused.fetch_add(1, std::memory_order_relaxed);
 					else entry = {};
@@ -3745,12 +3745,12 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 			}
 			if (!ticket) {
 				Async::Preparation preparation;
-				ticket = graph.PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
+				ticket = graph.Internals().PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
 				if (liveCopy) {
 					auto& kept = state.liveKept[epochIndex];
 					if (kept.size() <= lease->copy) kept.resize(size_t{lease->copy} + 1);
-					auto recording = RenderGraph::PersistentTicketRecording(*ticket);
-					if (recording && RenderGraph::PersistentRecordingReplayable(*recording)) {
+					auto recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
+					if (recording && RenderGraph::Impl::PersistentRecordingReplayable(*recording)) {
 						kept[lease->copy] = {std::move(recording), state.generation[epochIndex]};
 						state.liveKeptCount.fetch_add(1, std::memory_order_relaxed);
 					} else {
@@ -3769,7 +3769,7 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 		// The lease is free again: no ticket holds it. A ticket made before the failure gives up what it prepared.
 		if (ticket) {
 			try {
-				(void)graph.CompletePersistentTicket(*ticket, {});
+				(void)graph.Internals().CompletePersistentTicket(*ticket, {});
 			} catch (...) {
 			}
 		}
@@ -3820,7 +3820,7 @@ void GraphHost::Impl::DropSuperseded(Async& state) {
 	for (uint32_t index = 0; index < state.epochs.size(); ++index) {
 		if (state.paused[index] || state.epochFailed[index].load(std::memory_order_relaxed)) continue;
 		for (auto& entry : state.liveKept[index])
-			if (entry.recording && RenderGraph::PersistentRecordingSuperseded(*entry.recording)) entry = {};
+			if (entry.recording && RenderGraph::Impl::PersistentRecordingSuperseded(*entry.recording)) entry = {};
 		// The tickets prepared ahead. An epoch that runs every frame takes its ticket in the next one, which may still run when all it
 		// bound is a replica: dropping it would make the render thread wait for another.
 		const bool dormant = seals - (std::min)(seals, state.lastSeal[index]) >= kDormantSeals;
@@ -3828,7 +3828,7 @@ void GraphHost::Impl::DropSuperseded(Async& state) {
 		const bool held = state.revisionDriven[index] && std::ranges::any_of(state.liveRecordings[index], [](const auto& weak) {
 			const auto recording = weak.lock();
 			return recording && std::ranges::any_of(recording->copies, [](const auto& copy) {
-				return copy && RenderGraph::PersistentRecordingSuperseded(*copy);
+				return copy && RenderGraph::Impl::PersistentRecordingSuperseded(*copy);
 			});
 		});
 		std::vector<std::shared_ptr<Async::Ticket>> dropped;
@@ -3836,7 +3836,7 @@ void GraphHost::Impl::DropSuperseded(Async& state) {
 			auto& queue = state.queues[index];
 			std::scoped_lock lock(queue.mutex);
 			std::erase_if(queue.ready, [&](std::shared_ptr<Async::Ticket>& ticket) {
-				if (!RenderGraph::PersistentTicketSuperseded(*ticket)) return false;
+				if (!RenderGraph::Impl::PersistentTicketSuperseded(*ticket)) return false;
 				if (!dormant || held) {
 					state.supersededLeft = true;
 					return false;
@@ -3850,11 +3850,11 @@ void GraphHost::Impl::DropSuperseded(Async& state) {
 	}
 }
 
-void GraphHost::Impl::AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::PersistentTicket>> tickets) {
+void GraphHost::Impl::AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::Impl::PersistentTicket>> tickets) {
 	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
 	for (const auto& ticket : tickets) {
-		(void)graph.CompletePersistentTicket(*ticket, {});
-		ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), &state);
+		(void)graph.Internals().CompletePersistentTicket(*ticket, {});
+		ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), &state);
 		if (state.inHand[epochIndex]) --state.inHand[epochIndex];
 		if (state.outstanding[epochIndex] == ticket) state.outstanding[epochIndex].reset();
 	}
@@ -3877,23 +3877,23 @@ void GraphHost::Impl::FailAsyncEpoch(Async& state, uint32_t epochIndex, std::str
 	state.ticketWake.notify_all();
 }
 
-void GraphHost::Impl::AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::PersistentTicket& ticket, const EpochRecording& recording) {
-	const auto run = RenderGraph::PersistentTicketRun(ticket);
+void GraphHost::Impl::AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::Impl::PersistentTicket& ticket, const EpochRecording& recording) {
+	const auto run = RenderGraph::Impl::PersistentTicketRun(ticket);
 	if (!run.Published() || run.copy >= recording.copies.size())
 		throw std::logic_error("A revision recording has no copy for its epoch's ticket");
 	// A recording of some copies only (RequestEpochRecording's copy) is no candidate for a run of another copy.
 	if (!recording.copies[run.copy]) return;
-	m_instances[state.instanceOf[epochIndex]].graph->AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
+	m_instances[state.instanceOf[epochIndex]].graph->Internals().AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
 }
 
 bool GraphHost::EpochRecordingVersionsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
-	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::PersistentRecordingVersionsCurrent(*recording.copies[copy]);
+	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::Impl::PersistentRecordingVersionsCurrent(*recording.copies[copy]);
 }
 
 std::string GraphHost::EpochRecordingStaleVersion(const EpochRecording& recording, uint32_t copy) const {
 	if (copy >= recording.copies.size() || !recording.copies[copy]) return "no copy " + std::to_string(copy);
-	if (auto stale = RenderGraph::PersistentRecordingStaleVersion(*recording.copies[copy]); !stale.empty()) return stale;
-	return RenderGraph::PersistentRecordingStaleBacking(*recording.copies[copy]);
+	if (auto stale = RenderGraph::Impl::PersistentRecordingStaleVersion(*recording.copies[copy]); !stale.empty()) return stale;
+	return RenderGraph::Impl::PersistentRecordingStaleBacking(*recording.copies[copy]);
 }
 
 void GraphHost::Impl::StopAsync() {
@@ -3939,8 +3939,8 @@ void GraphHost::Impl::StopAsync() {
 		auto tickets = async->TakeAll(index);
 		for (const auto& ticket : tickets) {
 			if (!async->failed.load())
-				if (auto& graph = m_instances[async->instanceOf[index]].graph) (void)graph->CompletePersistentTicket(*ticket, {});
-			ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), async.get());
+				if (auto& graph = m_instances[async->instanceOf[index]].graph) (void)graph->Internals().CompletePersistentTicket(*ticket, {});
+			ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), async.get());
 		}
 	}
 	m_frameNumber = (std::max)(m_frameNumber, async->hostFrame);
@@ -3990,7 +3990,7 @@ GraphHost::AsyncStats GraphHost::TakeAsyncStats() noexcept {
 	m_impl->m_asyncStats.predicted = m_impl->m_asyncStats.planned = 0;
 	for (auto& instance : m_impl->m_instances) {
 		if (!instance.graph) continue;
-		const auto recordings = instance.graph->TakePersistentRecordingStats();
+		const auto recordings = instance.graph->Internals().TakePersistentRecordingStats();
 		m_impl->m_asyncStats.recorded += recordings.recorded;
 		m_impl->m_asyncStats.predicted += recordings.predicted;
 		m_impl->m_asyncStats.planned += recordings.planned;
@@ -4057,7 +4057,7 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 	if (async.revisionDriven[index]) {
 		const uint32_t pinned = async.pinnedCopy[index].load(std::memory_order_acquire);
 		if (pinned != RunRef::kNoCopy) {
-			if (RenderGraph::PersistentTicketRun(*ticket).copy != pinned) {
+			if (RenderGraph::Impl::PersistentTicketRun(*ticket).copy != pinned) {
 				++m_impl->m_asyncStats.copyRepins;
 				Impl::Async::Message discard;
 				discard.kind = Impl::Async::Message::Kind::Discard;
@@ -4117,7 +4117,7 @@ void GraphHost::Impl::RunSubmitThread() {
 		if (kind == SubmitQueue::Entry::Kind::Ticket) {
 			BT_ZONE_SCOPE("ORG.Host.SubmitThread.Ticket");
 			// The tickets queued right behind it go with it, as one group: their queue submissions may share a vkQueueSubmit
-			// (RenderGraph::SubmitCarry). Only what is queued now, unless the group may be kept open (Desc::holdTicketSubmissions).
+			// (RenderGraph::Impl::SubmitCarry). Only what is queued now, unless the group may be kept open (Desc::holdTicketSubmissions).
 			std::vector<SubmitQueue::Entry> group;
 			group.push_back(std::move(entry));
 			if (m_submitCarry) start += queue.Collect(hold, m_timelines, group);
@@ -4130,7 +4130,7 @@ void GraphHost::Impl::RunSubmitThread() {
 			std::unique_lock<std::recursive_mutex> sequencer;
 			if (merge && !queue.failed.load(std::memory_order_acquire)) {
 				auto& first = *group.front().async;
-				sequencer = m_instances[first.instanceOf[group.front().commit->index]].graph->HoldPersistentSequencer();
+				sequencer = m_instances[first.instanceOf[group.front().commit->index]].graph->Internals().HoldPersistentSequencer();
 			}
 			DeferredPosts posts;
 			AsyncStats stats{};
@@ -4173,12 +4173,12 @@ void GraphHost::Impl::RunSubmitThread() {
 				// The group's last held submission, then the completions, in order, once the sequencer is free (the host's thread
 				// takes it to retire runs).
 				uint32_t held = 0;
-				if (!RenderGraph::FlushSubmitCarry(*m_submitCarry, &held))
+				if (!RenderGraph::Impl::FlushSubmitCarry(*m_submitCarry, &held))
 					FailSubmitThread(*group.front().async, group.front().commit->index, "a held queue submission was refused");
 				if (sequencer.owns_lock()) sequencer.unlock();
 				for (auto& message : posts.messages)
 					(void)group.front().async->Post(message, message.kind == Async::Message::Kind::Submitted);
-				joined = RenderGraph::TakeSubmitCarryJoins(*m_submitCarry);
+				joined = RenderGraph::Impl::TakeSubmitCarryJoins(*m_submitCarry);
 			}
 			for (auto& member : group) {
 				if (isTicket(member)) continue;
@@ -4267,7 +4267,7 @@ void GraphHost::Impl::EnqueueTicket(Async& async, TicketCommit commit) {
 	if (m_submitQueue->holdWake) {
 		const auto& queues = m_instances[async.instanceOf[commit.index]].graph->GetQueueRegistry();
 		for (size_t slot = 0; slot < queues.SlotCount(); ++slot) {
-			if (!RenderGraph::PersistentTicketUsesQueue(*commit.ticket, static_cast<uint32_t>(slot))) continue;
+			if (!RenderGraph::Impl::PersistentTicketUsesQueue(*commit.ticket, static_cast<uint32_t>(slot))) continue;
 			const auto fence = queues.GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot)));
 			const auto found = std::ranges::find_if(m_timelines, [&](const auto& timeline) { return timeline.fence == fence; });
 			const auto index = static_cast<size_t>(found - m_timelines.begin());
@@ -4352,7 +4352,7 @@ void GraphHost::Impl::ThrowIfSubmitThreadFailed() const {
 	throw std::runtime_error("The submission thread failed: " + m_submitQueue->error);
 }
 
-void GraphHost::Impl::SubmitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+void GraphHost::Impl::SubmitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 	const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Host.SubmitTicket");
 	BT_ZONE_VALUE(async.epochs[index]);
@@ -4360,7 +4360,7 @@ void GraphHost::Impl::SubmitTicket(Async& async, uint32_t index, std::shared_ptr
 	FinishTicket(async, commit, m_lastTimings, m_asyncStats);
 }
 
-GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 	const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Host.CommitTicket");
 	// A discard always wakes the host's thread.
@@ -4373,7 +4373,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 		last = now;
 	};
 	auto& graph = *m_instances[async.instanceOf[index]].graph;
-	const auto run = RenderGraph::PersistentTicketRun(*ticket);
+	const auto run = RenderGraph::Impl::PersistentTicketRun(*ticket);
 	const uint32_t slot = run.lease;
 	m_asyncRun = run;
 	runtime::ScopedActiveGraphServices services(graph.GetUploadService(), graph.GetDescriptorService());
@@ -4418,7 +4418,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// there yet, is never submitted.
 	const auto refuseIneligible = [&](const char* what) {
 		std::string why;
-		if (RenderGraph::PersistentTicketEligible(*ticket, &why)) return;
+		if (RenderGraph::Impl::PersistentTicketEligible(*ticket, &why)) return;
 		Async::Message discard;
 		discard.kind = Async::Message::Kind::Discard;
 		discard.epochIndex = index;
@@ -4429,7 +4429,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	if (async.revisionDriven[index]) {
 		std::string why;  // empty unless the bind says why (no allocation on the common path)
 		const bool bound = recording && recording->epoch == async.epochs[index] && run.Published() && run.copy < recording->copies.size()
-			&& RenderGraph::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], &why);
+			&& RenderGraph::Impl::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], &why);
 		if (!bound) {
 			Async::Message discard;
 			discard.kind = Async::Message::Kind::Discard;
@@ -4447,13 +4447,13 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// replacement. Both must see that state as the commit left it, before the render thread moves on to the next run.
 	if (!async.revisionDriven[index] && !async.Current(*ticket)) {
 		BT_ZONE_SCOPE("ORG.Host.ReprepareStaleTicket");
-		m_asyncStats.staleBacking += RenderGraph::PersistentTicketCurrent(*ticket);
+		m_asyncStats.staleBacking += RenderGraph::Impl::PersistentTicketCurrent(*ticket);
 		{
 			// Why tickets were stale, by epoch and reason: the counts are logged every 500 stale tickets.
 			static std::mutex reasonsLock;
 			static std::map<std::string, uint32_t> reasons;
 			static uint32_t seen = 0;
-			auto reason = "epoch " + std::to_string(async.epochs[index]) + ": " + RenderGraph::PersistentTicketStaleReason(*ticket);
+			auto reason = "epoch " + std::to_string(async.epochs[index]) + ": " + RenderGraph::Impl::PersistentTicketStaleReason(*ticket);
 			std::lock_guard guard(reasonsLock);
 			++reasons[reason];
 			if (++seen % 500 == 0) {
@@ -4476,18 +4476,18 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 		postDiscard(discard);
 		SubmitQueue::Waiting waiting(m_submitQueue.get());
 		ticket = async.WaitTicket(index, true);
-		if (!(RenderGraph::PersistentTicketRun(*ticket) == run))
+		if (!(RenderGraph::Impl::PersistentTicketRun(*ticket) == run))
 			throw std::logic_error("A reprepared async epoch ticket is not for the run whose upload list the render thread records");
 		// The owner still names a version that may not be used: preparing it again would bind the same one.
 		refuseIneligible("A live epoch's ticket, prepared again,");
 	}
 	// The submitted ticket's frame: one prepared again above has a new number, and the completed-frame callback
 	// reports it by that one.
-	m_lastHostFrame = RenderGraph::PersistentTicketHostFrame(*ticket);
+	m_lastHostFrame = RenderGraph::Impl::PersistentTicketHostFrame(*ticket);
 	TicketCommit commit;
 	commit.index = index;
 	commit.run = run;
-	commit.external = graph.IsExternalPersistentEpoch(async.epochs[index]);
+	commit.external = graph.Internals().IsExternalPersistentEpoch(async.epochs[index]);
 	if (!m_externalRetired.empty()) {
 		m_externalRetired.push_back(std::move(retired));
 		retired = std::make_shared<std::vector<std::shared_ptr<void>>>(std::exchange(m_externalRetired, {}));
@@ -4499,7 +4499,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	commit.seal = m_sealsPushed.load(std::memory_order_relaxed);
 	commit.frameWait = m_frameWaitValue;
 	// What the commit queued goes with this ticket, wherever it is finished.
-	commit.uploads = graph.TakePendingUploads(m_device, slot);
+	commit.uploads = graph.Internals().TakePendingUploads(m_device, slot);
 	commit.assigned = std::make_unique<Runtime::AssignmentScope>(*m_desc.runtime);
 	if (commit.external) {
 		// The execution the caller takes now. FinishTicket adds this ticket's segments to it.
@@ -4514,12 +4514,12 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// thread then admits and submits finished lists.
 	if (!commit.external) {
 		BT_ZONE_SCOPE("ORG.Host.RecordLate");
-		graph.RecordPersistentTicketLate(*commit.ticket);
+		graph.Internals().RecordPersistentTicketLate(*commit.ticket);
 	}
 	return commit;
 }
 
-void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::SubmitCarry* carry,
+void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::Impl::SubmitCarry* carry,
 	bool carryOut, DeferredPosts* posts) {
 	BT_ZONE_SCOPE("ORG.Host.FinishTicket");
 	// The epoch, so a capture can attribute the submission thread's time to it.
@@ -4566,7 +4566,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 		lease.queueUploads.resize(async.queueUploadKinds.size());
 		for (size_t queue = 0; queue < async.queueUploadKinds.size() && m_desc.queueScopedUploads; ++queue)
 			if (async.queueUploadKinds[queue] && !lease.queueUploads[queue].Recording()
-				&& RenderGraph::PersistentTicketUsesQueue(*ticket, static_cast<uint32_t>(queue)))
+				&& RenderGraph::Impl::PersistentTicketUsesQueue(*ticket, static_cast<uint32_t>(queue)))
 				async.queueUploadPools[static_cast<size_t>(*async.queueUploadKinds[queue])]->Begin(lease.queueUploads[queue]);
 	}
 	lap(timings.checkUs);
@@ -4592,19 +4592,19 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	} publishQueueValues{queues, async.queueValues};
 	// Admitted now, against the ledgers as they are: the upload plan by queue and the submission's handoff read it. The sequencer
 	// stays held until the ticket is submitted and committed, so no other admission comes between.
-	auto sequencer = graph.HoldPersistentSequencer();
+	auto sequencer = graph.Internals().HoldPersistentSequencer();
 	// Fresh textures the uploads write: their ledger states first, so the ticket's entry barriers start from what the copies leave.
-	if (hasUploads) graph.SeedTakenTextureUploads(commit.uploads, async.graphicsSlot);
-	graph.AdmitPersistentTicket(*ticket, async.queueValues);
+	if (hasUploads) graph.Internals().SeedTakenTextureUploads(commit.uploads, async.graphicsSlot);
+	graph.Internals().AdmitPersistentTicket(*ticket, async.queueValues);
 	struct AbandonUnsubmitted {
 		RenderGraph& graph;
-		RenderGraph::PersistentTicket* ticket;
-		~AbandonUnsubmitted() { if (ticket) graph.AbandonPersistentTicketAdmission(*ticket); }
+		RenderGraph::Impl::PersistentTicket* ticket;
+		~AbandonUnsubmitted() { if (ticket) graph.Internals().AbandonPersistentTicketAdmission(*ticket); }
 	} abandonUnsubmitted{graph, ticket.get()};
 	// A ticket handed back to the host's thread unsubmitted gives up its admission first (the host's thread completes it).
 	auto abandonBeforeDiscard = [&] {
 		abandonUnsubmitted.ticket = nullptr;
-		graph.AbandonPersistentTicketAdmission(*ticket);
+		graph.Internals().AbandonPersistentTicketAdmission(*ticket);
 	};
 	// The uploads queued since the last submission, as plain copies ahead of the ticket (the list ends with a full barrier).
 	auto& list = lease.upload;  // begun by the host's thread (PrepareTicket), or above; unused by an external epoch
@@ -4634,7 +4634,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	uploadLists.clear();
 	// BasicRHI's command census names the upload lists (diagnostics).
 	if (rhi::census::Enabled()) rhi::census::SetLabel("upload");
-	const bool supported = !hasUploads || graph.RecordTakenUploads(commit.uploads, commands, keepAlive, recorded,
+	const bool supported = !hasUploads || graph.Internals().RecordTakenUploads(commit.uploads, commands, keepAlive, recorded,
 		queueScoped ? ticket.get() : nullptr, queueScoped ? std::span<rhi::CommandList>(async.queueLists) : std::span<rhi::CommandList>{}, &queueCopies);
 	if (hasUploads) {
 		BT_ZONE_SCOPE("ORG.Host.CloseUploadList");
@@ -4658,7 +4658,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 		throw std::runtime_error("Async epochs cannot record these uploads (only pointer-targeted buffer copies)");
 	}
 	// The ticket's uploads, for SubmitPersistentTicket to submit (none when it recorded nothing).
-	RenderGraph::TicketUploads uploads;
+	RenderGraph::Impl::TicketUploads uploads;
 	Async::Message submitted;
 	submitted.kind = Async::Message::Kind::Submitted;
 	submitted.number = commit.number;
@@ -4686,7 +4686,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	try {
 		// Submits and commits, or abandons its admission itself.
 		abandonUnsubmitted.ticket = nullptr;
-		ok = graph.SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
+		ok = graph.Internals().SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
 			external && recorded, carry, carryOut, uploads.lists.empty() ? nullptr : &uploads);
 	} catch (...) {
 		// The queue may have accepted a prefix of this ticket. Completion is
@@ -4727,9 +4727,9 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 		for (auto& segment : execution->segments) into.segments.push_back(std::move(segment));
 		into.keepAlive.insert(into.keepAlive.end(), execution->keepAlive.begin(), execution->keepAlive.end());
 	}
-	if (submitted.uploadSignal.second) stats.sparedUploadWaits += RenderGraph::PersistentTicketSparedUploadWaits(*ticket);
+	if (submitted.uploadSignal.second) stats.sparedUploadWaits += RenderGraph::Impl::PersistentTicketSparedUploadWaits(*ticket);
 	{
-		const auto uploads = RenderGraph::PersistentTicketUploadStats(*ticket);
+		const auto uploads = RenderGraph::Impl::PersistentTicketUploadStats(*ticket);
 		stats.lateRoutedUploads += uploads.lateRouted;
 		stats.lateUploadWaits += uploads.lateWaits;
 		stats.undeclaredUploads += uploads.undeclared;

@@ -292,7 +292,7 @@ protected:
     MemoryGroup m_memoryGroup = MemoryGroup::Default;
 
 private:
-    // Two graphs that share a buffer may materialize it at the same time (RenderGraph::MaterializeUnmaterializedResources).
+    // Two graphs that share a buffer may materialize it at the same time (RenderGraph::Impl::MaterializeUnmaterializedResources).
     // This mutex makes sure the buffer gets only one backing.
     std::recursive_mutex m_materializationMutex;
     uint64_t m_backingGeneration = 0;

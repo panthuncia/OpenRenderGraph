@@ -32,7 +32,7 @@ namespace {
 
 } // namespace
 
-RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const ExternalPassDesc& d)
+RenderGraph::Impl::AnyPassAndResources RenderGraph::Impl::MaterializeExternalPass(const ExternalPassDesc& d)
 {
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	const bool logStructuralMaterialize = traceLifecycle;
@@ -61,7 +61,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 		par.epoch = d.epoch;
 		par.recordAtExecution = d.recordAtExecution;
 		{
-			RenderPassBuilder b(this, d.name);
+			RenderPassBuilder b(&m_graph, d.name);
 			b.pass = rp;
 			b.built_ = true;
 			b.params = {};
@@ -70,7 +70,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			if (traceLifecycle) {
 				spdlog::info("RG materialize external render pass '{}' declare begin", d.name);
 			}
-			EnsureProviderRegistered(par.pass.get());
+			m_graph.EnsureProviderRegistered(par.pass.get());
 			{ const ResolverCaptureScope captures; rp->DeclareResourceUsages(&b); }
 			if (logStructuralMaterialize) {
 				spdlog::info(
@@ -120,7 +120,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 	return any;
 }
 
-void RenderGraph::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAndResources& any)
+void RenderGraph::Impl::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAndResources& any)
 {
 	if (d.type == PassType::Render) {
 		auto& rp = std::get<RenderPassAndResources>(any.pass);
@@ -130,7 +130,7 @@ void RenderGraph::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAnd
 	}
 }
 
-void RenderGraph::CompileStructural() {
+void RenderGraph::Impl::CompileStructural() {
 	// Register resource providers from pass builders
 
 	std::vector<unsigned int> empty;
@@ -144,7 +144,7 @@ void RenderGraph::CompileStructural() {
 			empty.push_back(i); // This pass was not built
 			continue;
 		}
-		EnsureProviderRegistered(prov);
+		m_graph.EnsureProviderRegistered(prov);
 	}
 	unsigned int i = 0;
 	for (auto ptr : m_passBuilderOrder) {
@@ -231,7 +231,7 @@ void RenderGraph::CompileStructural() {
 		{
 			BT_ZONE_SCOPE("RenderGraph::CompileStructural::GatherExtensionPasses");
 			const auto gatherBegin = std::chrono::steady_clock::now();
-			ext->GatherStructuralPasses(*this, local);
+			ext->GatherStructuralPasses(m_graph, local);
 			const auto gatherMs = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - gatherBegin).count();
 			if (gatherMs >= 10.0) {
@@ -577,7 +577,7 @@ static bool RequirementsConflict(
 }
 
 
-void RenderGraph::RedeclarePass(PassAndResources& p, PassType type)
+void RenderGraph::Impl::RedeclarePass(PassAndResources& p, PassType type)
 {
 	BT_ZONE_SCOPE("RenderGraph::RedeclarePass");
 	if (!p.name.empty()) { BT_ZONE_TEXT(p.name.data(), p.name.size()); }
@@ -586,10 +586,10 @@ void RenderGraph::RedeclarePass(PassAndResources& p, PassType type)
 		if (!pass)
 			throw std::logic_error(std::string(kind) + "-tagged pass '" + p.name + "' does not implement its declaration interface");
 		// Enough of a built builder for pass code that queries ResourceProvider().
-		Builder b(this, p.name);
+		Builder b(&m_graph, p.name);
 		b.pass = pass;
 		b.built_ = true;
-		EnsureProviderRegistered(p.pass.get());
+		m_graph.EnsureProviderRegistered(p.pass.get());
 		{
 			BT_ZONE_SCOPE("RenderGraph::RedeclarePass::DeclareResourceUsages");
 			const ResolverCaptureScope captures;

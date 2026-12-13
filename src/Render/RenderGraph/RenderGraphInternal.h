@@ -2,7 +2,7 @@
 
 // What RenderGraph's units (RenderGraph.cpp, RenderGraphStructural.cpp, RenderGraphDiagnostics.cpp) share. Private.
 
-#include "Render/RenderGraph/RenderGraph.h"
+#include "RenderGraphImpl.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
 #include "RenderGraphCompilerState.h"
 #include "PersistentLowering.h"

@@ -139,7 +139,7 @@ public:
 	 * epochs were marked.
 	 */
 	size_t RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason = {}) noexcept;
-	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::SetPersistentRecordingTimestamps),
+	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::Impl::SetPersistentRecordingTimestamps),
 	// off by default: read back with the other pass timestamps (IStatisticsService::GetCompletedTimestamps, in the completed
 	// frame callback). A change requests a rebuild, so every kept recording (a revision's epochs) is recorded again with them,
 	// or without; until that build, kept recordings stay as they were recorded. The mode is a build input, not host
@@ -147,7 +147,7 @@ public:
 	void SetRecordingTimestamps(bool enabled) noexcept {
 		SetRecordingTimestampMode(enabled ? RecordingTimestampMode::Passes : RecordingTimestampMode::Off);
 	}
-	// Per pass (Passes) or one range per kept list (Lists; RenderGraph::SetPersistentRecordingTimestampMode).
+	// Per pass (Passes) or one range per kept list (Lists; RenderGraph::Impl::SetPersistentRecordingTimestampMode).
 	void SetRecordingTimestampMode(RecordingTimestampMode mode) noexcept;
 	bool RecordingTimestamps() const noexcept;
 	// Diagnostics: the external queue boundary's entry and exit barriers in place of Desc::queueBoundary's, from the next build
@@ -389,7 +389,7 @@ public:
 	void DestroyGraph();
 
 	// Async epochs. The host prepares each listed epoch's execution ahead of time, as a ticket
-	// (RenderGraph::PreparePersistentTicket), on a thread of its own - which from then on is the only thread
+	// (RenderGraph::Impl::PreparePersistentTicket), on a thread of its own - which from then on is the only thread
 	// that touches the graphs: it waits for frame slots, prepares, admits and records tickets, completes them
 	// in submission order and retires finished work. The render thread calls SubmitEpoch instead of
 	// ExecuteFrame. Each ticket is admitted when it is submitted. Empty stops it (and waits for the thread); an
@@ -504,7 +504,7 @@ public:
 	RunRef EpochStagingRun(uint32_t epoch, uint32_t copy) const;
 	/**
 	 * @brief Async epochs whose graphics-queue work the caller executes itself, in its own command buffers
-	 * (RenderGraph::SetExternalPersistentEpochs): SubmitEpoch submits only their batches on other queues. Their graphics uploads
+	 * (RenderGraph::Impl::SetExternalPersistentEpochs): SubmitEpoch submits only their batches on other queues. Their graphics uploads
 	 * are recorded into a secondary list, the execution is taken with TakeExternalExecution, and the caller executes its
 	 * segments in order, each in a submission that waits for and signals what the segment names (a segment marked split in a new
 	 * one). Their uploads must be plain copies (no producer-recorded lists). The epochs that change are built again
@@ -513,7 +513,7 @@ public:
 	void SetExternalEpochs(std::vector<uint32_t> epochs);
 	/**
 	 * @brief Passes recorded at execution (ExternalPassDesc::RecordAtExecution) of the epochs that are not external are recorded
-	 * inline (RenderGraph::SetInlineAtExecution): SubmitEpoch records each such batch on the calling thread, after the commit
+	 * inline (RenderGraph::Impl::SetInlineAtExecution): SubmitEpoch records each such batch on the calling thread, after the commit
 	 * (beforeSubmit), into a primary list of its own, and submits it in its place in the graph's order with the graph's barriers.
 	 * Nothing is taken or executed by the caller. For a host that owns its queues; external epochs keep their behaviour. Every epoch
 	 * whose setting changes is built again; kept across rebuilds.

@@ -35,7 +35,7 @@ submission point is an **epoch**.
     -   `BuildEpochGraph(epoch, reason)`, any thread, returns a detached `EpochGraph`. It does what the host's own build
         does (the extensions made for the epoch, the shared timelines, the epoch filter, external epochs, the alias arena,
         the settings, `CompileStructural`, `Setup`). It also does what the first preparation would do inline
-        (`RenderGraph::PrepareFirstPersistentBuild`): it lowers every pass, waits for their pipelines, and builds and
+        (`RenderGraph::Impl::PrepareFirstPersistentBuild`): it lowers every pass, waits for their pipelines, and builds and
         installs the first schedule. It touches no instance, ticket or host-thread state, so the old graph keeps preparing
         and submitting meanwhile. A failure is returned in the handle (`Built()`, `Error()`).
     -   The alias placement waits for the graph's first preparation, after the attach (`PlaceDeferredPersistentAliases`: a
@@ -204,7 +204,7 @@ An execution is **open** by default: it leaves every resource as its last use le
 from there through the ledgers.
 
 -   **Admission at submission.** An execution's body is recorded ahead, from a plan of its publication. At submission,
-    under the sequencer (`RenderGraph::HoldPersistentSequencer`), it is admitted against the ledgers as they stand then.
+    under the sequencer (`RenderGraph::Impl::HoldPersistentSequencer`), it is admitted against the ledgers as they stand then.
     That gives the entry barriers each batch needs, any releases on another queue, and the waits on earlier executions.
     It is then submitted and committed with nothing admitted in between.
 -   **The body is ledger-independent.** An open plan keeps the entry barriers out of the body (`PreparedBatchBarriers`
@@ -257,7 +257,7 @@ Both are a function of the graph's structure alone, so recorded command lists st
 `GraphHost::SetAsyncEpochs(epochs)` moves everything except submission onto a host thread of ORG's own. The render
 thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `ExecuteFrame`.
 
--   **Tickets.** For each epoch, the host thread prepares a ticket (`RenderGraph::PreparePersistentTicket`) about one frame
+-   **Tickets.** For each epoch, the host thread prepares a ticket (`RenderGraph::Impl::PreparePersistentTicket`) about one frame
     ahead:
     -   it opens a run lease for it (below), which waits for nothing;
     -   it runs update and invocations;
@@ -305,7 +305,7 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
 -   **Completion.** The host thread receives the submission through a single-producer mailbox. It retires each run's lease
     once the run's points are reached: it reads the run's statistics and frees what the lease held.
 -   **Retirement per graph.** Each loop pass reads every shared queue timeline's completed value once for all the graphs
-    (`RenderGraph::CompletedTimelineValues`). A graph returns at once while its timelines' submitted values are unchanged and
+    (`RenderGraph::Impl::CompletedTimelineValues`). A graph returns at once while its timelines' submitted values are unchanged and
     every queue's completed value is below the lowest value anything it holds waits for (`RetireWatch`).
 -   **Constraints on a ticket.** Its recording may not depend on anything the render thread produces at the epoch.
     Per-frame values come from latches.
@@ -382,7 +382,7 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
 
 ## Live and published recordings
 
-With `Desc::reuseRecordings` (`RenderGraph::SetPersistentRecordingReuse`), tickets record replayable recordings: a segment
+With `Desc::reuseRecordings` (`RenderGraph::Impl::SetPersistentRecordingReuse`), tickets record replayable recordings: a segment
 with nothing late-bound (no rebound slot, no incoming effect), every pass reporting its revision (`void
 Revision(std::vector<uint64_t>&) const`: what its recording depends on beyond its bindings), and every pass replayable
 (`PreparedPass::IsReplayable`: no submission, completion or abandonment callback, no external signal, no dependency lifecycle
@@ -555,12 +555,12 @@ What is left of the older mechanisms:
 
 ## In-stream execution
 
-`GraphHost::SetExternalEpochs(epochs)` (`RenderGraph::SetExternalPersistentEpochs`) marks async epochs whose graphics
+`GraphHost::SetExternalEpochs(epochs)` (`RenderGraph::Impl::SetExternalPersistentEpochs`) marks async epochs whose graphics
 work the host executes itself, in its own command stream. CS runs them inside DXVK's command list through DXVK's
 external-commands callbacks, so ORG's work does not end DXVK's list.
 
 -   **The stream.** A batch is in the host's stream when its queue is the host's graphics queue or another slot on the same
-    native queue (`RenderGraph::InHostStream`: a device that aliases an unset queue kind to the graphics queue). Its batches
+    native queue (`RenderGraph::Impl::InHostStream`: a device that aliases an unset queue kind to the graphics queue). Its batches
     are recorded as secondaries (a pool per stream slot). Batches on other queues are recorded as primaries and submitted by
     ORG on their queues, at the ticket's submission.
 -   **Segments.** `TakeExternalExecution` returns an `ExternalEpochExecution`: an ordered list of segments. Each holds the
@@ -624,7 +624,7 @@ external-commands callbacks, so ORG's work does not end DXVK's list.
 
 ## Inline execution
 
-`GraphHost::SetInlineAtExecution(true)` (`RenderGraph::SetInlineAtExecution`) is for a host that owns its queues and has no
+`GraphHost::SetInlineAtExecution(true)` (`RenderGraph::Impl::SetInlineAtExecution`) is for a host that owns its queues and has no
 stream to run external epochs in. A pass declared with `RecordAtExecution()` in an epoch that is not external is then
 recorded inline: at its place in the graph's order, in a primary list of the graph's, with the graph's barriers.
 
@@ -656,7 +656,7 @@ the graphs.
 -   **Queue boundary** (`Desc::queueBoundary`, `RenderGraph::SetExternalQueueBoundary`). A full barrier at the entry and/or
     exit of each execution on the queues it shares with the host. It orders the host's own work around the graph's on that
     queue, which the graph's ledgers do not see.
--   **External home states** (`Desc::externalHomeStates`, `RenderGraph::SetPersistentExternalHomeStates`). Every texture the
+-   **External home states** (`Desc::externalHomeStates`, `RenderGraph::Impl::SetPersistentExternalHomeStates`). Every texture the
     host owns (`Resource::HostOwned`: `ExternalTextureResource`) leaves every execution in its home state on the graphics
     queue: its declared incoming state, or the state its first use expects. The host then finds its own resources where
     it left them.
@@ -670,7 +670,7 @@ the graphs.
 
 ## Shared alias arena
 
-A host's graphs place their transients into one `PersistentAliasArena` (`RenderGraph::SetPersistentAliasArena`;
+A host's graphs place their transients into one `PersistentAliasArena` (`RenderGraph::Impl::SetPersistentAliasArena`;
 `GraphHost::AliasArena`).
 
 -   **Packing.** Each graph packs its own transients from offset 0 of a pool (`PlanPersistentAliasPlacement`, unchanged).
@@ -681,7 +681,7 @@ A host's graphs place their transients into one `PersistentAliasArena` (`RenderG
     for the last use of any overlapping placement by another graph's earlier execution, and enters from Undefined.
 -   **Growth.** A graph that needs more grows the pool into a new generation, with headroom (the settings' pool growth
     headroom, 1.5 times by default), so growth stays rare. The other graphs' placements keep the earlier generation alive
-    and share nothing with the new one. `RenderGraph::PersistentAliasPlacementsCurrent` reports that, and `GraphHost`
+    and share nothing with the new one. `RenderGraph::Impl::PersistentAliasPlacementsCurrent` reports that, and `GraphHost`
     rebuilds those graphs at the next build point, which places them in the current generation and frees the old one.
 -   **Reported instead of rebuilt.** With `Desc::reportStaleAliasPlacements`, the build point leaves those graphs alone.
     `StaleAliasPlacementEpochs()` lists their epochs, and the application rebuilds them through `BuildEpochGraph`. A detached
@@ -702,7 +702,7 @@ mapped upload pages: `Stage(target, dstOffset, size[, data])`. `IUploadService::
 the owner thread.
 
 -   **Async epochs.** The host takes the waiting batches at the commit (`TakeStagedUploads`) and records them into the
-    ticket's upload list (`RenderGraph::RecordTakenUploads`), one copy per entry. A copy that overlaps an earlier one in the
+    ticket's upload list (`RenderGraph::Impl::RecordTakenUploads`), one copy per entry. A copy that overlaps an earlier one in the
     same list waits for it through a barrier.
 -   **Lifetime.** A batch is held until the run whose submission recorded it has retired.
 

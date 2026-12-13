@@ -12,7 +12,7 @@ class PreparedRhiExecutionBatch;
 namespace org {
 
 /**
- * @brief An external epoch's execution (RenderGraph::SetExternalPersistentEpochs, GraphHost::TakeExternalExecution).
+ * @brief An external epoch's execution (RenderGraph::Impl::SetExternalPersistentEpochs, GraphHost::TakeExternalExecution).
  * It holds what the epoch's ticket would have submitted on the graphics queue. The host executes it in command buffers of
  * its own (another API's command stream, for example) and submits it with them. The epoch's batches on other queues were
  * submitted by the graph already, on those queues.

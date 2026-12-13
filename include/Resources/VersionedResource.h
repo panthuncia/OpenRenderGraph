@@ -69,7 +69,7 @@ private:
 };
 
 // What a revision names as its immutable inputs: the version of each versioned resource its passes use. A preparation
-// made for host data (the hostData of RenderGraph::PreparePersistentTicket) binds every versioned resource through it.
+// made for host data (the hostData of RenderGraph::Impl::PreparePersistentTicket) binds every versioned resource through it.
 // So the preparation's bindings are the revision's. The host data returns this interface from
 // TryGet(typeid(IResourceVersions)), as a pointer to its IResourceVersions subobject.
 struct IResourceVersions {

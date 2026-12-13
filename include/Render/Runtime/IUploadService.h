@@ -93,11 +93,11 @@ public:
         throw std::logic_error("This upload service does not take staged uploads");
     }
     // Owner thread. Direct: staged batches wait for TakeStagedUploads instead of joining the upload pass's
-    // queue - for a host that records the frame's uploads itself (RenderGraph::TakePendingUploads), where
+    // queue - for a host that records the frame's uploads itself (RenderGraph::Impl::TakePendingUploads), where
     // every entry is then one copy with no further bookkeeping. Switching it off queues what is waiting.
     virtual void SetStagedUploadsRecordedDirectly(bool direct) { (void)direct; }
     // Owner thread, direct mode: hands the waiting staged batches over to `out` instead of recording them, for a host that records
-    // them on another thread (RenderGraph::TakePendingUploads). They live until frame slot frameIndex retires.
+    // them on another thread (RenderGraph::Impl::TakePendingUploads). They live until frame slot frameIndex retires.
     // Batches staged after this call wait for the next one. False when the service cannot hand them over (the default, unless
     // none are waiting).
     virtual bool TakeStagedUploads(uint32_t frameIndex, std::vector<std::shared_ptr<StagedUploadBatch>>& out) {

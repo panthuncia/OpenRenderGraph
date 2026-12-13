@@ -5,7 +5,7 @@ namespace org {
 
 using namespace graph_internal;
 
-void RenderGraph::WriteVramUsageDebugDump(uint32_t frameIndex) const
+void RenderGraph::Impl::WriteVramUsageDebugDump(uint32_t frameIndex) const
 {
 	try {
 		struct DumpCategoryRow {
@@ -99,7 +99,7 @@ void RenderGraph::WriteVramUsageDebugDump(uint32_t frameIndex) const
 			return a->resourceID < b->resourceID;
 		});
 
-		const AutoAliasDebugSnapshot aliasSnapshot = GetAutoAliasDebugSnapshot();
+		const AutoAliasDebugSnapshot aliasSnapshot = m_graph.GetAutoAliasDebugSnapshot();
 
 		auto modeLabel = [&](AutoAliasMode mode) -> const char* {
 			switch (mode) {

@@ -14,7 +14,7 @@
 //
 // RenderGraphPersistentState.h: what the persistent route's units share (the execution state, tickets and
 // recordings, and the helpers over them). Private to src/Render/RenderGraph.
-#include "Render/RenderGraph/RenderGraph.h"
+#include "RenderGraphImpl.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "RenderGraphCompilerState.h"
 #include "PersistentLowering.h"
@@ -267,16 +267,16 @@ struct PersistentRecording {
 	std::vector<persistent::FrameProducerWait> waits;
 	persistent::SharedFrameRebindings rebindings;
 	std::vector<std::shared_ptr<const void>> leases;
-	std::shared_ptr<const persistent::BoundVersions> versions;  // RenderGraph::PersistentRecordingVersionsCurrent
+	std::shared_ptr<const persistent::BoundVersions> versions;  // RenderGraph::Impl::PersistentRecordingVersionsCurrent
 	// BackingVersion::SupersededSerial when every backing it bound was last found current
-	// (RenderGraph::PersistentRecordingBackingsCurrent). The first check always looks: a recording may bind what was left behind before.
+	// (RenderGraph::Impl::PersistentRecordingBackingsCurrent). The first check always looks: a recording may bind what was left behind before.
 	mutable std::atomic<uint64_t> backingsCheckedAt{UINT64_MAX};
-	// The strict serial when every version it bound was last found fit to submit (RenderGraph::PersistentTicketEligible).
+	// The strict serial when every version it bound was last found fit to submit (RenderGraph::Impl::PersistentTicketEligible).
 	mutable std::atomic<uint64_t> eligibleAt{0};
 };
 
-// An epoch's main execution, prepared and recorded ahead of its submission (RenderGraph::PreparePersistentTicket).
-struct RenderGraph::PersistentTicket {
+// An epoch's main execution, prepared and recorded ahead of its submission (RenderGraph::Impl::PreparePersistentTicket).
+struct RenderGraph::Impl::PersistentTicket {
 	uint32_t epoch = 0;
 	std::shared_ptr<detail::ExecutionRecord> execution;  // made by its preparation
 	uint32_t slot = 0;  // the run's lease index (its frame index)
@@ -365,7 +365,7 @@ struct RenderGraph::PersistentTicket {
 // - the executions: admission, the one prepared and the submitted ones not yet complete.
 
 // The instance.
-struct RenderGraph::PersistentInstanceState {
+struct RenderGraph::Impl::PersistentInstanceState {
 	struct SlotEntry {
 		persistent::ResourceSlotId slot;
 		Resource* resource = nullptr;      // Registry object (wrapper for dynamic resources).
@@ -397,7 +397,7 @@ struct RenderGraph::PersistentInstanceState {
 		};
 		std::optional<FrameBinding> frameBinding;
 		// A versioned slot's current version number when the passes' declarations last moved to it
-		// (RenderGraph::ReleaseReplacedVersionDeclarations).
+		// (RenderGraph::Impl::ReleaseReplacedVersionDeclarations).
 		uint64_t sweptVersion = 0;
 		// A versioned slot whose current version the latest alias plan took as a candidate (frame placement only): that version's
 		// number. 0 when it was not a candidate. A preparation that finds another current version places again, so the new
@@ -492,7 +492,7 @@ struct RenderGraph::PersistentInstanceState {
 	std::vector<size_t> uploadMasterIndices;                        // Passes with immediate-mode commands.
 	std::vector<uint32_t> mainPassByMaster;                        // UINT32_MAX when not main.
 	std::vector<uint8_t> masterHostedInMain;
-	// Alias planning (structural builds only), into the pools of the graph's arena (RenderGraph::SetPersistentAliasArena; one of
+	// Alias planning (structural builds only), into the pools of the graph's arena (RenderGraph::Impl::SetPersistentAliasArena; one of
 	// its own without one). This state is the arena's owner key for its requirements.
 	std::shared_ptr<PersistentAliasArena> aliasArena;
 	PersistentInstanceState() = default;
@@ -538,17 +538,17 @@ struct RenderGraph::PersistentInstanceState {
 	// backing generation then. When that graph re-places one (its own re-placement for a newer frame placement), this graph's
 	// executable no longer admits the backing: the next preparation re-places this graph too (BindPersistentFrame).
 	std::unordered_map<Resource*, AliasPlacementOwner> adoptedBackings;
-	// With a frame alias arena (RenderGraph::SetFrameAliasRegion): the range reserved for each pool's transients, by pool id. Each
+	// With a frame alias arena (RenderGraph::Impl::SetFrameAliasRegion): the range reserved for each pool's transients, by pool id. Each
 	// plan reserves its ranges again and gives back the previous ones. The state's end gives back the last ones.
 	std::unordered_map<uint64_t, std::shared_ptr<FrameAliasArena::Reservation>> frameRegions;
-	// The frame placement the graph's first alias plan took (RenderGraph::SetFramePlacementSource), kept for its life. Null when
+	// The frame placement the graph's first alias plan took (RenderGraph::Impl::SetFramePlacementSource), kept for its life. Null when
 	// there was none. framePlacementTaken: the first plan has run.
 	std::shared_ptr<const FramePlacementVersion> framePlacement;
 	bool framePlacementTaken = false;
 	// Concrete resources a pass on another device uses. Their representations are committed allocations shared between the
 	// devices, so they are never alias candidates: a placement would be replaced by those, and rematerializing one drops them.
 	std::unordered_set<Resource*> multiDeviceResources;
-	// Shared alias eligibility (RenderGraph::IsSharedAliasEligible) by resource, with the description it was decided for.
+	// Shared alias eligibility (RenderGraph::Impl::IsSharedAliasEligible) by resource, with the description it was decided for.
 	std::unordered_map<Resource*, std::pair<size_t, bool>> sharedAliasEligibility;
 	std::vector<std::pair<uint32_t, uint32_t>> aliasEdges;          // Installed placement orderings (logical pass slots).
 	uint64_t aliasPlans = 0, aliasRematerializations = 0;
@@ -559,7 +559,7 @@ struct RenderGraph::PersistentInstanceState {
 	// RenderGraph::FreezeAliasedBindings: the graph keeps the backings it bound for the transients it placed, whatever they point at
 	// now (a staged build of the same epoch placed them elsewhere).
 	std::atomic<bool> freezeAliased{false};
-	// A versioned slot was added or a slot retired since RenderGraph::PublishDeclaredVersions last ran.
+	// A versioned slot was added or a slot retired since RenderGraph::Impl::PublishDeclaredVersions last ran.
 	bool declaredVersionsChanged = true;
 	AutoAliasPackingStrategy aliasPackingStrategy = AutoAliasPackingStrategy::GreedySweepLine; // The latest plan's.
 	// Diagnostic: per-pass preparation cost (logged periodically).
@@ -567,7 +567,7 @@ struct RenderGraph::PersistentInstanceState {
 	// A structural build in flight on a worker. Frames keep using the selected
 	// publication; the slot directory already describes the new structure, so
 	// subscriber slot maps are frozen (no rebuild) until the install.
-	std::function<void(Resource&)> ensureRepresentations; // RenderGraph::EnsurePersistentRepresentations
+	std::function<void(Resource&)> ensureRepresentations; // RenderGraph::Impl::EnsurePersistentRepresentations
 	struct PendingStructural {
 		std::unique_ptr<persistent::GraphEditTransaction> edit;
 		std::shared_ptr<const persistent::SelectedPublication> base;
@@ -606,7 +606,7 @@ struct RenderGraph::PersistentInstanceState {
 };
 
 // The layout: tables built from the selected publication.
-struct RenderGraph::PersistentLayoutState {
+struct RenderGraph::Impl::PersistentLayoutState {
 	// The binding table recording resolves slots through (resources, views), per publication.
 	const persistent::SelectedPublication* bindingsFor = nullptr;
 	std::shared_ptr<const FrozenExecutionBindings> bindings;
@@ -635,7 +635,7 @@ struct RenderGraph::PersistentLayoutState {
 };
 
 // One execution, from its preparation (PreparePersistentExecution) to its submission (ExecutePersistentFrame).
-struct RenderGraph::PersistentExecution {
+struct RenderGraph::Impl::PersistentExecution {
 	// How it executes. A ticket's (PreparePersistentTicket) is recorded for the ticket's host to submit, not submitted.
 	// - admissionOnly: it only admits, and the ticket binds a recording made ahead (BindPersistentTicketRecording);
 	// - hostData: prepared for host data (a revision). Its passes' revision hashes do not see that data (RevisionHash reads
@@ -675,7 +675,7 @@ struct RenderGraph::PersistentExecution {
 };
 
 // The executions.
-struct RenderGraph::PersistentExecutionsState {
+struct RenderGraph::Impl::PersistentExecutionsState {
 	std::unique_ptr<persistent::SynchronousAdmission> admission;
 	std::unique_ptr<compiler::ExecutionTimelineAdmission> timelines;
 	// The latest preparation's execution index and slot.
@@ -732,11 +732,11 @@ struct RenderGraph::PersistentExecutionsState {
 	std::vector<std::pair<uint64_t, uint64_t>> prepareCostByMain;
 };
 
-struct RenderGraph::PersistentExecutionState : PersistentInstanceState, PersistentLayoutState, PersistentExecutionsState {};
+struct RenderGraph::Impl::PersistentExecutionState : PersistentInstanceState, PersistentLayoutState, PersistentExecutionsState {};
 
-// What the phases of one segment execution share (RenderGraph::AdmitPersistentSegment, RecordPersistentSegment and
+// What the phases of one segment execution share (RenderGraph::Impl::AdmitPersistentSegment, RecordPersistentSegment and
 // SubmitPersistentSegment).
-struct RenderGraph::PersistentSegmentRun {
+struct RenderGraph::Impl::PersistentSegmentRun {
 	PersistentExecution& execution;
 	PersistentExecution::PreparedSegment& segment;
 	PersistentExecuteTimings& timings;
@@ -771,7 +771,7 @@ struct RenderGraph::PersistentSegmentRun {
 
 namespace persistent_impl {
 
-using State = RenderGraph::PersistentExecutionState;
+using State = RenderGraph::Impl::PersistentExecutionState;
 
 // Queues the pin of a retiring direct slot's resource for release (State::retiredPins). RenderGraphPersistent.cpp.
 void NoteRetiredDirectResource(State& state, const State::SlotEntry& entry);
@@ -891,7 +891,7 @@ void ApplyDeferredSharing(State& state, persistent::GraphEditTransaction& edit);
 // RenderGraphPersistentTrace.cpp
 void FillScheduleSubmissionWaits(ScheduleSubmissionWaits& out, const compiler::Schedule& graph,
 	const std::vector<std::vector<compiler::ExecutionTimelinePoint>>& incoming, std::pair<uint32_t, uint64_t> uploadsDone, uint64_t frameWait,
-	const RenderGraph::PersistentTicket::QueueUploads* queueUploads = nullptr);
+	const RenderGraph::Impl::PersistentTicket::QueueUploads* queueUploads = nullptr);
 
 } // namespace persistent_impl
 

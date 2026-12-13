@@ -6,7 +6,7 @@ namespace org {
 // ---------------------------------------------------------------------------
 // Execution
 
-void RenderGraph::ExecutePersistentFrame(PassExecutionContext& context) {
+void RenderGraph::Impl::ExecutePersistentFrame(PassExecutionContext& context) {
 	BT_ZONE_SCOPE("ORG.Persistent.Execute");
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
@@ -93,17 +93,17 @@ void RenderGraph::ExecutePersistentFrame(PassExecutionContext& context) {
 	if (!ticket) {
 		BT_ZONE_SCOPE("ORG.Persistent.AfterExecute");
 		for (auto& extension : m_extensions)
-			if (extension) extension->AfterExecute(*this);
+			if (extension) extension->AfterExecute(m_graph);
 	}
 	compiler.lastSubmittedFrameData = execution.frameData;
 	basic_telemetry::AddCounter("ORG.Persistent.SubmittedFrames");
 }
 
 // Each upload goes through the graph's external client, on the graphics queue.
-void RenderGraph::SubmitPersistentUploads(PersistentExecution& execution) {
+void RenderGraph::Impl::SubmitPersistentUploads(PersistentExecution& execution) {
 	if (execution.uploads.empty()) return;
 	BT_ZONE_SCOPE("ORG.Persistent.SubmitUploads");
-	auto& client = GetExternalClient();
+	auto& client = m_graph.GetExternalClient();
 	const auto graphics = static_cast<uint32_t>(ToUnderlying(m_queueRegistry.FindGraphicsSlot()));
 	for (auto& upload : execution.uploads) {
 		std::vector<rhi::TimelinePoint> signals;
@@ -119,7 +119,7 @@ void RenderGraph::SubmitPersistentUploads(PersistentExecution& execution) {
 
 // Prepares the segment's admission against the ledgers, and settles the cases that need nothing more: an empty segment, a
 // ticket that only admits, and a ticket that takes a kept recording.
-bool RenderGraph::AdmitPersistentSegment(PersistentSegmentRun& run) {
+bool RenderGraph::Impl::AdmitPersistentSegment(PersistentSegmentRun& run) {
 	auto& state = *m_compilerState->persistent;
 	auto& segment = run.segment;
 	const size_t slotCount = run.slotCount;
@@ -133,7 +133,7 @@ bool RenderGraph::AdmitPersistentSegment(PersistentSegmentRun& run) {
 		run.timelineBindings.push_back({identity, m_queueRegistry.GetFence(index).GetHandle()});
 	}
 	run.timelineBindings.insert(run.timelineBindings.end(), segment.foreignTimelines.begin(), segment.foreignTimelines.end());
-	if (HasFrameWaitTimeline())
+	if (m_graph.HasFrameWaitTimeline())
 		run.timelineBindings.push_back({kFrameWaitTimelineIdentity, (*m_frameWaitTimeline)->GetHandle()});
 	run.admission = [&] {
 		BT_ZONE_SCOPE("ORG.Persistent.PrepareAdmission");
@@ -154,7 +154,7 @@ bool RenderGraph::AdmitPersistentSegment(PersistentSegmentRun& run) {
 	const auto& options = run.execution.options;
 	// Executed now (not a ticket, which takes its wait when submitted): every batch waits for the frame's values, or with a
 	// scoped frame wait only the batches that read them.
-	if (!options.ticket && HasFrameWaitTimeline() && m_frameWaitValue) {
+	if (!options.ticket && m_graph.HasFrameWaitTimeline() && m_frameWaitValue) {
 		std::vector<uint8_t> readers;
 		if (m_scopedFrameWait) readers = persistent::FrameWaitReaders(*segment.publication->executable->graph, admission.backings);
 		for (auto* set : {&admission.incomingWaits, &admission.ownWaits})  // ownWaits: kept by its readmission
@@ -195,7 +195,7 @@ bool RenderGraph::AdmitPersistentSegment(PersistentSegmentRun& run) {
 }
 
 // Seals the admitted invocations, sets up one recording job per batch with its command list, and records them.
-void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
+void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 	auto& state = *m_compilerState->persistent;
 	const auto frameIndex = run.execution.frameIndex;
 	auto& segment = run.segment;
@@ -404,7 +404,7 @@ void RenderGraph::RecordPersistentSegment(PersistentSegmentRun& run) {
 // the frame-wait timeline, a producer's. A batch whose device is not such a timeline's gets a relay: an empty submission on the
 // timeline's device waits for the points and signals a fence shared with the batch's device, and the batch waits on that
 // (Runtime::RelayWaits).
-std::vector<std::vector<compiler::ExecutionTimelinePoint>> RenderGraph::RelayCrossDeviceWaits(PersistentSegmentRun& run,
+std::vector<std::vector<compiler::ExecutionTimelinePoint>> RenderGraph::Impl::RelayCrossDeviceWaits(PersistentSegmentRun& run,
 	const std::vector<std::vector<compiler::ExecutionTimelinePoint>>& waits, std::vector<compiler::PreparedTimelineBinding>& extraTimelines) {
 	auto result = waits;
 	if (m_backendDevices.size() < 2) return result;
@@ -422,7 +422,7 @@ std::vector<std::vector<compiler::ExecutionTimelinePoint>> RenderGraph::RelayCro
 		return false;
 	};
 	const auto ownerOf = [&](uint64_t identity) -> const void* {
-		if (identity == kFrameWaitTimelineIdentity) return HasFrameWaitTimeline() ? (*m_frameWaitTimeline)->impl : nullptr;
+		if (identity == kFrameWaitTimelineIdentity) return m_graph.HasFrameWaitTimeline() ? (*m_frameWaitTimeline)->impl : nullptr;
 		return m_runtime->TimelineDeviceOf(identity);
 	};
 	struct Group {
@@ -471,7 +471,7 @@ std::vector<std::vector<compiler::ExecutionTimelinePoint>> RenderGraph::RelayCro
 
 // A ticket keeps the recording for its host to submit. Otherwise the handoff is recorded under the sequencer, and the
 // execution is submitted and committed.
-void RenderGraph::SubmitPersistentSegment(PersistentSegmentRun& run) {
+void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	auto& state = *m_compilerState->persistent;
 	auto& segment = run.segment;
 	auto& admission = run.admission;
@@ -659,22 +659,22 @@ void RenderGraph::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	run.Lap(timings.commitUs);
 }
 
-std::shared_ptr<const persistent::ExecutableGeneration> RenderGraph::SelectedExecutable() const {
+std::shared_ptr<const persistent::ExecutableGeneration> RenderGraph::Impl::SelectedExecutable() const {
 	if (!m_compilerState || !m_compilerState->persistent) return nullptr;
 	const auto selected = m_compilerState->persistent->program.Select();
 	return selected ? selected->executable : nullptr;
 }
 
 ExecutionHandle RenderGraph::LastExecution() const {
-	return m_compilerState && m_compilerState->persistent ? ExecutionHandle(m_compilerState->persistent->lastExecution) : ExecutionHandle{};
+	return m_impl->m_compilerState && m_impl->m_compilerState->persistent ? ExecutionHandle(m_impl->m_compilerState->persistent->lastExecution) : ExecutionHandle{};
 }
 
 bool RenderGraph::HasPendingStructuralBuild() const {
-	return m_compilerState && m_compilerState->persistent && m_compilerState->persistent->pending;
+	return m_impl->m_compilerState && m_impl->m_compilerState->persistent && m_impl->m_compilerState->persistent->pending;
 }
 
 // See State::retiredPins. Owner thread.
-void RenderGraph::ReleaseRetiredPins(std::span<const compiler::ExecutionTimelinePoint> reached) {
+void RenderGraph::Impl::ReleaseRetiredPins(std::span<const compiler::ExecutionTimelinePoint> reached) {
 	auto& state = *m_compilerState->persistent;
 	// An execution prepared but not submitted may bind what the selected publication no longer does.
 	if (state.retiredPins.empty() || state.prepared) return;
@@ -725,7 +725,7 @@ void RenderGraph::ReleaseRetiredPins(std::span<const compiler::ExecutionTimeline
 	if (released) basic_telemetry::AddCounter("ORG.Persistent.ReleasedRetiredPins", released);
 }
 
-void RenderGraph::RetirePersistentExecutions(CompletedTimelineValues* known) {
+void RenderGraph::Impl::RetirePersistentExecutions(CompletedTimelineValues* known) {
 	auto& compiler = *m_compilerState;
 	if (!compiler.persistent || !compiler.persistent->timelines) return;
 	auto& state = *compiler.persistent;
@@ -817,13 +817,13 @@ void RenderGraph::RetirePersistentExecutions(CompletedTimelineValues* known) {
 	BT_PLOT("ORG.Persistent.InFlight", static_cast<int64_t>(state.timelines->InFlight()));
 }
 
-void RenderGraph::SetExternalPersistentEpochs(std::vector<uint32_t> epochs) {
+void RenderGraph::Impl::SetExternalPersistentEpochs(std::vector<uint32_t> epochs) {
 	std::sort(epochs.begin(), epochs.end());
 	epochs.erase(std::unique(epochs.begin(), epochs.end()), epochs.end());
 	m_externalPersistentEpochs = std::move(epochs);
 }
 
-bool RenderGraph::InHostStream(uint32_t slot) const noexcept {
+bool RenderGraph::Impl::InHostStream(uint32_t slot) const noexcept {
 	const auto graphics = m_queueRegistry.FindGraphicsSlot();
 	if (slot == static_cast<uint32_t>(ToUnderlying(graphics))) return true;
 	if (slot >= m_queueRegistry.SlotCount()) return false;
@@ -832,14 +832,14 @@ bool RenderGraph::InHostStream(uint32_t slot) const noexcept {
 	return queue.valid() && queue.index == host.index && queue.generation == host.generation;
 }
 
-uint64_t RenderGraph::KeptListGroup(uint32_t epoch, KeptListKind kind) const noexcept {
+uint64_t RenderGraph::Impl::KeptListGroup(uint32_t epoch, KeptListKind kind) const noexcept {
 	// Apart from CommandListPool::NewGroup's, which count up from 1: the top bit is set. Another graph's epoch could share
 	// a group, which only makes their lists share shards.
 	const uint64_t graph = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) * 0x9E3779B97F4A7C15ull;
 	return (graph ^ (uint64_t{epoch} << 2) ^ static_cast<uint64_t>(kind)) | (uint64_t{1} << 63);
 }
 
-std::shared_ptr<CommandListPool> RenderGraph::ExternalSecondaryPool(uint32_t slot) {
+std::shared_ptr<CommandListPool> RenderGraph::Impl::ExternalSecondaryPool(uint32_t slot) {
 	// The host's thread records and the submitting thread hands off into them.
 	std::lock_guard lock(m_externalSecondaryPoolsMutex);
 	if (m_externalSecondaryPools.size() <= slot) m_externalSecondaryPools.resize(slot + 1);
@@ -851,7 +851,7 @@ std::shared_ptr<CommandListPool> RenderGraph::ExternalSecondaryPool(uint32_t slo
 	return pool;
 }
 
-bool RenderGraph::PersistentAliasPlacementsCurrent() const {
+bool RenderGraph::Impl::PersistentAliasPlacementsCurrent() const {
 	if (!m_compilerState || !m_compilerState->persistent) return true;
 	const auto& state = *m_compilerState->persistent;
 	if (!state.aliasArena) return true;
@@ -859,9 +859,9 @@ bool RenderGraph::PersistentAliasPlacementsCurrent() const {
 	return !state.aliasArena->stale.contains(&state);
 }
 
-void RenderGraph::SetInlineAtExecution(bool enabled) noexcept { m_inlineAtExecution = enabled; }
+void RenderGraph::Impl::SetInlineAtExecution(bool enabled) noexcept { m_inlineAtExecution = enabled; }
 
-bool RenderGraph::IsExternalPersistentEpoch(uint32_t epoch) const noexcept {
+bool RenderGraph::Impl::IsExternalPersistentEpoch(uint32_t epoch) const noexcept {
 	return std::binary_search(m_externalPersistentEpochs.begin(), m_externalPersistentEpochs.end(), epoch);
 }
 

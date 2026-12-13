@@ -124,7 +124,7 @@ struct Stats {
 Stats GetStats() noexcept;
 
 // The sealed-write check. A Static (sealed) resource is never written, so it may move at any time. Reported here:
-// - a pass that writes one, at its graph's plan (RenderGraph::CheckSealedWrites);
+// - a pass that writes one, at its graph's plan (RenderGraph::Impl::CheckSealedWrites);
 // - a writable view (UAV, RTV or DSV) made on one (GloballyIndexedResource).
 // Each resource is reported once. The handler decides what follows (a host ends the process in development builds); without
 // one the report is logged as an error. Not covered: a write through a buffer's device address, and a copy recorded outside

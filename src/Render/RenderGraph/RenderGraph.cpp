@@ -19,7 +19,7 @@ ResolverCaptureScope::ResolverCaptureScope() : m_previous(t_resolverCaptures) { 
 ResolverCaptureScope::~ResolverCaptureScope() { t_resolverCaptures = m_previous; }
 
 std::shared_ptr<const ResolverDeclarationState> RenderGraph::CaptureResolverDeclarationState(const IResourceResolver& resolver) const {
-	auto state = m_resolverCaptureContext ? resolver.CaptureDeclarationState(*m_resolverCaptureContext)
+	auto state = m_impl->m_resolverCaptureContext ? resolver.CaptureDeclarationState(*m_impl->m_resolverCaptureContext)
 		: resolver.CaptureDeclarationState();
 	auto* scope = t_resolverCaptures;
 	if (!scope || !state || !state->dependencyIdentity) return state;
@@ -164,7 +164,7 @@ namespace {
 }
 
 
-RenderGraph::PassView RenderGraph::GetPassView(const AnyPassAndResources& pr) {
+RenderGraph::Impl::PassView RenderGraph::Impl::GetPassView(const AnyPassAndResources& pr) {
 	PassView v{};
 	if (pr.type == PassType::Render) {
 		const auto& p = std::get<RenderPassAndResources>(pr.pass);
@@ -189,11 +189,91 @@ bool ResolveFirstMipSlice(ResourceRegistry::RegistryHandle r, RangeSpec range, u
 	return true;
 }
 
-RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime)
-	: m_compilerState(std::make_unique<CompilerState>()), m_runtime(std::move(runtime)) {
-	if (!m_runtime) throw std::invalid_argument("RenderGraph requires a runtime");
-	m_compilerState->synchronousCompileWorkspace.SetScheduleCache(m_runtime->Schedules());
-	m_backendDevices.RegisterPrimary(m_runtime->Backend(), m_runtime->Device());
+RenderGraph::Impl::Impl(RenderGraph& graph, std::shared_ptr<Runtime> runtime)
+	: m_graph(graph), m_compilerState(std::make_unique<CompilerState>()), m_runtime(std::move(runtime)) {}
+
+RenderGraph::Impl::~Impl() = default;
+
+Runtime& RenderGraph::GetRuntime() const noexcept { return *m_impl->m_runtime; }
+const DeviceRegistry& RenderGraph::GetDeviceRegistry() const noexcept { return m_impl->m_backendDevices; }
+DeviceInstanceId RenderGraph::GetPrimaryDeviceInstance() const noexcept { return m_impl->m_backendDevices.PrimaryId(); }
+void RenderGraph::SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end) {
+	m_impl->m_gpuPassRangeBegin = std::move(begin);
+	m_impl->m_gpuPassRangeEnd = std::move(end);
+}
+const PersistentExecuteTimings& RenderGraph::LastPersistentExecuteTimings() const noexcept { return m_impl->m_lastPersistentExecuteTimings; }
+void RenderGraph::SetSharingChangePolicy(SharingChangePolicy policy) noexcept { m_impl->m_sharingChangePolicy = policy; }
+RenderGraph::SharingChangePolicy RenderGraph::GetSharingChangePolicy() const noexcept { return m_impl->m_sharingChangePolicy; }
+void RenderGraph::SetFrameWaitTimeline(std::shared_ptr<rhi::TimelinePtr> timeline) { m_impl->m_frameWaitTimeline = std::move(timeline); }
+bool RenderGraph::HasFrameWaitTimeline() const noexcept { return m_impl->m_frameWaitTimeline && *m_impl->m_frameWaitTimeline; }
+void RenderGraph::SetFrameWaitValue(uint64_t value) noexcept { m_impl->m_frameWaitValue = value; }
+void RenderGraph::SetScopedFrameWait(bool scoped) noexcept { m_impl->m_scopedFrameWait = scoped; }
+bool RenderGraph::ScopedFrameWait() const noexcept { return m_impl->m_scopedFrameWait; }
+std::shared_ptr<const RenderGraph::DeclaredVersions> RenderGraph::PersistentDeclaredVersions() const noexcept { return m_impl->m_declaredVersions; }
+void RenderGraph::SetExternalQueueBoundary(ExternalQueueBoundary boundary) noexcept { m_impl->m_externalQueueBoundary = boundary; }
+ExternalQueueBoundary RenderGraph::GetExternalQueueBoundary() const noexcept { return m_impl->m_externalQueueBoundary; }
+std::optional<RenderGraph::PresentDependency> RenderGraph::GetLastPresentDependency() const noexcept { return m_impl->m_lastPresentDependency; }
+void RenderGraph::SetPresentPass(std::string name) { m_impl->m_presentPass = std::move(name); }
+const std::string& RenderGraph::GetPresentPass() const noexcept { return m_impl->m_presentPass; }
+bool RenderGraph::IsSwapchainResource(const Resource* resource) const noexcept { return resource && resource == m_impl->m_swapchain.get(); }
+const std::shared_ptr<const IVersionedResource>& RenderGraph::SwapchainVersions() const noexcept { return m_impl->m_swapchainVersions; }
+org::memory::SnapshotProvider& RenderGraph::GetMemorySnapshotProvider() { return m_impl->m_memorySnapshotProvider; }
+const org::memory::SnapshotProvider& RenderGraph::GetMemorySnapshotProvider() const { return m_impl->m_memorySnapshotProvider; }
+void RenderGraph::WriteVramUsageDebugDumpNow(uint32_t frameIndex) const { m_impl->WriteVramUsageDebugDump(frameIndex); }
+void RenderGraph::SetStatisticsService(std::shared_ptr<org::runtime::IStatisticsService> service) { m_impl->m_statisticsService = std::move(service); }
+void RenderGraph::SetDrivesFrameServices(bool drives) {
+	m_impl->m_drivesFrameServices = drives;
+	if (!drives) m_impl->m_statisticsService.reset();
+}
+bool RenderGraph::DrivesFrameServices() const noexcept { return m_impl->m_drivesFrameServices; }
+org::runtime::IStatisticsService* RenderGraph::GetStatisticsService() { return m_impl->m_statisticsService.get(); }
+const org::runtime::IStatisticsService* RenderGraph::GetStatisticsService() const { return m_impl->m_statisticsService.get(); }
+void RenderGraph::SetUploadService(std::shared_ptr<org::runtime::IUploadService> service) { m_impl->m_uploadService = std::move(service); }
+org::runtime::IUploadService* RenderGraph::GetUploadService() { return m_impl->m_uploadService.get(); }
+const org::runtime::IUploadService* RenderGraph::GetUploadService() const { return m_impl->m_uploadService.get(); }
+std::shared_ptr<org::runtime::IUploadService> RenderGraph::RetainUploadService() const { return m_impl->m_uploadService; }
+void RenderGraph::SetDescriptorService(std::shared_ptr<org::runtime::IDescriptorService> service) { m_impl->m_descriptorService = std::move(service); }
+org::runtime::IDescriptorService* RenderGraph::GetDescriptorService() { return m_impl->m_descriptorService.get(); }
+const org::runtime::IDescriptorService* RenderGraph::GetDescriptorService() const { return m_impl->m_descriptorService.get(); }
+std::shared_ptr<org::runtime::IDescriptorService> RenderGraph::RetainDescriptorService() const { return m_impl->m_descriptorService; }
+void RenderGraph::SetRenderGraphSettingsService(std::shared_ptr<org::runtime::IRenderGraphSettingsService> service) { m_impl->m_renderGraphSettingsService = std::move(service); }
+org::runtime::IRenderGraphSettingsService* RenderGraph::GetRenderGraphSettingsService() { return m_impl->m_renderGraphSettingsService.get(); }
+const org::runtime::IRenderGraphSettingsService* RenderGraph::GetRenderGraphSettingsService() const { return m_impl->m_renderGraphSettingsService.get(); }
+void RenderGraph::SetTaskService(std::shared_ptr<org::runtime::ITaskService> service) {
+	m_impl->m_taskService = std::move(service);
+}
+org::runtime::ITaskService* RenderGraph::GetTaskService() { return m_impl->m_taskService.get(); }
+const org::runtime::ITaskService* RenderGraph::GetTaskService() const { return m_impl->m_taskService.get(); }
+void RenderGraph::SetStructuralMaterializeCheckpointCallback(std::function<void(std::string_view)> callback) {
+	m_impl->m_structuralMaterializeCheckpointCallback = std::move(callback);
+}
+void RenderGraph::SetStructuralMaterializeResourceCheckpointCallback(std::function<void(std::string_view, std::string_view)> callback) {
+	m_impl->m_structuralMaterializeResourceCheckpointCallback = std::move(callback);
+}
+std::shared_ptr<Resource> RenderGraph::RegisteredResource(ResourceIdentifier const& rid) const { return m_impl->_registry.RequestShared(rid); }
+ResourceRegistry& RenderGraph::GetResourceRegistry() noexcept { return m_impl->_registry; }
+size_t RenderGraph::PassBuilderCount() const noexcept { return m_impl->m_passBuilderOrder.size(); }
+uint8_t RenderGraph::GetMinimumAutomaticSchedulingQueues(QueueKind kind) const noexcept {
+	return m_impl->m_minAutomaticSchedulingQueuesByKind[static_cast<size_t>(kind)];
+}
+const QueueRegistry& RenderGraph::GetQueueRegistry() const noexcept { return m_impl->m_queueRegistry; }
+QueueRegistry& RenderGraph::GetQueueRegistry() noexcept { return m_impl->m_queueRegistry; }
+void RenderGraph::SetSharedQueueTimelines(std::vector<SharedQueueTimeline> timelines) { m_impl->m_sharedQueueTimelines = std::move(timelines); }
+void RenderGraph::SetPassEpochFilter(uint32_t epoch) noexcept { m_impl->m_passEpochFilter = epoch; }
+uint32_t RenderGraph::PassEpochFilter() const noexcept { return m_impl->m_passEpochFilter; }
+void RenderGraph::SetRecordingTag(const RecordingTagKey& key, std::shared_ptr<const void> tag) {
+	const org::RecordingTags& now = m_impl->m_recordingTags ? *m_impl->m_recordingTags : org::RecordingTags{};
+	m_impl->m_recordingTags = std::make_shared<const org::RecordingTags>(now.With(key, std::move(tag)));
+}
+const void* RenderGraph::RecordingTag(const RecordingTagKey& key) const noexcept { return m_impl->m_recordingTags ? m_impl->m_recordingTags->Find(key) : nullptr; }
+const std::shared_ptr<const org::RecordingTags>& RenderGraph::RecordingTagSet() const noexcept { return m_impl->m_recordingTags; }
+bool RenderGraph::PassEpochInHostStream() const noexcept { return m_impl->IsExternalPersistentEpoch(m_impl->m_passEpochFilter); }
+bool RenderGraph::PassEpochRecordsAtExecution() const noexcept { return PassEpochInHostStream() || m_impl->m_inlineAtExecution; }
+
+RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime) : m_impl(std::make_unique<Impl>(*this, std::move(runtime))) {
+	if (!m_impl->m_runtime) throw std::invalid_argument("RenderGraph requires a runtime");
+	m_impl->m_compilerState->synchronousCompileWorkspace.SetScheduleCache(m_impl->m_runtime->Schedules());
+	m_impl->m_backendDevices.RegisterPrimary(m_impl->m_runtime->Backend(), m_impl->m_runtime->Device());
 
 	auto MakeDefaultImmediateDispatch = [&]() noexcept -> org::imm::ImmediateDispatch
 		{
@@ -206,13 +286,13 @@ RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime)
 					ptr = r.GetEphemeralPtr();
 				}
 				else {
-					ptr = user->_registry.Resolve(r);
+					ptr = user->Internals()._registry.Resolve(r);
 				}
 				return ptr ? ptr->GetAPIResource().GetHandle() : rhi::ResourceHandle{};
 				};
 
 			d.GetRTV = +[](RenderGraph* user, ResourceRegistry::RegistryHandle r, RangeSpec range) noexcept -> rhi::DescriptorSlot {
-				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->_registry.Resolve(r);
+				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->Internals()._registry.Resolve(r);
 
 				uint32_t mip = 0, slice = 0;
 				if (!ResolveFirstMipSlice(r, range, mip, slice)) return {};
@@ -221,7 +301,7 @@ RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime)
 				};
 
 			d.GetDSV = +[](RenderGraph* user, ResourceRegistry::RegistryHandle r, RangeSpec range) noexcept -> rhi::DescriptorSlot {
-				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->_registry.Resolve(r);
+				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->Internals()._registry.Resolve(r);
 				auto* gir = dynamic_cast<GloballyIndexedResource*>(resource);
 				if (!gir || !gir->HasDSV()) return {};
 
@@ -232,7 +312,7 @@ RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime)
 				};
 
 			d.GetUavClearInfo = +[](RenderGraph* user, ResourceRegistry::RegistryHandle r, RangeSpec range, rhi::UavClearInfo& out) noexcept -> bool {
-				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->_registry.Resolve(r);
+				Resource* resource = r.IsEphemeral() ? r.GetEphemeralPtr() : user->Internals()._registry.Resolve(r);
 				auto* gir = dynamic_cast<GloballyIndexedResource*>(resource);
 
 				// DX12 path requires both a shader-visible and CPU-visible UAV descriptor.
@@ -252,13 +332,13 @@ RenderGraph::RenderGraph(std::shared_ptr<Runtime> runtime)
 			return d;
 		};
 
-	m_immediateDispatch = MakeDefaultImmediateDispatch();
+	m_impl->m_immediateDispatch = MakeDefaultImmediateDispatch();
 	UseRuntimeServices();
-	for (auto& entry : m_masterPassList) {
+	for (auto& entry : m_impl->m_masterPassList) {
 		std::visit([&](auto& obj) {
 			using T = std::decay_t<decltype(obj)>;
 			if constexpr (!std::is_same_v<T, std::monostate>) {
-				if (obj.pass) obj.pass->ConfigureRuntimeServices(m_uploadService, m_descriptorService);
+				if (obj.pass) obj.pass->ConfigureRuntimeServices(m_impl->m_uploadService, m_impl->m_descriptorService);
 			}
 		}, entry.pass);
 	}
@@ -268,29 +348,29 @@ DeviceInstanceId RenderGraph::RegisterBackendDevice(rhi::Backend backend, rhi::D
 	if (!device || backend == rhi::Backend::Null) {
 		throw std::invalid_argument("RegisterBackendDevice requires a valid backend device");
 	}
-	const auto id = m_backendDevices.Register(backend, device);
+	const auto id = m_impl->m_backendDevices.Register(backend, device);
 	DescriptorHeapManager::GetInstance().RegisterBackend(id, device);
-	m_runtime->RegisterDevice(device, backend);
+	m_impl->m_runtime->RegisterDevice(device, backend);
 	return id;
 }
 
 RenderGraph::~RenderGraph() {
-	ShutdownOwnedState();
+	m_impl->ShutdownOwnedState();
 }
 
 void RenderGraph::StopFrameProduction() {
     BT_ZONE_SCOPE("ORG.Frame.StopProduction");
     CancelFrameProduction();
-    if (m_compilerState->persistentBuildScope) m_compilerState->persistentBuildScope->Wait();
-    m_compilerState->persistentBuildScope.reset();
-    if (m_compilerState->frameWorkerScope) m_compilerState->frameWorkerScope->Wait();
-    m_compilerState->frameWorkerScope.reset();
-    if (m_compilerState->ownershipRetirementScope) m_compilerState->ownershipRetirementScope->Wait();
-    m_compilerState->ownershipRetirementScope.reset();
+    if (m_impl->m_compilerState->persistentBuildScope) m_impl->m_compilerState->persistentBuildScope->Wait();
+    m_impl->m_compilerState->persistentBuildScope.reset();
+    if (m_impl->m_compilerState->frameWorkerScope) m_impl->m_compilerState->frameWorkerScope->Wait();
+    m_impl->m_compilerState->frameWorkerScope.reset();
+    if (m_impl->m_compilerState->ownershipRetirementScope) m_impl->m_compilerState->ownershipRetirementScope->Wait();
+    m_impl->m_compilerState->ownershipRetirementScope.reset();
 }
 
 void RenderGraph::CancelFrameProduction() noexcept {
-    auto& compiler = *m_compilerState;
+    auto& compiler = *m_impl->m_compilerState;
     compiler.frameProductionStopped = true;
     // A structural build already running stops at its next check.
     if (compiler.persistent && compiler.persistent->pending) compiler.persistent->pending->cancelled.store(true, std::memory_order_relaxed);
@@ -300,7 +380,7 @@ void RenderGraph::CancelFrameProduction() noexcept {
 }
 
 uint32_t RenderGraph::FrameProductionBusy() const noexcept {
-    const auto& compiler = *m_compilerState;
+    const auto& compiler = *m_impl->m_compilerState;
     uint32_t busy = 0;
     if (compiler.persistentBuildScope && !compiler.persistentBuildScope->Idle()) busy |= kFrameProductionBuild;
     if (compiler.frameWorkerScope && !compiler.frameWorkerScope->Idle()) busy |= kFrameProductionWorker;
@@ -310,18 +390,18 @@ uint32_t RenderGraph::FrameProductionBusy() const noexcept {
 
 void RenderGraph::ShutdownTaskWorkers() {
     StopFrameProduction();
-	if (m_externalClient) m_externalClient->ShutdownTaskWorkers();
-	if (m_relocationClient) m_relocationClient->ShutdownTaskWorkers();
-	m_queueRegistry.ShutdownTaskWorkers();
-	m_taskService.reset();
+	if (m_impl->m_externalClient) m_impl->m_externalClient->ShutdownTaskWorkers();
+	if (m_impl->m_relocationClient) m_impl->m_relocationClient->ShutdownTaskWorkers();
+	m_impl->m_queueRegistry.ShutdownTaskWorkers();
+	m_impl->m_taskService.reset();
 }
 
 void RenderGraph::UseRuntimeServices() {
-	if (!m_statisticsService && m_drivesFrameServices) m_statisticsService = m_runtime->Statistics();
-	if (!m_uploadService) m_uploadService = m_runtime->Uploads();
-	if (!m_descriptorService) m_descriptorService = m_runtime->Descriptors();
-	if (!m_renderGraphSettingsService) m_renderGraphSettingsService = m_runtime->Settings();
-	if (!m_taskService) m_taskService = m_runtime->Tasks();
+	if (!m_impl->m_statisticsService && m_impl->m_drivesFrameServices) m_impl->m_statisticsService = m_impl->m_runtime->Statistics();
+	if (!m_impl->m_uploadService) m_impl->m_uploadService = m_impl->m_runtime->Uploads();
+	if (!m_impl->m_descriptorService) m_impl->m_descriptorService = m_impl->m_runtime->Descriptors();
+	if (!m_impl->m_renderGraphSettingsService) m_impl->m_renderGraphSettingsService = m_impl->m_runtime->Settings();
+	if (!m_impl->m_taskService) m_impl->m_taskService = m_impl->m_runtime->Tasks();
 }
 
 namespace {
@@ -348,11 +428,11 @@ private:
 void RenderGraph::SetSwapchainResource(std::shared_ptr<Resource> resource) {
 	auto wrapper = std::dynamic_pointer_cast<DynamicResource>(resource);
 	if (resource && !wrapper) throw std::invalid_argument("The swapchain resource must be a DynamicResource");
-	m_swapchainVersions = wrapper ? std::make_shared<const SwapchainImageVersions>(std::move(wrapper)) : nullptr;
-	m_swapchain = std::move(resource);
+	m_impl->m_swapchainVersions = wrapper ? std::make_shared<const SwapchainImageVersions>(std::move(wrapper)) : nullptr;
+	m_impl->m_swapchain = std::move(resource);
 }
 
-std::unique_ptr<ExternalClient> RenderGraph::MakeExternalClient(const char* name, size_t capacity) const {
+std::unique_ptr<ExternalClient> RenderGraph::Impl::MakeExternalClient(const char* name, size_t capacity) const {
 	ExternalClient::Desc desc;
 	desc.runtime = m_runtime;
 	desc.name = name;
@@ -368,25 +448,25 @@ std::unique_ptr<ExternalClient> RenderGraph::MakeExternalClient(const char* name
 }
 
 ExternalClient& RenderGraph::GetExternalClient() {
-	std::lock_guard lock(m_externalClientMutex);
-	if (!m_externalClient) {
-		if (!m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetExternalClient called before Setup");
-		m_externalClient = MakeExternalClient("ORG.External", 64);
+	std::lock_guard lock(m_impl->m_externalClientMutex);
+	if (!m_impl->m_externalClient) {
+		if (!m_impl->m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetExternalClient called before Setup");
+		m_impl->m_externalClient = m_impl->MakeExternalClient("ORG.External", 64);
 	}
-	return *m_externalClient;
+	return *m_impl->m_externalClient;
 }
 
 ExternalClient& RenderGraph::GetRelocationClient() {
-	std::lock_guard lock(m_externalClientMutex);
-	if (!m_relocationClient) {
-		if (!m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetRelocationClient called before Setup");
-		m_relocationClient = MakeExternalClient("ORG.Relocation", 256);
+	std::lock_guard lock(m_impl->m_externalClientMutex);
+	if (!m_impl->m_relocationClient) {
+		if (!m_impl->m_queueRegistry.SlotCount()) throw std::logic_error("RenderGraph::GetRelocationClient called before Setup");
+		m_impl->m_relocationClient = m_impl->MakeExternalClient("ORG.Relocation", 256);
 	}
-	return *m_relocationClient;
+	return *m_impl->m_relocationClient;
 }
 
-void RenderGraph::ShutdownOwnedState() {
-	ShutdownTaskWorkers();
+void RenderGraph::Impl::ShutdownOwnedState() {
+	m_graph.ShutdownTaskWorkers();
 	// It waits for its submissions and retires its timelines.
 	m_externalClient.reset();
 	m_relocationClient.reset();
@@ -406,7 +486,7 @@ void RenderGraph::ShutdownOwnedState() {
     m_extensionRegistrationIds.clear();
 	_providerMap.clear();
 	_providers.clear();
-	_resolverMap.clear();
+	m_graph._resolverMap.clear();
 	_registry = ResourceRegistry();
 	++m_resourceRegistryGeneration;
 	m_resolverHandleCache.clear();
@@ -433,7 +513,7 @@ void RenderGraph::ShutdownOwnedState() {
 	m_renderGraphSettingsService.reset();
 }
 
-void RenderGraph::MaterializeReferencedResources(
+void RenderGraph::Impl::MaterializeReferencedResources(
 	const std::vector<ResourceRequirement>& resourceRequirements,
 	const std::vector<std::pair<ResourceHandleAndRange, ResourceState>>& internalTransitions,
 	std::string_view debugPassName)
@@ -460,7 +540,7 @@ void RenderGraph::MaterializeReferencedResources(
 
 			if (texture->GetDescription().allowAlias) {
 				// Alias placement is frame-dependent and produced later in CompileFrame.
-				// Defer materialization until RenderGraph::MaterializeUnmaterializedResources,
+				// Defer materialization until RenderGraph::Impl::MaterializeUnmaterializedResources,
 				// after BuildAliasPlanAfterDag has produced placement options.
 				return;
 			}
@@ -498,7 +578,7 @@ void RenderGraph::MaterializeReferencedResources(
 	}
 }
 
-std::vector<std::shared_ptr<Resource>> RenderGraph::CaptureRetainedAnonymousKeepAlive(
+std::vector<std::shared_ptr<Resource>> RenderGraph::Impl::CaptureRetainedAnonymousKeepAlive(
 	const std::vector<ResourceRequirement>& resourceRequirements,
 	const std::vector<std::pair<ResourceHandleAndRange, ResourceState>>& internalTransitions) const
 {
@@ -549,7 +629,7 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
         ? std::string(*id)
         : std::string(incomingType.name());
 
-	for (const auto& existingId : m_extensionRegistrationIds) {
+	for (const auto& existingId : m_impl->m_extensionRegistrationIds) {
 		if (existingId == registrationId) {
 			spdlog::error("Duplicate RenderGraph extension registration: {}", registrationId);
 			throw std::runtime_error("Duplicate RenderGraph extension registration");
@@ -557,19 +637,19 @@ void RenderGraph::RegisterExtension(std::unique_ptr<IRenderGraphExtension> ext, 
 	}
 
 	// Let the extension see the current registry immediately.
-	ext->OnRegistryReset(&_registry);
-	m_extensions.push_back(std::move(ext));
+	ext->OnRegistryReset(&m_impl->_registry);
+	m_impl->m_extensions.push_back(std::move(ext));
     try {
-        m_extensionRegistrationIds.push_back(registrationId);
+        m_impl->m_extensionRegistrationIds.push_back(registrationId);
     }
     catch (...) {
-        m_extensions.pop_back();
+        m_impl->m_extensions.pop_back();
         throw;
     }
 }
 
 void RenderGraph::PrepareExtensionsForBuild() {
-	for (auto& ext : m_extensions) {
+	for (auto& ext : m_impl->m_extensions) {
 		if (ext) {
 			ext->PrepareForBuild(*this);
 		}
@@ -577,7 +657,7 @@ void RenderGraph::PrepareExtensionsForBuild() {
 }
 
 void RenderGraph::FinishExtensionsBuild() {
-	for (auto& ext : m_extensions) {
+	for (auto& ext : m_impl->m_extensions) {
 		if (ext) {
 			ext->FinishBuild(*this);
 		}
@@ -585,7 +665,7 @@ void RenderGraph::FinishExtensionsBuild() {
 }
 
 void RenderGraph::ShutdownExtensions() {
-	for (auto& ext : m_extensions) {
+	for (auto& ext : m_impl->m_extensions) {
 		if (ext) {
 			ext->Shutdown(*this);
 		}
@@ -594,16 +674,16 @@ void RenderGraph::ShutdownExtensions() {
 
 void RenderGraph::ClearExtensions() {
 	ShutdownExtensions();
-	m_extensions.clear();
-	m_extensionRegistrationIds.clear();
+	m_impl->m_extensions.clear();
+	m_impl->m_extensionRegistrationIds.clear();
 }
 
-void RenderGraph::ResetForRebuild()
+void RenderGraph::Impl::ResetForRebuild()
 {
 	// A structural replacement is a generation boundary for every accepted frame. The caller has already made all devices
 	// idle: join CPU users, then drop the persistent program with its executions, bindings and alias pools. The next frame
 	// bootstraps a new one over the rebuilt pass list.
-	StopFrameProduction();
+	m_graph.StopFrameProduction();
 	m_compilerState->persistent.reset();
 	m_compilerState->invocationArenas.clear();
 	m_compilerState->frameProductionStopped = false;
@@ -623,7 +703,7 @@ void RenderGraph::ResetForRebuild()
 
 	_providerMap.clear();
 	_providers.clear();
-	_resolverMap.clear();
+	m_graph._resolverMap.clear();
 	_registry = ResourceRegistry();
 	++m_resourceRegistryGeneration;
 	m_resolverHandleCache.clear();
@@ -634,7 +714,7 @@ void RenderGraph::ResetForRebuild()
 	}
 }
 
-void RenderGraph::ResetStructuralBuildState() {
+void RenderGraph::Impl::ResetStructuralBuildState() {
 	// Full rebuilds must drop cached pass instances before clearing resources.
 	// Builders reuse pass objects across frames, and many passes capture
 	// resource-owning shared_ptrs through constructor arguments.
@@ -649,14 +729,14 @@ void RenderGraph::ResetStructuralBuildState() {
 	m_passNamesSeenThisReset.clear();
 }
 
-void RenderGraph::ResetForFrame() {
+void RenderGraph::Impl::ResetForFrame() {
 	BT_ZONE_SCOPE("RenderGraph::ResetForFrame::ReclaimExpiredAnonymous");
 	_registry.ReclaimExpiredAnonymous();
 }
 
-void RenderGraph::MaterializeUnmaterializedResources() {
+void RenderGraph::Impl::MaterializeUnmaterializedResources() {
 	BT_ZONE_SCOPE("RenderGraph::MaterializeUnmaterializedResources");
-	UseRuntimeServices();
+	m_graph.UseRuntimeServices();
 	// Every registered and transient resource; an alias-eligible one waits for the persistent alias plan, which places it.
 	auto materialize = [](Resource* resource) {
 		resource = UnwrapDynamicResource(resource);
@@ -672,7 +752,7 @@ void RenderGraph::MaterializeUnmaterializedResources() {
 		if (resource && !resourcesByID.contains(id)) materialize(resource.get());
 }
 
-void RenderGraph::EnsureMinimumAutomaticSchedulingQueues() {
+void RenderGraph::Impl::EnsureMinimumAutomaticSchedulingQueues() {
 	auto autoAssignableCountForKind = [this](QueueKind kind) {
 		uint8_t count = 0;
 		for (size_t i = 0; i < m_queueRegistry.SlotCount(); ++i) {
@@ -700,7 +780,7 @@ void RenderGraph::EnsureMinimumAutomaticSchedulingQueues() {
 		while (currentAutoQueueCount < minimumQueueCount) {
 			std::string queueName = std::string(queueNamePrefix(kind)) + std::to_string(currentAutoQueueCount);
 			const uint8_t previousAutoQueueCount = currentAutoQueueCount;
-			CreateQueue(kind, queueName.c_str(), QueueAutoAssignmentPolicy::AllowAutomaticScheduling);
+			m_graph.CreateQueue(kind, queueName.c_str(), QueueAutoAssignmentPolicy::AllowAutomaticScheduling);
 			currentAutoQueueCount = autoAssignableCountForKind(kind);
 			if (currentAutoQueueCount <= previousAutoQueueCount) {
 				spdlog::warn(
@@ -714,9 +794,9 @@ void RenderGraph::EnsureMinimumAutomaticSchedulingQueues() {
 	}
 }
 
-void RenderGraph::Setup() {
+void RenderGraph::Impl::Setup() {
 	// The runtime's services, unless replaced; the runtime initialized them. Rebuilds may have dropped the graph's references.
-	UseRuntimeServices();
+	m_graph.UseRuntimeServices();
 	org::runtime::ScopedActiveGraphServices activeServices(m_uploadService.get(), m_descriptorService.get());
 
 	// Statistics are shared by every graph on the runtime: register this graph's passes (by name) and size the query heap
@@ -763,7 +843,7 @@ void RenderGraph::Setup() {
 	// Notify extensions that the render graph is set up.
 	// Extensions may create additional queues or allocate resources here.
 	for (auto& ext : m_extensions) {
-		if (ext) ext->Initialize(*this);
+		if (ext) ext->Initialize(m_graph);
 	}
 
 	// Queue extensions and the automatic scheduler can add slots after the
@@ -811,7 +891,7 @@ void RenderGraph::Setup() {
 	}, true);
 }
 
-void RenderGraph::SetupRenderPass(AnyPassAndResources& pass) {
+void RenderGraph::Impl::SetupRenderPass(AnyPassAndResources& pass) {
 	if (pass.type != PassType::Render) return;
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	auto& renderPass = std::get<RenderPassAndResources>(pass.pass);
@@ -822,7 +902,7 @@ void RenderGraph::SetupRenderPass(AnyPassAndResources& pass) {
 	if (traceLifecycle) spdlog::info("RG setup render pass '{}' complete", renderPass.name);
 }
 
-void RenderGraph::FinishSharedSetup() {
+void RenderGraph::Impl::FinishSharedSetup() {
 	if (!m_sharedSetupDeferred) return;
 	m_sharedSetupDeferred = false;
 	org::runtime::ScopedActiveGraphServices activeServices(m_uploadService.get(), m_descriptorService.get());
@@ -837,21 +917,21 @@ void RenderGraph::AddRenderPass(std::shared_ptr<RenderPass> pass, RenderPassPara
 	passAndResources.pass = pass;
 	passAndResources.resources = resources;
 	passAndResources.name = name;
-	passAndResources.techniquePath = GetTechniquePathForPassName(name);
-	passAndResources.retainedAnonymousKeepAlive = CaptureRetainedAnonymousKeepAlive(
+	passAndResources.techniquePath = m_impl->GetTechniquePathForPassName(name);
+	passAndResources.retainedAnonymousKeepAlive = m_impl->CaptureRetainedAnonymousKeepAlive(
 		passAndResources.resources.staticResourceRequirements,
 		passAndResources.resources.internalTransitions);
 	passAndResources.resolverSnapshots = std::move(resolverSnapshots);
 	passAndResources.explicitExternalWaitsBeforeTransitions = resources.externalWaitsBeforeTransitions;
 	MergeResolverWaits(passAndResources.resources.externalWaitsBeforeTransitions, passAndResources.resolverSnapshots);
 	passAndResources.resolverGroupPlan = lowering::PlanResolverGroups(passAndResources);
-	AnyPassAndResources passAndResourcesAny;
+	Impl::AnyPassAndResources passAndResourcesAny;
 	passAndResourcesAny.type = PassType::Render;
 	passAndResourcesAny.pass = std::move(passAndResources);
 	passAndResourcesAny.name = name;
-	m_masterPassList.push_back(std::move(passAndResourcesAny));
+	m_impl->m_masterPassList.push_back(std::move(passAndResourcesAny));
 	if (name != "") {
-		renderPassesByName[name] = std::move(pass);
+		m_impl->renderPassesByName[name] = std::move(pass);
 	}
 }
 
@@ -861,21 +941,21 @@ void RenderGraph::SetPassTechnique(std::string passName, std::string techniquePa
 	}
 
 	if (techniquePath.empty()) {
-		m_passTechniquePathsByName.erase(passName);
+		m_impl->m_passTechniquePathsByName.erase(passName);
 		return;
 	}
 
-	m_passTechniquePathsByName[std::move(passName)] = std::move(techniquePath);
+	m_impl->m_passTechniquePathsByName[std::move(passName)] = std::move(techniquePath);
 }
 
 void RenderGraph::AddExplicitPassDependency(std::string beforePass, std::string afterPass) {
 	if (beforePass.empty() || afterPass.empty() || beforePass == afterPass) {
 		return;
 	}
-	m_structuralExplicitAfterByName.emplace_back(std::move(beforePass), std::move(afterPass));
+	m_impl->m_structuralExplicitAfterByName.emplace_back(std::move(beforePass), std::move(afterPass));
 }
 
-std::string RenderGraph::GetTechniquePathForPassName(std::string_view passName) const {
+std::string RenderGraph::Impl::GetTechniquePathForPassName(std::string_view passName) const {
 	if (passName.empty()) {
 		return {};
 	}
@@ -888,7 +968,7 @@ std::string RenderGraph::GetTechniquePathForPassName(std::string_view passName) 
 	return it->second;
 }
 
-void RenderGraph::AddResource(std::shared_ptr<Resource> resource, bool transition) {
+void RenderGraph::Impl::AddResource(std::shared_ptr<Resource> resource, bool transition) {
 	if (!resource) {
 		throw std::invalid_argument("RenderGraph::AddResource received a null resource");
 	}
@@ -937,7 +1017,7 @@ void RenderGraph::AddResource(std::shared_ptr<Resource> resource, bool transitio
 	}
 }
 
-void RenderGraph::TrackTransientFrameResource(const std::shared_ptr<Resource>& resource) {
+void RenderGraph::Impl::TrackTransientFrameResource(const std::shared_ptr<Resource>& resource) {
 	if (!resource) {
 		return;
 	}
@@ -957,7 +1037,7 @@ void RenderGraph::TrackTransientFrameResource(const std::shared_ptr<Resource>& r
 	}
 }
 
-void RenderGraph::TrackTransientFrameResource(Resource* resource) {
+void RenderGraph::Impl::TrackTransientFrameResource(Resource* resource) {
 	if (!resource) {
 		return;
 	}
@@ -968,42 +1048,42 @@ void RenderGraph::TrackTransientFrameResource(Resource* resource) {
 }
 
 std::shared_ptr<Resource> RenderGraph::GetResourceByName(const std::string& name) {
-	auto transientIt = m_transientFrameResourcesByName.find(name);
-	if (transientIt != m_transientFrameResourcesByName.end()) {
+	auto transientIt = m_impl->m_transientFrameResourcesByName.find(name);
+	if (transientIt != m_impl->m_transientFrameResourcesByName.end()) {
 		return transientIt->second;
 	}
-	auto it = resourcesByName.find(name);
-	if (it != resourcesByName.end()) {
+	auto it = m_impl->resourcesByName.find(name);
+	if (it != m_impl->resourcesByName.end()) {
 		return it->second;
 	}
 	return nullptr;
 }
 
 std::shared_ptr<Resource> RenderGraph::GetResourceByID(const uint64_t id) {
-	auto transientIt = m_transientFrameResourcesByID.find(id);
-	if (transientIt != m_transientFrameResourcesByID.end()) {
+	auto transientIt = m_impl->m_transientFrameResourcesByID.find(id);
+	if (transientIt != m_impl->m_transientFrameResourcesByID.end()) {
 		return transientIt->second;
 	}
-	auto dynamicIt = m_dynamicResourcesByStableID.find(id);
-	if (dynamicIt != m_dynamicResourcesByStableID.end()) {
+	auto dynamicIt = m_impl->m_dynamicResourcesByStableID.find(id);
+	if (dynamicIt != m_impl->m_dynamicResourcesByStableID.end()) {
 		return dynamicIt->second;
 	}
-	auto it = resourcesByID.find(id);
-	if (it != resourcesByID.end()) {
+	auto it = m_impl->resourcesByID.find(id);
+	if (it != m_impl->resourcesByID.end()) {
 		return it->second;
 	}
 	return nullptr;
 }
 std::shared_ptr<RenderPass> RenderGraph::GetRenderPassByName(const std::string& name) {
-	if (renderPassesByName.find(name) != renderPassesByName.end()) {
-		return renderPassesByName[name];
+	if (m_impl->renderPassesByName.find(name) != m_impl->renderPassesByName.end()) {
+		return m_impl->renderPassesByName[name];
 	}
 	else {
 		return nullptr;
 	}
 }
 
-void RenderGraph::Update(const UpdateExecutionContext& context, rhi::Device device, const PersistentExecutionOptions& options) {
+void RenderGraph::Impl::Update(const UpdateExecutionContext& context, rhi::Device device, const PersistentExecutionOptions& options) {
     // A task service without a settings service is a structural/unit host: it admits no executable frames.
     if (m_taskService && !m_renderGraphSettingsService) return;
     if (!options.run && context.run) {
@@ -1015,7 +1095,7 @@ void RenderGraph::Update(const UpdateExecutionContext& context, rhi::Device devi
     UpdateOnPreparationOwner(context, device, options);
 }
 
-void RenderGraph::UpdateOnPreparationOwner(const UpdateExecutionContext& context, rhi::Device device,
+void RenderGraph::Impl::UpdateOnPreparationOwner(const UpdateExecutionContext& context, rhi::Device device,
 	const PersistentExecutionOptions& options) {
 	BT_ZONE_SCOPE("RenderGraph::Update");
     if (m_compilerState->frameProductionStopped)
@@ -1023,7 +1103,7 @@ void RenderGraph::UpdateOnPreparationOwner(const UpdateExecutionContext& context
     m_resolverCaptureContext = context.resolverCaptureContext;
 	m_asyncUpdateHostData = context.ownedHostData;
 	// The services are the runtime's (or ones set on the graph), taken at Setup; passes were configured with them there.
-	UseRuntimeServices();
+	m_graph.UseRuntimeServices();
 	org::runtime::ScopedActiveGraphServices activeServices(m_uploadService.get(), m_descriptorService.get());
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	{
@@ -1103,7 +1183,7 @@ void RenderGraph::UpdateOnPreparationOwner(const UpdateExecutionContext& context
 }
 
 
-void RenderGraph::Execute(PassExecutionContext& context) {
+void RenderGraph::Impl::Execute(PassExecutionContext& context) {
 	if (!context.beginGpuPassRange && !context.endGpuPassRange && m_gpuPassRangeBegin && m_gpuPassRangeEnd) {
 		context.beginGpuPassRange = m_gpuPassRangeBegin;
 		context.endGpuPassRange = m_gpuPassRangeEnd;
@@ -1112,15 +1192,15 @@ void RenderGraph::Execute(PassExecutionContext& context) {
 		throw std::logic_error("Frame production has stopped");
 	if (!m_compilerState->persistent) throw std::logic_error("RenderGraph::Execute before a persistent frame was prepared");
 	try { ExecutePersistentFrame(context); }
-	catch (...) { StopFrameProduction(); throw; }
+	catch (...) { m_graph.StopFrameProduction(); throw; }
 }
 
 std::optional<uint32_t> RenderGraph::GetLastExecutedPreparationSlot() const noexcept {
-    return m_compilerState ? m_compilerState->lastExecutedPreparationSlot : std::nullopt;
+    return m_impl->m_compilerState ? m_impl->m_compilerState->lastExecutedPreparationSlot : std::nullopt;
 }
 
 std::shared_ptr<const IHostExecutionData> RenderGraph::GetLastSubmittedFrameData() const noexcept {
-    return m_compilerState ? m_compilerState->lastSubmittedFrameData : nullptr;
+    return m_impl->m_compilerState ? m_impl->m_compilerState->lastSubmittedFrameData : nullptr;
 }
 
 void RenderGraph::RegisterProvider(IResourceProvider* prov) {
@@ -1134,22 +1214,22 @@ void RenderGraph::EnsureProviderRegistered(IResourceProvider* prov) {
 
 	auto keys = prov->GetSupportedKeys();
 	for (const auto& key : keys) {
-		auto existing = _providerMap.find(key);
-		if (existing != _providerMap.end()) {
+		auto existing = m_impl->_providerMap.find(key);
+		if (existing != m_impl->_providerMap.end()) {
 			if (existing->second == prov) {
 				continue;
 			}
 			std::string name = key.ToString();
 			throw std::runtime_error("Resource provider already registered for key: " + name);
 		}
-		_providerMap[key] = prov;
+		m_impl->_providerMap[key] = prov;
 	}
-	if (std::find(_providers.begin(), _providers.end(), prov) == _providers.end()) {
-		_providers.push_back(prov);
+	if (std::find(m_impl->_providers.begin(), m_impl->_providers.end(), prov) == m_impl->_providers.end()) {
+		m_impl->_providers.push_back(prov);
 	}
 
 	for (const auto& key : prov->GetSupportedKeys()) {
-		if (_registry.GetHandleFor(key).has_value()) {
+		if (m_impl->_registry.GetHandleFor(key).has_value()) {
 			continue;
 		}
 
@@ -1188,16 +1268,16 @@ void RenderGraph::RegisterResolver(ResourceIdentifier id, const std::shared_ptr<
 	const bool registersVersions = !versioned || versioned->LateBound() || versioned->PerFrame();
 	if (registersVersions) for (const auto& resource : resolver->Resolve()) {
 		if (resource) {
-			resourcesByID[resource->GetGlobalResourceID()] = resource;
+			m_impl->resourcesByID[resource->GetGlobalResourceID()] = resource;
 			if (auto dynamicResource = std::dynamic_pointer_cast<DynamicResource>(resource)) {
-				m_dynamicResourcesByStableID[dynamicResource->GetDynamicWrapperGlobalResourceID()] = resource;
+				m_impl->m_dynamicResourcesByStableID[dynamicResource->GetDynamicWrapperGlobalResourceID()] = resource;
 			}
 			// Anonymous registration
-			_registry.RegisterAnonymous(resource);
+			m_impl->_registry.RegisterAnonymous(resource);
 		}
 	}
 	_resolverMap[id] = resolver;
-	_registry.RegisterResolver(id, resolver);
+	m_impl->_registry.RegisterResolver(id, resolver);
 }
 
 std::shared_ptr<IResourceResolver> RenderGraph::RequestResolver(ResourceIdentifier const& rid, bool allowFailure) {
@@ -1211,7 +1291,7 @@ std::shared_ptr<IResourceResolver> RenderGraph::RequestResolver(ResourceIdentifi
 
 void RenderGraph::RegisterResource(ResourceIdentifier id, std::shared_ptr<Resource> resource,
 	IResourceProvider* provider) {
-	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
+	const bool traceLifecycle = m_impl->m_getRenderGraphBatchTraceEnabled && m_impl->m_getRenderGraphBatchTraceEnabled();
 	if (traceLifecycle) {
 		spdlog::info(
 			"RenderGraph::RegisterResource key='{}' id={} name='{}' provider={}",
@@ -1221,10 +1301,10 @@ void RenderGraph::RegisterResource(ResourceIdentifier id, std::shared_ptr<Resour
 			static_cast<const void*>(provider));
 	}
 
-	auto key = _registry.RegisterOrUpdate(id, resource);
-	AddResource(resource);
+	auto key = m_impl->_registry.RegisterOrUpdate(id, resource);
+	m_impl->AddResource(resource);
 	if (provider) {
-		_providerMap[id] = provider;
+		m_impl->_providerMap[id] = provider;
 	}
 
 	// If resource can be cast to IHasMemoryMetadata, tag it with this ResouceIdentifier
@@ -1240,45 +1320,45 @@ void RenderGraph::RegisterResolvedResourceAlias(
 	const auto existing = RequestResourcePtr(id, true);
 	const bool dynamicAlias = dynamic_cast<DynamicResource*>(existing.get()) != nullptr;
 	if (dynamicAlias) {
-		m_resolvedResourceAliases.insert(id);
+		m_impl->m_resolvedResourceAliases.insert(id);
 		spdlog::info(
 			"RenderGraph: enabled dynamic resolver alias '{}' resource={} name='{}'",
 			id.ToString(), resource->GetGlobalResourceID(), resource->GetName());
 	}
-	if (dynamicAlias || m_resolvedResourceAliases.contains(id)) {
+	if (dynamicAlias || m_impl->m_resolvedResourceAliases.contains(id)) {
 		RegisterResource(id, std::move(resource), nullptr);
 	}
 }
 
-void RenderGraph::NoteLookup(ResourceIdentifier const& rid) {
+void RenderGraph::Impl::NoteLookup(ResourceIdentifier const& rid) {
 	std::scoped_lock lock(m_lookupMutex);
 	m_lookedUp.insert(rid);
 }
 
 bool RenderGraph::LookedUp(ResourceIdentifier const& rid) const {
-	std::scoped_lock lock(m_lookupMutex);
-	return m_lookedUp.contains(rid);
+	std::scoped_lock lock(m_impl->m_lookupMutex);
+	return m_impl->m_lookedUp.contains(rid);
 }
 
 std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier const& rid, bool allowFailure) {
-	NoteLookup(rid);
+	m_impl->NoteLookup(rid);
 	// If it's already in our registry, return it
-	auto cached = _registry.RequestShared(rid);
+	auto cached = m_impl->_registry.RequestShared(rid);
 	if (cached) {
 		return cached;
 	}
 
 	// We don't have it in our registry, check if we have a provider for it
-	auto providerIt = _providerMap.find(rid);
-	if (providerIt != _providerMap.end()) {
+	auto providerIt = m_impl->_providerMap.find(rid);
+	if (providerIt != m_impl->_providerMap.end()) {
 		// If we have a provider for this key, use it to provide the resource
 		auto provider = providerIt->second;
 		if (provider) {
 			auto resource = provider->ProvideResource(rid);
 			if (resource) {
 				// Register the resource in our registry
-				_registry.RegisterOrUpdate(rid, resource);
-				AddResource(resource);
+				m_impl->_registry.RegisterOrUpdate(rid, resource);
+				m_impl->AddResource(resource);
 				return resource;
 			}
 			else {
@@ -1296,25 +1376,25 @@ std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier con
 }
 
 ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(ResourceIdentifier const& rid, bool allowFailure) {
-	NoteLookup(rid);
+	m_impl->NoteLookup(rid);
 	// If it's already in our registry, return it
-	auto cached = _registry.GetHandleFor(rid);
+	auto cached = m_impl->_registry.GetHandleFor(rid);
 	if (cached.has_value()) {
 		return cached.value();
 	}
 
 	// We don't have it in our registry, check if we have a provider for it
-	auto providerIt = _providerMap.find(rid);
-	if (providerIt != _providerMap.end()) {
+	auto providerIt = m_impl->_providerMap.find(rid);
+	if (providerIt != m_impl->_providerMap.end()) {
 		// If we have a provider for this key, use it to provide the resource
 		auto provider = providerIt->second;
 		if (provider) {
 			auto resource = provider->ProvideResource(rid);
 			if (resource) {
 				// Register the resource in our registry
-				_registry.RegisterOrUpdate(rid, resource);
-				AddResource(resource);
-				return _registry.GetHandleFor(rid).value();
+				m_impl->_registry.RegisterOrUpdate(rid, resource);
+				m_impl->AddResource(resource);
+				return m_impl->_registry.GetHandleFor(rid).value();
 			}
 			else {
 				throw std::runtime_error("Provider returned null for key: " + rid.ToString());
@@ -1340,17 +1420,17 @@ ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(Resource* co
 
 	auto pinTransientForFrame = [&]() {
 		const uint64_t resourceID = pResource->GetGlobalResourceID();
-		if (resourcesByID.contains(resourceID) || m_transientFrameResourcesByID.contains(resourceID)) {
+		if (m_impl->resourcesByID.contains(resourceID) || m_impl->m_transientFrameResourcesByID.contains(resourceID)) {
 			return;
 		}
 
-		TrackTransientFrameResource(pResource);
+		m_impl->TrackTransientFrameResource(pResource);
 	};
 
 	// If it's already in our registry, return it
-	auto cached = _registry.GetHandleFor(pResource);
+	auto cached = m_impl->_registry.GetHandleFor(pResource);
 	if (cached.has_value()) {
-		if (_registry.IsValid(cached.value())) {
+		if (m_impl->_registry.IsValid(cached.value())) {
 			pinTransientForFrame();
 			return cached.value();
 		}
@@ -1362,7 +1442,7 @@ ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(Resource* co
 
 		// Fall through and remint a fresh handle for this live resource pointer.
 		// This can happen if a resource was replaced but an old reverse-map entry remained.
-		const auto reminted = _registry.RegisterAnonymousWeak(pResource->weak_from_this());
+		const auto reminted = m_impl->_registry.RegisterAnonymousWeak(pResource->weak_from_this());
 		pinTransientForFrame();
 		return reminted;
 	}
@@ -1372,7 +1452,7 @@ ResourceRegistry::RegistryHandle RenderGraph::RequestResourceHandle(Resource* co
 	}
 
 	// Register anonymous resource
-	const auto handle = _registry.RegisterAnonymousWeak(pResource->weak_from_this());
+	const auto handle = m_impl->_registry.RegisterAnonymousWeak(pResource->weak_from_this());
 	pinTransientForFrame();
 
 	return handle;
@@ -1383,16 +1463,16 @@ RenderGraph::RequestResolverResourceHandles(const ResolverDeclarationState& stat
 	BT_ZONE_SCOPE("RenderGraph::RequestResolverResourceHandles");
 	const auto identity = state.dependencyIdentity.get();
 	if (identity) {
-		const auto found = m_resolverHandleCache.find(identity);
-		if (found != m_resolverHandleCache.end() &&
-			found->second.registryGeneration == m_resourceRegistryGeneration &&
+		const auto found = m_impl->m_resolverHandleCache.find(identity);
+		if (found != m_impl->m_resolverHandleCache.end() &&
+			found->second.registryGeneration == m_impl->m_resourceRegistryGeneration &&
 			found->second.resourceSetIdentity == state.resourceSetIdentity) {
-			++m_resolverHandleCacheHitsThisFrame;
+			++m_impl->m_resolverHandleCacheHitsThisFrame;
 			return found->second.handles;
 		}
 	}
 
-	++m_resolverHandleCacheMissesThisFrame;
+	++m_impl->m_resolverHandleCacheMissesThisFrame;
 	auto handles = std::make_shared<std::vector<ResourceHandleAndRange>>();
 	if (state.resources) {
 		handles->reserve(state.resources->size());
@@ -1406,10 +1486,10 @@ RenderGraph::RequestResolverResourceHandles(const ResolverDeclarationState& stat
 	}
 
 	if (identity) {
-		m_resolverHandleCache.insert_or_assign(identity, ResolverHandleCacheEntry{
+		m_impl->m_resolverHandleCache.insert_or_assign(identity, Impl::ResolverHandleCacheEntry{
 			.dependencyIdentity = state.dependencyIdentity,
 			.resourceSetIdentity = state.resourceSetIdentity,
-			.registryGeneration = m_resourceRegistryGeneration,
+			.registryGeneration = m_impl->m_resourceRegistryGeneration,
 			.handles = handles
 		});
 	}
@@ -1418,18 +1498,18 @@ RenderGraph::RequestResolverResourceHandles(const ResolverDeclarationState& stat
 
 
 RenderPassBuilder* RenderGraph::FindPassBuilder(std::string const& name) {
-	const auto it = m_passBuildersByName.find(name);
-	if (it == m_passBuildersByName.end() || it->second->Kind() != PassBuilderKind::Render) return nullptr;
+	const auto it = m_impl->m_passBuildersByName.find(name);
+	if (it == m_impl->m_passBuildersByName.end() || it->second->Kind() != PassBuilderKind::Render) return nullptr;
 	// Built since the reset: a builder kept from an earlier build joins the order again when its pass is built again.
-	if (std::ranges::find(m_passBuilderOrder, it->second.get()) == m_passBuilderOrder.end()) return nullptr;
+	if (std::ranges::find(m_impl->m_passBuilderOrder, it->second.get()) == m_impl->m_passBuilderOrder.end()) return nullptr;
 	return static_cast<RenderPassBuilder*>(it->second.get());
 }
 
 std::vector<std::string> RenderGraph::PassBuilderNamesFrom(size_t first) const {
 	std::vector<std::string> names;
-	for (size_t index = first; index < m_passBuilderOrder.size(); ++index) {
-		for (const auto& [name, builder] : m_passBuildersByName) {
-			if (builder.get() != m_passBuilderOrder[index]) continue;
+	for (size_t index = first; index < m_impl->m_passBuilderOrder.size(); ++index) {
+		for (const auto& [name, builder] : m_impl->m_passBuildersByName) {
+			if (builder.get() != m_impl->m_passBuilderOrder[index]) continue;
 			names.push_back(name);
 			break;
 		}
@@ -1438,28 +1518,28 @@ std::vector<std::string> RenderGraph::PassBuilderNamesFrom(size_t first) const {
 }
 
 RenderPassBuilder& RenderGraph::GetOrCreateRenderPassBuilder(std::string const& name) {
-	if (auto it = m_passBuildersByName.find(name); it != m_passBuildersByName.end()) {
-		if (m_passNamesSeenThisReset.contains(name)) {
+	if (auto it = m_impl->m_passBuildersByName.find(name); it != m_impl->m_passBuildersByName.end()) {
+		if (m_impl->m_passNamesSeenThisReset.contains(name)) {
 			throw std::runtime_error("Pass names must be unique.");
 		}
 		if (it->second->Kind() != PassBuilderKind::Render) {
 			throw std::runtime_error("Pass builder name collision (render/compute/copy): " + name);
 		}
-		m_passBuilderOrder.push_back(it->second.get());
+		m_impl->m_passBuilderOrder.push_back(it->second.get());
 		return static_cast<RenderPassBuilder&>(*(it->second));
 	}
-	m_passNamesSeenThisReset.insert(name);
+	m_impl->m_passNamesSeenThisReset.insert(name);
 	auto ptr = std::unique_ptr<RenderPassBuilder>(new RenderPassBuilder(this, name));
-	m_passBuilderOrder.push_back(ptr.get());
-	m_passBuildersByName.emplace(name, std::move(ptr));
-	return static_cast<RenderPassBuilder&>(*(m_passBuildersByName[name]));
+	m_impl->m_passBuilderOrder.push_back(ptr.get());
+	m_impl->m_passBuildersByName.emplace(name, std::move(ptr));
+	return static_cast<RenderPassBuilder&>(*(m_impl->m_passBuildersByName[name]));
 }
 
 QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueAutoAssignmentPolicy autoAssignmentPolicy) {
 	const char* logicalName = name ? name : "UserQueue";
-	const auto existing = m_queueRegistry.FindNamedOwnedSlot(kind, logicalName);
+	const auto existing = m_impl->m_queueRegistry.FindNamedOwnedSlot(kind, logicalName);
 	if (ToUnderlying(existing) != 0xFF) {
-		if (m_queueRegistry.GetAutoAssignmentPolicy(existing) != autoAssignmentPolicy) {
+		if (m_impl->m_queueRegistry.GetAutoAssignmentPolicy(existing) != autoAssignmentPolicy) {
 			throw std::runtime_error(fmt::format(
 				"Queue '{}' was recreated with a different automatic scheduling policy",
 				logicalName));
@@ -1468,18 +1548,18 @@ QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueA
 	}
 	auto& deviceManager = DeviceManager::GetInstance();
 	auto device = deviceManager.GetDevice();
-	const rhi::Backend backend = m_backendDevices.empty()
+	const rhi::Backend backend = m_impl->m_backendDevices.empty()
 		? rhi::Backend::Null
-		: m_backendDevices.front().backend;
+		: m_impl->m_backendDevices.front().backend;
 	rhi::Queue queue;
 	auto result = device.CreateQueue(static_cast<rhi::QueueKind>(kind), logicalName, queue);
 	if (result == rhi::Result::Unsupported) {
 		// The device has no further queue of this kind (a Vulkan family's queue count): share the last one of the kind, so the
 		// work serializes there instead of failing the graph.
-		for (size_t i = m_queueRegistry.SlotCount(); i-- > 0;) {
+		for (size_t i = m_impl->m_queueRegistry.SlotCount(); i-- > 0;) {
 			const auto slot = static_cast<QueueSlotIndex>(static_cast<uint8_t>(i));
-			if (m_queueRegistry.GetKind(slot) != kind) continue;
-			if (m_queueRegistry.GetBackendInstance(slot) != BackendInstanceId::Primary) continue; // This queue is the primary device's.
+			if (m_impl->m_queueRegistry.GetKind(slot) != kind) continue;
+			if (m_impl->m_queueRegistry.GetBackendInstance(slot) != BackendInstanceId::Primary) continue; // This queue is the primary device's.
 			spdlog::warn("Queue '{}' (kind {}): the device has no further queue of this kind; sharing queue slot {}",
 				logicalName, static_cast<int>(kind), i);
 			return slot;
@@ -1493,15 +1573,15 @@ QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueA
 			rhi::ResultName(result)));
 	}
 
-	m_runtime->RegisterQueue(queue);
+	m_impl->m_runtime->RegisterQueue(queue);
 
 	// Determine instance number: count existing slots of this kind.
 	uint8_t instance = 0;
-	for (size_t i = 0; i < m_queueRegistry.SlotCount(); ++i) {
-		if (m_queueRegistry.GetKind(static_cast<QueueSlotIndex>(static_cast<uint8_t>(i))) == kind)
+	for (size_t i = 0; i < m_impl->m_queueRegistry.SlotCount(); ++i) {
+		if (m_impl->m_queueRegistry.GetKind(static_cast<QueueSlotIndex>(static_cast<uint8_t>(i))) == kind)
 			++instance;
 	}
-	return m_queueRegistry.Register(
+	return m_impl->m_queueRegistry.Register(
 		{ kind, instance, BackendInstanceId::Primary, backend },
 		queue,
 		device,
@@ -1513,10 +1593,10 @@ QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueA
 void RenderGraph::SetMinimumAutomaticSchedulingQueues(QueueKind kind, uint8_t count) {
 	const size_t kindIndex = static_cast<size_t>(kind);
 	const uint8_t clampedCount = kind == QueueKind::Graphics ? (std::max)(uint8_t(1), count) : (std::max)(uint8_t(1), count);
-	m_minAutomaticSchedulingQueuesByKind[kindIndex] = clampedCount;
+	m_impl->m_minAutomaticSchedulingQueuesByKind[kindIndex] = clampedCount;
 
-	if (m_queueRegistry.SlotCount() > 0) {
-		EnsureMinimumAutomaticSchedulingQueues();
+	if (m_impl->m_queueRegistry.SlotCount() > 0) {
+		m_impl->EnsureMinimumAutomaticSchedulingQueues();
 	}
 }
 

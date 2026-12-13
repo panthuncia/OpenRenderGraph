@@ -39,7 +39,7 @@ std::string ScheduleTraceEpochLabel(uint32_t epoch) { return "epoch " + std::to_
 // recorded on a batch's own queue noted on it), and the frame values. Zero values are no wait (submission drops them).
 void FillScheduleSubmissionWaits(ScheduleSubmissionWaits& out, const compiler::Schedule& graph,
 	const std::vector<std::vector<compiler::ExecutionTimelinePoint>>& incoming, std::pair<uint32_t, uint64_t> uploadsDone, uint64_t frameWait,
-	const RenderGraph::PersistentTicket::QueueUploads* queueUploads) {
+	const RenderGraph::Impl::PersistentTicket::QueueUploads* queueUploads) {
 	using Source = ScheduleSubmissionWaits::Point::Source;
 	const bool planned = queueUploads && queueUploads->planned && queueUploads->waitsForUploads.size() == graph.batches.size();
 	out.batches.resize(graph.batches.size());
@@ -75,7 +75,7 @@ void FillScheduleSubmissionWaits(ScheduleSubmissionWaits& out, const compiler::S
 // structural builds, so it is written once per selected executable: batches in
 // submission order with each pass's authored order and declared states, then
 // every slot with its alias placement.
-void RenderGraph::WritePersistentGraphDebugDump(const persistent::SelectedPublication& selected) const {
+void RenderGraph::Impl::WritePersistentGraphDebugDump(const persistent::SelectedPublication& selected) const {
 	try {
 		const auto& state = *m_compilerState->persistent;
 		const auto& executable = *selected.executable;
@@ -160,24 +160,24 @@ void RenderGraph::WritePersistentGraphDebugDump(const persistent::SelectedPublic
 }
 
 void RenderGraph::SetScheduleTraceEnabled(bool enabled) noexcept {
-	m_scheduleTraceEnabled.store(enabled, std::memory_order_release);
-	if (!enabled) m_scheduleSnapshot.store(nullptr, std::memory_order_release);
+	m_impl->m_scheduleTraceEnabled.store(enabled, std::memory_order_release);
+	if (!enabled) m_impl->m_scheduleSnapshot.store(nullptr, std::memory_order_release);
 }
 
-bool RenderGraph::ScheduleTraceEnabled() const noexcept { return m_scheduleTraceEnabled.load(std::memory_order_acquire); }
+bool RenderGraph::ScheduleTraceEnabled() const noexcept { return m_impl->m_scheduleTraceEnabled.load(std::memory_order_acquire); }
 
 std::shared_ptr<const PersistentScheduleSnapshot> RenderGraph::GetPersistentScheduleSnapshot() const {
-	if (!m_scheduleTraceEnabled.load(std::memory_order_acquire)) return {};
-	return m_scheduleSnapshot.load(std::memory_order_acquire);
+	if (!m_impl->m_scheduleTraceEnabled.load(std::memory_order_acquire)) return {};
+	return m_impl->m_scheduleSnapshot.load(std::memory_order_acquire);
 }
 
 std::shared_ptr<const ScheduleTrace> RenderGraph::TraceSelectedSchedule(uint32_t epoch) const {
-	if (!m_compilerState || !m_compilerState->persistent) return {};
-	const auto& state = *m_compilerState->persistent;
+	if (!m_impl->m_compilerState || !m_impl->m_compilerState->persistent) return {};
+	const auto& state = *m_impl->m_compilerState->persistent;
 	const auto selected = state.program.Select();
 	if (!selected || !selected->executable) return {};
 	const auto& executable = *selected->executable;
-	auto names = ScheduleTraceNamesOf(state, *selected, m_queueRegistry);
+	auto names = ScheduleTraceNamesOf(state, *selected, m_impl->m_queueRegistry);
 	// Identity and size, so a host can match the resources of its epochs' traces (the same object in several graphs).
 	names.resourceFacts = [this, &state](uint32_t slot) {
 		ScheduleTraceNames::ResourceFacts facts;
@@ -185,7 +185,7 @@ std::shared_ptr<const ScheduleTrace> RenderGraph::TraceSelectedSchedule(uint32_t
 		auto* concrete = UnwrapDynamic(state.entries[slot].resource);
 		if (!concrete) return facts;
 		facts.objectId = concrete->GetGlobalResourceID();
-		facts.aliasCandidate = IsPersistentAliasCandidate(concrete);
+		facts.aliasCandidate = m_impl->IsPersistentAliasCandidate(concrete);
 		const auto lifetime = concrete->GetContentLifetime();
 		facts.acrossFrames = lifetime == rhi::ContentLifetime::History || lifetime == rhi::ContentLifetime::Persistent ||
 			lifetime == rhi::ContentLifetime::Static;
@@ -206,7 +206,7 @@ std::shared_ptr<const ScheduleTrace> RenderGraph::TraceSelectedSchedule(uint32_t
 	return {};
 }
 
-void RenderGraph::BuildPersistentFrameGraphSnapshot(ui::FrameGraphSnapshot& out,
+void RenderGraph::Impl::BuildPersistentFrameGraphSnapshot(ui::FrameGraphSnapshot& out,
 	const std::unordered_map<uint64_t, std::pair<uint64_t, std::string>>& memory) const {
 	out.batches.clear();
 	if (!m_compilerState || !m_compilerState->persistent) return;
@@ -277,7 +277,7 @@ void RenderGraph::BuildPersistentFrameGraphSnapshot(ui::FrameGraphSnapshot& out,
 	}
 }
 
-void RenderGraph::RefreshPersistentScheduleTraces(const persistent::SelectedPublication& selected) {
+void RenderGraph::Impl::RefreshPersistentScheduleTraces(const persistent::SelectedPublication& selected) {
 	auto& state = *m_compilerState->persistent;
 	auto& traces = state.scheduleTraces;
 	const auto* executable = selected.executable.get();
@@ -296,7 +296,7 @@ void RenderGraph::RefreshPersistentScheduleTraces(const persistent::SelectedPubl
 	PublishPersistentScheduleSnapshot();
 }
 
-void RenderGraph::RecordPersistentScheduleSubmission(const persistent::ExecutableGeneration& executable, uint64_t frame) {
+void RenderGraph::Impl::RecordPersistentScheduleSubmission(const persistent::ExecutableGeneration& executable, uint64_t frame) {
 	auto& state = *m_compilerState->persistent;
 	auto& traces = state.scheduleTraces;
 	auto traceOf = [&]() -> const ScheduleTrace* {
@@ -328,7 +328,7 @@ void RenderGraph::RecordPersistentScheduleSubmission(const persistent::Executabl
 	traces.recorded[index] = 1;
 }
 
-void RenderGraph::RecordPersistentTicketScheduleSubmissions(const PersistentTicket& ticket) {
+void RenderGraph::Impl::RecordPersistentTicketScheduleSubmissions(const PersistentTicket& ticket) {
 	auto& state = *m_compilerState->persistent;
 	const size_t slotCount = m_queueRegistry.SlotCount();
 	// The boundary barriers ExecutePersistentFrame records a ticket's segments with (a ticket has only its main segments, so they are
@@ -366,7 +366,7 @@ void RenderGraph::RecordPersistentTicketScheduleSubmissions(const PersistentTick
 	}
 }
 
-void RenderGraph::PublishPersistentScheduleSnapshot() {
+void RenderGraph::Impl::PublishPersistentScheduleSnapshot() {
 	auto& traces = m_compilerState->persistent->scheduleTraces;
 	auto snapshot = std::make_shared<PersistentScheduleSnapshot>();
 	snapshot->executables.reserve(traces.traces.size());

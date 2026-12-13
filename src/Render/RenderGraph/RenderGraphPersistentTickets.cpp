@@ -6,7 +6,7 @@
 
 namespace org {
 
-std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
+std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
 	std::shared_ptr<const IHostExecutionData> hostData, bool admissionOnly) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareTicket");
 	const uint32_t slot = run.lease;
@@ -44,7 +44,7 @@ std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PreparePersistentTic
 	return ticket;
 }
 
-std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PrepareRevisionTicket(uint32_t epoch, RunRef run, uint64_t hostFrame, bool retire) {
+std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PrepareRevisionTicket(uint32_t epoch, RunRef run, uint64_t hostFrame, bool retire) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareRevisionTicket");
 	auto ticket = std::make_shared<PersistentTicket>();
 	ticket->epoch = epoch;
@@ -58,7 +58,7 @@ std::shared_ptr<RenderGraph::PersistentTicket> RenderGraph::PrepareRevisionTicke
 	return ticket;
 }
 
-void RenderGraph::AddPersistentTicketCandidate(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording) {
+void RenderGraph::Impl::AddPersistentTicketCandidate(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Persistent.AddTicketCandidate");
 	if (!recording || !recording->replayable || !recording->publication)
 		throw std::logic_error("A revision ticket's candidate must be a replayable recording");
@@ -78,7 +78,7 @@ void RenderGraph::AddPersistentTicketCandidate(PersistentTicket& ticket, std::sh
 	ticket.candidates.store(candidate, std::memory_order_release);  // the owner thread is the only writer
 }
 
-std::vector<std::pair<uint32_t, uint64_t>> RenderGraph::CompletePersistentTicket(PersistentTicket& ticket, const PersistentTicketSubmission& submission) {
+std::vector<std::pair<uint32_t, uint64_t>> RenderGraph::Impl::CompletePersistentTicket(PersistentTicket& ticket, const PersistentTicketSubmission& submission) {
 	BT_ZONE_SCOPE("ORG.Persistent.CompleteTicket");
 	auto& state = *m_compilerState->persistent;
 	std::vector<std::pair<uint32_t, uint64_t>> completion;
@@ -134,11 +134,11 @@ std::vector<std::pair<uint32_t, uint64_t>> RenderGraph::CompletePersistentTicket
 	return completion;
 }
 
-uint32_t RenderGraph::PersistentTicketEpoch(const PersistentTicket& ticket) noexcept { return ticket.epoch; }
-RunRef RenderGraph::PersistentTicketRun(const PersistentTicket& ticket) noexcept { return ticket.run; }
-uint64_t RenderGraph::PersistentTicketHostFrame(const PersistentTicket& ticket) noexcept { return ticket.hostFrame; }
-ExecutionHandle RenderGraph::PersistentTicketExecution(const PersistentTicket& ticket) noexcept { return ExecutionHandle(ticket.execution); }
-bool RenderGraph::PersistentTicketUsesQueue(const PersistentTicket& ticket, uint32_t queue) noexcept {
+uint32_t RenderGraph::Impl::PersistentTicketEpoch(const PersistentTicket& ticket) noexcept { return ticket.epoch; }
+RunRef RenderGraph::Impl::PersistentTicketRun(const PersistentTicket& ticket) noexcept { return ticket.run; }
+uint64_t RenderGraph::Impl::PersistentTicketHostFrame(const PersistentTicket& ticket) noexcept { return ticket.hostFrame; }
+ExecutionHandle RenderGraph::Impl::PersistentTicketExecution(const PersistentTicket& ticket) noexcept { return ExecutionHandle(ticket.execution); }
+bool RenderGraph::Impl::PersistentTicketUsesQueue(const PersistentTicket& ticket, uint32_t queue) noexcept {
 	for (const auto& segment : ticket.segments) {
 		const auto& publication = segment.admission.publication;
 		// Unknown: taken as used.
@@ -147,27 +147,27 @@ bool RenderGraph::PersistentTicketUsesQueue(const PersistentTicket& ticket, uint
 	}
 	return false;
 }
-uint32_t RenderGraph::PersistentTicketSparedUploadWaits(const PersistentTicket& ticket) noexcept {
+uint32_t RenderGraph::Impl::PersistentTicketSparedUploadWaits(const PersistentTicket& ticket) noexcept {
 	return ticket.queueUploads.planned ? ticket.queueUploads.spared : 0;
 }
-RenderGraph::TicketUploadStats RenderGraph::PersistentTicketUploadStats(const PersistentTicket& ticket) noexcept {
+RenderGraph::Impl::TicketUploadStats RenderGraph::Impl::PersistentTicketUploadStats(const PersistentTicket& ticket) noexcept {
 	const auto& plan = ticket.queueUploads;
 	if (!plan.planned) return {};
 	return {plan.lateRouted, plan.lateWaits, plan.undeclared};
 }
 
-std::shared_ptr<const RenderGraph::PersistentRecording> RenderGraph::PersistentTicketRecording(const PersistentTicket& ticket) noexcept {
+std::shared_ptr<const RenderGraph::PersistentRecording> RenderGraph::Impl::PersistentTicketRecording(const PersistentTicket& ticket) noexcept {
 	return ticket.segments.size() == 1 ? ticket.segments.front().recording : nullptr;
 }
 
-bool RenderGraph::PersistentRecordingReplayable(const PersistentRecording& recording) noexcept {
+bool RenderGraph::Impl::PersistentRecordingReplayable(const PersistentRecording& recording) noexcept {
 	return recording.replayable;
 }
 
 namespace {
 // A candidate's segment for its ticket. A candidate holds only what AddPersistentTicketCandidate sets, so only that is copied (the
 // rest of a segment, its admission's plan above all, is empty until the ticket is admitted).
-void TakeCandidateSegment(std::vector<RenderGraph::PersistentTicket::Segment>& segments, const RenderGraph::PersistentTicket::Segment& candidate) {
+void TakeCandidateSegment(std::vector<RenderGraph::Impl::PersistentTicket::Segment>& segments, const RenderGraph::Impl::PersistentTicket::Segment& candidate) {
 	auto& segment = segments.emplace_back();
 	segment.admission.publication = candidate.admission.publication;
 	segment.recording = candidate.recording;
@@ -180,7 +180,7 @@ void TakeCandidateSegment(std::vector<RenderGraph::PersistentTicket::Segment>& s
 }
 }
 
-bool RenderGraph::BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording, std::string* why) {
+bool RenderGraph::Impl::BindPersistentTicketRecording(PersistentTicket& ticket, std::shared_ptr<const PersistentRecording> recording, std::string* why) {
 	auto fail = [&](const char* reason) {
 		if (why) *why = reason;
 		return false;
@@ -226,7 +226,7 @@ bool RenderGraph::BindPersistentTicketRecording(PersistentTicket& ticket, std::s
 	return true;
 }
 
-RenderGraph::PersistentRecordingStats RenderGraph::TakePersistentRecordingStats() noexcept {
+RenderGraph::Impl::PersistentRecordingStats RenderGraph::Impl::TakePersistentRecordingStats() noexcept {
 	PersistentRecordingStats stats;
 	stats.recorded = m_recordingsRecorded.exchange(0, std::memory_order_relaxed);
 	if (m_compilerState && m_compilerState->persistent && m_compilerState->persistent->admission)
@@ -249,7 +249,7 @@ std::string StaleVersionOf(const persistent::BoundVersions* versions) {
 }
 }
 
-std::string RenderGraph::PersistentTicketStaleReason(const PersistentTicket& ticket) {
+std::string RenderGraph::Impl::PersistentTicketStaleReason(const PersistentTicket& ticket) {
 	if (ticket.uncheckable) return "uncheckable: " + ticket.uncheckableBy;
 	for (size_t i = 0; i < ticket.revisions.size(); ++i) {
 		const auto& [pass, hash] = ticket.revisions[i];
@@ -264,15 +264,15 @@ std::string RenderGraph::PersistentTicketStaleReason(const PersistentTicket& tic
 	return "current";
 }
 
-bool RenderGraph::PersistentRecordingVersionsCurrent(const PersistentRecording& recording) noexcept {
+bool RenderGraph::Impl::PersistentRecordingVersionsCurrent(const PersistentRecording& recording) noexcept {
 	return !recording.versions || recording.versions->Current();
 }
 
-bool RenderGraph::PersistentTicketVersionsCurrent(const PersistentTicket& ticket) noexcept {
+bool RenderGraph::Impl::PersistentTicketVersionsCurrent(const PersistentTicket& ticket) noexcept {
 	return std::ranges::all_of(ticket.segments, [](const auto& segment) { return !segment.versions || segment.versions->Current(); });
 }
 
-std::string RenderGraph::PersistentRecordingStaleVersion(const PersistentRecording& recording) { return StaleVersionOf(recording.versions.get()); }
+std::string RenderGraph::Impl::PersistentRecordingStaleVersion(const PersistentRecording& recording) { return StaleVersionOf(recording.versions.get()); }
 
 namespace {
 // The first snapshot bound by a publication and its frame rebindings whose pinned backing version `test` holds for, or null.
@@ -304,7 +304,7 @@ std::string DescribeBacking(const ResourceBindingSnapshot& snapshot) {
 }
 }
 
-bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept {
+bool RenderGraph::Impl::PersistentRecordingBackingsCurrent(const PersistentRecording& recording) noexcept {
 	try {
 		const auto serial = BackingVersion::SupersededSerial();
 		if (recording.backingsCheckedAt.load(std::memory_order_acquire) == serial) return true;
@@ -316,11 +316,11 @@ bool RenderGraph::PersistentRecordingBackingsCurrent(const PersistentRecording& 
 	}
 }
 
-bool RenderGraph::PersistentRecordingSuperseded(const PersistentRecording& recording) noexcept {
+bool RenderGraph::Impl::PersistentRecordingSuperseded(const PersistentRecording& recording) noexcept {
 	return !PersistentRecordingBackingsCurrent(recording) || (recording.versions && recording.versions->Replaced());
 }
 
-bool RenderGraph::PersistentTicketSuperseded(const PersistentTicket& ticket) {
+bool RenderGraph::Impl::PersistentTicketSuperseded(const PersistentTicket& ticket) {
 	for (const auto& segment : ticket.segments) {
 		if (segment.versions && segment.versions->Replaced()) return true;
 		if (segment.recording && segment.recording->publication ? !PersistentRecordingBackingsCurrent(*segment.recording)
@@ -332,12 +332,12 @@ bool RenderGraph::PersistentTicketSuperseded(const PersistentTicket& ticket) {
 	return false;
 }
 
-std::string RenderGraph::PersistentRecordingStaleBacking(const PersistentRecording& recording) {
+std::string RenderGraph::Impl::PersistentRecordingStaleBacking(const PersistentRecording& recording) {
 	const auto* snapshot = FirstMovedBacking(recording);
 	return snapshot ? DescribeBacking(*snapshot) : std::string{};
 }
 
-bool RenderGraph::PersistentTicketEligible(const PersistentTicket& ticket, std::string* why) {
+bool RenderGraph::Impl::PersistentTicketEligible(const PersistentTicket& ticket, std::string* why) {
 	const auto serial = BackingVersion::StrictSerial();
 	for (const auto& segment : ticket.segments) {
 		if (segment.recording && segment.recording->eligibleAt.load(std::memory_order_acquire) == serial) continue;
@@ -352,7 +352,7 @@ bool RenderGraph::PersistentTicketEligible(const PersistentTicket& ticket, std::
 	return true;
 }
 
-bool RenderGraph::PersistentTicketCurrent(const PersistentTicket& ticket) {
+bool RenderGraph::Impl::PersistentTicketCurrent(const PersistentTicket& ticket) {
 	BT_ZONE_SCOPE("ORG.Persistent.CheckTicket");
 	if (ticket.uncheckable) return false;
 	for (const auto& [pass, hash] : ticket.revisions) {
@@ -365,7 +365,7 @@ bool RenderGraph::PersistentTicketCurrent(const PersistentTicket& ticket) {
 namespace {
 // A submitted ticket segment's commit, under the sequencer hold its submission took: the next admission (this graph's or
 // another's) starts from the states it leaves.
-void CommitTicketSegment(persistent::SynchronousAdmission& admission, RenderGraph::PersistentTicket::Segment& segment,
+void CommitTicketSegment(persistent::SynchronousAdmission& admission, RenderGraph::Impl::PersistentTicket::Segment& segment,
 	std::span<const compiler::ExecutionBatchTimeline> batches) {
 	// The commit reads only the signals. The receipt is kept (render or submission thread), so a steady frame allocates nothing.
 	thread_local compiler::GraphExecutionTimeline receipt;
@@ -376,14 +376,14 @@ void CommitTicketSegment(persistent::SynchronousAdmission& admission, RenderGrap
 }
 }
 
-std::unique_lock<std::recursive_mutex> RenderGraph::HoldPersistentSequencer() const {
+std::unique_lock<std::recursive_mutex> RenderGraph::Impl::HoldPersistentSequencer() const {
 	BT_ZONE_SCOPE("ORG.Persistent.HoldSequencer");
 	if (!m_compilerState || !m_compilerState->persistent || !m_compilerState->persistent->admission)
 		throw std::logic_error("The persistent sequencer before the graph executed");
 	return m_compilerState->persistent->admission->HoldSequencer();
 }
 
-void RenderGraph::AdmitPersistentTicket(PersistentTicket& ticket, std::span<const uint64_t> queueValues) {
+void RenderGraph::Impl::AdmitPersistentTicket(PersistentTicket& ticket, std::span<const uint64_t> queueValues) {
 	BT_ZONE_SCOPE("ORG.Persistent.AdmitTicket");
 	auto& state = *m_compilerState->persistent;
 	const size_t slotCount = m_queueRegistry.SlotCount();
@@ -408,7 +408,7 @@ void RenderGraph::AdmitPersistentTicket(PersistentTicket& ticket, std::span<cons
 	}
 }
 
-void RenderGraph::AbandonPersistentTicketAdmission(PersistentTicket& ticket) {
+void RenderGraph::Impl::AbandonPersistentTicketAdmission(PersistentTicket& ticket) {
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
 		if (segment.admitted && !segment.committed) state.admission->Abandon(segment.admission);
@@ -418,7 +418,7 @@ void RenderGraph::AbandonPersistentTicketAdmission(PersistentTicket& ticket) {
 
 // A group of batches held back for the next ticket to join (SubmitPersistentTicket's carry). Its batches are committed as
 // submitted when they are held. It keeps the recordings that own its lists.
-struct RenderGraph::SubmitCarry {
+struct RenderGraph::Impl::SubmitCarry {
 	rhi::Queue queue{};
 	rhi::TimelineHandle own{};  // the queue's timeline
 	uint32_t queueSlot = UINT32_MAX;
@@ -437,13 +437,13 @@ struct RenderGraph::SubmitCarry {
 	}
 };
 
-std::shared_ptr<RenderGraph::SubmitCarry> RenderGraph::MakeSubmitCarry() { return std::make_shared<SubmitCarry>(); }
+std::shared_ptr<RenderGraph::Impl::SubmitCarry> RenderGraph::Impl::MakeSubmitCarry() { return std::make_shared<SubmitCarry>(); }
 
-uint64_t RenderGraph::TakeSubmitCarryJoins(SubmitCarry& carry) noexcept { return std::exchange(carry.joins, 0); }
+uint64_t RenderGraph::Impl::TakeSubmitCarryJoins(SubmitCarry& carry) noexcept { return std::exchange(carry.joins, 0); }
 
 namespace {
 // The held group while this thread records an inline late batch (SubmitPersistentTicket).
-thread_local void* t_recordingCarry = nullptr;  // a RenderGraph::SubmitCarry
+thread_local void* t_recordingCarry = nullptr;  // a RenderGraph::Impl::SubmitCarry
 // Set while this thread records a ticket's inline late batches after its commit (RecordPersistentTicketLate).
 thread_local bool t_recordingLate = false;
 }
@@ -458,11 +458,11 @@ bool RenderGraph::FlushRecordingSubmitCarry() {
 			spdlog::error("ORG: a pass recorded after its run's commit submitted work of its own (ExternalClient); it reaches the queue ahead of "
 				"earlier batches");
 	}
-	return !t_recordingCarry || FlushSubmitCarry(*static_cast<SubmitCarry*>(t_recordingCarry));
+	return !t_recordingCarry || Impl::FlushSubmitCarry(*static_cast<Impl::SubmitCarry*>(t_recordingCarry));
 }
 
 
-bool RenderGraph::FlushSubmitCarry(SubmitCarry& carry, uint32_t* merged) {
+bool RenderGraph::Impl::FlushSubmitCarry(SubmitCarry& carry, uint32_t* merged) {
 	if (merged) *merged = carry.tickets;
 	if (!carry.Active()) return true;
 	BT_ZONE_SCOPE("ORG.Persistent.FlushSubmitCarry");
@@ -488,7 +488,7 @@ void ResetInner(std::vector<std::vector<T>>& outer, size_t count) {
 }
 }
 
-void RenderGraph::RecordPersistentTicketLate(PersistentTicket& ticket) {
+void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
 	if (ticket.external) return;
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
@@ -568,7 +568,7 @@ void RenderGraph::RecordPersistentTicketLate(PersistentTicket& ticket) {
 	}
 }
 
-bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uint64_t> nextQueueValues, PersistentTicketSubmission& out,
+bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uint64_t> nextQueueValues, PersistentTicketSubmission& out,
 	std::pair<uint32_t, uint64_t> uploadsDone, uint64_t frameWait, bool streamUploads, SubmitCarry* carry, bool carryOut, TicketUploads* uploads) {
 	BT_ZONE_SCOPE("ORG.Persistent.SubmitTicket");
 	out = {};
@@ -584,7 +584,7 @@ bool RenderGraph::SubmitPersistentTicket(PersistentTicket& ticket, std::span<uin
 	// The admission (AdmitPersistentTicket), the handoff and the commit with nothing admitted in between.
 	auto hold = state.admission->HoldSequencer();
 	struct AbandonUncommitted {
-		RenderGraph& graph;
+		Impl& graph;
 		PersistentTicket& ticket;
 		~AbandonUncommitted() { graph.AbandonPersistentTicketAdmission(ticket); }
 	} abandonUncommitted{*this, ticket};
@@ -1380,7 +1380,7 @@ ResourceRegistry::RegistryHandle TicketUploadResolveByPtr(void*, Resource* resou
 
 uint64_t UploadBufferKey(rhi::ResourceHandle handle) { return (uint64_t{handle.generation} << 32) | handle.index; }
 
-// Queue-scoped ticket uploads (RenderGraph::RecordTakenUploads): the staged destinations recorded on the queue that first uses
+// Queue-scoped ticket uploads (RenderGraph::Impl::RecordTakenUploads): the staged destinations recorded on the queue that first uses
 // them instead of the graphics list, and the batches off the graphics queue that use what stays there.
 struct TicketUploadRouting {
 	std::unordered_map<uint64_t, uint32_t> routed;  // destination backing -> the queue slot its copies go to
@@ -1435,7 +1435,7 @@ const std::unordered_map<uint64_t, BackingUses>& BackingUsesOf(const std::shared
 
 // graphicsBuffers: everything the graphics list and the recorded lists touch (known). staged: the staged copies' destinations, one
 // per copy. False when the ticket cannot be planned: every batch off the graphics queue then waits for the uploads, as before.
-bool PlanTicketUploads(const RenderGraph::PersistentTicket& ticket, uint32_t graphicsQueue, std::span<rhi::CommandList> queueLists,
+bool PlanTicketUploads(const RenderGraph::Impl::PersistentTicket& ticket, uint32_t graphicsQueue, std::span<rhi::CommandList> queueLists,
 	std::span<const rhi::ResourceHandle> graphicsBuffers, std::span<const rhi::ResourceHandle> staged, TicketUploadRouting& out) {
 	BT_ZONE_SCOPE("ORG.Persistent.PlanTicketUploads");
 	if (ticket.segments.size() != 1) return false;
@@ -1600,11 +1600,11 @@ bool PlanTicketUploads(const RenderGraph::PersistentTicket& ticket, uint32_t gra
 }
 }
 
-bool RenderGraph::HasPendingUploads() const {
+bool RenderGraph::Impl::HasPendingUploads() const {
 	return m_uploadService && m_uploadService->HasPendingUploads();
 }
 
-void RenderGraph::SeedTakenTextureUploads(const TakenUploads& taken, uint32_t graphicsSlot) {
+void RenderGraph::Impl::SeedTakenTextureUploads(const TakenUploads& taken, uint32_t graphicsSlot) {
 	m_runtime->SeedFreshTextureUploads(taken.staged, graphicsSlot);
 }
 
@@ -1629,7 +1629,7 @@ void Runtime::SeedFreshTextureUploads(std::span<const std::shared_ptr<runtime::S
 	}
 }
 
-RenderGraph::TakenUploads RenderGraph::TakePendingUploads(rhi::Device device, uint32_t slot) {
+RenderGraph::Impl::TakenUploads RenderGraph::Impl::TakePendingUploads(rhi::Device device, uint32_t slot) {
 	BT_ZONE_SCOPE("ORG.Persistent.TakePendingUploads");
 	TakenUploads taken;
 	// Most commits queue nothing: no list to drain and nothing staged.
@@ -1681,7 +1681,7 @@ RenderGraph::TakenUploads RenderGraph::TakePendingUploads(rhi::Device device, ui
 	return taken;
 }
 
-bool RenderGraph::RecordTakenUploads(TakenUploads& taken, rhi::CommandList& list, std::shared_ptr<void>& keepAlive, bool& recorded,
+bool RenderGraph::Impl::RecordTakenUploads(TakenUploads& taken, rhi::CommandList& list, std::shared_ptr<void>& keepAlive, bool& recorded,
 	PersistentTicket* ticket, std::span<rhi::CommandList> queueLists, size_t* queueCopies) {
 	BT_ZONE_SCOPE("ORG.Persistent.RecordTakenUploads");
 	recorded = false;

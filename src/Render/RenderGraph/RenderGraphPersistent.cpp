@@ -720,7 +720,7 @@ bool persistent_impl::LoweringAddsDeclarations(const State::MainPass& main, cons
 	return false;
 }
 
-void RenderGraph::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex, const IHostExecutionData* hostData, float deltaTime,
+void RenderGraph::Impl::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex, const IHostExecutionData* hostData, float deltaTime,
 	const PersistentExecutionOptions& options) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareFrame");
 	if (m_compilerState->frameProductionStopped) throw std::logic_error("Frame production has stopped");
@@ -741,7 +741,7 @@ void RenderGraph::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex
 }
 
 void RenderGraph::ReleaseAliasPlacements() {
-	if (m_compilerState && m_compilerState->persistent) m_compilerState->persistent->ReleaseAliasPlacements();
+	if (m_impl->m_compilerState && m_impl->m_compilerState->persistent) m_impl->m_compilerState->persistent->ReleaseAliasPlacements();
 }
 
 bool RenderGraph::DeclaredVersions::Declares(const void* key) const noexcept {
@@ -758,7 +758,7 @@ bool RenderGraph::DeclaredVersions::DeclaresOtherSlices(const void* key, uint32_
 	return false;
 }
 
-void RenderGraph::PublishDeclaredVersions() {
+void RenderGraph::Impl::PublishDeclaredVersions() {
 	auto& state = *m_compilerState->persistent;
 	if (!state.declaredVersionsChanged) return;
 	state.declaredVersionsChanged = false;
@@ -778,10 +778,10 @@ void RenderGraph::PublishDeclaredVersions() {
 }
 
 void RenderGraph::FreezeAliasedBindings() {
-	if (m_compilerState && m_compilerState->persistent) m_compilerState->persistent->freezeAliased.store(true, std::memory_order_release);
+	if (m_impl->m_compilerState && m_impl->m_compilerState->persistent) m_impl->m_compilerState->persistent->freezeAliased.store(true, std::memory_order_release);
 }
 
-void RenderGraph::PrepareFirstPersistentBuild() {
+void RenderGraph::Impl::PrepareFirstPersistentBuild() {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareFirstBuild");
 	if (m_compilerState->frameProductionStopped) throw std::logic_error("Frame production has stopped");
 	if (!m_taskService) throw std::logic_error("Persistent execution requires a task service");
@@ -801,7 +801,7 @@ void RenderGraph::PrepareFirstPersistentBuild() {
 	PublishDeclaredVersions();
 }
 
-void RenderGraph::PlaceDeferredAliasesNow() {
+void RenderGraph::Impl::PlaceDeferredAliasesNow() {
 	if (!m_compilerState || m_compilerState->frameProductionStopped) return;
 	if (!m_compilerState->persistent || !m_compilerState->persistent->aliasPlacementDeferred) return;
 	// The services the first preparation would make current: the placement re-materializes resources and rebinds their views.
@@ -809,7 +809,7 @@ void RenderGraph::PlaceDeferredAliasesNow() {
 	PlaceDeferredPersistentAliases();
 }
 
-void RenderGraph::PlaceDeferredPersistentAliases() {
+void RenderGraph::Impl::PlaceDeferredPersistentAliases() {
 	auto& compiler = *m_compilerState;
 	if (!compiler.persistent || !compiler.persistent->aliasPlacementDeferred) return;
 	BT_ZONE_SCOPE("ORG.Persistent.DeferredAliasPlacement");
@@ -830,7 +830,7 @@ void RenderGraph::PlaceDeferredPersistentAliases() {
 }
 
 // The first preparation's: the passes are lowered and the first publication is built inline.
-void RenderGraph::BootstrapPersistentGraph() {
+void RenderGraph::Impl::BootstrapPersistentGraph() {
 	BT_ZONE_SCOPE("ORG.Persistent.Bootstrap");
 	auto& compiler = *m_compilerState;
 	{
@@ -903,9 +903,9 @@ void RenderGraph::BootstrapPersistentGraph() {
 					auto* dynamic = dynamic_cast<IDynamicDeclaredResources*>(value.pass.get());
 					if (dynamic && dynamic->DeclaredResourcesChanged() && !dynamic->DeclarationsProvidedByImmediateCommands())
 						RedeclarePass(value, any.type);
-					auto lowered = lowering::LowerPass(*this, _registry, m_queueRegistry, primaryBackend, value, any.type);
+					auto lowered = lowering::LowerPass(m_graph, _registry, m_queueRegistry, primaryBackend, value, any.type);
 					UseRebindSlots(main, lowered, dynamic);
-					InstallMainPass(*this, state, edit, main, std::move(lowered), mainIndex, false);
+					InstallMainPass(m_graph, state, edit, main, std::move(lowered), mainIndex, false);
 				}
 			}, any.pass);
 		}
@@ -988,7 +988,7 @@ void RenderGraph::BootstrapPersistentGraph() {
 // So once a preparation binds a newer version, each such declaration moves to it here, as a redeclaration would. Its uses lower to
 // the same slot, so the installed executable stays. The pass's use layout names resources by ID only, so it stays too.
 // Frames in flight keep what they run: their bindings own the versions they bind (BindVersion).
-void RenderGraph::ReleaseReplacedVersionDeclarations() {
+void RenderGraph::Impl::ReleaseReplacedVersionDeclarations() {
 	auto& state = *m_compilerState->persistent;
 	// A cheap test first: has any versioned slot's current version changed since the last sweep?
 	bool changed = std::exchange(state.versionSweepRetry, false);
@@ -1052,7 +1052,7 @@ void RenderGraph::ReleaseReplacedVersionDeclarations() {
 				const auto move = [&](ResourceHandleAndRange& use) {
 					if (use.resource.IsEphemeral()) return;
 					if (const auto found = moves.find(use.resource.GetGlobalResourceID()); found != moves.end())
-						use.resource = RequestResourceHandle(found->second);
+						use.resource = m_graph.RequestResourceHandle(found->second);
 				};
 				for (auto& requirement : resources.staticResourceRequirements) move(requirement.resourceHandleAndRange);
 				for (auto& requirement : resources.frameResourceRequirements) move(requirement.resourceHandleAndRange);
@@ -1102,7 +1102,7 @@ void RenderGraph::ReleaseReplacedVersionDeclarations() {
 }
 
 // Steps 1-2 of a preparation: the passes' declarations, group memberships and backings, and the edits they make.
-void RenderGraph::BindPersistentFrame(bool bootstrap) {
+void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
 	const auto primaryBackend = m_backendDevices.empty() ? rhi::Backend::Null : m_backendDevices.front().backend;
@@ -1236,7 +1236,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 					// again, from a fresh declaration, before it is prepared.
 					bool directStale = false;
 					for (const auto& [resolver, identity] : main.directResolvers) {
-						const auto captured = CaptureResolverDeclarationState(*resolver);
+						const auto captured = m_graph.CaptureResolverDeclarationState(*resolver);
 						if (captured && !(captured->resourceSetIdentity == identity)) { directStale = true; break; }
 					}
 					if (!declared && !directStale) return;
@@ -1248,7 +1248,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 					BT_ZONE_TEXT(any.name.data(), any.name.size());
 					++refreshed;
 					RedeclarePass(value, any.type);
-					auto lowered = lowering::LowerPass(*this, _registry, m_queueRegistry, primaryBackend, value, any.type);
+					auto lowered = lowering::LowerPass(m_graph, _registry, m_queueRegistry, primaryBackend, value, any.type);
 					// A rebindable pass's places now hold what it just declared; the backing poll below rebinds them.
 					UseRebindSlots(main, lowered, dynamic);
 					// Membership-only change: the same structure under a layout with the same content. The installed executable's
@@ -1310,7 +1310,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			std::shared_ptr<const ResolverDeclarationState> captured;
 			{
 				BT_ZONE_SCOPE("ORG.Persistent.PollGroups.Capture");
-				captured = CaptureResolverDeclarationState(*group.resolver);
+				captured = m_graph.CaptureResolverDeclarationState(*group.resolver);
 			}
 			if (!captured) continue;
 			group.versionHint = hint;
@@ -1514,7 +1514,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 		{ BT_ZONE_SCOPE("ORG.Persistent.CheckDirectResolvers");
 		for (const auto& main : state.mainPasses) {
 			for (const auto& [resolver, identity] : main.directResolvers) {
-				const auto captured = CaptureResolverDeclarationState(*resolver);
+				const auto captured = m_graph.CaptureResolverDeclarationState(*resolver);
 				if (captured && !(captured->resourceSetIdentity == identity))
 					throw std::logic_error("Persistent pass '" + main.name
 						+ "' binds a resolver's resources directly, as they were when it was lowered, but this preparation resolves "
@@ -1526,7 +1526,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 }
 
 // Steps 3-4 of a preparation: the main segment's invocations against the selected publication, and the uploads.
-RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::Device device, uint32_t frameIndex,
+RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecution(rhi::Device device, uint32_t frameIndex,
 	const IHostExecutionData* hostData, float deltaTime, const PersistentExecutionOptions& options) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
@@ -1883,7 +1883,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 						? dynamic_cast<IHasImmediateModeCommands*>(value.pass.get()) : nullptr;
 					if (!immediate) throw std::logic_error("Pre pass '" + any.name + "' does not record immediate commands");
 					ImmediateExecutionContext context{device, {org::imm::ImmediatePassKind::Render, m_immediateDispatch,
-						&PersistentResolveByIdThunk, &PersistentResolveByPtrThunk, this}, frameIndex, hostData};
+						&PersistentResolveByIdThunk, &PersistentResolveByPtrThunk, &m_graph}, frameIndex, hostData};
 					immediate->RecordImmediateCommands(context);
 					const bool hasWork = context.list.HasRecordedWork();
 					auto frame = context.list.Finalize();

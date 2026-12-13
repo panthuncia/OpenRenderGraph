@@ -1,5 +1,6 @@
 #include "OpenRenderGraph/Runtime.h"
 #include "TestSupport.h"
+#include <Resources/Buffers/Buffer.h>
 #include <Resources/ExternalBufferResource.h>
 #include <Resources/ExternalTextureResource.h>
 #include <Render/Runtime/RuntimeDevice.h>

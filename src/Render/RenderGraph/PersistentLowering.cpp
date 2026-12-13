@@ -1,4 +1,5 @@
 #include "PersistentLowering.h"
+#include "Render/Runtime/IRenderGraphSettingsService.h"
 
 #include "Interfaces/IResourceResolver.h"
 #include "Render/QueueRegistry.h"
