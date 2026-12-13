@@ -19,6 +19,7 @@
 #include <rhi_helpers.h>
 
 #include "Render/Runtime/UploadTypes.h"
+#include "Resources/RelocationHold.h"
 #include "Render/Runtime/ITaskService.h"
 #include "Render/Runtime/EventQueue.h"
 #include "Render/Runtime/PushStack.h"
@@ -104,6 +105,9 @@ public:
 		uint8_t stackSize{};
 		uint64_t targetGlobalResourceId = 0;
 		std::string targetDebugName;
+		// From the call until the copy is recorded: a move whose copy is submitted in between would miss the bytes. A staged batch
+		// holds its own targets.
+		relocation::Hold hold;
 	};
 
 	struct TextureUpdate {
@@ -122,6 +126,7 @@ public:
 		int line{};
 		uint64_t targetGlobalResourceId = 0;
 		std::string targetDebugName;
+		relocation::Hold hold;  // as ResourceUpdate's
 	};
 
 	using PendingWorkChangedCallback = std::function<void()>;
@@ -374,6 +379,8 @@ private:
 	std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>> m_producerPool;
 	std::atomic<bool> m_producerPending{ false };
 	// Any thread: runs `stage` on the open batch, under the producer lock.
+	// Holds what a registry handle names now. Empty for another target, or a handle that names nothing yet.
+	relocation::Hold HoldRegistryTarget(const UploadTarget& target) const;
 	void StageProducer(const std::function<void(org::runtime::StagedUploadBatch&)>& stage);
 	// Owner thread: submits the open batch, if it holds anything.
 	void DrainProducerBatch();

@@ -17,6 +17,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "OpenRenderGraph/ExternalClient.h"
 #include "Resources/Buffers/DynamicBufferBase.h"
+#include "Resources/DynamicResource.h"
 #include "Resources/BlockReport.h"
 #include "Resources/ExternalBackingResource.h"
 #include "Resources/ExternalBufferResource.h"
@@ -45,6 +46,9 @@ const char* HoldReasonName(HoldReason value) noexcept {
 }
 
 Hold::Hold(std::shared_ptr<Resource> resource, HoldReason reason) noexcept : m_resource(std::move(resource)), m_reason(reason) {
+    // The resource that moves, not the slot that names it.
+    if (auto* slot = dynamic_cast<DynamicResource*>(m_resource.get()))
+        if (auto named = slot->GetResource()) m_resource = std::move(named);
     if (m_resource) m_resource->AddHold(m_reason);
 }
 Hold::Hold(Hold&& other) noexcept : m_resource(std::exchange(other.m_resource, nullptr)), m_reason(other.m_reason) {}

@@ -450,6 +450,12 @@ void UploadInstance::PruneInvalidRegistryHandleUpdatesLocked(const char* reason)
 	});
 }
 
+relocation::Hold UploadInstance::HoldRegistryTarget(const UploadTarget& target) const {
+	if (target.kind != UploadTarget::Kind::RegistryHandle || !m_ctx.registry) return {};
+	auto* resource = m_ctx.registry->Resolve(target.h);
+	return resource ? relocation::Hold(resource->weak_from_this().lock(), relocation::HoldReason::Upload) : relocation::Hold();
+}
+
 void UploadInstance::UploadData(const void* data, size_t size, UploadTarget target, size_t dstOffset,
                                 const char* file, int line)
 {
@@ -483,6 +489,7 @@ void UploadInstance::UploadData(const void* data, size_t size, UploadTarget targ
 	ResourceUpdate update;
 	update.size = size;
 	update.resourceToUpdate = target;
+	update.hold = HoldRegistryTarget(target);
 	update.dataBufferOffset = dstOffset;
 	update.file = file;
 	update.line = line;
@@ -553,6 +560,15 @@ void UploadInstance::UploadDataBatch(UploadTarget target, std::span<const Upload
 		++liveRegions;
 	}
 	if (liveRegions == 0) return;
+	// As UploadData: staged here, in one go.
+	if (target.kind == UploadTarget::Kind::PinnedShared && target.pinned) {
+		StageProducer([&](org::runtime::StagedUploadBatch& batch) {
+			for (const auto& region : regions)
+				if (region.data && region.size) batch.Stage(target, region.dstOffset, region.data, region.size);
+		});
+		basic_telemetry::AddCounter("ORG.Upload.FrameInstance.ProducerStagedBytes", static_cast<std::int64_t>(totalBytes));
+		return;
+	}
 	if (!IsOwnerThread()) {
 		for (const auto& region : regions) {
 			if (!region.data || region.size == 0) continue;
@@ -584,6 +600,7 @@ void UploadInstance::UploadDataBatch(UploadTarget target, std::span<const Upload
 				ResourceUpdate update;
 				update.size = region.size;
 				update.resourceToUpdate = target;
+				update.hold = HoldRegistryTarget(target);
 				update.dataBufferOffset = region.dstOffset;
 				update.uploadBuffer = uploadBuffer;
 				update.uploadBufferOffset = uploadOffset + cursor;
@@ -704,6 +721,7 @@ void UploadInstance::UploadTextureSubresourcesPrepared(UploadTarget target, rhi:
 
 			TextureUpdate update;
 			update.texture = target;
+			update.hold = HoldRegistryTarget(target);
 			update.mip = fp.mip;
 			update.slice = fp.arraySlice;
 			update.footprint = copyFootprint;
@@ -945,6 +963,7 @@ void UploadInstance::DrainPostedUploads() {
 		for (auto& update : texture.updates) {
 			update.targetGlobalResourceId = targetGlobalResourceId;
 			update.targetDebugName = targetDebugName;
+			update.hold = HoldRegistryTarget(update.texture);
 			update.sequence = ++m_lastUploadSequence;
 			m_textureUpdates.push_back(std::move(update));
 		}
@@ -1081,6 +1100,8 @@ void UploadInstance::ProcessUploadsThrough(
 
 	for (auto& update : resourceUpdates) {
 		if (!update.active || !update.uploadBuffer || update.size == 0) continue;
+		// The handle may have named nothing, or something else, at the call. The hold calls off a move whose copy is submitted already.
+		if (auto hold = HoldRegistryTarget(update.resourceToUpdate)) update.hold = std::move(hold);
 		switch (update.resourceToUpdate.kind) {
 		case UploadTarget::Kind::PinnedShared:
 			commandList.CopyBufferRegion(
@@ -1103,6 +1124,7 @@ void UploadInstance::ProcessUploadsThrough(
 
 	for (auto& texUpdate : textureUpdates) {
 		if (!texUpdate.active || !texUpdate.uploadBuffer) continue;
+		if (auto hold = HoldRegistryTarget(texUpdate.texture)) texUpdate.hold = std::move(hold);
 		if (texUpdate.texture.kind == UploadTarget::Kind::PinnedShared) {
 			commandList.CopyBufferToTexture(
 				texUpdate.uploadBuffer,

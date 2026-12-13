@@ -1318,6 +1318,57 @@ int RunQueuedMoves(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     return 0;
 }
 
+// An upload through the graph's service, by each of its routes, into a buffer that is sealed at once and moved: queued before the
+// move's copy or after it, and recorded by a ticket behind the copy. The buffer keeps the upload.
+int RunUploadRoutes(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    using org::relocation::Class;
+    SourceScope source;
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    Contents contents{device, *client, GraphicsSlot(scene)};
+    auto& registry = scene.host.Graph()->GetResourceRegistry();
+    auto& uploads = *scene.host.Graph()->GetUploadService();
+    enum Route { Data, Batch, DataByHandle, BatchByHandle, kRoutes };
+    static constexpr const char* kNames[] = {"UploadData", "UploadDataBatch", "UploadData by handle", "UploadDataBatch by handle"};
+    bool right = true;
+    for (const bool first : {true, false})
+        for (int route = 0; route < kRoutes; ++route) {
+            const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, kNames[route]);
+            contents.Fill(*buffer, 0x7000);
+            registry.RegisterAnonymous(buffer);
+            const auto target = route >= DataByHandle
+                ? org::runtime::UploadTarget::FromHandle(registry.MakeHandle(org::ResourceIdentifier(std::to_string(buffer->GetGlobalResourceID()))))
+                : org::runtime::UploadTarget::FromShared(buffer);
+            const uint32_t value = 0x7100u + static_cast<uint32_t>(route);
+            const auto upload = [&] {
+                const std::array<uint32_t, kCount / 2> half = [&] { std::array<uint32_t, kCount / 2> words{}; words.fill(value); return words; }();
+                if (route == Data || route == DataByHandle) {
+                    for (const size_t at : {size_t{0}, sizeof(half)}) uploads.UploadData(half.data(), sizeof(half), target, at);
+                } else {
+                    const std::array<org::runtime::UploadRegion, 2> regions{{{half.data(), sizeof(half), 0}, {half.data(), sizeof(half), sizeof(half)}}};
+                    uploads.UploadDataBatch(target, regions);
+                }
+            };
+            if (first) upload();
+            Backed(buffer).SetRelocationClass(Class::ReadOnly);
+            auto move = org::relocation::MakeGraphRelocation(buffer, org::relocation::Source::Owner);
+            CHECK(move);
+            source->offers.push_back(std::move(*move));
+            scene.Seal();
+            if (!first) upload();
+            CHECK(scene.Run().Exact());
+            scene.Seal();
+            CHECK(source->results.size() == 1);
+            source->results.clear();
+            const auto held = contents.Value(*buffer);
+            if (held != value) std::fprintf(stderr, "upload routes: %s, queued %s the move, is lost: %#x, not %#x\n", kNames[route], first ? "before" : "after", held, value);
+            right = right && held == value;
+        }
+    CHECK(right);
+    return 0;
+}
+
 // Every boundary moves sealed buffers on a host with a submission thread, while two other threads write some of them and take the
 // handles of others for good. No write is lost, and a handle handed out stays the buffer's.
 int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
@@ -2135,6 +2186,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("moves queued on a busy submission thread", [&] { return RunQueuedMoves(device, runtime); });
+    run("an upload by each route, sealed and moved", [&] { return RunUploadRoutes(device, runtime); });
     run("moves against writes and handles of other threads", [&] { return RunMovesAgainstThreads(device, runtime); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
