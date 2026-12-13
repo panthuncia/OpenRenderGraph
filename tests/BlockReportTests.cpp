@@ -97,7 +97,7 @@ int TestFamilies() {
     report.Put("history", 4 * MiB, Stays::Written);
     report.Put("geometry", 8 * MiB, Stays::Written);
     report.AddBlock();
-    report.Put("geometry", 14 * MiB, Stays::Written);
+    report.Put("geometry", 22 * MiB, Stays::Written);
     report.Put("engine", 1 * MiB, Stays::NoPolicy);
     report.AddBlock();
     report.Put("streamed", 16 * MiB);
@@ -108,11 +108,11 @@ int TestFamilies() {
     // Alone, the histories empty the first block. The second needs the geometry too.
     CHECK(report.Of("history").releasedIfWritten == 1 && report.Of("history").releasedIfWrittenBytes == 64 * MiB);
     CHECK(report.Of("geometry").releasedIfWritten == 0 && report.Of("streamed").releasedIfWritten == 0);
-    // The pinned targets are alone in their block, and the first one has room for them.
+    // The pinned targets are alone in their block, and the engine's block has room for them beside the streamed ones.
     CHECK(report.Of("targets").releasedIfPinned == 1 && report.Of("targets").releasedIfPinnedBytes == 64 * MiB && report.Of("history").releasedIfPinned == 0);
     CHECK(report.ifWritten.blocks == 3 && report.blocks[2].ifWritten != Fate::Released);
-    CHECK(report.Of("geometry").blocks == 2 && report.Of("geometry").bytes == 22 * MiB);
-    CHECK(report.ifAll.blocks == 3);  // 73 MiB need two
+    CHECK(report.Of("geometry").blocks == 2 && report.Of("geometry").bytes == 30 * MiB);
+    CHECK(report.ifAll.blocks == 3);  // 81 MiB need two
     CHECK(report.Says("'engine1' (engine) 1.00 MB no policy"));
     return 0;
 }
