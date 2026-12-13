@@ -562,6 +562,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     # What moving buffers costs a frame, on a real device with a window. Run by hand.
     add_executable(OpenRenderGraphMoverBenchmark tests/MoverBenchmark.cpp)
     target_compile_definitions(OpenRenderGraphMoverBenchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(OpenRenderGraphMoverBenchmark PRIVATE src/include)
     if(MSVC)
         target_compile_options(OpenRenderGraphMoverBenchmark PRIVATE /utf-8)
     endif()

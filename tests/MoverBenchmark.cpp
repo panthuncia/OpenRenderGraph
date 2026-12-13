@@ -5,12 +5,19 @@
 // the boundary and of the commit's parts, how often a commit waited for another thread, the blocks of the geometry pool, and a check
 // of every byte that is left.
 //
-//   --trace <file>       "S <index> <ms>" starts a step, "- <id>" frees, "+ <id> <bytes> g" allocates geometry ("o": not geometry, left
-//                        out). Without one, a small built-in trace runs (the smoke test).
-//   --scale <n>          that many buffers for each in the trace
-//   --load off|mover|steady|stress   nothing moves, the mover runs, or beside the mover every boundary also moves --moves buffers: prepared
+//   --trace <file>       "S <index> <ms>" starts a step, "- <id>" frees, "+ <id> <bytes> <kind> <alignment>" allocates. Kinds: g geometry,
+//                        o other memory, pinned in the shared blocks, w a streamed texture window, which the mover moves within the
+//                        spill pool. o without an alignment is left out. Without a trace, a small built-in one runs (the smoke test).
+//   --scale <n>          that many geometry buffers for each in the trace
+//   --lives same|mixed   the further copies live as long as their original, or as long as another buffer of its step
+//   --order game|frees|allocs|<percent>   within a step the frees and allocations are mixed, all frees come first, all allocations come first,
+//                        or that share of the frees comes after the allocations ("game": see kFreesLast)
+//   --layout own|shared  geometry in blocks of its own, or in the shared blocks
+//   --load off|mover|steady|stress   geometry stays, the mover moves it, or beside the mover every boundary also moves --moves buffers: prepared
 //                        on a thread as the mover's are (steady), or by the commit itself (the service's stress switch)
+//   --series <file>      the blocks every half second, with the trace's time
 //   --moves <n>          a batch, of each of them
+//   --settle <s>         how long the run goes on after a trace's last step
 //   --backend vulkan|d3d12    --seed <n>    --speed <f>    --novsync    --debug
 
 #include <algorithm>
@@ -42,10 +49,12 @@
 #include "OpenRenderGraph/ExternalClient.h"
 #include "OpenRenderGraph/GraphHost.h"
 #include "OpenRenderGraph/Runtime.h"
+#include "Managers/Singletons/DeviceManager.h"
 #include "Render/PassBuilders.h"
 #include "Render/RenderGraph/RenderGraph.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
 #include "Resources/Buffers/Buffer.h"
+#include "Resources/ExternalBufferResource.h"
 #include "Resources/Mover.h"
 #include "Resources/Relocation.h"
 #include "TestSupport.h"
@@ -56,17 +65,103 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double Milliseconds(Clock::time_point from, Clock::time_point to = Clock::now()) { return std::chrono::duration<double, std::milli>(to - from).count(); }
 
+// How late the frees of a step come beside its allocations. A traced game's blocks fit this share best.
+constexpr double kFreesLast = 0.1;
+
 struct Options {
     std::string trace;
     bool d3d12 = false, vsync = true, debug = false, mover = false, steady = false, stress = false;
+    bool shared = false, mixedLives = false;
     uint32_t scale = 1, moves = 64, seed = 1;
-    double speed = 1.0;
+    double speed = 1.0, settle = 30.0;
+    double freesLast = kFreesLast;  // the share of a step's frees that comes after its allocations; below 0 all come before them
+    std::string series;
+};
+
+// Memory whose last user may still be on the GPU, until some frames later.
+struct Retired {
+    uint64_t frame = 0;
+    std::deque<std::pair<uint64_t, std::shared_ptr<const void>>> items;
+    void Add(std::shared_ptr<const void> item) { items.emplace_back(frame, std::move(item)); }
+    void Next() {
+        constexpr uint64_t kFrames = 8;
+        for (++frame; !items.empty() && items.front().first + kFrames < frame;) items.pop_front();
+    }
+};
+
+// A streamed texture's memory: its owner moves it by making it again in the spill pool.
+struct Window final : org::relocation::IReversion, std::enable_shared_from_this<Window> {
+    struct Storage {
+        std::shared_ptr<org::memory::AllocatedResource> memory;
+        std::shared_ptr<org::ExternalBufferResource> resource;
+    };
+    rhi::Device device;
+    uint64_t bytes = 0;
+    Retired* retired = nullptr;
+    uint64_t* moves = nullptr;
+    Storage shown;
+
+    static std::shared_ptr<Window> Make(rhi::Device device, uint64_t bytes, Retired& retired, uint64_t& moves) {
+        auto window = std::make_shared<Window>();
+        window->device = device;
+        window->bytes = bytes;
+        window->retired = &retired;
+        window->moves = &moves;
+        auto storage = window->Allocate(false);
+        ENSURE(storage.memory);
+        window->Show(std::move(storage));
+        return window;
+    }
+    Storage Allocate(bool compaction) const {
+        rhi::ma::AllocationDesc allocation{};
+        allocation.flags = rhi::ma::AllocationFlagSpillable;
+        if (compaction) allocation.flags |= rhi::ma::AllocationFlagCompaction;
+        allocation.owner = "windows";
+        Storage storage;
+        if (org::memory::CreateAllocatedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Persistent, bytes), allocation, storage.memory, true)
+            != rhi::Result::Ok)
+            return {};
+        storage.resource = org::ExternalBufferResource::CreateShared(rhi::ResourcePtr(device, storage.memory->Resource(), nullptr, storage.memory), bytes);
+        return storage;
+    }
+    void Show(Storage storage) {
+        shown = std::move(storage);
+        auto& record = *shown.memory->Record();
+        record.SetOwner(shown.resource);
+        record.SetReversion(weak_from_this());
+        record.SetClass(org::relocation::Class::ReadOnly);
+    }
+    void Retire() { retired->Add(std::make_shared<Storage>(std::move(shown))); }
+    std::unique_ptr<org::relocation::Relocation> PrepareReversion(org::relocation::IgnoreReason& why) override {
+        auto next = Allocate(true);
+        if (!next.memory) {
+            why = org::relocation::IgnoreReason::NoRoom;
+            return nullptr;
+        }
+        auto move = std::make_unique<org::relocation::Relocation>();
+        move->resource = shown.resource;
+        move->copyTarget = next.resource;
+        move->sizeBytes = bytes;
+        move->adopt = [self = shared_from_this(), next] {
+            // Dropped by the application while the copy ran.
+            if (!self->shown.memory) return false;
+            self->shown.memory->Record()->MarkMovedAway();
+            self->Retire();
+            self->Show(next);
+            ++*self->moves;
+            return true;
+        };
+        return move;
+    }
 };
 
 struct Item {
     uint64_t bytes = 0;
-    bool geometry = false;
-    std::shared_ptr<org::Buffer> buffer;
+    char kind = 'o';
+    uint32_t alignment = 0;
+    std::shared_ptr<org::Buffer> buffer;                  // geometry
+    std::shared_ptr<org::memory::AllocatedResource> memory;  // other memory
+    std::shared_ptr<Window> window;
 };
 struct Event {
     uint32_t item = 0;
@@ -77,6 +172,7 @@ struct Workload {
     std::vector<Item> items;
     std::vector<Event> events;
     double end = 0;
+    double begin = 0;  // ms, on the trace's clock
 };
 
 // Between two listings of the trace the order is not known. Frees and allocations are mixed over the time between them.
@@ -98,6 +194,8 @@ Workload Load(const Options& options) {
     std::mt19937 rng(options.seed);
     std::unordered_map<uint64_t, std::vector<uint32_t>> ids;
     std::vector<std::vector<uint32_t>> gone, came;
+    std::vector<std::vector<uint32_t>> bornGeometry;  // the originals, by step
+    std::vector<std::vector<uint32_t>> copies;        // whose lives are mixed, by step
     std::vector<double> times;
     for (std::string line; std::getline(in, line);) {
         std::istringstream fields(line);
@@ -110,19 +208,35 @@ Workload Load(const Options& options) {
             times.push_back(at / 1000);
             gone.emplace_back();
             came.emplace_back();
+            bornGeometry.emplace_back();
+            copies.emplace_back();
         } else if (operation == '-') {
             gone.back().insert(gone.back().end(), ids[id].begin(), ids[id].end());
             ids.erase(id);
         } else if (operation == '+') {
-            fields >> bytes >> kind;
+            uint32_t alignment = 0;
+            fields >> bytes >> kind >> alignment;
+            if (kind == 'o' && !alignment) continue;
             for (uint32_t i = 0; i < (kind == 'g' ? options.scale : 1); ++i) {
-                ids[id].push_back(static_cast<uint32_t>(work.items.size()));
-                came.back().push_back(static_cast<uint32_t>(work.items.size()));
-                work.items.push_back({.bytes = ((std::max<uint64_t>)(bytes, 4) + 3) / 4 * 4, .geometry = kind == 'g'});
+                const auto item = static_cast<uint32_t>(work.items.size());
+                if (i && options.mixedLives) copies.back().push_back(item);
+                else ids[id].push_back(item);
+                if (!i && kind == 'g') bornGeometry.back().push_back(item);
+                came.back().push_back(item);
+                work.items.push_back({.bytes = ((std::max<uint64_t>)(bytes, 4) + 3) / 4 * 4, .kind = kind, .alignment = alignment});
             }
         }
     }
     if (times.empty()) return work;
+    if (options.mixedLives) {
+        constexpr uint32_t kStays = UINT32_MAX;
+        std::vector<uint32_t> dies(work.items.size(), kStays);
+        for (uint32_t step = 0; step < gone.size(); ++step)
+            for (const auto item : gone[step]) dies[item] = step;
+        for (size_t step = 0; step < copies.size(); ++step)
+            for (const auto copy : copies[step])
+                if (const auto end = dies[bornGeometry[step][rng() % bornGeometry[step].size()]]; end != kStays) gone[end].push_back(copy);
+    }
     const double begin = times[0] - 1;
     for (size_t step = 0; step < times.size(); ++step) {
         auto &in = came[step], &out = gone[step];
@@ -130,12 +244,15 @@ Workload Load(const Options& options) {
         std::shuffle(out.begin(), out.end(), rng);
         const double from = step ? times[step - 1] : begin, to = times[step];
         const size_t count = in.size() + out.size();
+        const size_t early = out.size() - static_cast<size_t>((std::max)(options.freesLast, 0.0) * static_cast<double>(out.size()));
         for (size_t a = 0, b = 0; a + b < count;) {
-            const bool free = rng() % (count - a - b) < out.size() - a;
+            const size_t frees = a < early ? early - a : 0, allocations = in.size() - b;
+            const bool free = !allocations || (frees && (options.freesLast < 0 || rng() % (frees + allocations) < frees));
             const uint32_t item = free ? out[a++] : in[b++];
-            if (work.items[item].geometry) work.events.push_back({item, free, (from + (to - from) * static_cast<double>(a + b) / static_cast<double>(count) - begin) / options.speed});
+            work.events.push_back({item, free, (from + (to - from) * static_cast<double>(a + b) / static_cast<double>(count) - begin) / options.speed});
         }
     }
+    work.begin = begin * 1000;
     work.end = (times.back() - begin) / options.speed;
     return work;
 }
@@ -322,6 +439,31 @@ private:
     std::jthread m_thread;
 };
 
+// The allocator's video memory blocks by what they are for. The windows' pool isn't a memory group, so the blocks are visited.
+struct Blocks {
+    struct Pool {
+        uint64_t blocks = 0, committed = 0, used = 0, allocations = 0;
+    } shared, windows, geometry;
+    static Blocks Read() {
+        struct Context {
+            Blocks blocks;
+            const rhi::ma::Pool* geometry = nullptr;
+        } context;
+        auto& devices = org::DeviceManager::GetInstance();
+        context.geometry = devices.FindMemoryGroupPool(org::MemoryGroup::Geometry, rhi::HeapType::DeviceLocal);
+        devices.GetAllocator()->VisitBlocks(rhi::MemorySegmentGroup::Local, [](void* to, const rhi::ma::BlockVisit& block, const rhi::ma::BlockAllocationVisit*, uint32_t count) {
+            auto& into = *static_cast<Context*>(to);
+            auto* pool = block.spillPool ? &into.blocks.windows : !block.pool ? &into.blocks.shared : block.pool == into.geometry ? &into.blocks.geometry : nullptr;
+            if (!pool) return;
+            ++pool->blocks;
+            pool->committed += block.size;
+            pool->used += block.usedBytes;
+            pool->allocations += count;
+        }, &context);
+        return context.blocks;
+    }
+};
+
 struct Figures {
     std::vector<double> values;
     void Print(const char* name) {
@@ -366,12 +508,25 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     if (options.stress) service.SetStress(options.moves);
     std::shared_ptr<SteadySource> steady;
     if (options.steady) service.AddSource(steady = std::make_shared<SteadySource>(options.moves));
-    if (options.mover || options.steady || options.stress) {
+    const bool moving = options.mover || options.steady || options.stress;
+    const bool windows = std::ranges::any_of(work.items, [](const Item& item) { return item.kind == 'w'; });
+    if (moving || windows) {
         org::relocation::MoverSettings settings;
-        settings.shared.on = settings.spill.on = false;
-        settings.geometry.maxMovesPerBatch = options.moves;
+        settings.spill.on = windows;
+        settings.spill.moveBuffers = true;  // the windows are buffers here
+        settings.shared.on = moving && options.shared;
+        settings.shared.moveBuffers = true;
+        settings.geometry.on = moving && !options.shared;
+        settings.shared.maxMovesPerBatch = settings.geometry.maxMovesPerBatch = options.moves;
         mover.Start(settings);
     }
+    Retired retired;
+    uint64_t windowMoves = 0, noRef = 0, buffers = 0, buffersPeak = 0;
+    std::FILE* series = options.series.empty() ? nullptr : std::fopen(options.series.c_str(), "w");
+    if (series) std::fprintf(series, "# ms of the trace, then blocks, committed, used MB and allocations of the shared blocks, the windows' and geometry's; geometry moves, window moves\n");
+    double nextSample = 0;
+    Blocks atLoad;
+    double settled = 0;
 
     // New buffers are written on the submission thread, and sealed at the first frame that finds them written.
     struct Upload {
@@ -390,27 +545,43 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     rhi::ma::Statistics pool{};
     const auto head = service.Journal().Head();
     auto lastHead = head;
+    uint64_t lastGeometryMoves = 0;
     auto lastMove = Clock::time_point{};
     (void)service.TakeCommitTimings();
     const auto start = Clock::now();
-    const double settle = options.trace.empty() ? 4.0 : 30.0;
+    const double settle = options.trace.empty() ? 4.0 : options.settle;
     for (double now = 0; now < work.end + settle; now = Milliseconds(start) / 1000) {
         const auto frameStart = Clock::now();
         auto upload = std::make_shared<Upload>();
         for (size_t most = 4096; most && next < work.events.size() && work.events[next].at <= now; ++next, --most) {
             auto& item = work.items[work.events[next].item];
             if (work.events[next].gone) {
-                live -= item.bytes;
+                if (item.buffer) live -= item.bytes, --buffers;
                 item.buffer.reset();
+                if (item.memory) retired.Add(std::move(item.memory));
+                if (item.window) item.window->Retire();
+                item.window.reset();
+                continue;
+            }
+            if (item.kind == 'w') {
+                item.window = Window::Make(device, item.bytes, retired, windowMoves);
+                continue;
+            }
+            if (item.kind == 'o') {
+                // Only its place counts, so no resource is made in it.
+                rhi::ma::AllocationPtr allocation;
+                ENSURE(org::DeviceManager::GetInstance().GetAllocator()->AllocateMemory({}, {.offset = 0, .alignment = item.alignment, .sizeInBytes = item.bytes}, allocation) == rhi::Result::Ok);
+                item.memory = std::make_shared<org::memory::AllocatedResource>(std::move(allocation));
                 continue;
             }
             live += item.bytes;
+            buffersPeak = (std::max)(buffersPeak, ++buffers);
             item.buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, item.bytes);
-            item.buffer->SetMemoryGroup(org::MemoryGroup::Geometry);
+            if (!options.shared) item.buffer->SetMemoryGroup(org::MemoryGroup::Geometry);
             item.buffer->SetName("geometry " + std::to_string(work.events[next].item));
             item.buffer->Materialize();
             // Shaders find it by a bindless index, as they find geometry. A moved buffer gets another pair.
-            (void)device.GetBufferViewRef({item.buffer->GetAPIResource().GetHandle(), 0});
+            noRef += !device.GetBufferViewRef({item.buffer->GetAPIResource().GetHandle(), 0});
             item.buffer->NoteRelocationOwner();
             item.buffer->SetRelocationClass(org::relocation::Class::Written);
             upload->items.push_back(work.events[next].item);
@@ -440,7 +611,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         }
         while (!uploads.empty() && uploads.front()->done.load(std::memory_order_acquire)) {
             for (const auto& buffer : uploads.front()->buffers) {
-                buffer->SetRelocationClass(org::relocation::Class::ReadOnly);
+                buffer->SetRelocationClass(moving ? org::relocation::Class::ReadOnly : org::relocation::Class::Pinned);
                 if (steady) steady->Add(buffer);
             }
             uploads.pop_front();
@@ -457,6 +628,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         const auto sealStart = Clock::now();
         host.SealSubmitted();
         const double seal = Milliseconds(sealStart);
+        const auto geometryMoves = service.Journal().Head() - head - windowMoves;
         boundary.values.push_back(seal);
         if (const auto moved = service.Journal().Head(); moved != lastHead) {
             boundaryMoving.values.push_back(seal);
@@ -464,6 +636,9 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
             lastMove = Clock::now();
             lastHead = moved;
         }
+        if (geometryMoves != lastGeometryMoves) settled = now - work.end;
+        lastGeometryMoves = geometryMoves;
+        retired.Next();
         ++frame;
         // Two frames ahead of the presents, as an application's latency limit keeps it. The submission thread always has work.
         while (presented.load(std::memory_order_acquire) + 2 < frame) std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -471,6 +646,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         runtime->WakeDeleter();
         (void)org::memory::MemoryGroupStatistics(org::MemoryGroup::Geometry, pool);
         peak = (std::max)(peak, pool.blockBytes);
+        if (now >= work.end && !atLoad.shared.blocks) atLoad = Blocks::Read();
         if (now < work.end) {
             committedSum += static_cast<double>(pool.blockBytes);
             usedSum += static_cast<double>(pool.allocationBytes);
@@ -480,7 +656,17 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
         frames.values.push_back(Milliseconds(frameStart));
+        if (series && now >= nextSample) {
+            nextSample = now + 0.5;
+            const auto blocks = Blocks::Read();
+            std::fprintf(series, "%.0f", work.begin + now * options.speed * 1000);
+            for (const auto& part : {blocks.shared, blocks.windows, blocks.geometry})
+                std::fprintf(series, "  %llu %.1f %.1f %llu", part.blocks, static_cast<double>(part.committed) / 1048576.0, static_cast<double>(part.used) / 1048576.0, part.allocations);
+            std::fprintf(series, "  %llu %llu\n", geometryMoves, windowMoves);
+        }
     }
+    if (series) std::fclose(series);
+    const auto atEnd = Blocks::Read();
     const auto timings = service.TakeCommitTimings();
     const auto moves = service.Journal().Head() - head;
     service.SetStress(0);
@@ -516,6 +702,18 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     std::printf("  geometry pool: committed %.0f MB on average (%.0f MB free in it), at most %.0f, %.0f when the last load is done, %.0f now (%.0f used); %llu moves\n",
         megabytes(committedSum / static_cast<double>(samples)), megabytes((committedSum - usedSum) / static_cast<double>(samples)), megabytes(static_cast<double>(peak)),
         megabytes(static_cast<double>(committedAtLoad)), megabytes(static_cast<double>(pool.blockBytes)), megabytes(static_cast<double>(pool.allocationBytes)), moves);
+
+    const auto poolLine = [&](const char* when, const Blocks& blocks) {
+        std::printf("  %s:", when);
+        for (const auto& [name, pool] : {std::pair{"shared", blocks.shared}, {"windows", blocks.windows}, {"geometry", blocks.geometry}})
+            std::printf(" %s %llu blocks, %.0f MB, %.0f used;", name, pool.blocks, megabytes(static_cast<double>(pool.committed)), megabytes(static_cast<double>(pool.used)));
+        const double committed = static_cast<double>(blocks.shared.committed + blocks.windows.committed + blocks.geometry.committed);
+        const double used = static_cast<double>(blocks.shared.used + blocks.windows.used + blocks.geometry.used);
+        std::printf(" all %.0f MB, %.0f used, %.0f slack\n", megabytes(committed), megabytes(used), megabytes(committed - used));
+    };
+    poolLine("when the last load is done", atLoad);
+    poolLine("at the end", atEnd);
+    std::printf("  %llu geometry moves, the last %.1f s after the last load; %llu window moves; at most %llu geometry buffers; %llu got no view slots\n", moves - windowMoves, settled, windowMoves, buffersPeak, noRef);
 
     // Every buffer left still holds its piece of the pattern.
     CHECK(device.WaitIdle() == rhi::Result::Ok);
@@ -562,6 +760,7 @@ int Run(const Options& options, rhi::Device device, const std::shared_ptr<org::R
     steady.reset();
     work.items.clear();
     (void)device.WaitIdle();
+    retired.items.clear();
     host.SetAsyncEpochs({});
     host.DestroyGraph();
     CHECK(checked && !wrong);
@@ -586,6 +785,11 @@ int main(int argc, char** argv) {
             else if (name == "--backend") options.d3d12 = !std::strcmp(value, "d3d12");
             else if (name == "--seed") options.seed = static_cast<uint32_t>(std::atoi(value));
             else if (name == "--speed") options.speed = std::atof(value);
+            else if (name == "--layout") options.shared = !std::strcmp(value, "shared");
+            else if (name == "--lives") options.mixedLives = !std::strcmp(value, "mixed");
+            else if (name == "--order") options.freesLast = !std::strcmp(value, "game") ? kFreesLast : !std::strcmp(value, "frees") ? -1.0 : !std::strcmp(value, "allocs") ? 1.0 : std::atof(value) / 100.0;
+            else if (name == "--settle") options.settle = std::atof(value);
+            else if (name == "--series") options.series = value;
             else {
                 std::fprintf(stderr, "unknown option %s\n", argv[i]);
                 return 1;
