@@ -25,7 +25,8 @@ GpuBufferBacking::GpuBufferBacking(
     const bool shared,
     const rhi::ResourceFlags extraFlags,
     const MemoryGroup group,
-    const bool compaction) {
+    const bool compaction,
+    const bool ownMemory) {
     m_accessType = accessType;
     if (aliasPlacement && !aliasPlacement->heap) throw std::invalid_argument("Missing alias heap owner");
 
@@ -108,6 +109,7 @@ GpuBufferBacking::GpuBufferBacking(
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 			allocationDesc.extraHeapFlags = rhi::HeapFlags::Shared;
 		}
+        if (ownMemory) allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
         if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
         BT_ZONE_SCOPE("GpuBufferBacking::CreateResource");
         BT_ZONE_VALUE(static_cast<int64_t>(bufferSize));

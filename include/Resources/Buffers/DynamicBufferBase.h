@@ -185,6 +185,9 @@ public:
      * Default allocations and never moves. Alias placements and shared buffers ignore it.
      */
     void SetMemoryGroup(MemoryGroup group) noexcept { m_memoryGroup = group; }
+    // The buffer's backings are memory allocations of their own, in no block. Call it before Materialize. For a few large buffers
+    // whose memory should go back as soon as they go.
+    void SetOwnMemory(bool own) noexcept { m_ownMemory = own; }
     /**
      * @brief The group SetMemoryGroup chose. Unset, it is Mapped for a buffer on a host-visible heap (Upload, Readback, GPUUpload),
      * which the CPU maps and which therefore never moves, and Default otherwise.
@@ -290,6 +293,7 @@ protected:
     rhi::ResourceFlags m_extraResourceFlags = rhi::RF_None;
     std::optional<rhi::ResidencyPriority> m_residencyPriority;
     MemoryGroup m_memoryGroup = MemoryGroup::Default;
+    bool m_ownMemory = false;
 
 private:
     // Two graphs that share a buffer may materialize it at the same time (RenderGraph::Impl::MaterializeUnmaterializedResources).

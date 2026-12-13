@@ -590,7 +590,9 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
             nullptr,
             false,
             BackingResourceFlags(),
-            GetMemoryGroup());
+            GetMemoryGroup(),
+            false,
+            m_ownMemory);
         if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(m_dataBuffer->m_bufferAllocation, *m_residencyPriority);
     }
 
@@ -623,9 +625,10 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compact
     const auto group = GetMemoryGroup();
     const auto residencyPriority = m_residencyPriority;
     const auto named = name;
+    const bool ownMemory = m_ownMemory;
     lock.unlock();
     auto backing = GpuBufferBacking::CreateUnique(lifetime, accessType, size, GetGlobalResourceID(), unorderedAccess, nullptr, false, flags,
-        group, compaction);
+        group, compaction, ownMemory);
     if (residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *residencyPriority);
     // Named here, so the switch has no name to set (Buffer::OnSetName).
     if (!named.empty()) backing->SetName(named.c_str());
