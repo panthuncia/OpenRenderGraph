@@ -68,6 +68,8 @@ public:
 	// The backing's own allocation. Null for a buffer placed in an alias heap.
 	rhi::ma::Allocation* GetAllocation() noexcept { return m_bufferAllocation.GetAllocation(); }
 	void SetName(const char* name);
+	// Whether SetName gave it this name. Naming costs about a microsecond, and a new backing is named before it is switched in.
+	bool NamedAs(std::string_view name) const noexcept { return name.empty() ? !m_nameHash : m_nameHash == std::hash<std::string_view>{}(name); }
 	// Debug helper: dumps any live buffers that haven't been destroyed yet.
 	static unsigned int DumpLiveBuffers();
 
@@ -90,6 +92,7 @@ private:
 	uint64_t m_aliasOffset = 0;
 	uint64_t m_aliasSize = 0;
 	MemoryGroup m_memoryGroup = MemoryGroup::Default;
+	size_t m_nameHash = 0;
 
 public:
 	std::shared_ptr<const AliasHeapGeneration> GetAliasHeap() const { return m_aliasHeap; }

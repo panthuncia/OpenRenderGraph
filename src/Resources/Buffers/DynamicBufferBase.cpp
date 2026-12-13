@@ -625,6 +625,8 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compact
         GetMemoryGroup(),
         compaction);
     if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *m_residencyPriority);
+    // Named here, so the switch has no name to set (Buffer::OnSetName).
+    if (!name.empty()) backing->SetName(name.c_str());
     return backing;
 }
 

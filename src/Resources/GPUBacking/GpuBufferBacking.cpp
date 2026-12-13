@@ -156,6 +156,7 @@ void GpuBufferBacking::SetName(const char* name)
 {
 	m_bufferAllocation.ApplyComponentBundle(EntityComponentBundle().Set<MemoryStatisticsComponents::ResourceName>({ name }));
 	m_bufferAllocation.GetResource().SetName(name);
+	m_nameHash = std::hash<std::string_view>{}(name);
     UpdateLiveAllocName(name);
 }
 
