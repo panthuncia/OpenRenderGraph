@@ -508,6 +508,17 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
         released(now), released(ifWritten), released(ifKeptLetGo), released(ifIdleTrimmed), released(ifAll), released(empty)));
     if (unknownBytes || oldestLeftSeconds > 0)
         lines.push_back(fmt::format("left behind: the oldest {:.1f} s ago; {:.1f} MB have a keeper nobody named", oldestLeftSeconds, Megabytes(unknownBytes)));
+    for (size_t reason = 0; reason < static_cast<size_t>(HoldReason::Count); ++reason) {
+        uint32_t count = 0;
+        uint64_t held = 0;
+        for (const auto& block : blocks)
+            for (const auto& resident : block.residents)
+                if (resident.holds[reason]) {
+                    ++count;
+                    held += resident.size;
+                }
+        if (count) lines.push_back(fmt::format("held by {}: {} allocations, {:.1f} MB", HoldReasonName(static_cast<HoldReason>(reason)), count, Megabytes(held)));
+    }
     for (const auto& entry : pending)
         lines.push_back(fmt::format("the GPU has not finished: {} at {} of {}", entry.queue, entry.completed, entry.submitted));
     for (const auto& failed : failedPlacements) {

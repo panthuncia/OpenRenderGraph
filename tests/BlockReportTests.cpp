@@ -138,6 +138,7 @@ int TestKinds() {
     CHECK(report.blocks[4].now == Fate::NoHole && report.failedPlacements.size() == 1 && report.failedPlacements[0].largestHole == 0);
     CHECK(report.now.blocks == 1 && report.ifIdleTrimmed.blocks == 2 && report.blocks[1].now == Fate::Blocked);
     CHECK(report.Says("'cache0' (cache) 30.00 MB idle in a pool by the window pool"));
+    CHECK(report.Says("held by upload: 1 allocations, 5.0 MB"));
     return 0;
 }
 
