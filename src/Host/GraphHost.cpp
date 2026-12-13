@@ -27,6 +27,7 @@
 #include "Render/PassExecutionContext.h"
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/RenderGraph/PersistentAliasArena.h"
+#include "Render/Runtime/Deleter.h"
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
 #include "OpenRenderGraph/ThreadIdentity.h"
@@ -682,6 +683,9 @@ GraphHost::~GraphHost() {
 	// Memory kept for the relocation poison goes while the device is alive. Its fills are waited for.
 	relocation::Service::Get().ReleasePoisoned();
 	DestroyGraph();
+	// Replaced graphs handed to the deleter hold the runtime, and nothing wakes the deleter once frames stop: left there, they
+	// would keep the runtime and its uploader thread running on a device its owner destroys.
+	runtime::Deleter::Shared()->Drain();
 	// Its steps stop here. Graphs still alive hold it weakly and publish nothing more.
 	m_impl->m_framePlacement.reset();
 	// The host's queue timelines go last: what was submitted on them completes first, and the runtime's ledgers stop waiting on them.

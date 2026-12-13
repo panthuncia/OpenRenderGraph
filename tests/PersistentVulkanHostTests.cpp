@@ -2826,6 +2826,8 @@ static int Run(int argc, char** argv) {
 						host.SubmitEpoch(0, upload);
 						auto execution = host.TakeExternalExecution();
 						REQUIRE(execution && execute(*execution), "a timed external execution");
+						// The executor records its command buffers again at the next execution.
+						REQUIRE(device->WaitIdle() == rhi::Result::Ok, "a timed execution completes");
 					}
 					REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, value), "the timed executions write and copy");
 					// Completions are read on the host's thread. Wait until both passes are read, or until one second passes.
@@ -3031,6 +3033,8 @@ static int Run(int argc, char** argv) {
 		}
 	}
 
+	// A runtime that something still holds keeps its threads running on the device destroyed below.
+	REQUIRE(!org::Runtime::Current(), "nothing holds the runtime once its hosts are gone");
 	REQUIRE(vkDeviceWaitIdle(host.device) == VK_SUCCESS, "host device survives ORG and BasicRHI shutdown");
 	DestroyHostBuffer(host, first);
 	DestroyHostBuffer(host, second);
