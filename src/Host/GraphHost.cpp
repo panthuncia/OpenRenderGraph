@@ -2318,8 +2318,8 @@ size_t GraphHost::Impl::CommitRelocationsNow() {
 			// Every registered queue's latest submission (the uploader's queue included, which no graph slot names), but not the
 			// graphics queue's own: the batch runs after it anyway. Only queue progress: a host timeline's value may not be
 			// submitted yet.
-			const auto graphics = queues.GetQueue(queues.FindGraphicsSlot()).Progress().timeline;
-			context.fencePoints = [this, graphics] {
+			context.fencePoints = [this, queue = queues.GetQueue(queues.FindGraphicsSlot())] {
+				const auto graphics = queue.Progress().timeline;
 				std::vector<rhi::TimelinePoint> points;
 				for (const auto& point : m_desc.runtime->Frontier()) {
 					if (!point.source || std::string_view(point.source) != "queue" || !point.timeline.IsValid()) continue;
