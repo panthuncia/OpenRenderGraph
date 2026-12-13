@@ -180,7 +180,7 @@ int TestPageReuseAndCancel(Harness& h) {
     CHECK(after.pagesCreated - before.pagesCreated <= 2);
     CHECK(after.copiesSubmitted - before.copiesSubmitted == 3 * 64);
 
-    // Cancel before the submitter claims it: never submitted.
+    // Cancel before the submitter claims it: never submitted. Cancelled after the claim, the copy still goes out with its batch.
     auto cancelled = h.service.QueueBufferUpload(segment, kBytes,
         org::WorkerOwnedDestination{ destination, org::WorkerOwnedDestination::Ownership::PooledBackingLease }, 0);
     CHECK(cancelled);
@@ -188,7 +188,7 @@ int TestPageReuseAndCancel(Harness& h) {
     CHECK(h.service.WaitIdle(5000));
     const auto final = h.service.GetStats();
     if (cancelledEarly) {
-        CHECK(final.copiesCancelled >= after.copiesCancelled + 1);
+        CHECK(final.copiesCancelled + final.copiesSubmitted == after.copiesCancelled + after.copiesSubmitted + 1);
     }
     CHECK(cancelled->state.load() == org::TrackedUploadTicketState::Cancelled ||
         cancelled->state.load() == org::TrackedUploadTicketState::Completed);
