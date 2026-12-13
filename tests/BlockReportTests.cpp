@@ -84,7 +84,7 @@ int TestBothCauses() {
     CHECK(report.ifKeptLetGo.blocks == 1 && report.ifWritten.blocks == 0 && report.ifAll.blocks == 2);
     CHECK(report.unknownBytes == 4 * MiB && report.oldestLeftSeconds == 15);
     CHECK(report.Says("'window0' (window, 8.00 MB) fits nowhere: the largest hole elsewhere is 4.00 MB"));
-    CHECK(report.Says("'history1' (history) 4.00 MB left behind, still kept by epoch 3's kept recordings (not run for 900 frames), 2 nobody named"));
+    CHECK(report.Says("'history1' (history) 4.00 MB left behind, still kept by epoch 3's kept recordings (not run for 900 frames), 2 nobody named, for 15.0 s"));
     return 0;
 }
 
@@ -108,6 +108,8 @@ int TestFamilies() {
     // Alone, the histories empty the first block. The second needs the geometry too.
     CHECK(report.Of("history").releasedIfWritten == 1 && report.Of("history").releasedIfWrittenBytes == 64 * MiB);
     CHECK(report.Of("geometry").releasedIfWritten == 0 && report.Of("streamed").releasedIfWritten == 0);
+    // The pinned targets are alone in their block, and the first one has room for them.
+    CHECK(report.Of("targets").releasedIfPinned == 1 && report.Of("targets").releasedIfPinnedBytes == 64 * MiB && report.Of("history").releasedIfPinned == 0);
     CHECK(report.ifWritten.blocks == 3 && report.blocks[2].ifWritten != Fate::Released);
     CHECK(report.Of("geometry").blocks == 2 && report.Of("geometry").bytes == 22 * MiB);
     CHECK(report.ifAll.blocks == 3);  // 73 MiB need two

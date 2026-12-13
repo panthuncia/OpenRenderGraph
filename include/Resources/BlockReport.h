@@ -124,6 +124,9 @@ struct BlockReport {
         // The blocks released besides today's if what it has Written could move, and nothing else.
         uint32_t releasedIfWritten = 0;
         uint64_t releasedIfWrittenBytes = 0;
+        // The same for what it has Pinned.
+        uint32_t releasedIfPinned = 0;
+        uint64_t releasedIfPinnedBytes = 0;
     };
     struct Released {
         uint32_t blocks = 0;

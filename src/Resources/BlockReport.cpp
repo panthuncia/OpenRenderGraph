@@ -463,22 +463,28 @@ void PlanReleases(BlockReport& report) {
         add(report.ifIdleTrimmed, besides(Stays::Idle, Leaves::Freed).released);
         add(report.ifAll, all.released);
         report.failedPlacements.insert(report.failedPlacements.end(), now.failed.begin(), now.failed.end());
-        std::vector<uint8_t> writes(report.families.size(), 0);
+        std::vector<uint8_t> writes(report.families.size(), 0), pins(report.families.size(), 0);
         for (const auto b : blocks) {
             report.blocks[b].now = now.fates[b];
             report.blocks[b].ifWritten = written.fates[b];
-            for (const auto& resident : report.blocks[b].residents)
+            for (const auto& resident : report.blocks[b].residents) {
                 if (resident.stays == Stays::Written) writes[resident.family] = 1;
+                if (resident.stays == Stays::Pinned) pins[resident.family] = 1;
+            }
         }
-        for (uint32_t f = 0; f < writes.size(); ++f) {
-            if (!writes[f]) continue;
+        const auto alone = [&](uint32_t f, Stays what, uint32_t& released, uint64_t& bytes) {
             const auto plan = PlanWith(report, blocks, [&](const BlockReport::Resident& resident) {
-                return resident.stays == Stays::Written && resident.family == f ? Leaves::Moves : Today(resident);
+                return resident.stays == what && resident.family == f ? Leaves::Moves : Today(resident);
             });
             // It may release fewer: a block chosen now can take the holes that two others needed.
-            if (plan.released.bytes <= now.released.bytes) continue;
-            report.families[f].releasedIfWrittenBytes += plan.released.bytes - now.released.bytes;
-            report.families[f].releasedIfWritten += plan.released.blocks - (std::min)(now.released.blocks, plan.released.blocks);
+            if (plan.released.bytes <= now.released.bytes) return;
+            bytes += plan.released.bytes - now.released.bytes;
+            released += plan.released.blocks - (std::min)(now.released.blocks, plan.released.blocks);
+        };
+        for (uint32_t f = 0; f < writes.size(); ++f) {
+            auto& family = report.families[f];
+            if (writes[f]) alone(f, Stays::Written, family.releasedIfWritten, family.releasedIfWrittenBytes);
+            if (pins[f]) alone(f, Stays::Pinned, family.releasedIfPinned, family.releasedIfPinnedBytes);
         }
     }
     report.planMilliseconds = MillisecondsSince(start);
@@ -521,6 +527,8 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
             if (family->bytesBy[i]) by += fmt::format("{}{} {:.1f}", by.empty() ? "" : ", ", StaysName(static_cast<Stays>(i)), Megabytes(family->bytesBy[i]));
         lines.push_back(fmt::format("family '{}': {:.1f} MB in {} blocks ({}); if its written ones could move: {} more blocks, {:.0f} MB", family->name,
             Megabytes(family->bytes), family->blocks, by, family->releasedIfWritten, Megabytes(family->releasedIfWrittenBytes)));
+        if (family->releasedIfPinned)
+            lines.back() += fmt::format("; if its pinned ones could: {} more blocks, {:.0f} MB", family->releasedIfPinned, Megabytes(family->releasedIfPinnedBytes));
     }
     size_t listed = 0, unlisted = 0;
     for (size_t b = 0; b < blocks.size(); ++b) {
@@ -550,6 +558,7 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
                 if (resident.holds[reason]) name(HoldReasonName(static_cast<HoldReason>(reason)));
             if (resident.unknownKeepers) name(fmt::format("{} nobody named", resident.unknownKeepers));
             line += by;
+            if (resident.leftSeconds > 0) line += fmt::format(", for {:.1f} s", resident.leftSeconds);
             if (resident.resourceHeld) line += fmt::format(" (its resource is held {} times)", resident.resourceHeld);
         }
         if (staying.size() > kNamed) line += fmt::format("; {} more", staying.size() - kNamed);
