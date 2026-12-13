@@ -93,6 +93,7 @@ add_library(OpenRenderGraph STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/DeviceTable.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/EpochRecordings.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphHost.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/HostAccess.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/FramePlacement.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/JobGraph.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphInstance.cpp"

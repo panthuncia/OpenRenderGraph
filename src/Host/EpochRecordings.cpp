@@ -1,5 +1,7 @@
 #include "OpenRenderGraph/EpochRecordings.h"
 
+#include "OpenRenderGraph/Host/GraphHostClass.h"
+
 #include <atomic>
 #include <exception>
 #include <format>
@@ -13,12 +15,12 @@ namespace org::epoch_recordings {
 		std::atomic<std::uint64_t> dropped{0};
 	}
 
-	Result ResultOf(std::shared_ptr<const GraphHost::EpochRecording> a_recording, std::exception_ptr a_error, std::uint64_t a_buildGeneration) {
+	Result ResultOf(std::shared_ptr<const EpochRecording> a_recording, std::exception_ptr a_error, std::uint64_t a_buildGeneration) {
 		Result result;
 		if (a_error) {
 			try {
 				std::rethrow_exception(a_error);
-			} catch (const GraphHost::EpochRecordingDropped& e) {
+			} catch (const EpochRecordingDropped& e) {
 				result.outcome = Outcome::Dropped;
 				result.error = e.what();
 			} catch (const std::exception& e) {
@@ -45,7 +47,7 @@ namespace org::epoch_recordings {
 		std::uint64_t a_buildGeneration, std::uint32_t a_copy, Done a_done) {
 		const bool posted = a_host.RequestEpochRecording(
 			a_epoch, std::move(a_hostData),
-			[done = std::move(a_done), a_buildGeneration](std::shared_ptr<const GraphHost::EpochRecording> a_recording, std::exception_ptr a_error) {
+			[done = std::move(a_done), a_buildGeneration](std::shared_ptr<const EpochRecording> a_recording, std::exception_ptr a_error) {
 				Result result = ResultOf(std::move(a_recording), std::move(a_error), a_buildGeneration);
 				// A failure is not counted. It is the caller's to report.
 				if (result.outcome == Outcome::Ready)

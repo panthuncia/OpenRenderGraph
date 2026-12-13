@@ -1,0 +1,356 @@
+#pragma once
+
+// GraphHost's state and what works on it. Private to GraphHost.cpp.
+
+#include "OpenRenderGraph/GraphHost.h"
+
+namespace org {
+
+class FramePlacement;
+
+struct GraphHost::Impl {
+	Impl(GraphHost& host, Desc desc);
+	~Impl();
+	Impl(const Impl&) = delete;
+	Impl& operator=(const Impl&) = delete;
+
+	// The host this is the state of.
+	GraphHost& m_host;
+
+	// One epoch's graph (the only one, of every pass, without epochs).
+	struct Instance {
+		uint32_t epoch = UINT32_MAX;  // persistent::AllEpochs without epochs
+		std::unique_ptr<RenderGraph> graph;
+		bool rebuildRequested = true;
+		// Why the rebuild was requested (RequestRebuild's reasons, each with its count), logged with the build and cleared by it.
+		std::vector<std::pair<std::string, uint32_t>> rebuildReasons;
+		uint64_t buildGeneration = 0;  // BuildGeneration(epoch)
+		// Its graph failed to build (with none to keep) or to prepare: it runs nothing until a build of it succeeds (EpochFailed).
+		bool failed = false;
+		std::string failure;
+		// Read by BuildEpochGraph on any thread. requests counts rebuild requests (MarkRebuild). configuration counts changes to
+		// what the epoch's graph is built from (its extensions, whether its epoch is external), moved under m_configMutex.
+		std::shared_ptr<std::atomic<uint64_t>> requests = std::make_shared<std::atomic<uint64_t>>(0);
+		std::shared_ptr<std::atomic<uint64_t>> configuration = std::make_shared<std::atomic<uint64_t>>(0);
+		uint64_t attachedSerial = 0;  // the build serial of the graph it runs (AttachEpochGraph refuses older ones)
+		// StageEpochGraph: the graph staged for the epoch and the generation it takes at its attach. lastGeneration is the highest
+		// generation given out, attached or staged, so every build's generation is new.
+		std::unique_ptr<EpochGraph> staged;
+		uint64_t stagedGeneration = 0;
+		uint64_t lastGeneration = 0;
+	};
+	// Owner thread, the host's thread holding or stopped: retires the instance's staged graph and clears the host thread's view of it.
+	void RetireStaged(size_t index);
+	// Owner thread, the instance not in the host's thread's hands: swaps its staged graph in, with the recordings made on it.
+	bool SwapStagedIn(size_t index);
+	// Owner thread, without async epochs: the attached graph places the transients its detached build left to its first
+	// preparation (RenderGraph::PlaceDeferredAliasesNow). A failure marks the epoch failed, as a failed preparation does.
+	void PlaceAttachedAliases(size_t index);
+	// Owner thread: publishes what the instance's attached and staged graphs declare, for EpochsDeclaring, and their build
+	// generations, for BuildsOf. Every change of either graph calls it.
+	void PublishDeclared(size_t index);
+	// Owner thread: publishes the instance's attached and staged generations (BuildsOf).
+	void PublishBuilds(size_t index) noexcept;
+	// BuildsOf's pair per instance (index as m_instances), behind a sequence count. The owner writes it alone: the count is odd
+	// while it writes. A reader takes the pair when the count is even and the same before and after.
+	struct BuildsCell {
+		std::atomic<uint64_t> sequence{0};
+		std::atomic<uint64_t> attached{0};
+		std::atomic<uint64_t> staged{0};
+	};
+	std::unique_ptr<BuildsCell[]> m_builds;  // made with the instances, never resized
+	// Owner-thread check (ORG_THREAD_CHECKS in GraphHost.cpp; otherwise it does nothing): a call from a thread that does not own the
+	// host is logged and aborts. The first call claims an unowned host.
+	void CheckOwner(const char* api) const noexcept;
+	// An attach inside a hold of the host's thread would swap a graph its thread still runs (it was not detached): it throws.
+	void CheckNotHolding(const char* api) const;
+	mutable std::atomic<std::thread::id> m_ownerThread{};  // SetOwnerThread's, or the first checked call's; none before
+	// Counts a refusal and returns it as an AttachResult.
+	AttachResult Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept;
+	// EpochsDeclaring's view, per instance (index as m_instances). Written on the owner thread under the mutex.
+	struct DeclaredGraphs {
+		std::shared_ptr<const RenderGraph::DeclaredVersions> attached, staged;
+	};
+	mutable std::mutex m_declaredMutex;
+	std::vector<DeclaredGraphs> m_declared;
+	// AttachStatsTotal's counters.
+	std::atomic<uint64_t> m_attachCount{0}, m_stageCount{0}, m_setAttachCount{0};
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(AttachRefusal::Count)> m_refusalCounts{};
+	// A graph an epoch's rebuild replaced, released once the work it submitted is done and its CPU work drained.
+	struct RetiredGraph {
+		std::unique_ptr<RenderGraph> graph;
+		GpuPoint done;
+		uint32_t epoch = UINT32_MAX;
+		std::chrono::steady_clock::time_point retired = std::chrono::steady_clock::now();
+		bool reported = false;  // a long drain was logged
+	};
+	// Retires a graph an attach replaced, or a staged graph never attached. Never blocks (RenderGraph::CancelFrameProduction).
+	void RetireGraph(std::unique_ptr<RenderGraph> graph, GpuPoint done, uint32_t epoch);
+	static constexpr size_t kNoInstance = ~size_t{0};
+	size_t InstanceOf(uint32_t epoch) const noexcept;
+	// The first graph built, null with none: what the runtime's services are reached through on the owner thread.
+	RenderGraph* AnyGraph() const noexcept;
+	// The epoch's graph is to be built before an execution or submission: there is none, or a rebuild was requested without
+	// explicit builds.
+	// An epoch whose build failed waits for a rebuild request: it is not built again every frame.
+	bool BuildDue(size_t index) const noexcept {
+		const auto& instance = m_instances[index];
+		return (!instance.graph && !instance.failed) || (instance.rebuildRequested && !m_explicitBuilds);
+	}
+	bool AnyBuildDue() const noexcept;
+	// Owner thread, the instance not in the host's thread's hands (async epochs stopped, or the host's thread holding): builds its graph
+	// anew. The one it replaces goes to the retired graphs once the new one is built. False when the build failed: the old graph is
+	// kept (or there is none), the failure is reported (PollEpochFailures), and nothing is thrown. Host-wide errors still throw.
+	bool BuildInstance(size_t index);
+	// What a build of one instance is made from, taken under m_configMutex (any thread).
+	struct BuildInputs;
+	BuildInputs SnapshotBuildInputs(size_t index);
+	// Any thread: makes the instance's graph from a snapshot, through Setup. With detached it also runs the first build
+	// (RenderGraph::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
+	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads);
+	// Owner thread, the instance not in the host's thread's hands: the graph replaces the instance's. The old one is retired by
+	// the work submitted so far.
+	void InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, uint64_t generation = 0);
+	// Owner thread: whether the instance runs nothing (its own failure, or its async epoch's).
+	bool InstanceFailed(size_t index) const noexcept;
+	// Any thread: queues a failure for PollEpochFailures.
+	void ReportEpochFailure(EpochFailure failure);
+	struct Async;
+	// Host thread: the async epoch's preparation failed. It runs nothing until its instance is built again.
+	void FailAsyncEpoch(Async& state, uint32_t epochIndex, std::string error);
+	// Owner thread: builds every instance BuildDue names (all: every one requested, explicit builds or not).
+	bool BuildDueInstances(bool all);
+	// Releases the retired graphs whose GPU and CPU work is done (all: waits for the rest). With async epochs (not all) it only
+	// hands them to the host's thread (Async::Message::Kind::Release), and never blocks.
+	void ReleaseRetiredGraphs(bool all);
+	// Host-owned queue timelines, made at the first build: graphics, compute, copy.
+	void EnsureTimelines();
+
+	Desc m_desc;
+	rhi::Device m_device;
+	struct Registered {
+		std::string id;
+		ExtensionFactory factory;
+		std::vector<uint32_t> epochs;  // AddExtension's: empty for every graph
+	};
+	// Whether the extension is made into the epoch's graph (Registered::epochs).
+	static bool ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept;
+	// Marks the instance's graph for a rebuild and records why (Instance::rebuildReasons).
+	static void MarkRebuild(Instance& instance, std::string_view reason) noexcept;
+	// Marks the graphs the extension is made into.
+	void RequestRebuildOf(const Registered& extension, std::string_view reason) noexcept;
+	// Moves the configuration of the instances the extension is made into. With m_configMutex held.
+	void NoteConfigurationOf(const Registered& extension) noexcept;
+	// Guards what a build on another thread reads: m_extensions, m_externalEpochs, m_inlineAtExecution, m_frameWaitTimeline,
+	// the GPU pass range callbacks, m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
+	mutable std::mutex m_configMutex;
+	std::atomic<uint64_t> m_hostConfiguration{0};  // host-wide changes that a graph is built with (EpochGraph)
+	std::atomic<uint64_t> m_buildSerial{0};        // every build of any instance takes the next
+	std::vector<Registered> m_extensions;
+	std::vector<Instance> m_instances;  // by Desc::epochOrder (one without epochs)
+	std::vector<RetiredGraph> m_retiredGraphs;
+	std::vector<SharedQueueTimeline> m_timelines;  // EnsureTimelines
+	std::shared_ptr<PersistentAliasArena> m_aliasArena;  // Desc::sharedAliasArena: the epochs' graphs' alias pools
+	// Run leases (RunRef). A lease is opened for each run and retired when the run's GPU work is done; what it held is freed
+	// then. The table lives as long as the host, so a run submitted by the sync path or by one async state is retired by
+	// whichever comes next. m_leaseMutex guards the free list and the store; a lease's own fields are its owner's: the
+	// thread that opened it until it is submitted, then the thread that retires runs (the host's thread with async epochs,
+	// the render thread without).
+	struct RunLease;
+	mutable std::mutex m_leaseMutex;
+	std::vector<std::unique_ptr<RunLease>> m_leaseStore;     // every lease made, by index
+	std::unique_ptr<std::atomic<RunLease*>[]> m_leaseTable;  // the same, read without the lock (Runtime::kMaxSlots entries)
+	std::vector<uint32_t> m_freeLeases;                      // retired live leases, reused last in first out
+	std::vector<RunLease*> m_submittedLeases;                // submitted and not retired, in submission order
+	uint32_t m_leasesInFlight = 0, m_leasesPeak = 0;
+	// Each revision-driven epoch's published copies' leases, framesInFlight of them, made at the epoch's first use and kept for
+	// the host's life, so a copy's LatchBlock regions stay at its index (RunRef::Copy).
+	std::vector<std::pair<uint32_t, std::vector<RunLease*>>> m_copyLeases;
+	// Each revision-driven epoch's staging leases, one per published copy (EpochStagingRun), made with the copies and never run.
+	std::vector<std::pair<uint32_t, std::vector<RunLease*>>> m_stagingLeases;
+	// Each live epoch's kept copies' leases (with Desc::reuseRecordings), made as its runs need them and kept for the host's life.
+	std::vector<std::pair<uint32_t, std::vector<RunLease*>>> m_liveCopyLeases;
+	// The sync path's frame pacing: its runs of the last framesInFlight frames, by position.
+	std::vector<RunLease*> m_syncLeases;
+	// The submission each position's run had (RunLease::submission). A lease is taken again once its run retired: a pointer whose
+	// lease now holds another submission names a newer run, which must not be waited for (that waited each epoch for the one
+	// before it, in the same frame, and the GPU ran dry between the epochs' graphs).
+	std::vector<uint64_t> m_syncSubmissions;
+	// Each epoch instance's executions so far, and the position this execution paces on (framesInFlight per instance).
+	std::vector<uint64_t> m_syncExecutions;
+	size_t m_syncPosition = 0;
+	// Opens a live lease (or, at Runtime::kMaxSlots, null). With m_leaseMutex held.
+	RunLease* OpenLeaseLocked(bool external);
+	// Opens a live lease. At Runtime::kMaxSlots in flight, waits for the oldest sealed run and retires it first (throws when none
+	// is sealed). Then sizes the statistics ranges for its index. The thread that retires runs.
+	RunLease& OpenLease(Async* state);
+	// The published copies' leases of the epoch, made on first use. The thread that retires runs.
+	std::vector<RunLease*>& CopyLeases(uint32_t epoch);
+	// The run's GPU work is done: its statistics read back (the completed-frame callback), then its memory freed. The thread
+	// that retires runs; state: the async state whose pools gave its lists (null on the sync path).
+	void RetireLease(RunLease& lease, Async* state);
+	// Frees what the lease holds (arena regions, upload lists, keep-alives) and returns it: to the free list, or idle for a copy.
+	void ReleaseLease(RunLease& lease, Async* state);
+	// Retires every submitted lease whose points are reached, and reports the retired submissions (the retired callback).
+	// Returns how many it retired.
+	size_t RetireReachedLeases(Async* state);
+	// Every submission numbered this or less has completed: below the oldest submitted lease whose points are not reached, or seen
+	// (the newest submission retirement knows of) when there is none. With m_leaseMutex held.
+	uint64_t RetiredSubmissionsLocked(uint64_t seen) const;
+	uint64_t m_retiredReported = 0;
+	std::atomic<RecordingTimestampMode> m_recordingTimestamps{RecordingTimestampMode::Off};
+	std::atomic<bool> m_boundaryOverridden{false}, m_boundaryEntry{false}, m_boundaryExit{false};
+	std::atomic<bool> m_scheduleTrace{false};
+	bool m_explicitBuilds = false;
+	uint64_t m_frameNumber = 0;
+	CompletedFrameCallback m_completedFrame;
+	RetiredCallback m_retired;
+	uint64_t m_submissions = 0;  // submitting thread (SubmissionsMade)
+	GpuPassRangeBegin m_gpuPassRangeBegin;
+	GpuPassRangeEnd m_gpuPassRangeEnd;
+	FrameTimings m_lastTimings{};
+	uint64_t m_lastHostFrame = 0;
+	std::shared_ptr<rhi::TimelinePtr> m_frameWaitTimeline;  // SetFrameWaitTimeline
+	uint64_t m_frameWaitValue = 0;
+	mutable std::mutex m_sealedMutex;  // SealedPoint is read on other threads
+	GpuPoint m_sealed;
+	GpuPoint m_sealedPassed;  // the last seal the submission thread passed (PassedSealedPoint)
+	// Seals the submission thread has passed. The lease logic reads it: a run is flushed once a seal after it was passed.
+	std::atomic<uint64_t> m_seals{0};
+	// SealSubmitted calls, queued seals included (Seals). The render owner's commits take it: the seals queued before them.
+	std::atomic<uint64_t> m_sealsPushed{0};
+	// Where a seal is passed: on the submission thread for a queued seal (a_marker set), else on the calling thread.
+	void PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker);
+	// CommitRelocations without the owner check, for SealSubmitted.
+	size_t CommitRelocationsNow();
+	// Submitting thread: an admitted ticket of a_segment, and the frame's end (the seal).
+	uint64_t m_buildGeneration = 0;
+	std::unique_ptr<Async> m_async;
+	EpochFailedCallback m_epochFailed;
+	// Failures not handed to the callback yet: the host's thread and the owner thread both report them.
+	std::mutex m_failureMutex;
+	std::vector<EpochFailure> m_failures;
+	// Recording requests (RequestEpochRecording) and the wake of the host's thread: the host's lifetime, never a build's, so a
+	// requester on any thread never touches the async state a build replaces.
+	struct RecordingQueue;
+	std::unique_ptr<RecordingQueue> m_recordingQueue;
+	std::unique_ptr<rhi::CompletionWait> m_completionWake;
+	bool m_ending = false;  // the destructor: requests still queued are dropped without their callbacks
+	// A failed/uncertain GPU completion cannot release submitted owners during
+	// a graph rebuild. Keep them until device teardown has stopped execution.
+	std::vector<std::shared_ptr<const void>> m_uncertainExecutionOwners;
+	std::vector<std::shared_ptr<void>> m_uncertainUploadOwners;
+	// Submitting thread: CurrentRun's sources.
+	RunRef m_syncRun{}, m_asyncRun{};
+	// The caller's update context during ExecuteFrame(const UpdateExecutionContext&), null otherwise.
+	const UpdateExecutionContext* m_frameContext = nullptr;
+	std::optional<RunRef> m_externalRun;
+	std::optional<RunRef> m_heldRun;  // UseRun's, until EndHeldRun
+	// Submitting thread, with async epochs: what releases at an external run's start retired, handed to the host's thread with the
+	// next submission (its driver frees take the device's memory locks).
+	std::vector<std::shared_ptr<void>> m_externalRetired;
+	std::vector<uint32_t> m_asyncEpochs;  // restarted with these after a rebuild
+	std::vector<uint32_t> m_revisionEpochs;
+	std::vector<std::pair<uint32_t, uint32_t>> m_ticketsAhead;  // SetEpochTicketsAhead: (epoch, most)
+	std::vector<uint32_t> m_privateAliasEpochs;  // SetPrivateAliasEpochs, under m_configMutex
+	std::vector<FramePosition> m_framePositions;         // SetFramePositions, under m_configMutex
+	std::shared_ptr<FrameAliasArena> m_frameAliasArena;  // made by SetFramePositions, under m_configMutex
+	// AddFrameTransients: the groups, their derived spans and reservations. Shared with each placement's owner, which removes its
+	// group when it goes.
+	struct FrameTransients;
+	std::shared_ptr<FrameTransients> m_frameTransients;  // made by SetFramePositions, under m_configMutex
+	// A graph's plan reports what its passes use (RenderGraph::SetFrameTransientObserver). lane: the epoch's lane in the frame
+	// arena (its own transients' ranges), 0 for none.
+	void NoteFrameTransientUses(uint32_t epoch, uint32_t position, uint32_t lane, std::span<Resource* const> resources);
+	// SetFramePlacement's settings, under m_configMutex. The repeated epochs given to m_framePlacement add the epochs with
+	// several tickets ahead (ApplyFramePlacementSettings).
+	FramePlacementSettings m_framePlacementSettings;
+	void ApplyFramePlacementSettings();
+	// Owner thread: the frame placement's memory breakdown (FramePlacement::LogMemory), with which version each graph placed from.
+	void LogFramePlacementMemory() const;
+	// The frame-wide placement: summaries, the worker and its versions. Made with the host. Graphs hold it weakly.
+	std::shared_ptr<FramePlacement> m_framePlacement;
+	std::vector<uint32_t> m_externalEpochs;  // SetExternalEpochs; set on every build's graph
+	bool m_inlineAtExecution = false;        // SetInlineAtExecution; set on every build's graph
+	std::shared_ptr<ExternalEpochExecution> m_externalExecution;  // submitting thread: the last external SubmitEpoch's
+	std::shared_ptr<const EpochRecording> m_chosenRecording;  // submitting thread: UseEpochRecording's, until SubmitEpoch takes it
+	// Submitting thread, during SubmitTicket's beforeSubmit: the ticket being submitted.
+	const RenderGraph::PersistentTicket* m_submittingTicket = nullptr;
+	// Submitting thread, during ExecuteFrame's beforePrepare.
+	bool m_inBeforePrepare = false;
+	// CurrentRun() outside every run window: logs it (rate-limited).
+	void NoteCurrentRunFallback() const noexcept;
+	std::shared_ptr<void> m_submissionContext;  // submitting thread: SetSubmissionContext's
+	void* m_finishingContext = nullptr;         // the finishing thread, during FinishTicket: its ticket's context
+	AsyncStats m_asyncStats{};
+	void StartAsync();
+	void StopAsync();
+	// Owner thread, async epochs running: the instances are given back by the host's thread (their tickets abandoned, their recording
+	// requests dropped), which holds still while they are built again, and handed back. The other epochs keep their tickets.
+	void RebuildAsyncInstances(std::span<const size_t> indices);
+	// The same, with replace(index) in place of BuildInstance. replace returns true when the instance's graph was replaced.
+	void ReplaceAsyncInstances(std::span<const size_t> indices, const std::function<bool(size_t)>& replace);
+	// Owner thread, async epochs running: the host's thread lets go of the instances to detach and holds still while work runs on
+	// this thread (a build, an attach, a release of every retired graph: they change services every graph shares).
+	void HoldAsync(std::span<const size_t> detach, const std::function<void()>& work);
+	// Host thread: prepares the epoch's next ticket. reprepare: a stale ticket's run lease, prepared again (its latch regions were
+	// written); otherwise a new lease, or for a revision-driven epoch a published copy's (TakeCopyLease).
+	void PrepareTicket(Async& state, uint32_t epochIndex, RunLease* reprepare);
+	// Host thread, after a stale ticket's replacement: the epoch's queued tickets that are no longer current are abandoned and
+	// their leases freed, so the render thread does not find them stale one by one.
+	void DropStaleTickets(Async& state, uint32_t epochIndex);
+	// Host thread, on each pass: every epoch's kept recordings that bound a backing a move left behind go, and so do the tickets
+	// prepared ahead for an epoch that has stopped running. Nothing else would free that memory before the epoch's next run, which
+	// may not come. Two loads while nothing was left behind.
+	void DropSuperseded(Async& state);
+	// Host thread: gives up tickets taken out of the epoch's queue, with their leases.
+	void AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::PersistentTicket>> tickets);
+	// Host thread: the published copy a revision-driven epoch's next ticket takes: an idle one, else the least recently submitted
+	// one whose last run is done or sealed (waited for here: never a run that may still be in the host's stream). Null when every
+	// copy holds an unsealed run that is not done: the copies are busy until the next seal or one of their runs completes.
+	RunLease* TakeCopyLease(Async& state, uint32_t epochIndex);
+	// Host thread: the kept copy a live epoch's next run takes (with Desc::reuseRecordings). An idle copy whose kept recording is
+	// still of the epoch's graph comes first, then any idle copy, then a new copy (up to Desc::liveCopiesMost), then the least
+	// recently submitted copy whose last run is sealed (waited for here). Null when none of these exists.
+	RunLease* TakeLiveCopy(Async& state, uint32_t epochIndex);
+	bool AdvanceRecordingRequests(Async& state);
+	// Host thread: admits the recording's copy for the ticket's run as one of the revision ticket's candidates.
+	void AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::PersistentTicket& ticket, const EpochRecording& recording);
+	void SubmitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+		const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner = {}, std::shared_ptr<const EpochRecording> recording = {});
+	// A submission in two parts. CommitTicket runs on the render thread: the caller's commit (beforeSubmit), the recording
+	// choice, and the revision check with its re-preparation, which all read the caller's state. An external ticket's execution
+	// is made there too, for the caller to take at once. FinishTicket does the rest, in the same order as before: the upload
+	// lists, the admission, the submission (an external ticket's segments added to its execution) and the post to the host's
+	// thread.
+	struct TicketCommit;
+	TicketCommit CommitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+		const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording);
+	// timings and stats: where its times and counts go (the render thread's own, or the submission thread's).
+	// carry and carryOut: the submission thread's group of tickets (RenderGraph::SubmitPersistentTicket's). posts: the ticket's
+	// completion message goes there instead of to the host's thread, for the caller to post once the group's held submission is
+	// on its queue.
+	struct DeferredPosts;
+	void FinishTicket(Async& state, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::SubmitCarry* carry = nullptr,
+		bool carryOut = false, DeferredPosts* posts = nullptr);
+	// The submission thread (Desc::submissionThread): its queue, made with the host and stopped first by its destructor.
+	struct SubmitQueue;
+	std::unique_ptr<SubmitQueue> m_submitQueue;
+	// The submission thread's held group of batches (RenderGraph::SubmitCarry), across the tickets of one group.
+	std::shared_ptr<RenderGraph::SubmitCarry> m_submitCarry;
+	// SubmittedPoint's values now: every queue's last value handed out.
+	GpuPoint SubmittedPointNow() const;
+	// The thread's counts (FinishTicket's stats there), added to TakeAsyncStats.
+	std::mutex m_threadStatsMutex;
+	AsyncStats m_threadStats{};
+	void RunSubmitThread();
+	void StopSubmitThread();
+	// Render owner: hands a committed ticket to the thread. Waits for room when the queue is full.
+	void EnqueueTicket(Async& state, TicketCommit commit);
+	// Submission thread: records the first failure. SubmitEpoch throws it from then on, and PollEpochFailures reports it.
+	void FailSubmitThread(Async& state, uint32_t epochIndex, const std::string& error);
+	// Throws the thread's failure, if it failed.
+	void ThrowIfSubmitThreadFailed() const;
+};
+
+}  // namespace org

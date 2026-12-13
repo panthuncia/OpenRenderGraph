@@ -47,6 +47,7 @@
 #include "Render/RenderGraph/ScheduleTrace.h"
 #include "Interfaces/IResourceResolver.h"
 #include "Render/RenderGraph/RenderGraphExtension.h"
+#include "Render/RenderGraph/RenderGraphTypes.h"
 
 namespace org::compiler { struct ExecutionTimelinePoint; struct PreparedTimelineBinding; }
 
@@ -108,9 +109,14 @@ namespace persistent { class GraphEditTransaction; class SelectedPublication; st
 
 class RenderGraph {
 public:
-	// Timestamps in recordings kept for resubmission (SetPersistentRecordingTimestampMode).
-	enum class RecordingTimestampMode : uint8_t { Off, Passes, Lists };
-	// Declared at namespace scope (RenderGraphExtension.h), so extension headers need not include the graph.
+	// Declared at namespace scope (RenderGraphTypes.h, RenderGraphExtension.h), so host and extension headers need not include the
+	// graph.
+	using RecordingTimestampMode = org::RecordingTimestampMode;
+	using GpuPassRangeBegin = org::GpuPassRangeBegin;
+	using GpuPassRangeEnd = org::GpuPassRangeEnd;
+	using PersistentExecuteTimings = org::PersistentExecuteTimings;
+	using ExternalQueueBoundary = org::ExternalQueueBoundary;
+	using PersistentRecording = org::PersistentRecording;
 	using ExternalInsertKind = org::ExternalInsertKind;
 	using ExternalInsertPoint = org::ExternalInsertPoint;
 	using PassType = org::PassType;
@@ -182,8 +188,6 @@ public:
 	// GPU ranges around every pass this graph records (a GPU profiler's, e.g. Telemetry/NvPerfCapture): used by an
 	// execution whose context brings none of its own, which is how a host that builds the context itself
 	// (GraphHost, persistent tickets) gets them. Set before executions that should carry them.
-	using GpuPassRangeBegin = std::function<void(rhi::CommandList, rhi::Queue, const char* queueName, const char* passName)>;
-	using GpuPassRangeEnd = std::function<void(rhi::CommandList, rhi::Queue)>;
 	void SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end) {
 		m_gpuPassRangeBegin = std::move(begin);
 		m_gpuPassRangeEnd = std::move(end);
@@ -198,16 +202,6 @@ public:
 
 	// The calling thread's CPU time in the last persistent Execute, by phase. Diagnostics: a host that
 	// reports where an epoch's time goes reads it after Execute returns.
-	struct PersistentExecuteTimings {
-		double retireUs = 0.0;     // retirement of completed executions
-		double admissionUs = 0.0;  // admission, seal and recording-job setup
-		double acquireUs = 0.0;    // command-list acquisition
-		double recordUs = 0.0;     // batch recording (the calling thread joins the task service)
-		double submitUs = 0.0;     // queue submission of the recorded batches
-		double commitUs = 0.0;     // admission commit, statistics publication, fence bookkeeping
-		uint32_t segments = 0;
-		uint32_t batches = 0;
-	};
 	const PersistentExecuteTimings& LastPersistentExecuteTimings() const noexcept { return m_lastPersistentExecuteTimings; }
 	// Schedule introspection (ScheduleTrace.h), off by default. While on, the owner thread traces each executable it selects
 	// (the whole-frame one and each epoch's, once per executable: a steady frame builds nothing) and records what each execution
@@ -251,9 +245,6 @@ public:
 
 	// Tickets (GraphHost's async epochs) and their recordings, which the host's private calls below take and return.
 	struct PersistentTicket;
-	// A segment's recorded packets and what they were recorded for (the publication, bindings, heaps, host tag and every pass's
-	// revision). Shared, immutable once made.
-	struct PersistentRecording;
 	struct PersistentTicketSubmission {
 		bool submitted = false;
 		std::vector<uint64_t> signals;  // per batch of every segment, in order: the value it signalled
@@ -619,20 +610,7 @@ public:
 	// nothing). Whatever submits on a queue while a pass records at execution calls it first: the held batches are committed as
 	// submitted, so nothing may come ahead of them on the queue (a wait on a value they signal would never end).
 	static bool FlushRecordingSubmitCarry();
-	// Hosts that share a queue with another API (a queue it
-	// adopted, with that API's work submitted before and after the graph)
-	// order that work against the graph with full memory barriers: `entry` at the
-	// start of each queue's first batch in the frame, `exit` at the end of each
-	// queue's last batch. Barrier scopes span submissions on the same queue, so no
-	// semaphores or per-resource transitions are needed. Honored by persistent
-	// execution. A graph queue the host does not share (an async compute queue)
-	// is the host's to order: its first submission of an execution after the
-	// host's work before the execution, and the host's later work after its last
-	// submission's signals.
-	struct ExternalQueueBoundary {
-		bool entry = false;
-		bool exit = false;
-	};
+	// The barriers against another API's work on a queue the graph shares with it. Honored by persistent execution.
 	void SetExternalQueueBoundary(ExternalQueueBoundary boundary) noexcept { m_externalQueueBoundary = boundary; }
 	ExternalQueueBoundary GetExternalQueueBoundary() const noexcept { return m_externalQueueBoundary; }
 	std::optional<uint32_t> GetLastExecutedPreparationSlot() const noexcept;

@@ -108,6 +108,21 @@ struct FramePlacementInputs {
 	bool beamSearch = false;
 };
 
+/** @brief One heap, current or replaced and still alive (FramePlacementMemory::Heaps). */
+struct FramePlacementHeapInfo {
+	uint8_t memoryClass = 0;
+	uint64_t backendMask = 0;
+	uint64_t capacity = 0, generation = 0;
+	// The capacity the latest version asked for when it took the heap (its block's packed bytes). 0 for a replaced heap.
+	uint64_t needed = 0;
+	uint64_t neededBy = 0;  // that version's id
+	bool current = false;
+	// Owners of the heap generation now: the placements made in it, the bindings and recordings that hold them, and
+	// FramePlacementMemory's own reference to a current heap.
+	long references = 0;
+	const AliasHeapGeneration* identity = nullptr;
+};
+
 /**
  * @brief One placement of every alias candidate of a frame, across all its epoch graphs.
  *
@@ -146,20 +161,7 @@ public:
 		// A heap more than this many times its need with headroom is replaced by a smaller one.
 		double shrinkFactor = 2.0;
 	};
-	/** @brief One heap, current or replaced and still alive (Heaps). */
-	struct HeapInfo {
-		uint8_t memoryClass = 0;
-		uint64_t backendMask = 0;
-		uint64_t capacity = 0, generation = 0;
-		// The capacity the latest version asked for when it took the heap (its block's packed bytes). 0 for a replaced heap.
-		uint64_t needed = 0;
-		uint64_t neededBy = 0;  // that version's id
-		bool current = false;
-		// Owners of the heap generation now: the placements made in it, the bindings and recordings that hold them, and
-		// FramePlacementMemory's own reference to a current heap.
-		long references = 0;
-		const AliasHeapGeneration* identity = nullptr;
-	};
+	using HeapInfo = FramePlacementHeapInfo;
 
 	FramePlacementMemory() = default;
 	~FramePlacementMemory();

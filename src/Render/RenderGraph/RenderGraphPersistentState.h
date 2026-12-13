@@ -232,7 +232,7 @@ struct BoundVersions {
 
 // A segment's recorded packets, and what they were recorded for. A revision's published copy, when replayable: then submitted by
 // every ticket that takes it, one at a time (a copy's tickets follow each other's completion).
-struct RenderGraph::PersistentRecording {
+struct PersistentRecording {
 	std::shared_ptr<const compiler::RenderFrameSnapshot> snapshot;
 	std::vector<std::shared_ptr<const compiler::IPreparedExecutionBatch>> packets;
 	std::vector<std::shared_ptr<compiler::OwnedRecordingStatistics>> statistics;
