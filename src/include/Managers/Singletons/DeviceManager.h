@@ -87,8 +87,9 @@ public:
 	// priority of the heap it shares.
 	void SetResidencyPriority(TrackedHandle& allocation, rhi::ResidencyPriority priority) const noexcept;
 
-	// The block size of a memory group's pools. Default allocations use the allocator's own blocks.
-	static constexpr uint64_t kPerFrameBlockBytes = 32ull << 20;
+	// The block size of a memory group's pools, and the largest buffer that goes there. Default allocations use the allocator's own blocks.
+	// Geometry's blocks are small, so that the last buffers in one are few and move out fast.
+	static constexpr uint64_t MemoryGroupBlockBytes(MemoryGroup group) noexcept { return (group == MemoryGroup::Geometry ? 16ull : 32ull) << 20; }
 
 	/**
 	 * @brief The block pool for a memory group and heap type, made on first use. Any thread.
@@ -96,6 +97,9 @@ public:
 	 * allocator exists, or when the pool could not be made. The caller then allocates from the allocator's own blocks.
 	 */
 	rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
+
+	/** @brief The same pool, or null while none was made. Any thread. */
+	rhi::ma::Pool* FindMemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
 
 	/**
 	 * @brief Adds up the block statistics of a memory group's pools. Any thread.
@@ -107,9 +111,9 @@ public:
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
 
 private:
-	// One pool per group with pools (PerFrame, Mapped) and heap type (indexed by the rhi::HeapType value).
+	// One pool per group with pools (PerFrame, Mapped, Geometry) and heap type (indexed by the rhi::HeapType value).
 	static constexpr size_t kPoolHeapTypes = 8;
-	static constexpr size_t kPoolGroups = 2;
+	static constexpr size_t kPoolGroups = 3;
 	mutable std::mutex m_poolMutex;
 	std::array<std::array<rhi::ma::Pool*, kPoolHeapTypes>, kPoolGroups> m_groupPools{};
 	std::array<std::array<bool, kPoolHeapTypes>, kPoolGroups> m_groupPoolFailed{};

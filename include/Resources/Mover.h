@@ -57,6 +57,8 @@ struct MoverSettings {
     MoverPoolSettings shared;
     // The spill pool (rhi::ma::AllocationFlagSpillable).
     MoverPoolSettings spill{.maxFill = 0.5};
+    // MemoryGroup::Geometry, which holds only buffers.
+    MoverPoolSettings geometry{.moveBuffers = true};
 };
 
 class Mover final : public IRelocationSource {

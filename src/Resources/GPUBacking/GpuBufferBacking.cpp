@@ -92,7 +92,7 @@ GpuBufferBacking::GpuBufferBacking(
         // A group of its own: the group's pool, and an owner label that names the group in the allocator's owner report. A buffer
         // larger than the pool's blocks takes the allocator's own blocks; its owner still pins it by its group.
         std::string groupOwner;
-        if (group != MemoryGroup::Default && !shared && bufferSize <= DeviceManager::kPerFrameBlockBytes) {
+        if (group != MemoryGroup::Default && !shared && bufferSize <= DeviceManager::MemoryGroupBlockBytes(group)) {
             if (auto* pool = DeviceManager::GetInstance().MemoryGroupPool(group, accessType)) {
                 allocationDesc.customPool = pool;
                 const char* scope = rhi::ma::CurrentAllocationOwner();

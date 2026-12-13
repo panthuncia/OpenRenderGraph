@@ -94,7 +94,7 @@ bool KindMayMove(Resource& resource, IgnoreReason* why) {
         const auto& description = texture->GetDescription();
         if (description.sampleCount > 1 || description.hasDSV) reason = IgnoreReason::Unsupported;
     } else if (auto* buffer = dynamic_cast<BufferBase*>(&resource)) {
-        if (buffer->GetMemoryGroup() == MemoryGroup::PerFrame || buffer->GetMemoryGroup() == MemoryGroup::Mapped) reason = IgnoreReason::Pinned;
+        if (!MemoryGroupMayMove(buffer->GetMemoryGroup())) reason = IgnoreReason::Pinned;
         else if (!buffer->IsMaterialized()) reason = IgnoreReason::Unsupported;
     } else {
         reason = IgnoreReason::Unsupported;
@@ -1209,7 +1209,7 @@ void Service::CheckMoves(Batch& batch) {
             if (resource.GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) outside = "an attached API representation";
             else if (dynamic_cast<ExternalTextureResource*>(&resource) || dynamic_cast<ExternalBufferResource*>(&resource)) outside = "an import";
             else if (auto* buffer = dynamic_cast<BufferBase*>(&resource);
-                     buffer && (buffer->GetMemoryGroup() == MemoryGroup::PerFrame || buffer->GetMemoryGroup() == MemoryGroup::Mapped))
+                     buffer && !MemoryGroupMayMove(buffer->GetMemoryGroup()))
                 outside = "a mapped or per-frame buffer";
             if (outside) NoteOverlapMiss("a commit moves '{}', {}", resource.GetName(), outside);
         }

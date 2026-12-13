@@ -11,10 +11,14 @@ namespace org {
 // - Mapped: a block pool of its own per host-visible heap type, for buffers the CPU maps (frame arenas, staged uploads, upload
 //   pages, readbacks). A buffer on a host-visible heap with no group chosen is Mapped (BufferBase::GetMemoryGroup). It never
 //   moves: a mapping holds the address.
+// - Geometry: a block pool of its own with small blocks, for many small device-local buffers that stay a while and then go together
+//   (meshes). Their churn leaves no holes among textures, and the mover can empty whole blocks by moving the buffers that are left
+//   (MoverSettings::geometry). A buffer whose address someone keeps must be pinned (relocation::Class::Pinned).
 enum class MemoryGroup : uint8_t {
     Default,
     PerFrame,
     Mapped,
+    Geometry,
 };
 
 // The group's name for logs and memory reports.
@@ -23,8 +27,12 @@ inline const char* MemoryGroupName(MemoryGroup group) noexcept {
     case MemoryGroup::Default: return "Default";
     case MemoryGroup::PerFrame: return "PerFrame";
     case MemoryGroup::Mapped: return "Mapped";
+    case MemoryGroup::Geometry: return "Geometry";
     }
     return "Unknown";
 }
+
+// Whether a buffer of the group may be moved at all. The relocation class decides about the single buffer.
+inline bool MemoryGroupMayMove(MemoryGroup group) noexcept { return group == MemoryGroup::Default || group == MemoryGroup::Geometry; }
 
 } // namespace org
