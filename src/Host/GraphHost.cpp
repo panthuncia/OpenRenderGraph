@@ -1256,6 +1256,8 @@ std::shared_ptr<runtime::IUploadService> GraphHost::RetainUploads() noexcept {
 }
 
 void GraphHost::DestroyGraph() {
+	// What the submission thread still holds uses the graphs: a move's copies go through a graph's client.
+	DrainSubmissions("the graphs go");
 	m_impl->StopAsync();
 	// A graph built before this (BuildEpochGraph) is not attached after it.
 	m_impl->m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
