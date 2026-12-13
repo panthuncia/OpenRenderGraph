@@ -322,6 +322,23 @@ int RunDeviceLimit(rhi::Device device) {
     return 0;
 }
 
+// The worker makes the next page as soon as one is opened, so only the first is made by the thread that creates.
+int RunPagesAhead(rhi::Device device) {
+    World world(device, {});
+    const auto ready = [&] {
+        const auto report = world.pool->MakeReport();
+        return std::ranges::any_of(report.pages, [](const auto& page) { return page.state == RangePool::Page::State::Reserve; });
+    };
+    std::vector<std::shared_ptr<const org::Range>> ranges;
+    for (uint32_t page = 0; page < 6; ++page) {
+        for (uint32_t i = 0; i < 8; ++i) ranges.push_back(world.pool->Allocate(2 * kMB, "ahead"));
+        CHECK(world.Until(ready));
+    }
+    const auto report = world.pool->MakeReport();
+    CHECK(report.pagesMade == 7 && report.pagesMadeInline == 1 && report.slowestInlineMilliseconds > 0);
+    return 0;
+}
+
 // Every object with a buffer of its own: no page and no compactor.
 int RunOwnOnly(rhi::Device device) {
     World world(device, {.largestInPage = 0, .always = true});
@@ -811,7 +828,7 @@ struct Test {
     int (*run)(rhi::Device);
 };
 constexpr Test kTests[] = {
-    {"choice", RunChoice}, {"sizes", RunSizes}, {"device limit", RunDeviceLimit}, {"own buffers only", RunOwnOnly},
+    {"choice", RunChoice}, {"sizes", RunSizes}, {"device limit", RunDeviceLimit}, {"own buffers only", RunOwnOnly}, {"pages ahead", RunPagesAhead},
     {"large among small", RunLargeAmongSmall}, {"unmapped tail", RunUnmappedTail}, {"dropped upload", RunDroppedUpload}, {"drain", RunDrain},
     {"moves", RunMoves}, {"settles", RunSettles}, {"gone while moving", RunGoneWhileMoving}, {"failed batch", RunFailedBatch},
     {"rebuilt", RunRebuilt}, {"torn down", RunTornDown}, {"closed while recording", RunClosedWhileRecording},

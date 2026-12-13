@@ -88,6 +88,7 @@ Core::Core(RangePool::Desc a_desc, const SizeRule& rule)
 Core::~Core() = default;
 
 PageHost::Storage PageHost::MakeStorage(uint32_t index) {
+    const int64_t start = Now();
     Storage storage;
     storage.buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, core.desc.pageBytes);
     // An allocation of its own, so the memory goes back with the page. And pinned: every range has the page's address.
@@ -102,8 +103,18 @@ PageHost::Storage PageHost::MakeStorage(uint32_t index) {
     if (!storage.ref) throw std::runtime_error(std::format("{}: a page has no buffer view ref", core.desc.name));
     storage.core = core.shared_from_this();
     core.pageCount.fetch_add(1, std::memory_order_relaxed);
+    core.pagesMade.fetch_add(1, std::memory_order_relaxed);
+    if (!Core::OnWorker()) {
+        core.pagesMadeInline.fetch_add(1, std::memory_order_relaxed);
+        const int64_t took = Now() - start;
+        auto slowest = core.slowestInline.load(std::memory_order_relaxed);
+        while (slowest < took && !core.slowestInline.compare_exchange_weak(slowest, took, std::memory_order_relaxed)) {
+        }
+    }
     return storage;
 }
+
+void PageHost::ReserveWanted() noexcept { core.Wake(); }
 
 void PageHost::DropStorage(Storage storage) {
     core.pageCount.fetch_sub(1, std::memory_order_relaxed);
@@ -365,10 +376,7 @@ std::optional<RangePool::Found> RangePool::Find(rhi::BufferViewRef ref) const {
 RangePool::Report RangePool::MakeReport() const {
     auto& core = *m_core;
     const int64_t now = ranges::Now();
-    const auto since = [now](int64_t then) {
-        using Period = std::chrono::steady_clock::period;
-        return then ? static_cast<double>(now - then) * Period::num / Period::den : 0.0;
-    };
+    const auto since = [now](int64_t then) { return then ? ranges::Milliseconds(now - then) / 1000 : 0.0; };
     Report report;
     report.name = core.desc.name;
     report.pageBytes = core.desc.pageBytes;
@@ -379,6 +387,9 @@ RangePool::Report RangePool::MakeReport() const {
     report.movedBytes = core.movedBytes.load(std::memory_order_relaxed);
     report.failedBatches = core.failedBatches.load(std::memory_order_relaxed);
     report.misses = Misses();
+    report.pagesMade = core.pagesMade.load(std::memory_order_relaxed);
+    report.pagesMadeInline = core.pagesMadeInline.load(std::memory_order_relaxed);
+    report.slowestInlineMilliseconds = ranges::Milliseconds(core.slowestInline.load(std::memory_order_relaxed));
     for (uint32_t index = 0; index < ranges::Table::kEntries; ++index) {
         const auto& entry = core.table.Pages()[index];
         if (!entry.refs.load(std::memory_order_acquire)) continue;
@@ -417,6 +428,7 @@ std::vector<std::string> RangePool::Report::Lines() const {
     lines.push_back(std::format("{}: {} pages, {:.1f} MB, {:.1f} MB of ranges in them, {:.1f} MB of it current; {} own buffers, {:.1f} MB", name,
         pages.size(), mb(pages.size() * pageBytes), mb(live), mb(listed), ownBuffers, mb(ownBytes)));
     lines.push_back(std::format("  {} batches moved {} ranges, {:.1f} MB; {} batches failed", batches, moved, mb(movedBytes), failedBatches));
+    lines.push_back(std::format("  {} pages made, {} of them by a thread that needed room ({:.2f} ms at most)", pagesMade, pagesMadeInline, slowestInlineMilliseconds));
     if (misses) lines.push_back(std::format("  {} FAULTS found by the checks, see the log", misses));
     for (const auto& kind : kinds) lines.push_back(std::format("  {}: {} ranges, {:.1f} MB", kind.kind, kind.ranges, mb(kind.bytes)));
     for (const auto& page : pages) {

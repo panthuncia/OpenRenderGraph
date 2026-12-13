@@ -18,6 +18,9 @@
 namespace org::ranges {
 
 inline int64_t Now() noexcept { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+inline double Milliseconds(int64_t ticks) noexcept {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::duration(ticks)).count();
+}
 
 // What the page table needs from the pool (PageTable's Host).
 struct PageHost {
@@ -35,6 +38,7 @@ struct PageHost {
     Core& core;
 
     Storage MakeStorage(uint32_t index);
+    void ReserveWanted() noexcept;
     void DropStorage(Storage storage);
     void DropNotes(Note* notes);
     void Step(ranges::Step) noexcept {}
@@ -129,6 +133,9 @@ struct Core : std::enable_shared_from_this<Core> {
     };
     const std::unique_ptr<Extra[]> extras;  // beside the table's pages
     std::atomic<uint32_t> pageCount{0};
+    // Pages made by a thread that needed room, instead of by the worker, and the longest one took.
+    std::atomic<uint64_t> pagesMade{0}, pagesMadeInline{0};
+    std::atomic<int64_t> slowestInline{0};
     std::atomic<uint64_t> ownBuffers{0}, ownBytes{0};
     std::atomic<bool> closed{false};
 
@@ -173,6 +180,7 @@ struct Core : std::enable_shared_from_this<Core> {
     std::atomic<uint64_t> eventsEnd{0};
 
     void Work(std::stop_token stop);
+    static bool OnWorker() noexcept;
     bool Prepare();
     void Gather(Table::Page& page, Batch& into);
     void Wake() noexcept;

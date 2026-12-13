@@ -71,6 +71,8 @@ struct SizeRule {
 // - Storage: movable, empty by default.
 // - Note: an entry of a page's list, with a `Note* next`.
 // - Storage MakeStorage(uint32_t page): may throw.
+// - void ReserveWanted(): a page was opened and there is no next one. Called by a thread that wants to append, so it should only tell
+//   somebody who can make it (FillReserve).
 // - void DropStorage(Storage): the page is gone. It may be the last thing that keeps the host and the table alive.
 // - void DropNotes(Note*): a list nobody reads any more. Should not free it here: the thread may be in a hurry.
 // - void Step(ranges::Step)
@@ -252,6 +254,7 @@ private:
         const bool changed = m_open.compare_exchange_strong(from, next, std::memory_order_acq_rel, std::memory_order_acquire);
         m_host.Step(Step::Changed);
         if (!changed) Give(*next);
+        else if (!m_reserve.load(std::memory_order_acquire)) m_host.ReserveWanted();
         return changed;
     }
 

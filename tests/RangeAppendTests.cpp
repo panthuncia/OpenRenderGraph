@@ -42,6 +42,10 @@ struct TestHost {
         ++alive;
         return std::make_unique<Storage::element_type>();
     }
+    void ReserveWanted() {
+        ++wanted;
+        if (onWanted) onWanted();
+    }
     void DropStorage(Storage storage) {
         ENSURE(storage);
         for (auto& owner : *storage) wrong += owner.load() != 0;
@@ -69,8 +73,9 @@ struct TestHost {
 
     bool pauses = false;
     std::function<void(org::ranges::Step)> onStep;  // single threaded tests only
+    std::function<void()> onWanted;                  // the same
     std::atomic<bool> failing{false};
-    std::atomic<uint32_t> made{0};
+    std::atomic<uint32_t> made{0}, wanted{0};
     std::atomic<int32_t> alive{0};
     std::atomic<uint32_t> wrong{0};
 };
@@ -362,6 +367,33 @@ int TestNoMemory() {
     return 0;
 }
 
+// Whoever opens the last page there is says so. With somebody who makes the next one then, no append makes a page but the first.
+int TestReserveWanted() {
+    TestHost host;
+    Table table(host, kTiny);
+    uint32_t ahead = 0;
+    host.onWanted = [&] {
+        const auto before = host.made.load();
+        table.FillReserve();
+        ahead += host.made.load() - before;
+    };
+    std::vector<Range> ranges;
+    for (uint32_t i = 0; i < 40; ++i) ranges.push_back(Take(host, table, 1024, i + 1));
+    CHECK(host.made == 11 && ahead == 10 && host.wanted == 10);  // ten pages filled, and the reserve
+    // An emptied page is the reserve as well as a new one.
+    host.onWanted = {};
+    host.wanted = 0;
+    ranges.push_back(Take(host, table, 1024, 100));
+    CHECK(host.wanted == 1);
+    for (uint32_t i = 0; i < 4; ++i) Free(host, table, ranges[i]);
+    for (uint32_t i = 0; i < 4; ++i) ranges[i] = Take(host, table, 1024, i + 200);
+    CHECK(host.wanted == 2 && host.made == 11);
+    for (auto& range : ranges) Free(host, table, range);
+    table.Close();
+    CHECK(!host.alive && !host.wrong);
+    return 0;
+}
+
 int TestSizes() {
     using Where = SizeRule::Where;
     constexpr uint64_t MiB = 1ull << 20, G4 = 1ull << 32;
@@ -415,6 +447,7 @@ int main(int argc, char** argv) {
     if (!line) line = TestLateRangeInUnwantedPage();
     if (!line) line = TestEmptyWhileOpen();
     if (!line) line = TestNoMemory();
+    if (!line) line = TestReserveWanted();
     if (!line) line = TestThreads(false, seconds);
     if (!line) line = TestThreads(true, seconds);
     if (line) std::fprintf(stderr, "FAILED (line %d)\n", line);

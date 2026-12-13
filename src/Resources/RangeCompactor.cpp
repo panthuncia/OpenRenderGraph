@@ -22,6 +22,7 @@ namespace {
 constexpr auto kIdle = std::chrono::milliseconds(10);
 constexpr auto kAfterFailure = std::chrono::seconds(1);
 constexpr uint64_t kPatternBytes = 2ull << 20;
+thread_local bool t_worker = false;
 
 // Poisoned ranges whose time is over.
 struct Gone {
@@ -63,7 +64,10 @@ std::vector<uint32_t> PagesToEmpty(std::span<const PageLoad> pages, const Compac
 
 // ---- the worker ----
 
+bool Core::OnWorker() noexcept { return t_worker; }
+
 void Core::Work(std::stop_token stop) {
+    t_worker = true;
     while (!stop.stop_requested()) {
         auto pause = std::chrono::steady_clock::duration(kIdle);
         try {
@@ -267,8 +271,7 @@ size_t Core::Commit(const relocation::CommitContext& context) {
         size_t moved = 0;
         bool worked = false;
         ~Timer() {
-            using Period = std::chrono::steady_clock::period;
-            if (tell && worked) tell(static_cast<double>(Now() - start) * 1000 * Period::num / Period::den, moved);
+            if (tell && worked) tell(Milliseconds(Now() - start), moved);
         }
     } timer{desc.committed};
     if (desc.committed) timer.start = Now();

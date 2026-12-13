@@ -205,6 +205,9 @@ public:
         uint64_t ownBuffers = 0, ownBytes = 0;
         uint64_t batches = 0, moved = 0, movedBytes = 0, failedBatches = 0;
         uint64_t misses = 0;  // what the checks found
+        // The worker makes pages ahead of time. One that a creating thread had to make itself cost that thread the time.
+        uint64_t pagesMade = 0, pagesMadeInline = 0;
+        double slowestInlineMilliseconds = 0;
         // With the checks on only.
         std::vector<Left> left;
         std::vector<KindBytes> kinds;
