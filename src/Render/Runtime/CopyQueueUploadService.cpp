@@ -720,11 +720,17 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 	// These entries end the batch:
 	// - a buffer copy whose source an earlier entry writes,
 	// - an entry that writes a resource an earlier copy reads,
-	// - a wait entry (it holds only what was queued after it).
+	// - a wait entry (it holds only what was queued after it),
+	// - an entry whose resource a move still copies: the batch waits for that copy, which may run behind graph work that waits for
+	//   an earlier entry's signal. The entry holds its resource, so no other move of it can start once this was asked.
 	// That entry is carried over, unclaimed, and opens the next batch. The check uses whole resources, not byte ranges.
 	// That is conservative and cheap.
 	std::unordered_set<Resource*> written;
 	std::unordered_set<Resource*> read;
+	const auto moving = [](const std::shared_ptr<Resource>& resource) {
+		rhi::TimelinePoint point{};
+		return resource && relocation::Service::Get().MoveInFlight(*resource, point);
+	};
 	while (regions < m_config.maxBatchCopies) {
 		if (m_carried) {
 			copy = std::move(*m_carried);
@@ -739,7 +745,8 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 		// A second zero fill of one texture would put two barriers from Undefined in one batch, so it ends the batch too.
 		if (!batch.copies.empty() && (!copy.waits.empty() || (copy.source && written.contains(copy.source.get())) ||
 				(copy.destination && read.contains(copy.destination.get())) ||
-				(!copy.textureCopies.empty() && written.contains(copy.destination.get())))) {
+				(!copy.textureCopies.empty() && written.contains(copy.destination.get())) ||
+				moving(copy.destination) || moving(copy.source))) {
 			m_carried = std::move(copy);
 			m_hasCarried.store(true, std::memory_order_release);
 			break;
