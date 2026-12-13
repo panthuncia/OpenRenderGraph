@@ -174,11 +174,9 @@ void Mover::Stop() {
         m_worker.request_stop();
         m_worker.join();
     }
-    // A batch never taken holds new backings and references: they go here, on the owner thread. So does a taken batch no commit
-    // adopted, and a restarted worker plans again.
+    // A batch never taken holds new backings and references: they go here, on the owner thread. Moves a commit took come back through
+    // EndCommit, and a worker started meanwhile plans nothing before.
     delete m_ready.exchange(nullptr, std::memory_order_acq_rel);
-    m_taken.reset();
-    m_inFlight.store(false, std::memory_order_release);
 }
 
 void Mover::Run(std::stop_token stop) {
@@ -378,7 +376,11 @@ std::unique_ptr<Relocation> Mover::Prepare(Batch& batch, const std::weak_ptr<Res
     if (auto reversion = owner.lock()) {
         batch.keepReversions.push_back(reversion);
         auto relocation = reversion->PrepareReversion(why);
-        if (relocation) relocation->source = Source::Mover;
+        if (relocation) {
+            relocation->source = Source::Mover;
+            // Its record is ReadOnly, or the plan would not have picked it, and the owner writes it no more (IReversion).
+            relocation->unwritten = !relocation->strict;
+        }
         return relocation;
     }
     auto* backed = dynamic_cast<BackedResource*>(moving.get());
@@ -396,11 +398,6 @@ std::unique_ptr<Relocation> Mover::Prepare(Batch& batch, const std::weak_ptr<Res
 }
 
 void Mover::BeginCommit() {
-    // A commit that took a batch and did not finish (it threw) never called EndCommit. Its moves went with it.
-    if (m_taken) {
-        m_taken.reset();
-        m_inFlight.store(false, std::memory_order_release);
-    }
     LogTotals(false);
 }
 
@@ -444,6 +441,8 @@ size_t Mover::Poll(std::span<Relocation> out) {
     }
     size_t written = 0;
     while (written < out.size() && m_takenCursor < m_taken->moves.size()) out[written++] = std::move(m_taken->moves[m_takenCursor++]);
+    m_given += written;
+    if (m_takenCursor == m_taken->moves.size()) m_taken.reset();
     return written;
 }
 
@@ -457,8 +456,8 @@ void Mover::EndCommit(std::span<Relocation> polled) {
         ++totals.moved;
         totals.movedBytes += relocation.sizeBytes;
     }
-    m_taken.reset();
-    m_inFlight.store(false, std::memory_order_release);
+    m_given -= (std::min)(m_given, polled.size());
+    if (!m_given && !m_taken) m_inFlight.store(false, std::memory_order_release);
 }
 
 void Mover::ListKept(Keepers& keepers) {
@@ -490,18 +489,16 @@ void Mover::LogTotals(bool force) {
         for (size_t i = 0; i < totals.ignored.size(); ++i)
             if (totals.ignored[i])
                 ignored += fmt::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), totals.ignored[i]);
-        const auto average = [](double sum, uint64_t count) { return count ? sum / static_cast<double>(count) : 0.0; };
+        const auto part = [](const Service::CommitTimings::Part& value) { return fmt::format("{:.3f} / {:.3f} / {:.3f}", value.average, value.p95, value.max); };
         spdlog::info("ORG relocation: mover, last {:.0f} s: {} batches, {} planned, {} prepared, {} moved ({:.1f} MB), {} skipped at the commit{}{}; "
                      "device-local blocks {} -> {}, free in them {} -> {} MB; visit hold max {} us, plan max {:.2f} ms, "
-                     "preparation max {:.2f} ms. Commits with moves: {} ({} moves); pickup avg {:.3f} / max {:.3f} ms (polls {:.3f} / {:.3f}, drain {:.3f} / {:.3f}, "
-                     "batch submission {:.3f} / {:.3f}, switch {:.3f} / {:.3f}); relocation batch GPU avg {:.3f} / max {:.3f} ms over {}",
+                     "preparation max {:.2f} ms. Commits with moves: {} ({} copies queued, {} switched), {} waits for another thread; ms average / p95 / max: "
+                     "commit {} (polls {}, wait {}, queueing {}, switch {}); on the submitting thread {}; on the GPU {}",
             seconds, totals.batches, totals.planned, totals.prepared, totals.moved, static_cast<double>(totals.movedBytes) / (1024.0 * 1024.0),
             totals.skipped, ignored.empty() ? "" : "; left at preparation: ", ignored, totals.blocksFirst, totals.blocksLast,
             totals.slackFirst >> 20, totals.slackLast >> 20, totals.visitHoldMicrosMax, totals.planMillisecondsMax, totals.prepareMillisecondsMax,
-            timings.commits, timings.moves, average(timings.totalMsSum, timings.commits), timings.totalMsMax, average(timings.pollMsSum, timings.commits),
-            timings.pollMsMax, average(timings.drainMsSum, timings.commits),
-            timings.drainMsMax, average(timings.submitMsSum, timings.commits), timings.submitMsMax, average(timings.adoptMsSum, timings.commits),
-            timings.adoptMsMax, average(timings.gpuMsSum, timings.gpuSamples), timings.gpuMsMax, timings.gpuSamples);
+            timings.commits, timings.queued, timings.switched, timings.waits, part(timings.total), part(timings.poll), part(timings.wait),
+            part(timings.queue), part(timings.change), part(timings.submit), part(timings.gpu));
     }
     if (totals.batches)
         spdlog::info("ORG relocation: {} blocks drain, with {:.1f} MB left in them; {} drained blocks freed in all ({} MB)",

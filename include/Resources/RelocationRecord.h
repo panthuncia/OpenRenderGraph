@@ -58,6 +58,7 @@ enum class IgnoreReason : uint8_t {
     Failed,          // Making the new backing or the copy failed.
     Held,            // Something holds it (relocation::Hold).
     NoRoom,          // No block that stays has a hole for it (rhi::ma::AllocationFlagCompaction).
+    Busy,            // An earlier move of it is still under way, or the host had no room to queue the copy.
     Count
 };
 
@@ -80,6 +81,9 @@ public:
 
     Class GetClass() const noexcept { return m_class.load(std::memory_order_acquire); }
     void SetClass(Class value) noexcept;
+    // How often the class was set to anything but ReadOnly. A queued move compares it at its switch: the backing may have been written
+    // since the copy, though it is ReadOnly again.
+    uint32_t TimesUnsealed() const noexcept { return m_timesUnsealed.load(std::memory_order_acquire); }
     // The global resource ID of the owning resource (Resource::GetGlobalResourceID). 0 when it has none.
     uint64_t ResourceID() const noexcept { return m_resourceID.load(std::memory_order_acquire); }
     void SetResourceID(uint64_t id) noexcept { m_resourceID.store(id, std::memory_order_release); }
@@ -103,6 +107,7 @@ public:
 private:
     std::atomic<bool> m_movedAway{false};
     std::atomic<Class> m_class;
+    std::atomic<uint32_t> m_timesUnsealed{0};
     std::atomic<uint64_t> m_resourceID;
     uint64_t m_sizeBytes = 0;
     bool m_buffer = false;

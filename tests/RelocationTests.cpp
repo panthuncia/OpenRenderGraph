@@ -38,6 +38,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -281,14 +282,14 @@ struct Scene {
     uint32_t written = 0x100;  // what the last run that counted wrote
 
     struct Options {
-        bool texture = false, revisions = false, reuse = false, submissionThread = false;
+        bool texture = false, revisions = false, reuse = false, submissionThread = false, queuedSeals = false;
         Touch touch = Touch::None;
     };
     Scene(rhi::Device a_device, const std::shared_ptr<org::Runtime>& runtime, const Options& options)
         : device(a_device), history(History::Create(options.texture)),
           host({.runtime = runtime, .epochOrder = options.touch == Touch::None ? std::vector<uint32_t>{kHistoryEpoch}
                   : std::vector<uint32_t>{kHistoryEpoch, kTouchEpoch},
-              .reuseRecordings = options.reuse || options.revisions, .submissionThread = options.submissionThread}),
+              .reuseRecordings = options.reuse || options.revisions, .submissionThread = options.submissionThread, .queuedSeals = options.queuedSeals}),
           revisions(options.revisions), touch(options.touch) {
         host.AddExtension("test.history", [this] { return std::make_unique<HistoryExtension>(history, counter, readback, touch); });
         std::vector<uint32_t> epochs{kHistoryEpoch};
@@ -554,7 +555,7 @@ int RunLateOutsideWork(rhi::Device device, const std::shared_ptr<org::Runtime>& 
     const org::ResourceState copyDest{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy};
     const std::array<org::ExternalClient::Access, 2> accesses{{{scene.counter.get(), {}, {rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy}},
         {history.get(), {}, copyDest}}};
-    CHECK(history->TryBeginRelocation());
+    CHECK(history->QueueMove() && history->TryBeginRelocation());
     bool refused = false, called = false;
     std::thread([&] {
         try {
@@ -566,7 +567,7 @@ int RunLateOutsideWork(rhi::Device device, const std::shared_ptr<org::Runtime>& 
     history->EndRelocation();
     CHECK(refused && !called);
     for (const auto& resource : {history, std::shared_ptr<org::Resource>(scene.counter)}) {
-        CHECK(resource->TryBeginRelocation());
+        CHECK(resource->QueueMove() && resource->TryBeginRelocation());
         resource->EndRelocation();
     }
     (void)client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList&) { called = true; });
@@ -1122,6 +1123,271 @@ int RunChain(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, b
     return 0;
 }
 
+// Fills a buffer or a History texture with one value, or reads it back, on the graphics queue, and waits for it.
+struct Contents {
+    rhi::Device device;
+    org::ExternalClient& client;
+    uint32_t slot = 0;
+    std::shared_ptr<org::Buffer> staging = MakeBuffer(rhi::HeapType::Upload, "contents.staging");
+    std::shared_ptr<org::Buffer> readback = MakeBuffer(rhi::HeapType::Readback, "contents.readback");
+    void Copy(org::Resource& resource, org::Buffer& other, bool write) {
+        const org::ResourceState state = write ? org::ResourceState{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}
+                                               : org::ResourceState{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
+        const std::array<org::ExternalClient::Access, 1> accesses{{{&resource, {}, state}}};
+        const auto done = client.Submit(slot, accesses, [&](rhi::CommandList& list) {
+            const auto mine = resource.GetAPIResource().GetHandle(), theirs = other.GetAPIResource().GetHandle();
+            if (!resource.HasLayout()) {
+                if (write) list.CopyBufferRegion(mine, 0, theirs, 0, kBytes);
+                else list.CopyBufferRegion(theirs, 0, mine, 0, kBytes);
+                return;
+            }
+            rhi::BufferTextureCopyFootprint copy{.texture = mine, .buffer = theirs};
+            copy.footprint = {0, static_cast<uint32_t>(kBytes), kCount, 1, 1};
+            if (write) list.CopyBufferToTexture(copy);
+            else list.CopyTextureToBuffer(copy);
+        }, {}, {}, {}, false);
+        ENSURE(rhi::Timeline(done.timeline).HostWait(done.value) == rhi::Result::Ok);
+    }
+    void Fill(org::Resource& resource, uint32_t value) {
+        ENSURE(Write(*staging, value));
+        Copy(resource, *staging, true);
+    }
+    uint32_t Value(org::Resource& resource) {
+        Copy(resource, *readback, false);
+        return Read(*readback);
+    }
+};
+
+// Keeps the submission thread busy until it is opened. After a while it opens by itself and says so: whoever waited for the thread
+// was then the one it waited for.
+struct BusyThread {
+    std::atomic<bool> busy{false}, open{false}, forced{false};
+    explicit BusyThread(org::GraphHost& host) {
+        host.EnqueueOnSubmitThread([this] {
+            busy.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!open.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    forced.store(true, std::memory_order_release);
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+        while (!busy.load(std::memory_order_acquire)) std::this_thread::yield();
+    }
+};
+
+// What can come between a move's copy, queued on a busy submission thread, and its switch at a later boundary. The boundaries return
+// while the thread is stuck, and each resource ends with the contents it was last given.
+int RunQueuedMoves(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    using org::relocation::Class;
+    SourceScope source;
+    std::optional<Scene> scene(std::in_place, device, runtime, Scene::Options{.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(*scene)) return line;
+    auto client = MakeClient(*scene, runtime);
+    Contents contents{device, *client, GraphicsSlot(*scene)};
+    enum Case { Moves, MovesTexture, Uploading, UploadedBeforeCopy, UploadedAfterCopy, UploadedAfterCopyTexture, Resealed, Pinned, Freed, Remade, kCases };
+    constexpr std::array<bool, kCases> kTexture{false, true, false, false, false, true, false, false, false, false};
+    std::array<std::shared_ptr<org::Resource>, kCases> resources;
+    std::array<uint64_t, kCases> generations{};
+    std::array<uint32_t, kCases> expected{};
+    const auto fill = [&](Case which, uint32_t value) {
+        contents.Fill(*resources[which], value);
+        expected[which] = value;
+    };
+    for (int i = 0; i < kCases; ++i) {
+        const auto name = "queued." + std::to_string(i);
+        resources[i] = kTexture[i] ? std::static_pointer_cast<org::Resource>(History::MakeTexture(name.c_str())) : MakeBuffer(rhi::HeapType::DeviceLocal, name.c_str());
+        fill(static_cast<Case>(i), 0x5000u + i);
+        Backed(resources[i]).SetRelocationClass(Class::ReadOnly);
+        generations[i] = Backed(resources[i]).GetBackingGeneration();
+    }
+    const auto offer = [&](const std::shared_ptr<org::Resource>& resource) {
+        auto move = org::relocation::MakeGraphRelocation(resource, org::relocation::Source::Owner);
+        if (move) source->offers.push_back(std::move(*move));
+        return static_cast<bool>(move);
+    };
+    const auto left = [&](int i) { return Backed(resources[i]).GetBackingGeneration() == generations[i]; };
+
+    auto thread = std::make_unique<BusyThread>(scene->host);
+    std::optional<org::relocation::Hold> upload(std::in_place, resources[Uploading], org::relocation::HoldReason::Upload);
+    for (const auto& resource : resources) CHECK(offer(resource));
+    scene->Seal();
+    upload.reset();
+    for (int i = 0; i < kCases; ++i) CHECK(left(i));
+    CHECK(source->results.empty());
+    // A second move of the same resources, while the first one's copies wait.
+    CHECK(offer(resources[Moves]) && offer(resources[Uploading]));
+    scene->Seal();
+    CHECK(source->results.empty() && !thread->forced.load());
+    fill(UploadedBeforeCopy, 0x6000);
+    // Its owner could have written it in a graph, which takes no hold.
+    Backed(resources[Resealed]).SetRelocationClass(Class::Written);
+    Backed(resources[Resealed]).SetRelocationClass(Class::ReadOnly);
+    const auto pinned = Backed(resources[Pinned]).PinBacking();
+    Backed(resources[Pinned]).SetRelocationClass(Class::ReadOnly);
+    CHECK(Backed(resources[Pinned]).GetRelocationClass() == Class::Pinned);
+    const std::weak_ptr<org::Resource> freed = resources[Freed];
+    resources[Freed].reset();
+    dynamic_cast<org::Buffer&>(*resources[Remade]).Dematerialize();
+    dynamic_cast<org::Buffer&>(*resources[Remade]).Materialize();
+    fill(Remade, 0x6002);
+    thread->open.store(true, std::memory_order_release);
+    scene->host.DrainSubmissions("test");
+    CHECK(!thread->forced.load());
+    fill(UploadedAfterCopy, 0x6003);
+    fill(UploadedAfterCopyTexture, 0x6004);
+    for (int i : {Moves, MovesTexture}) CHECK(left(i));
+    scene->Seal();
+    CHECK(source->results.size() == kCases);
+    for (int i = 0; i < kCases; ++i) {
+        const bool moved = i == Moves || i == MovesTexture;
+        if (source->results[i].skipped == moved) std::fprintf(stderr, "queued moves: case %d %s\n", i, moved ? "did not move" : "moved");
+        CHECK(source->results[i].skipped != moved);
+        if (i != Freed && i != Remade) CHECK(left(i) != moved);
+    }
+    CHECK(Backed(resources[Pinned]).CaptureBackingVersion() == pinned);
+    source->results.clear();
+    const auto exact = [&] {
+        for (int i = 0; i < kCases; ++i) {
+            if (!resources[i]) continue;
+            const auto value = contents.Value(*resources[i]);
+            if (value != expected[i]) std::fprintf(stderr, "queued moves: case %d read %#x, expected %#x\n", i, value, expected[i]);
+            if (value != expected[i]) return false;
+        }
+        return true;
+    };
+    // The second batch: one resource was under way already, and the other one's upload had ended. A read outside the graphs would hold it.
+    scene->host.DrainSubmissions("test");
+    scene->Seal();
+    CHECK(source->results.size() == 2 && source->results[0].skipped && !source->results[1].skipped && !left(Uploading));
+    CHECK(exact());
+    for (int i = 0; i < 64 && !freed.expired(); ++i) {
+        source->results.clear();
+        scene->Seal();
+        CHECK(scene->Run().Exact());
+        LetGo(*runtime);
+    }
+    CHECK(freed.expired());
+
+    // No room on the thread's queue: the commit leaves the move, and takes it when it is offered again.
+    thread = std::make_unique<BusyThread>(scene->host);
+    size_t filled = 0;
+    while (scene->host.TryEnqueueOnSubmitThread([] {})) ++filled;
+    CHECK(filled && offer(resources[Moves]));
+    const auto generation = Backed(resources[Moves]).GetBackingGeneration();
+    (void)scene->host.CommitRelocations();
+    (void)scene->host.CommitRelocations();
+    CHECK(!thread->forced.load() && source->results.size() == 1 && source->results[0].skipped);
+    thread->open.store(true, std::memory_order_release);
+    scene->host.DrainSubmissions("test");
+    source->results.clear();
+    CHECK(offer(resources[Moves]));
+    scene->Seal();
+    // The graph is made again between the copy and the switch, and with it the client that copied.
+    client.reset();
+    scene->host.DestroyGraph();
+    CHECK(scene->Run().ran);
+    scene->Seal();
+    CHECK(source->results.size() == 1 && !source->results[0].skipped && Backed(resources[Moves]).GetBackingGeneration() != generation);
+    client = MakeClient(*scene, runtime);
+    Contents after{device, *client, GraphicsSlot(*scene)};
+    CHECK(after.Value(*resources[Moves]) == expected[Moves]);
+
+    // The host ends with a copy queued.
+    source->results.clear();
+    CHECK(offer(resources[Moves]) && offer(resources[MovesTexture]));
+    scene->Seal();
+    client.reset();
+    scene.reset();
+    CHECK(source->results.size() == 2 && source->results[0].skipped && source->results[1].skipped);
+    source->results.clear();
+    LetGo(*runtime);
+    return 0;
+}
+
+// Every boundary moves sealed buffers on a host with a submission thread, while two other threads write some of them and take the
+// handles of others for good. No write is lost, and a handle handed out stays the buffer's.
+int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(scene)) return line;
+    auto& service = org::relocation::GetService();
+    struct Stress {
+        explicit Stress(uint32_t moves) { org::relocation::GetService().SetStress(moves); }
+        ~Stress() { org::relocation::GetService().SetStress(0); }
+    } stress{16};
+    auto client = MakeClient(scene, runtime);
+    Contents contents{device, *client, GraphicsSlot(scene)};
+    constexpr size_t kWritten = 12, kPinned = 64;
+    std::vector<std::shared_ptr<org::Buffer>> written, pinned;
+    std::vector<uint32_t> expected;
+    for (size_t i = 0; i < kWritten + kPinned; ++i) {
+        auto& list = i < kWritten ? written : pinned;
+        list.push_back(MakeBuffer(rhi::HeapType::DeviceLocal, "against threads"));
+        if (i < kWritten) {
+            expected.push_back(0x8000 + static_cast<uint32_t>(i));
+            contents.Fill(*written.back(), expected.back());
+        }
+        Backed(list.back()).SetRelocationClass(org::relocation::Class::ReadOnly);
+    }
+    const auto moved = service.Journal().Head();
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> writes{0};
+    std::thread writer([&] {
+        auto own = MakeClient(scene, runtime);
+        Contents mine{device, *own, GraphicsSlot(scene)};
+        for (uint32_t i = 0; !stop.load(std::memory_order_acquire); ++i) {
+            const size_t which = i % kWritten;
+            try {
+                mine.Fill(*written[which], 0x10000 + i);
+                expected[which] = 0x10000 + i;
+                writes.fetch_add(1, std::memory_order_relaxed);
+            } catch (const org::ExternalClient::ResourceMoving&) {
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    std::vector<rhi::ResourceHandle> handles(kPinned);
+    std::atomic<size_t> handedOut{0};
+    std::thread keeper([&] {
+        for (size_t i = 0; i < kPinned && !stop.load(std::memory_order_acquire); ++i) {
+            handles[i] = Backed(pinned[i]).PinBacking()->allocation.resource.GetHandle();
+            handedOut.store(i + 1, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::microseconds(700));
+        }
+    });
+    bool exact = true;
+    for (int i = 0; i < 300; ++i) {
+        exact = exact && scene.Run().Exact();
+        scene.Seal();
+    }
+    while (handedOut.load(std::memory_order_acquire) < kPinned) {
+        exact = exact && scene.Run().Exact();
+        scene.Seal();
+    }
+    stop.store(true, std::memory_order_release);
+    writer.join();
+    keeper.join();
+    for (int i = 0; i < 4; ++i) {
+        scene.Seal();
+        scene.host.DrainSubmissions("test");
+    }
+    const auto moves = service.Journal().Head() - moved;
+    if (writes.load() < 50 || moves < 300) std::fprintf(stderr, "moves against threads: only %u writes and %llu moves\n", writes.load(), moves);
+    CHECK(exact && writes.load() >= 50 && moves >= 300);
+    for (size_t i = 0; i < kPinned; ++i) {
+        const auto now = pinned[i]->GetAPIResource().GetHandle();
+        CHECK(now.index == handles[i].index && now.generation == handles[i].generation);
+    }
+    for (size_t i = 0; i < kWritten; ++i) {
+        const auto value = contents.Value(*written[i]);
+        if (value != expected[i]) std::fprintf(stderr, "moves against threads: buffer %zu read %#x, expected %#x\n", i, value, expected[i]);
+        CHECK(value == expected[i]);
+    }
+    return 0;
+}
+
 // A commit whose queues can be told to fail. Only the commit sees them: the graphs and the copy batch use the host's own.
 struct FaultyCommit {
     static inline bool failWait = false, noProgress = false;
@@ -1151,7 +1417,7 @@ struct FaultyCommit {
         graphicsTable.progress = &Progress;
         if (&graphics != &last) graphics.vt = &graphicsTable;
         else table.progress = &Progress;
-        context.beforeSubmit = [&host] { host.DrainSubmissions("test"); };
+        context.beforeSubmit = [&host] { return host.DrainSubmissions("test"); };
     }
     ~FaultyCommit() { failWait = noProgress = false; }
     rhi::QueueVTable graphicsTable{};
@@ -1822,7 +2088,9 @@ int TestStates() {
 int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, std::function<void()> traceBegin,
     std::function<int(rhi::Resource, rhi::Resource, const char*)> traceCheck) {
     int failed = 0;
+    const auto* only = std::getenv("ORG_TEST_SCENARIO");  // runs the scenarios whose name has this in it
     const auto run = [&](const std::string& name, const std::function<int()>& scenario) {
+        if (only && name.find(only) == std::string::npos) return;
         const int line = scenario();
         std::printf("relocation: %-60s %s\n", name.c_str(), line ? "FAILED" : "ok");
         std::fflush(stdout);
@@ -1855,6 +2123,8 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("the mover empties blocks of every pool", [&] { return RunEveryPool(device, runtime); });
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
+    run("moves queued on a busy submission thread", [&] { return RunQueuedMoves(device, runtime); });
+    run("moves against writes and handles of other threads", [&] { return RunMovesAgainstThreads(device, runtime); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
     run("a strict move ends a chain of moves in place", [&] { return RunChain(device, runtime, true); });

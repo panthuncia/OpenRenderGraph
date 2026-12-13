@@ -387,7 +387,7 @@ int TestTextureFillDuringMove(Harness& h) {
         auto next = MakeNativeTexture(h.device.Get(), kSize, kSize, 1, rhi::QueueSharing::Concurrent, "CopyQueueMovedTarget.next");
         CHECK(texture && next);
         const auto nextHandle = next->GetHandle();
-        CHECK(texture->TryBeginRelocation());
+        CHECK(texture->QueueMove() && texture->TryBeginRelocation());
         std::shared_ptr<org::TrackedUploadTicket> ticket;
         std::atomic<bool> returned{ false };
         std::thread caller([&] {

@@ -23,6 +23,7 @@ namespace org {
 class Runtime;
 class Resource;
 class CommandListPool;
+struct BackingVersion;
 
 // Submits GPU work that is recorded outside any graph, such as uploads, readbacks and streaming copies.
 // See docs/job-graphs.md, "External clients".
@@ -98,12 +99,24 @@ public:
 	// Submits work that takes every resource it lists whole and exclusively (Access::exclusive), and leaves them all in Common. The
 	// barriers and waits come straight from the runtime's ledgers, cell by cell, and no publication is built: its cost is per
 	// resource. For the relocation batch, whose resources are new ones every time.
-	// Each access's state is the one `record` finds the resource in. `record` ends with barriers of its own that take every resource
-	// from there to Common. The submission's barriers wait for every stage, whatever the last use the ledgers know.
+	// Each access's state is the one `record` finds the resource in. `record` ends with a full memory barrier, and takes every texture
+	// from there to Common. Before `record` runs, buffers get one full memory barrier between them, and each texture its own.
 	// List each resource once, with the whole range. Throws, with nothing submitted or recorded, for an aliased, externally immutable
 	// or multi-device resource.
 	// The resources and their current backings are held until the submission finishes. keepAlive and waits: as for Submit.
 	Signal SubmitExclusive(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
+		std::shared_ptr<const void> keepAlive = {}, std::span<const rhi::TimelinePoint> waits = {});
+
+	// The same in two steps, for a caller that chooses the resources on one thread and submits on another. Take reads all that the
+	// submission needs of the resources' current backings, so the submission doesn't touch the resources. It takes no lock of a client.
+	struct Exclusive;
+	static std::shared_ptr<Exclusive> Take(std::span<const Access> accesses);
+	// The backing taken for access `index`. Null for a resource that makes no versions.
+	static const std::shared_ptr<const BackingVersion>& TakenVersion(const Exclusive& taken, size_t index);
+	// Leaves access `index` out of the submission. `record` must not use it.
+	static void LeaveOut(Exclusive& taken, size_t index) noexcept;
+	// Holds nothing but keepAlive: the caller keeps the backings until the GPU is done with them.
+	Signal SubmitExclusive(uint32_t slot, const Exclusive& taken, const std::function<void(rhi::CommandList&)>& record,
 		std::shared_ptr<const void> keepAlive = {}, std::span<const rhi::TimelinePoint> waits = {});
 
 	// Work recorded by Record and not yet submitted. Dropping it unsubmitted drops its commands.

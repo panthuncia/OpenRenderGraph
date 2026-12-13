@@ -464,7 +464,68 @@ std::vector<rhi::TimelinePoint> ExternalClient::WaitPointsLocked(SlotState& slot
 	return waitPoints;
 }
 
+// What Take read of the resources.
+struct ExternalClient::Exclusive {
+	struct Entry {
+		rhi::ResourceHandle handle;
+		CompileResourceShape shape;
+		std::shared_ptr<const std::vector<PreparedStateRegion>> seed;  // textures
+		CompileResourceState state;
+		bool buffer = false;
+		bool leftOut = false;
+		std::shared_ptr<const BackingVersion> version;
+		std::shared_ptr<const void> resource;
+		std::string name;  // for the exclusive-access check, while it is on
+	};
+	std::vector<Entry> entries;
+	bool checked = false;
+};
+
+std::shared_ptr<ExternalClient::Exclusive> ExternalClient::Take(std::span<const Access> accesses) {
+	auto taken = std::make_shared<Exclusive>();
+	taken->entries.reserve(accesses.size());
+	taken->checked = g_exclusiveCheck.load(std::memory_order_acquire);
+	for (const auto& access : accesses) {
+		if (!access.resource) throw std::invalid_argument("ExternalClient access has no resource");
+		auto& resource = *access.resource;
+		const bool immutable = resource.GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource;
+		if (immutable || resource.AcquireAPIRepresentationSet() || UnwrapDynamic(&resource) != &resource)
+			throw std::invalid_argument("ExternalClient cannot take '" + resource.GetName() + "' exclusively");
+		auto& entry = taken->entries.emplace_back();
+		if (auto* owner = dynamic_cast<BackingVersionOwner*>(&resource)) {
+			// The handle and the lease that keeps it alive come from one backing.
+			entry.version = owner->CaptureBackingVersion();
+			if (!entry.version) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
+			if (entry.version->allocation.aliasSize) throw std::invalid_argument("ExternalClient cannot take aliased '" + resource.GetName() + "' exclusively");
+			entry.handle = entry.version->allocation.resource.GetHandle();
+		} else {
+			entry.handle = resource.GetAPIResource().GetHandle();
+		}
+		if (!entry.handle.valid()) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
+		entry.resource = resource.weak_from_this().lock();
+		entry.shape = ShapeOf(resource);
+		entry.buffer = !resource.HasLayout();
+		if (!entry.buffer) entry.seed = CaptureRegions(resource, entry.shape);
+		entry.state = LowerState(access.state);
+		if (taken->checked) entry.name = resource.GetName();
+	}
+	return taken;
+}
+
+const std::shared_ptr<const BackingVersion>& ExternalClient::TakenVersion(const Exclusive& taken, size_t index) { return taken.entries.at(index).version; }
+
+void ExternalClient::LeaveOut(Exclusive& taken, size_t index) noexcept {
+	if (index < taken.entries.size()) taken.entries[index].leftOut = true;
+}
+
 ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::span<const Access> accesses,
+	const std::function<void(rhi::CommandList&)>& record, std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits) {
+	const auto taken = Take(accesses);
+	return SubmitExclusive(slotIndex, *taken, record, std::make_shared<std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>>(taken, std::move(keepAlive)),
+		extraWaits);
+}
+
+ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const Exclusive& taken,
 	const std::function<void(rhi::CommandList&)>& record, std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits) {
 	BT_ZONE_SCOPE("ORG.ExternalClient.SubmitExclusive");
 	if (!RenderGraph::FlushRecordingSubmitCarry()) throw std::runtime_error("ExternalClient: a held queue submission was refused");
@@ -477,49 +538,8 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::
 		m_slots[oldest.slot]->timeline->HostWait(oldest.value);
 		RetireLocked();
 	}
-	struct Taken {
-		rhi::ResourceHandle handle;
-		CompileResourceShape shape;
-		std::shared_ptr<const std::vector<PreparedStateRegion>> seed;
-		CompileResourceState state;
-	};
-	std::vector<Taken> taken;
-	taken.reserve(accesses.size());
-	struct Held {
-		std::vector<std::shared_ptr<const void>> objects;
-		std::shared_ptr<const void> keepAlive;
-	};
-	auto held = std::make_shared<Held>();
-	held->objects.reserve(accesses.size() * 2);
-	held->keepAlive = std::move(keepAlive);
-	std::vector<std::pair<rhi::ResourceHandle, std::string>> checked;
-	const bool check = g_exclusiveCheck.load(std::memory_order_acquire);
-	for (const auto& access : accesses) {
-		if (!access.resource) throw std::invalid_argument("ExternalClient access has no resource");
-		auto& resource = *access.resource;
-		const bool immutable = resource.GetGraphOwnership() == Resource::GraphOwnership::ExternalImmutableShaderResource;
-		if (immutable || resource.AcquireAPIRepresentationSet() || UnwrapDynamic(&resource) != &resource)
-			throw std::invalid_argument("ExternalClient cannot take '" + resource.GetName() + "' exclusively");
-		Taken entry;
-		if (auto* owner = dynamic_cast<BackingVersionOwner*>(&resource)) {
-			// The handle and the lease that keeps it alive come from one backing.
-			auto version = owner->CaptureBackingVersion();
-			if (!version) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
-			if (version->allocation.aliasSize) throw std::invalid_argument("ExternalClient cannot take aliased '" + resource.GetName() + "' exclusively");
-			entry.handle = version->allocation.resource.GetHandle();
-			held->objects.push_back(std::move(version));
-		} else {
-			entry.handle = resource.GetAPIResource().GetHandle();
-		}
-		if (!entry.handle.valid()) throw std::runtime_error("ExternalClient resource has no backing: " + resource.GetName());
-		held->objects.push_back(resource.weak_from_this().lock());
-		entry.shape = ShapeOf(resource);
-		entry.seed = CaptureRegions(resource, entry.shape);
-		entry.state = LowerState(access.state);
-		if (check) checked.emplace_back(entry.handle, resource.GetName());
-		taken.push_back(std::move(entry));
-	}
-	basic_telemetry::AddCounter("ORG.ExternalClient.Accesses", static_cast<int64_t>(accesses.size()));
+	basic_telemetry::AddCounter("ORG.ExternalClient.Accesses", static_cast<int64_t>(taken.entries.size()));
+	bool buffers = false;
 
 	// Recorded outside the sequencer's lock, as Record does.
 	CommandListPair body = slot.pool->Request();
@@ -536,22 +556,30 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::
 		std::vector<compiler::ExecutionTimelinePoint> waits;
 		{
 			BT_ZONE_SCOPE("ORG.ExternalClient.ReadLedgers");
-			handoff.textures.reserve(taken.size());
-			for (const auto& resource : taken) {
-				sequencer.states.AppendWholeHandoff(resource.handle, resource.shape, *resource.seed, resource.state, slotIndex,
+			handoff.textures.reserve(taken.entries.size());
+			for (const auto& resource : taken.entries) {
+				if (resource.leftOut) continue;
+				// A buffer has no layout, and one full barrier does for all of them, whatever the last uses were.
+				if (resource.buffer) buffers = true;
+				else sequencer.states.AppendWholeHandoff(resource.handle, resource.shape, *resource.seed, resource.state, slotIndex,
 					static_cast<uint32_t>(m_slots.size()), handoff);
 				sequencer.accesses.CollectAccesses(resource.handle, waits);
 			}
 			// Points already reached (a retired timeline's among them) need no wait.
 			std::erase_if(waits, [&](compiler::ExecutionTimelinePoint point) { return point.timeline == slot.identity || sequencer.Reached(point); });
 		}
-		if (check) CheckExclusiveLocked(slotIndex, checked, waits);
+		if (taken.checked) {
+			std::vector<std::pair<rhi::ResourceHandle, std::string>> checked;
+			for (const auto& resource : taken.entries)
+				if (!resource.leftOut) checked.emplace_back(resource.handle, resource.name);
+			CheckExclusiveLocked(slotIndex, checked, waits);
+		}
 		for (const auto& release : handoff.releases) SubmitReleaseLocked(release.queue, release.textures, waits);
 
 		entry = slot.pool->Request();
 		auto entryList = entry.list.Get();
 		// Another API's earlier work on a shared queue comes first: the transitions below are ordered after it.
-		if (m_desc.entryFullBarrier) {
+		if (m_desc.entryFullBarrier || buffers) {
 			const auto full = rhi::FullMemoryBarrier();
 			rhi::BarrierBatch barriers{};
 			barriers.globals = {&full, 1u};
@@ -562,10 +590,9 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::
 			barriers.textures = {handoff.acquires.data(), static_cast<uint32_t>(handoff.acquires.size())};
 			entryList.Barriers(barriers);
 		}
-		if (!handoff.textures.empty() || !handoff.buffers.empty()) {
+		if (!handoff.textures.empty()) {
 			rhi::BarrierBatch barriers{};
 			barriers.textures = {handoff.textures.data(), static_cast<uint32_t>(handoff.textures.size())};
-			barriers.buffers = {handoff.buffers.data(), static_cast<uint32_t>(handoff.buffers.size())};
 			entryList.Barriers(barriers);
 		}
 		if (entryList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient entry list close failed");
@@ -590,14 +617,15 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, std::
 			BT_ZONE_SCOPE("ORG.ExternalClient.Commit");
 			const auto common = LowerState({rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All});
 			m_admission->ExtendSubmitted({slot.identity, value});
-			for (const auto& resource : taken) {
+			for (const auto& resource : taken.entries) {
+				if (resource.leftOut) continue;
 				sequencer.states.CommitWhole(resource.handle, resource.shape, common, slotIndex);
 				sequencer.accesses.CommitWholeWrite(resource.handle, resource.shape, {slot.identity, value});
 			}
 		}
 		slot.running.emplace_back(value, std::move(entry));
 		slot.running.emplace_back(value, std::move(body));
-		slot.held.emplace_back(value, std::move(held));
+		if (keepAlive) slot.held.emplace_back(value, std::move(keepAlive));
 		m_inFlight.push_back({slotIndex, value});
 		basic_telemetry::AddCounter("ORG.ExternalClient.Submissions");
 		return {slot.timeline.Get(), value};

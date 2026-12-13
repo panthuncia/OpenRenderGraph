@@ -67,6 +67,7 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     case IgnoreReason::Failed: return "Failed";
     case IgnoreReason::Held: return "Held";
     case IgnoreReason::NoRoom: return "NoRoom";
+    case IgnoreReason::Busy: return "Busy";
     default: return "Unknown";
     }
 }
@@ -86,6 +87,7 @@ RelocationRecord::~RelocationRecord() {
 }
 
 void RelocationRecord::SetClass(Class value) noexcept {
+    if (value != Class::ReadOnly) m_timesUnsealed.fetch_add(1, std::memory_order_acq_rel);
     const auto previous = m_class.exchange(value, std::memory_order_acq_rel);
     if (previous == value) return;
     auto& counters = TheCounters();
@@ -521,9 +523,10 @@ std::shared_ptr<const BackingVersion> CaptureBackingVersion(Resource& resource) 
 }
 
 void BackedResource::SetRelocationClass(relocation::Class value) {
-    m_relocationClass.store(static_cast<uint8_t>(value), std::memory_order_release);
     std::unique_lock<std::recursive_mutex> lock;
     if (auto* mutex = BackingMutex()) lock = std::unique_lock(*mutex);
+    if (m_handedOut) return;
+    m_relocationClass.store(static_cast<uint8_t>(value), std::memory_order_release);
     if (auto* record = relocation::RecordOf(RelocationAllocation())) record->SetClass(value);
     if (lock) lock.unlock();
     // A ReadOnly resource is a candidate for the stress switch. A resource not owned by a shared_ptr yet (still in its
@@ -531,6 +534,15 @@ void BackedResource::SetRelocationClass(relocation::Class value) {
     if (value == relocation::Class::ReadOnly)
         if (auto* resource = dynamic_cast<Resource*>(this))
             if (auto owned = resource->weak_from_this().lock()) relocation::Service::Get().NoteReadOnly(owned);
+}
+
+std::shared_ptr<const BackingVersion> BackedResource::PinBacking() {
+    // The switch asks for the class and changes the backing under this mutex, so the version captured below is the one that stays.
+    std::unique_lock<std::recursive_mutex> lock;
+    if (auto* mutex = BackingMutex()) lock = std::unique_lock(*mutex);
+    SetRelocationClass(relocation::Class::Pinned);
+    m_handedOut = true;
+    return CaptureBackingVersion();
 }
 
 relocation::RelocationRecord* BackedResource::CurrentRelocationRecord() noexcept {

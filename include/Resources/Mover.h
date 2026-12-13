@@ -26,7 +26,7 @@
 // submits nothing.
 //
 // It publishes one batch at a time, from one pool, the pools with something to move in turn. The commit at the frame boundary takes it
-// (Poll), copies each old backing into its new one, and switches the backings. The old ranges are freed once the GPU is past the batch.
+// (Poll) and queues the copies of the old backings into their new ones, and a later commit switches the backings. The old ranges are freed once the GPU is past the batch.
 namespace org::relocation {
 
 // Limits of the mover in one pool.
@@ -99,10 +99,11 @@ private:
     std::jthread m_worker;
     // The batch the worker published and the commit has not taken. The worker stores it only when empty; the commit exchanges it.
     std::atomic<Batch*> m_ready{nullptr};
-    // A batch is taken and not adopted yet: the worker plans none meanwhile, so it never plans against moves in flight.
+    // A batch is taken and not switched yet: the worker plans none meanwhile, so it never plans against moves in flight.
     std::atomic<bool> m_inFlight{false};
-    std::unique_ptr<Batch> m_taken;  // owner thread
+    std::unique_ptr<Batch> m_taken;  // owner thread: what Poll has not given out yet
     size_t m_takenCursor = 0;        // owner thread
+    size_t m_given = 0;              // owner thread: moves a commit took and EndCommit did not give back yet
     std::unique_ptr<Totals> m_totals;  // owner thread
     bool m_registered = false;         // owner thread
     // The draining blocks after the worker's last look, for the owner thread's log.

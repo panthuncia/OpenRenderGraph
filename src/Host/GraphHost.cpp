@@ -2160,16 +2160,19 @@ void PushSubmitEntries(Queue& queue, std::unique_lock<std::mutex>& a_lock, Entri
 	queue.Wake(keeping, ends);
 }
 
-// Pushes a_entry, or keeps it with the held ones when the calling thread holds (GraphHost::HoldSubmissions).
+// Pushes a_entry, or keeps it with the held ones when the calling thread holds (GraphHost::HoldSubmissions). False, with nothing
+// pushed, when the queue is full and the caller does not wait for room.
 template <class Queue>
-void PushOrHold(Queue& queue, typename Queue::Entry a_entry) {
+bool PushOrHold(Queue& queue, typename Queue::Entry a_entry, bool a_wait = true) {
 	std::unique_lock lock(queue.mutex);
 	if (queue.holdDepth && queue.holder == std::this_thread::get_id()) {
 		queue.held.push_back(std::move(a_entry));
-		return;
+		return true;
 	}
+	if (!a_wait && queue.entries.size() >= Queue::kCapacity) return false;
 	std::array<typename Queue::Entry, 1> one{std::move(a_entry)};
 	PushSubmitEntries(queue, lock, one);
+	return true;
 }
 
 // Pushes what the calling thread holds, with a_lock held; a_lock is held again on return.
@@ -2301,7 +2304,8 @@ size_t GraphHost::Impl::CommitRelocationsNow() {
 		context.copySlot = static_cast<uint32_t>(ToUnderlying(queues.FindGraphicsSlot()));
 		for (size_t index = 0; index < queues.SlotCount(); ++index)
 			context.queues.push_back(queues.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(index))));
-		context.beforeSubmit = [this] { m_host.DrainSubmissions("relocation commit"); };
+		if (m_submitQueue) context.enqueue = [this](std::function<void()> closure) { return m_host.TryEnqueueOnSubmitThread(std::move(closure)); };
+		context.beforeSubmit = [this] { return m_host.DrainSubmissions("relocation commit"); };
 		context.submissionsAhead = [this]() -> size_t {
 			auto* queue = m_submitQueue.get();
 			if (!queue) return 0;
@@ -4380,16 +4384,27 @@ void GraphHost::EnqueueOnSubmitThread(std::function<void()> a_closure) {
 	PushOrHold(*m_impl->m_submitQueue, std::move(entry));
 }
 
-void GraphHost::DrainSubmissions(const char* why) {
+bool GraphHost::TryEnqueueOnSubmitThread(std::function<void()> a_closure) {
+	if (!m_impl->m_submitQueue) {
+		a_closure();
+		return true;
+	}
+	Impl::SubmitQueue::Entry entry;
+	entry.kind = Impl::SubmitQueue::Entry::Kind::Closure;
+	entry.closure = std::move(a_closure);
+	return PushOrHold(*m_impl->m_submitQueue, std::move(entry), false);
+}
+
+bool GraphHost::DrainSubmissions(const char* why) {
 	auto* queue = m_impl->m_submitQueue.get();
-	if (!queue) return;
+	if (!queue) return false;
 	std::unique_lock lock(queue->mutex);
 	// The thread's own work (a pass recorded there that reaches a drain) is already in order.
-	if (std::this_thread::get_id() == queue->threadId) return;
+	if (std::this_thread::get_id() == queue->threadId) return false;
 	// What this thread holds goes first, or the drain would wait for entries never pushed.
 	if (queue->holder == std::this_thread::get_id()) PushHeld(*queue, lock);
 	const auto target = queue->pushed;
-	if (queue->passed >= target) return;
+	if (queue->passed >= target) return false;
 	BT_ZONE_SCOPE("ORG.Host.DrainSubmissions");
 	const auto start = std::chrono::steady_clock::now();
 	++queue->waiters;
@@ -4402,6 +4417,7 @@ void GraphHost::DrainSubmissions(const char* why) {
 	auto& caller = queue->drains[why ? why : "unnamed"];
 	++caller.first;
 	caller.second += us;
+	return true;
 }
 
 GraphHost::SubmitThreadStats GraphHost::TakeSubmitThreadStats() {

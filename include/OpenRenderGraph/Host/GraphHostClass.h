@@ -683,13 +683,13 @@ public:
 	 * @brief Owner thread, at a frame boundary before any preparation: commits the relocations the sources have ready
 	 * (relocation::Service::Commit). SealSubmitted calls it; a host that never seals calls it between frames itself.
 	 *
-	 * When there are relocations, the submission thread is drained first (DrainSubmissions), so the batch is admitted after
-	 * every epoch already queued, in the order the GPU runs them. The copies go through the first graph's external client on
-	 * the graphics queue, so they come before the next frame's graph work, and the ledgers carry their states and waits to that
-	 * work. With Desc::relocationFence the batch waits for every registered queue's latest submission. In every mode each queue
-	 * the graphs use waits for the batch, and for the ready points of data another API copied, before its next work; the moves
-	 * are adopted after that.
-	 * @return How many relocations were committed. 0 before the first graph is built.
+	 * The copies go through the first graph's external client on the graphics queue. They are queued on the submission thread behind
+	 * every epoch already queued, so they are admitted in the order the GPU runs them, and the ledgers carry their states and waits
+	 * to the next work. With Desc::relocationFence the batch waits for every registered queue's latest submission. In every mode each
+	 * queue the graphs use waits for the batch, and for the ready points of data another API copied, before its next work. The
+	 * moves switch at the first later call that finds all this submitted. So the call waits for no other thread, unless a source
+	 * has moves that must switch at once (Relocation::unwritten is false): those are submitted here, after a drain of the thread.
+	 * @return How many relocations were switched. 0 before the first graph is built.
 	 */
 	size_t CommitRelocations();
 	// Owner thread, at a frame boundary: what is in the blocks of video memory, what keeps it there, and which blocks would be released if
@@ -717,6 +717,8 @@ public:
 	// Render owner: runs a_closure on the submission thread, in order after everything queued so far. Without a submission thread
 	// it runs at once on the calling thread. A closure that throws is logged. Waits for room when the queue is full.
 	void EnqueueOnSubmitThread(std::function<void()> a_closure);
+	// The same without the wait: false, with nothing queued, when the queue is full.
+	bool TryEnqueueOnSubmitThread(std::function<void()> a_closure);
 	// Render owner: holds back what this thread hands the submission thread (tickets, closures) until the matching
 	// ReleaseSubmissions, then hands it over in one push. Tickets that arrive together are finished as one group, so their queue
 	// submissions can share one vkQueueSubmit. Calls nest; the outermost release pushes. A drain or a SubmittedPoint on this
@@ -767,8 +769,8 @@ public:
 	bool SubmissionThreadOn() const noexcept;
 	// Blocks until every submission handed to the thread so far is on its queue. Call it before work that must reach the GPU after
 	// those submissions: another queue user's submission, a present, a host wait on the GPU. why names the caller in the
-	// statistics. It returns at once when nothing is queued, without the thread, and on the thread itself.
-	void DrainSubmissions(const char* why = "unnamed");
+	// statistics. It returns at once when nothing is queued, without the thread, and on the thread itself. Returns whether it blocked.
+	bool DrainSubmissions(const char* why = "unnamed");
 	using SubmitThreadStats = org::HostSubmitThreadStats;
 	// Diagnostics since the last call. Any thread.
 	SubmitThreadStats TakeSubmitThreadStats();

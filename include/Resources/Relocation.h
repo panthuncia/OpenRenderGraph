@@ -10,6 +10,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rhi.h>
@@ -19,6 +20,7 @@
 
 namespace org {
 class BufferBase;
+struct BackingVersion;
 class Resource;
 class ExternalClient;
 class GpuTextureBacking;
@@ -30,13 +32,18 @@ class GpuBufferBacking;
 //
 // Relocations come from sources (IRelocationSource). Service::Commit takes them at the frame boundary, on the GraphHost owner
 // thread, and for each one:
-// 1. copies the old backing into the new one, when the relocation asks for it (the relocation batch),
-// 2. swaps the backing under BackedResource::BackingMutex, which bumps the backing generation,
+// 1. queues the copy of the old backing into the new one, when the relocation asks for it (the relocation batch), and a wait for it
+//    on every queue, behind everything the host has queued for submission,
+// 2. at the first later commit that finds both submitted, swaps the backing under BackedResource::BackingMutex, which bumps the backing
+//    generation. In between readers go on with the old backing, and nothing writes it: a hold, a class other than ReadOnly or another
+//    backing calls the move off,
 // 3. writes the descriptors of the new backing to new slots, while frames in flight keep the old ones,
 // 4. lets go of the version it left (BackingVersion), behind the descriptor manager's frontier one commit later. The version owns the
 //    old memory, its descriptor slots and its view ref pair, so they go with its last holder: a recording, a run, or that frontier.
 //    Nothing that can name a slot outlives them, except readers that kept a raw index, which must follow within that frame,
 // 5. appends an entry to the journal, which clients that cache bindless indices read once a frame.
+// So a commit waits for no other thread. Only a move of contents that may change after the copy, or that are in the new storage only
+// (Relocation::unwritten is false), is copied and switched in one commit, behind a drain of the host's queued submissions.
 namespace org::relocation {
 
 class Keepers;  // Resources/BlockReport.h
@@ -102,6 +109,9 @@ struct Relocation {
     // resource (relocation::Hold) the move is left for later: the relocation goes back to its source whole (EndCommit), and copyTarget stays prepared.
     // Any other refusal abandons copyTarget.
     bool strict = false;
+    // Nothing writes the resource's contents any more, so the copy may run frames before the switch. The source promises it for a
+    // resource it re-versions. A graph resource's class says so (Class::ReadOnly), and Commit checks it again at the switch.
+    bool unwritten = false;
     // Buffers: the device addresses before and after the move, set by Commit when it adopts the move. 0 when the buffer has
     // none, and for textures.
     uint64_t oldAddress = 0;
@@ -122,8 +132,9 @@ public:
     virtual size_t Poll(std::span<Relocation> out) = 0;
     // Owner thread, once per commit, before the first Poll.
     virtual void BeginCommit() {}
-    // Owner thread, once per commit in which Poll returned any: what became of them, after the backings switched. Each relocation's
-    // toGeneration is set when it was adopted, and skipped when it was not. Not called when the commit threw.
+    // Owner thread, once for what Poll returned in one commit, in the order of the commits: what became of them, after the backings
+    // switched. That is a later commit than the one that polled them, or the host's end, when the copies were queued (Service::Commit).
+    // Each relocation's toGeneration is set when it was adopted, and skipped when it was not.
     virtual void EndCommit(std::span<Relocation> polled) { (void)polled; }
 };
 
@@ -199,15 +210,18 @@ struct CommitContext {
     // in every mode) before its next work, and only then are the moves adopted. When one of these waits cannot be submitted, no move
     // that depends on it is adopted.
     std::vector<rhi::Queue> queues;
-    // Called once per commit that has relocations, after the sources were polled and before anything is recorded. The host
-    // puts every submission it still holds on the device's queues here (GraphHost::DrainSubmissions), so the relocation batch
-    // is admitted to the ledgers in the order the GPU runs it: after the frame's epochs, whose barriers would otherwise start
-    // from states the batch already changed.
-    std::function<void()> beforeSubmit;
+    // Queues the relocation batch's submission behind every submission the host still holds, for the thread that submits them, so the
+    // batch is admitted to the ledgers in the order the GPU runs it: after the frame's epochs, whose barriers would otherwise start
+    // from states the batch already changed. Never waits: false, with nothing queued, when there is no room. The host runs what it
+    // queued before anything in this context goes. Null: each batch is submitted by the commit itself, after beforeSubmit.
+    std::function<bool(std::function<void()>)> enqueue;
+    // Puts every submission the host still holds on the device's queues (GraphHost::DrainSubmissions), and says whether it waited
+    // for another thread. Called before a batch that this commit submits itself.
+    std::function<bool()> beforeSubmit;
     // For the overlap check: how many submissions the host still holds ahead of the commit after beforeSubmit. Must be 0.
     std::function<size_t()> submissionsAhead;
     // The queue fence's first half: the points the relocation batch waits for (every queue's latest submitted value, the
-    // uploader's included), read after beforeSubmit. Null: none. A host that runs its graphs in another API's stream passes
+    // uploader's included), read just before the batch, on the thread that submits it. Null: none. A host that runs its graphs in another API's stream passes
     // null: work on its off-stream queues may wait for stream points that API has not submitted yet, so a batch in the stream
     // that waited for them could wait on itself. The second half (each queue in `queues` waits for the batch) does not depend
     // on it.
@@ -223,7 +237,8 @@ public:
     void RemoveSource(const IRelocationSource* source);
 
     // Owner thread, at the frame boundary before any preparation (GraphHost::SealSubmitted calls it through
-    // GraphHost::CommitRelocations). Returns how many relocations were committed. Never runs inside a preparation.
+    // GraphHost::CommitRelocations): switches the moves of the oldest batch whose copies are submitted, and queues the copies of the
+    // moves the sources have now. Returns how many relocations were switched. Never runs inside a preparation.
     size_t Commit(const CommitContext& context);
 
     // The overlap check (ORG_RELOCATION_OVERLAP_CHECK, a development switch read once; SetOverlapCheck overrides it). While it
@@ -245,8 +260,8 @@ public:
     // fill is done before it is freed. A late reader of the old backing then reads the pattern. Memory that cannot take a buffer
     // placed over it (a committed allocation) is freed unfilled and counted. Any thread.
     void SetPoison(bool on) noexcept;
-    // Owner thread, after the GPU is idle (host shutdown): frees everything poisoned and kept, and the relocation batch timestamps'
-    // query pool and readback buffer.
+    // Owner thread, after the GPU is idle and the host's threads have ended (host shutdown): calls off the moves not switched yet, and
+    // frees everything poisoned and kept, and the relocation batch timestamps' query pool and readback buffer.
     void ReleasePoisoned() noexcept;
 
     // The uploader, as it records a copy that names the resource (its native resource taken now). Returns what
@@ -256,20 +271,25 @@ public:
     // has not reached it. The copy's batch waits for it. Any thread.
     bool MoveInFlight(const Resource& resource, rhi::TimelinePoint& point) noexcept;
 
-    // What commits that had relocations cost since the last call: the pickup on the owner thread and the relocation batch's copies
-    // on the GPU (timestamps around them, read once the GPU is past them). Owner thread.
+    // What the commits that queued or switched relocations cost since the last call. The parts are the owner thread's time of one
+    // commit each, except the last two. A commit without relocations reads the clock once and records nothing. Owner thread.
     struct CommitTimings {
-        uint64_t commits = 0;  // commits that had relocations
-        uint64_t moves = 0;    // relocations they committed
-        double totalMsSum = 0, totalMsMax = 0;    // Commit, from the first poll to the end
-        double pollMsSum = 0, pollMsMax = 0;      // the sources' polls and the stress switch's preparation (on this thread)
-        double drainMsSum = 0, drainMsMax = 0;    // CommitContext::beforeSubmit
-        double submitMsSum = 0, submitMsMax = 0;  // recording and submitting the relocation batch and the queues' waits
-        double adoptMsSum = 0, adoptMsMax = 0;    // the switches, the journal and the retirements
-        uint64_t gpuSamples = 0;
-        double gpuMsSum = 0, gpuMsMax = 0;        // the relocation batch's copies on the GPU
+        struct Part {
+            double average = 0, p50 = 0, p95 = 0, p99 = 0, max = 0;  // milliseconds
+        };
+        uint64_t commits = 0;
+        uint64_t queued = 0;    // relocations whose copies they queued
+        uint64_t switched = 0;  // relocations they switched
+        uint64_t waits = 0;     // how often one waited for another thread (CommitContext::beforeSubmit)
+        Part total;   // all of Commit
+        Part poll;    // the sources' polls and the stress switch's preparation
+        Part wait;    // CommitContext::beforeSubmit
+        Part queue;   // checking the moves and queuing the batch, or submitting it when the commit does that itself
+        Part change;  // the switches, the journal, the retirements and EndCommit
+        Part submit;  // recording and submitting one batch and the queues' waits, on the thread that submits
+        Part gpu;     // one batch's copies on the GPU, from timestamps
     };
-    CommitTimings TakeCommitTimings() noexcept;
+    CommitTimings TakeCommitTimings();
     // The uploader, just before it submits the copy NoteUploadRecorded saw. Any thread.
     void NoteUploadSubmitted(Resource& resource, uint64_t recorded, const char* what) noexcept;
 
@@ -288,7 +308,8 @@ public:
     void SetStressSeed(uint64_t seed) noexcept;
     uint32_t Stress() const noexcept { return m_stress.load(std::memory_order_acquire); }
 
-    // A resource was marked ReadOnly (BackedResource::SetRelocationClass). The stress switch picks from these. Any thread.
+    // A resource was marked ReadOnly (BackedResource::SetRelocationClass). The stress switch picks from those marked while it is on, so
+    // it costs nothing while it is off. Any thread.
     void NoteReadOnly(const std::shared_ptr<Resource>& resource);
 
     ~Service();
@@ -308,14 +329,25 @@ private:
     uint64_t m_commits = 0;  // owner thread
     // Appends up to `count` relocations of resources marked ReadOnly, taken in turn (the stress switch).
     void MakeStressRelocations(uint32_t count, std::vector<Relocation>& out);
-    // Records and submits the relocation batch: one copy per relocation that has a copyTarget, after `fence`. done: the
-    // batch's last signal. Returns false when the submission failed; the relocations are then ignored.
-    bool SubmitCopies(const CommitContext& context, std::span<Relocation*> copies, std::span<const rhi::TimelinePoint> fence,
-        std::pair<rhi::Timeline, uint64_t>& done);
+    // The moves of one commit, from its polls to their switch.
+    struct Batch;
+    // Owner thread: checks the batch's moves, and marks those that may go on as queued.
+    void CheckMoves(Batch& batch);
+    // The thread that submits: the copies of the moves that still stand, and then every queue's wait for them.
+    void RunBatch(Batch& batch) noexcept;
+    bool SubmitCopies(Batch& batch);
+    // Owner thread, once the batch ran: switches the moves nothing called off, and tells the sources. Returns how many.
+    size_t SwitchBatch(Batch& batch);
+    // Owner thread: none of its moves happens. Its copies ran, or were never queued.
+    void CallOff(Batch& batch) noexcept;
+    // Owner thread: a foreign move that must wait for a later commit. Its source sees it skipped.
+    void PostponeForeign(Relocation& relocation, IgnoreReason reason);
     void NoteOverlapMiss(const char* format, std::string_view name, std::string_view detail = {}) noexcept;
-    // Owner thread. Switches a resource to its new backing in place, with the journal entry and the retirement. False with why, and
-    // only the new backing retired, when it did not switch.
-    bool SwitchInPlace(Relocation& relocation, IgnoreReason& why);
+    // Owner thread. Switches a resource to its new backing in place, with the journal entry. `left` is its current version. What the
+    // relocation is done with stays in it. False with why when it did not switch.
+    bool SwitchInPlace(Relocation& relocation, std::shared_ptr<const BackingVersion> left, IgnoreReason& why);
+    // Owner thread. The re-version at `index`: its owner takes the new resource, and the journal names both. False when it did not.
+    bool AdoptReversion(Batch& batch, size_t index);
     // Owner thread, at the start of a commit: the foreign moves earlier commits had to leave. Returns how many were adopted.
     size_t AdoptForeignWaiting(const CommitContext& context);
     // Keeps a foreign move for the next commit, in place of an older one of the same resource that still waits.
@@ -326,7 +358,8 @@ private:
     RelocationJournal m_journal;
     mutable std::shared_mutex m_movedMutex;
     // The relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal (invalid until it is
-    // submitted). A resource leaves once the GPU reached it. The uploader's batches wait for it (MoveInFlight).
+    // submitted). A resource leaves once the GPU reached it. The uploader's batches wait for it (MoveInFlight). RunBatch holds the mutex
+    // while it submits: an upload that called a move off too late for the copy then finds the point here.
     struct Relocating {
         rhi::Timeline timeline;
         uint64_t value = 0;
@@ -341,7 +374,11 @@ private:
     std::unique_ptr<Candidates> m_candidates;
     std::unique_ptr<Poison> m_poison;  // owner thread
     std::unique_ptr<GpuTimer> m_gpuTimer;  // owner thread
-    CommitTimings m_timings;  // owner thread
+    struct Timings;
+    std::unique_ptr<Timings> m_timings;  // owner thread
+    // Batches whose copies are queued or submitted and whose moves did not switch yet, in their order. Owner thread.
+    std::deque<std::unique_ptr<Batch>> m_batches;
+    std::unordered_set<uint64_t> m_underWay;  // the resources of their moves: a second move of one waits for the first
     // The versions the last commit's moves left. A reader that pins no version and wrote an old index into data catches up by the next
     // commit, which retires them behind the frontier it takes. That covers the frame in between. Owner thread.
     struct LeftVersion;

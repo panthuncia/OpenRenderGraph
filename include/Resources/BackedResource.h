@@ -208,6 +208,10 @@ public:
     // An owner marks a resource ReadOnly once nothing writes it any more (a sealed resource or version). Unset, each
     // backing keeps the class DeviceManager gave it. Owner thread of the resource.
     void SetRelocationClass(relocation::Class value);
+    // For a native handle, device address or view ref kept outside ORG: pins the current backing and returns it. No move that had not
+    // switched it before switches it any more, so what is read from the returned version stands for as long as the resource keeps the
+    // backing. It stays pinned: SetRelocationClass changes nothing after this. Null without a backing. Any thread.
+    std::shared_ptr<const BackingVersion> PinBacking();
     std::optional<relocation::Class> GetRelocationClass() const noexcept {
         const auto value = m_relocationClass.load(std::memory_order_acquire);
         if (value == kNoRelocationClass) return std::nullopt;
@@ -228,6 +232,7 @@ protected:
 private:
     static constexpr uint8_t kNoRelocationClass = 0xFF;
     std::atomic<uint8_t> m_relocationClass{kNoRelocationClass};
+    bool m_handedOut = false;  // PinBacking was called. Under BackingMutex
 };
 
 

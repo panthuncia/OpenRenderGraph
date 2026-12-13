@@ -26,7 +26,7 @@ const char* HoldReasonName(HoldReason value) noexcept;
 //   relocation::Hold hold(buffer, relocation::HoldReason::NativeHandle);
 //   if (!hold.Ready()) return;  // a commit was moving it already: try again later
 //   Use(buffer->GetAPIResource());
-// To keep a resource in place for good, pin it instead (BackedResource::SetRelocationClass).
+// To keep a resource in place for good, pin it instead (BackedResource::PinBacking).
 class Hold {
 public:
     Hold() = default;
