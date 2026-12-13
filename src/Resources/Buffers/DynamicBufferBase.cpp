@@ -611,22 +611,24 @@ rhi::ContentLifetime BufferBase::RequiredContentLifetime() const {
 }
 
 std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compaction) {
-    std::scoped_lock lock(m_materializationMutex);
+    // Only the description is read under the lock: whoever asks for the buffer's memory must not wait for an allocation. A backing
+    // that changed meanwhile has another generation, so this one is never taken.
+    std::unique_lock lock(m_materializationMutex);
     if (!m_dataBuffer || m_dataBuffer->GetAliasHeap()) return {};
-    auto backing = GpuBufferBacking::CreateUnique(
-        RequiredContentLifetime(),
-        m_accessType,
-        m_bufferSize,
-        GetGlobalResourceID(),
-        m_unorderedAccess,
-        nullptr,
-        false,
-        BackingResourceFlags(),
-        GetMemoryGroup(),
-        compaction);
-    if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *m_residencyPriority);
+    const auto lifetime = RequiredContentLifetime();
+    const auto accessType = m_accessType;
+    const auto size = m_bufferSize;
+    const auto unorderedAccess = m_unorderedAccess;
+    const auto flags = BackingResourceFlags();
+    const auto group = GetMemoryGroup();
+    const auto residencyPriority = m_residencyPriority;
+    const auto named = name;
+    lock.unlock();
+    auto backing = GpuBufferBacking::CreateUnique(lifetime, accessType, size, GetGlobalResourceID(), unorderedAccess, nullptr, false, flags,
+        group, compaction);
+    if (residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *residencyPriority);
     // Named here, so the switch has no name to set (Buffer::OnSetName).
-    if (!name.empty()) backing->SetName(name.c_str());
+    if (!named.empty()) backing->SetName(named.c_str());
     return backing;
 }
 

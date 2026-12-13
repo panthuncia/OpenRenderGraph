@@ -277,9 +277,13 @@ TextureDescription PixelBuffer::BackingDescription() const {
 }
 
 std::unique_ptr<GpuTextureBacking> PixelBuffer::MakeRelocationBacking(bool compaction) {
-    std::scoped_lock lock(m_materializationMutex);
+    // Allocated outside the lock, as BufferBase::MakeRelocationBacking.
+    std::unique_lock lock(m_materializationMutex);
     if (!m_backing) return {};
-    return GpuTextureBacking::CreateUnique(BackingDescription(), GetGlobalResourceID(), name.empty() ? nullptr : name.c_str(), compaction);
+    const auto description = BackingDescription();
+    const auto named = name;
+    lock.unlock();
+    return GpuTextureBacking::CreateUnique(description, GetGlobalResourceID(), named.empty() ? nullptr : named.c_str(), compaction);
 }
 
 bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration) {
