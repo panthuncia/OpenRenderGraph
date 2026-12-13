@@ -22,6 +22,7 @@ namespace org {
 class GpuBufferBacking {
 public:
 	// lifetime: how long the buffer's contents live (rhi::ResourceDesc::contentLifetime). BasicRHI refuses Unspecified.
+	// compaction: only a hole in a block that stays will do (rhi::ma::AllocationFlagCompaction). Throws relocation::NoRoom without one.
 	static std::unique_ptr<GpuBufferBacking> CreateUnique(
 		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
@@ -31,8 +32,9 @@ public:
 		const char* name = nullptr,
 		bool shared = false,
 		rhi::ResourceFlags extraFlags = rhi::RF_None,
-		MemoryGroup group = MemoryGroup::Default) {
-		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group));
+		MemoryGroup group = MemoryGroup::Default,
+		bool compaction = false) {
+		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group, compaction));
 		return sp;
 	}
 
@@ -107,7 +109,8 @@ private:
 		const BufferAliasPlacement* aliasPlacement = nullptr,
 		bool shared = false,
 		rhi::ResourceFlags extraFlags = rhi::RF_None,
-		MemoryGroup group = MemoryGroup::Default);
+		MemoryGroup group = MemoryGroup::Default,
+		bool compaction = false);
 
 	struct LiveAllocInfo {
 		size_t size = 0;

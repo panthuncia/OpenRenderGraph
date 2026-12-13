@@ -9,6 +9,7 @@
 #include "Managers/Singletons/UploadManager.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/RelocationRecord.h"
 #include <rhi_interop.h>
 
 
@@ -125,10 +126,11 @@ GpuTextureBacking::~GpuTextureBacking()
 std::unique_ptr<GpuTextureBacking>
 GpuTextureBacking::CreateUnique(const TextureDescription& desc,
 	uint64_t owningResourceID,
-	const char* name)
+	const char* name,
+	bool compaction)
 {
 	auto pb = std::make_unique<GpuTextureBacking>(CreateTag{});
-	pb->initialize(desc, owningResourceID, nullptr, name);
+	pb->initialize(desc, owningResourceID, nullptr, name, compaction);
 	return std::move(pb);
 }
 
@@ -153,7 +155,8 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 void GpuTextureBacking::initialize(const TextureDescription& desc,
 	uint64_t owningResourceID,
 	const TextureAliasPlacement* placement,
-	const char* name)
+	const char* name,
+	bool compaction)
 {
 	m_desc = desc;
     if (placement && !placement->heap) throw std::invalid_argument("Missing alias heap owner");
@@ -247,6 +250,7 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 		}
 
+		if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
 		const auto result = DeviceManager::GetInstance().CreateResourceTracked(
 			allocationDesc,
@@ -256,6 +260,7 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 			m_textureHandle,
 			trackDesc);
 		if (!rhi::IsOk(result)) {
+			if (compaction) throw relocation::NoRoom("no hole for the texture");
 			throw std::runtime_error("Failed to create committed texture resource backing");
 		}
 		const rhi::ResidencyPriority priority = desc.residencyPriority.value_or(

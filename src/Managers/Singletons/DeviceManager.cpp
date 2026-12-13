@@ -31,10 +31,10 @@ relocation::Class DefaultResourceClass(const rhi::ma::AllocationDesc& allocDesc,
     return relocation::Class::Written;
 }
 
-void AttachRecord(TrackedHandle& handle, relocation::Class cls, uint64_t resourceID) {
+void AttachRecord(TrackedHandle& handle, relocation::Class cls, uint64_t resourceID, bool buffer = false) {
     auto* allocation = handle.GetAllocation();
     if (!allocation) return;
-    handle.AttachRelocationRecord(std::make_unique<relocation::RelocationRecord>(cls, resourceID, allocation->GetSize()));
+    handle.AttachRelocationRecord(std::make_unique<relocation::RelocationRecord>(cls, resourceID, allocation->GetSize(), buffer));
 }
 
 } // namespace
@@ -56,6 +56,12 @@ rhi::Result DeviceManager::CreateResourceTracked(
         numCastableFormats,
         pCastableFormats,
         alloc);
+
+    // Nothing to track. A move that finds no hole ends here often, off the owner thread.
+    if (!rhi::IsOk(result)) {
+        outAllocation = {};
+        return result;
+    }
 
     // Create or reuse entity
     AllocationTrackDesc track(-1);
@@ -80,11 +86,10 @@ rhi::Result DeviceManager::CreateResourceTracked(
     tok.ApplyAttachBundle(track.attach);
 
     outAllocation = TrackedHandle::FromAllocation(std::move(alloc), std::move(tok));
-    if (rhi::IsOk(result)) {
-        // A resource ID of -1 (no owner) is stored as 0.
-        const uint64_t owner = track.globalResourceID == static_cast<uint64_t>(-1) ? 0 : track.globalResourceID;
-        AttachRecord(outAllocation, track.relocationClass.value_or(DefaultResourceClass(allocDesc, resourceDesc)), owner);
-    }
+    // A resource ID of -1 (no owner) is stored as 0.
+    const uint64_t owner = track.globalResourceID == static_cast<uint64_t>(-1) ? 0 : track.globalResourceID;
+    AttachRecord(outAllocation, track.relocationClass.value_or(DefaultResourceClass(allocDesc, resourceDesc)), owner,
+        resourceDesc.type == rhi::ResourceType::Buffer);
     return result;
 }
 

@@ -169,8 +169,8 @@ public:
     void Dematerialize();
 
     // Relocation (relocation::Service). A standalone backing like the current one, for the current backing to move into.
-    // Null without a backing of its own.
-    std::unique_ptr<GpuBufferBacking> MakeRelocationBacking();
+    // Null without a backing of its own. compaction: in a hole of a block that stays, or relocation::NoRoom is thrown.
+    std::unique_ptr<GpuBufferBacking> MakeRelocationBacking(bool compaction = false);
     // The buffer's content lifetime, for a new backing. Throws, naming the buffer, when it has none.
     rhi::ContentLifetime RequiredContentLifetime() const;
     // Relocation. Switches to a new backing of the same size while the buffer keeps its identity, as

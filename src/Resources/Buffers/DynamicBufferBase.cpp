@@ -610,7 +610,7 @@ rhi::ContentLifetime BufferBase::RequiredContentLifetime() const {
     return lifetime;
 }
 
-std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
+std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compaction) {
     std::scoped_lock lock(m_materializationMutex);
     if (!m_dataBuffer || m_dataBuffer->GetAliasHeap()) return {};
     auto backing = GpuBufferBacking::CreateUnique(
@@ -622,7 +622,8 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
         nullptr,
         false,
         BackingResourceFlags(),
-        GetMemoryGroup());
+        GetMemoryGroup(),
+        compaction);
     if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *m_residencyPriority);
     return backing;
 }

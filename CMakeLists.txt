@@ -201,6 +201,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/BlockReport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/BlockReport.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Mover.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/DrainPlan.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/Resources/DrainPlan.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationHold.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/AllocationRelease.h"
@@ -357,6 +359,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphBlockReportTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
+    # Which blocks the mover empties (no device).
+    add_executable(OpenRenderGraphDrainPlanTests tests/DrainPlanTests.cpp)
+    target_compile_features(OpenRenderGraphDrainPlanTests PRIVATE cxx_std_23)
+    target_include_directories(OpenRenderGraphDrainPlanTests PRIVATE src/include)
+    target_link_libraries(OpenRenderGraphDrainPlanTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphDrainPlanTests COMMAND OpenRenderGraphDrainPlanTests)
     # The headers an application includes on their own compile on their own, each in a file of its own.
     file(GLOB _org_narrow_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Host/*.h")

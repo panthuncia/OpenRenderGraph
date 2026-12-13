@@ -58,7 +58,7 @@ const char* SourceName(Source value) noexcept;
 //   API's copy), retired (whose deleter gives the other API its storage back).
 // - Graph resources made again (MakeGraphRelocation, the stress switch): resource, fromGeneration, nextTexture or nextBuffer,
 //   copyTarget.
-// - Re-versions (IReversion, the mover): resource, copyTarget (a resource of its own over the new memory), adopt, nextHeap.
+// - Re-versions (IReversion, the mover): resource, copyTarget (a resource of its own over the new memory), adopt.
 struct Relocation {
     Relocation();
     ~Relocation();
@@ -102,8 +102,6 @@ struct Relocation {
     // resource (relocation::Hold) the move is left for later: the relocation goes back to its source whole (EndCommit), and copyTarget stays prepared.
     // Any other refusal abandons copyTarget.
     bool strict = false;
-    // The heap the new memory lives in, for the mover's placement check (re-versions; the mover reads a new backing's itself).
-    rhi::HeapHandle nextHeap{};
     // Buffers: the device addresses before and after the move, set by Commit when it adopts the move. 0 when the buffer has
     // none, and for textures.
     uint64_t oldAddress = 0;
@@ -359,6 +357,7 @@ inline Service& GetService() { return Service::Get(); }
 // same description, and a copy of the current backing into it in the relocation batch. Null when the resource may not move
 // now (MayMove) or cannot move this way: no backing of its own, placed in an alias heap, multisampled,
 // depth-stencil, externally immutable, or represented on other devices. why says which.
+// With Source::Mover the new backing goes only into a hole of a block that stays, and why says NoRoom without one.
 // Any thread: it takes the resource's backing mutex only while it reads the backing and makes the new one (the mover prepares on
 // its worker). The caller hands the result to a commit (from a source's Poll), which checks the generation again.
 std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>& resource, Source source, IgnoreReason* why = nullptr);

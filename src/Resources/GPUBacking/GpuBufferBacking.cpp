@@ -9,6 +9,7 @@
 #include <BasicTelemetry/Tracy.h>
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/RelocationRecord.h"
 
 
 namespace org {
@@ -23,7 +24,8 @@ GpuBufferBacking::GpuBufferBacking(
     const BufferAliasPlacement* aliasPlacement,
     const bool shared,
     const rhi::ResourceFlags extraFlags,
-    const MemoryGroup group) {
+    const MemoryGroup group,
+    const bool compaction) {
     m_accessType = accessType;
     if (aliasPlacement && !aliasPlacement->heap) throw std::invalid_argument("Missing alias heap owner");
 
@@ -106,6 +108,7 @@ GpuBufferBacking::GpuBufferBacking(
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 			allocationDesc.extraHeapFlags = rhi::HeapFlags::Shared;
 		}
+        if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
         BT_ZONE_SCOPE("GpuBufferBacking::CreateResource");
         BT_ZONE_VALUE(static_cast<int64_t>(bufferSize));
         if (allocationDesc.customPool) {
@@ -118,6 +121,7 @@ GpuBufferBacking::GpuBufferBacking(
             nullptr,
             m_bufferAllocation,
             trackDesc);
+        if (!rhi::IsOk(result) && compaction) throw relocation::NoRoom("no hole for the buffer");
         if (!rhi::IsOk(result) && allocationDesc.customPool) {
             // The group's pool refused it (a heap the device lacks, or no memory for a new block). The allocator's own blocks
             // take it, as a Default allocation.

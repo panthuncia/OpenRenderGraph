@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -33,7 +34,8 @@ namespace org::relocation {
     public:
         virtual ~IReversion() = default;
         // The mover's worker: the new resource, made in new memory, and the relocation that copies the old one into it (Relocation::adopt
-        // and Relocation::nextHeap set). Null, with why, when it should not move now. Any thread: it records and submits nothing.
+        // set). It allocates with rhi::ma::AllocationFlagCompaction, so the move opens no block. Null, with why, when it should not move now
+        // (NoRoom: no hole takes it). Any thread: it records and submits nothing.
         virtual std::unique_ptr<Relocation> PrepareReversion(IgnoreReason& why) = 0;
     };
 
@@ -55,17 +57,23 @@ enum class IgnoreReason : uint8_t {
     Unsupported,     // A kind of resource the follow path cannot move (multisampled, depth-stencil, exempt, ...).
     Failed,          // Making the new backing or the copy failed.
     Held,            // Something holds it (relocation::Hold).
+    NoRoom,          // No block that stays has a hole for it (rhi::ma::AllocationFlagCompaction).
     Count
 };
 
 const char* ClassName(Class value) noexcept;
 const char* IgnoreReasonName(IgnoreReason value) noexcept;
 
+// A backing asked for with rhi::ma::AllocationFlagCompaction found no hole.
+struct NoRoom : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // The record an allocation's private data points at.
 // The class may change while the allocation lives, so it is atomic. The live counts by class follow the change.
 class RelocationRecord {
 public:
-    RelocationRecord(Class initial, uint64_t resourceID, uint64_t sizeBytes) noexcept;
+    RelocationRecord(Class initial, uint64_t resourceID, uint64_t sizeBytes, bool buffer = false) noexcept;
     ~RelocationRecord();
     RelocationRecord(const RelocationRecord&) = delete;
     RelocationRecord& operator=(const RelocationRecord&) = delete;
@@ -76,6 +84,7 @@ public:
     uint64_t ResourceID() const noexcept { return m_resourceID.load(std::memory_order_acquire); }
     void SetResourceID(uint64_t id) noexcept { m_resourceID.store(id, std::memory_order_release); }
     uint64_t SizeBytes() const noexcept { return m_sizeBytes; }
+    bool IsBuffer() const noexcept { return m_buffer; }
     // The resource whose backing this allocation is. The mover, which only sees allocations, moves the resource through it.
     // Set by the owner (BackedResource::ApplyRelocationClass, BackedResource::NoteRelocationOwner). Null when no resource owns the
     // allocation, or when the resource is gone.
@@ -96,6 +105,7 @@ private:
     std::atomic<Class> m_class;
     std::atomic<uint64_t> m_resourceID;
     uint64_t m_sizeBytes = 0;
+    bool m_buffer = false;
     mutable std::mutex m_ownerMutex;
     std::weak_ptr<Resource> m_owner;
     std::weak_ptr<IReversion> m_reversion;  // under m_ownerMutex

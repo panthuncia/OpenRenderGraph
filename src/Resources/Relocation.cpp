@@ -327,22 +327,25 @@ std::unique_ptr<Relocation> MakeGraphRelocation(const std::shared_ptr<Resource>&
     relocation->resourceID = resource->GetGlobalResourceID();
     relocation->fromGeneration = backed->GetBackingGeneration();
     relocation->source = source;
+    const bool compaction = source == Source::Mover;
     try {
         // The copy target is a short-lived wrapper. It needs no memory statistics entity.
         Resource::ScopedECSRegistrationSuppression noEntity;
         if (auto* texture = dynamic_cast<PixelBuffer*>(resource.get())) {
-            auto next = texture->MakeRelocationBacking();
+            auto next = texture->MakeRelocationBacking(compaction);
             if (!next) return fail(IgnoreReason::NoRecord);
             relocation->copyTarget = std::make_shared<CopyTarget>(next->GetAPIResource(), *resource, next->CaptureAllocationLease());
             relocation->nextTexture = std::move(next);
         } else if (auto* buffer = dynamic_cast<BufferBase*>(resource.get())) {
-            auto next = buffer->MakeRelocationBacking();
+            auto next = buffer->MakeRelocationBacking(compaction);
             if (!next) return fail(IgnoreReason::NoRecord);
             relocation->copyTarget = std::make_shared<CopyTarget>(next->GetAPIResource(), *resource, next->CaptureAllocationLease());
             relocation->nextBuffer = std::move(next);
         } else {
             return fail(IgnoreReason::Unsupported);
         }
+    } catch (const NoRoom&) {
+        return fail(IgnoreReason::NoRoom);
     } catch (const std::exception& error) {
         spdlog::warn("ORG relocation: making a new backing for '{}' failed: {}", resource->GetName(), error.what());
         return fail(IgnoreReason::Failed);

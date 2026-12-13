@@ -29,7 +29,9 @@ public:
 	static std::unique_ptr<GpuTextureBacking>
 		CreateUnique(const TextureDescription& desc,
 			uint64_t owningResourceID,
-			const char* name = nullptr);
+			const char* name = nullptr,
+			// Only a hole in a block that stays will do (rhi::ma::AllocationFlagCompaction). Throws relocation::NoRoom without one.
+			bool compaction = false);
 
 	static std::unique_ptr<GpuTextureBacking>
 		CreateUnique(const TextureDescription& desc,
@@ -87,7 +89,8 @@ private:
 	void initialize(const TextureDescription& desc,
 		uint64_t owningResourceID,
 		const TextureAliasPlacement* placement,
-		const char* name);
+		const char* name,
+		bool compaction = false);
 
 	struct LiveAllocInfo {
 		std::string name;

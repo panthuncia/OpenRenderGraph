@@ -66,7 +66,7 @@ rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const
         if (withRecord) {
             const uint64_t size = allocation->GetSize();
             out = std::make_shared<AllocatedResource>(std::move(allocation),
-                std::make_unique<relocation::RelocationRecord>(relocation::Class::Written, 0, size));
+                std::make_unique<relocation::RelocationRecord>(relocation::Class::Written, 0, size, resourceDesc.type == rhi::ResourceType::Buffer));
         } else {
             out = std::make_shared<AllocatedResource>(std::move(allocation));
         }
@@ -144,13 +144,6 @@ bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedB
     }
     released = allocator->ReleaseEmptyBlocks(segmentGroup);
     return true;
-}
-
-bool PlanSpillDrain(const rhi::ma::DrainPolicy& policy, rhi::ma::DrainReport& report) noexcept
-{
-    report = {};
-    auto* allocator = DeviceManager::GetInstance().GetAllocator();
-    return allocator && allocator->PlanSpillDrain(policy, report);
 }
 
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept

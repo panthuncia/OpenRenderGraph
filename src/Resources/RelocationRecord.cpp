@@ -66,12 +66,13 @@ const char* IgnoreReasonName(IgnoreReason value) noexcept {
     case IgnoreReason::Unsupported: return "Unsupported";
     case IgnoreReason::Failed: return "Failed";
     case IgnoreReason::Held: return "Held";
+    case IgnoreReason::NoRoom: return "NoRoom";
     default: return "Unknown";
     }
 }
 
-RelocationRecord::RelocationRecord(Class initial, uint64_t resourceID, uint64_t sizeBytes) noexcept
-    : m_class(initial), m_resourceID(resourceID), m_sizeBytes(sizeBytes) {
+RelocationRecord::RelocationRecord(Class initial, uint64_t resourceID, uint64_t sizeBytes, bool buffer) noexcept
+    : m_class(initial), m_resourceID(resourceID), m_sizeBytes(sizeBytes), m_buffer(buffer) {
     auto& counters = TheCounters();
     counters.records[IndexOf(initial)].fetch_add(1, std::memory_order_relaxed);
     counters.recordBytes[IndexOf(initial)].fetch_add(sizeBytes, std::memory_order_relaxed);

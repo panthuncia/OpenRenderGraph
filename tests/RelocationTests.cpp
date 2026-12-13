@@ -788,7 +788,7 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     buffers[Cache].clear();
     const auto generation = Backed(buffers[Window][0]).GetBackingGeneration();
     auto& mover = org::relocation::Mover::Get();
-    mover.Start({.periodMilliseconds = 10, .minSlackBytes = 0, .minSlackFraction = 0, .moveBuffers = true});
+    mover.Start({.periodMilliseconds = 10, .shared = {.startFreeFraction = 0, .moveBuffers = true}});
     uint64_t after = before;
     for (int i = 0; i < 200 && after + released > before; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -801,6 +801,196 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     mover.Stop();
     if (after + released != before) Print(scene.host.ReportBlocks());
     CHECK(Backed(buffers[Window][0]).GetBackingGeneration() != generation && after + released == before);
+    return 0;
+}
+
+// Storage the test owns itself, in the spill pool, and moves by making it again: a streaming window.
+struct TestWindow final : org::relocation::IReversion, std::enable_shared_from_this<TestWindow> {
+    static constexpr uint64_t kSize = 4ull << 20;
+    struct Storage {
+        std::shared_ptr<org::memory::AllocatedResource> memory;
+        std::shared_ptr<org::ExternalBufferResource> resource;
+    };
+    rhi::Device device;
+    std::string name;
+    Storage shown;
+    std::vector<Storage> left;  // until the GPU is idle
+    uint32_t moves = 0;
+
+    static std::shared_ptr<TestWindow> Make(rhi::Device device, std::string name) {
+        auto window = std::make_shared<TestWindow>();
+        window->device = device;
+        window->name = std::move(name);
+        window->shown = window->Allocate(false);
+        ENSURE(window->shown.memory);
+        window->Show(std::move(window->shown));
+        return window;
+    }
+    Storage Allocate(bool compaction) const {
+        rhi::ma::AllocationDesc allocation{};
+        allocation.flags = rhi::ma::AllocationFlagSpillable;
+        if (compaction) allocation.flags |= rhi::ma::AllocationFlagCompaction;
+        allocation.owner = "test windows";
+        Storage storage;
+        if (org::memory::CreateAllocatedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Persistent, kSize), allocation, storage.memory, true)
+            != rhi::Result::Ok)
+            return {};
+        storage.resource = org::ExternalBufferResource::CreateShared(rhi::ResourcePtr(device, storage.memory->Resource(), nullptr, storage.memory), kSize);
+        storage.resource->SetName(name);
+        return storage;
+    }
+    void Show(Storage storage) {
+        shown = std::move(storage);
+        auto& record = *shown.memory->Record();
+        record.SetOwner(shown.resource);
+        record.SetReversion(weak_from_this());
+        record.SetClass(org::relocation::Class::ReadOnly);
+    }
+    std::unique_ptr<org::relocation::Relocation> PrepareReversion(org::relocation::IgnoreReason& why) override {
+        auto next = Allocate(true);
+        if (!next.memory) {
+            why = org::relocation::IgnoreReason::NoRoom;
+            return nullptr;
+        }
+        auto move = std::make_unique<org::relocation::Relocation>();
+        move->resource = shown.resource;
+        move->copyTarget = next.resource;
+        move->sizeBytes = kSize;
+        move->adopt = [self = shared_from_this(), next] {
+            self->shown.memory->Record()->MarkMovedAway();
+            self->left.push_back(std::move(self->shown));
+            self->Show(next);
+            ++self->moves;
+            return true;
+        };
+        return move;
+    }
+};
+
+// The mover and one sparse block that may go in the allocator's own blocks and in the spill pool, beside one kept by a pin and one by a
+// hold. Both go, with the contents whole, no block opens for it, and nothing moves out of the kept ones.
+int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    enum Block { Sparse, Pinned, Held, Roomy, kBlocks };
+    constexpr std::array<size_t, kBlocks> kKept{3, 2, 2, 4};
+    struct Item {
+        std::shared_ptr<org::Buffer> buffer;
+        std::shared_ptr<TestWindow> window;
+        std::shared_ptr<org::Resource> Resource() const { return window ? window->shown.resource : std::static_pointer_cast<org::Resource>(buffer); }
+        org::relocation::RelocationRecord& Record() const { return window ? *window->shown.memory->Record() : *Backed(buffer).CurrentRelocationRecord(); }
+    };
+    std::array<std::array<std::vector<Item>, kBlocks>, 2> pools;
+    for (size_t pool = 0; pool < pools.size(); ++pool) {
+        // Fills blocks until enough hold nothing but these.
+        std::vector<Item> made;
+        std::vector<std::vector<Item>> full;
+        while (full.size() < kBlocks && made.size() < 256) {
+            for (int i = 0; i < 8; ++i) {
+                const auto name = std::string(pool ? "window " : "buffer ") + std::to_string(made.size());
+                auto& item = made.emplace_back();
+                if (pool) {
+                    item.window = TestWindow::Make(device, name);
+                } else {
+                    item.buffer = org::Buffer::CreateShared(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, TestWindow::kSize);
+                    item.buffer->SetName(name);
+                    Backed(item.buffer).NoteRelocationOwner();
+                }
+                item.Record().SetClass(org::relocation::Class::Written);
+            }
+            full.clear();
+            for (const auto& block : scene.host.ReportBlocks().blocks) {
+                if (block.used != block.size || block.spillPool != (pool == 1) || block.residents.size() < 8) continue;
+                auto& ours = full.emplace_back();
+                for (const auto& resident : block.residents)
+                    for (const auto& item : made)
+                        if (item.Resource()->GetName() == resident.name) ours.push_back(item);
+                if (ours.size() != block.residents.size()) full.pop_back();
+            }
+        }
+        CHECK(full.size() >= kBlocks);
+        for (size_t block = 0; block < kBlocks; ++block) pools[pool][block].assign(full[block].begin(), full[block].begin() + kKept[block]);
+    }
+    LetGo(*runtime);
+
+    // A value in each, at its start and at its end.
+    std::vector<Item> all;
+    for (const auto& pool : pools)
+        for (const auto& block : pool) all.insert(all.end(), block.begin(), block.end());
+    constexpr uint64_t kEnd = TestWindow::kSize - kBytes;
+    const auto copy = [&](const std::shared_ptr<org::Resource>& resource, org::Buffer& other, bool write, uint64_t at) {
+        const org::ResourceState state = write ? org::ResourceState{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}
+                                               : org::ResourceState{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
+        const std::array<org::ExternalClient::Access, 1> accesses{{{resource.get(), {}, state}}};
+        (void)client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList& list) {
+            const auto mine = resource->GetAPIResource().GetHandle(), theirs = other.GetAPIResource().GetHandle();
+            if (write) list.CopyBufferRegion(mine, at, theirs, 0, kBytes);
+            else list.CopyBufferRegion(theirs, 0, mine, at, kBytes);
+        }, {}, {}, {}, false);
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+    };
+    const auto staging = MakeBuffer(rhi::HeapType::Upload, "every pool.staging");
+    for (uint32_t i = 0; i < all.size(); ++i)
+        for (const auto at : {uint64_t{0}, kEnd}) {
+            CHECK(Write(*staging, 0x4000 + i + static_cast<uint32_t>(at)));
+            copy(all[i].Resource(), *staging, true, at);
+        }
+    std::vector<org::relocation::Hold> holds;
+    const auto generations = [&] {
+        std::vector<uint64_t> values;
+        for (const auto& pool : pools)
+            for (const auto block : {Pinned, Held})
+                for (const auto& item : pool[block])
+                    values.push_back(item.window ? item.window->moves : Backed(item.buffer).GetBackingGeneration());
+        return values;
+    };
+    for (auto& pool : pools) {
+        for (const auto& block : pool)
+            for (const auto& item : block) item.Record().SetClass(org::relocation::Class::ReadOnly);
+        pool[Pinned][0].Record().SetClass(org::relocation::Class::Pinned);
+        holds.emplace_back(pool[Held].back().Resource(), org::relocation::HoldReason::Upload);
+    }
+    const auto kept = generations();
+
+    const auto census = [&] {
+        const auto report = scene.host.ReportBlocks();
+        std::array<uint64_t, 2> blocks{};
+        for (size_t pool = 0; pool < pools.size(); ++pool) {
+            const auto id = report.blocks[Find(report, pools[pool][Pinned][0].Resource()->GetName()).block].pool;
+            for (const auto& block : report.blocks) blocks[pool] += block.pool == id && !block.residents.empty();
+        }
+        return blocks;
+    };
+    const auto before = census();
+    auto& mover = org::relocation::Mover::Get();
+    const org::relocation::MoverPoolSettings settings{.startFreeFraction = 0, .moveBuffers = true};
+    mover.Start({.periodMilliseconds = 10, .shared = settings, .spill = settings});
+    auto now = before;
+    bool opened = false;
+    for (int i = 0; i < 300 && (now[0] >= before[0] || now[1] >= before[1]); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        scene.Seal();
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+        for (const auto& item : all)
+            if (item.window) item.window->left.clear();
+        LetGo(*runtime);
+        now = census();
+        opened |= now[0] > before[0] || now[1] > before[1];
+    }
+    mover.Stop();
+    const bool right = now[0] < before[0] && now[1] < before[1] && !opened && generations() == kept;
+    if (!right) {
+        std::fprintf(stderr, "blocks %llu -> %llu, spill pool %llu -> %llu\n", before[0], now[0], before[1], now[1]);
+        Print(scene.host.ReportBlocks());
+    }
+    CHECK(right);
+    const auto readback = MakeBuffer(rhi::HeapType::Readback, "every pool.readback");
+    for (uint32_t i = 0; i < all.size(); ++i)
+        for (const auto at : {uint64_t{0}, kEnd}) {
+            copy(all[i].Resource(), *readback, false, at);
+            CHECK(Read(*readback) == 0x4000 + i + static_cast<uint32_t>(at));
+        }
     return 0;
 }
 
@@ -1663,6 +1853,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a report names a sleeping live epoch", [&] { return RunReportDormant(device, runtime, false); });
     run("a report names a sleeping revision's recordings", [&] { return RunReportDormant(device, runtime, true); });
     run("a report of a game's blocks, and what it foretold", [&] { return RunReportWorkload(device, runtime); });
+    run("the mover empties blocks of every pool", [&] { return RunEveryPool(device, runtime); });
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("replica keeps running", [&] { return RunReplica(device, runtime); });

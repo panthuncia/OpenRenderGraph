@@ -138,8 +138,9 @@ public:
     void Dematerialize();
 
     // Relocation (relocation::Service). A standalone backing of the same description as the current one, for the current
-    // backing to move into. Null without a backing of its own.
-    std::unique_ptr<GpuTextureBacking> MakeRelocationBacking();
+    // backing to move into. Null without a backing of its own. compaction: in a hole of a block that stays, or
+    // relocation::NoRoom is thrown.
+    std::unique_ptr<GpuTextureBacking> MakeRelocationBacking(bool compaction = false);
     // Relocation. Switches to a new backing while the resource keeps its identity, under the backing lock:
     // - next: the new backing. On success it holds the old one, for the caller to retire.
     // - fromGeneration: the generation the move was made for. Nothing changes when the backing changed since.
