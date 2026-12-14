@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <rhi_feature_info.h>
 #include <rhi_helpers.h>
 #include <spdlog/spdlog.h>
 
@@ -78,6 +79,9 @@ void StatisticsManager::Initialize() {
     m_numFramesInFlight = org::runtime::GetOpenRenderGraphSettings().numFramesInFlight;
 	auto device = DeviceManager::GetInstance().GetDevice();
 	m_gpuTimestampFreq = device.GetTimestampCalibration(rhi::QueueKind::Graphics).ticksPerSecond;
+	AdapterFeatureInfo adapter{};
+	constexpr uint32_t kAmd = 0x1002;
+	m_waitAtRangeEnd = device.QueryFeatureInfo(&adapter.header) != rhi::Result::Ok || adapter.vendorId != kAmd;
     m_getCollectPassStatistics = []() {
         return org::runtime::GetOpenRenderGraphSettings().collectPassStatistics;
     };
@@ -889,9 +893,10 @@ void StatisticsManager::EndOwnedRange(OwnedTimestampQueries& owned, rhi::Command
     // - A barrier whose second scope reads indirect arguments does wait for it.
     // Without this barrier, the time of that work lands in a later range.
     // The wait costs about 4 us per range, and the epoch loses its overlap between passes. So only the own queries of
-    // kept recordings use it. Those are a trace's recording timestamps.
+    // kept recordings use it, and not on AMD, where a bottom-of-pipe timestamp is written after generated commands too. The
+    // waits would drain the GPU after every pass and show time between passes that an untimed frame does not have.
     // Sub-ranges get no barrier. A sub-range may be inside a render pass, and a barrier would end that render pass.
-    if (owned.entries[static_cast<size_t>(owned.open.back())].kind != org::runtime::TimestampRangeKind::Sub) {
+    if (m_waitAtRangeEnd && owned.entries[static_cast<size_t>(owned.open.back())].kind != org::runtime::TimestampRangeKind::Sub) {
         const rhi::GlobalBarrier wait{ rhi::ResourceSyncState::All, rhi::ResourceSyncState::All, rhi::FullMemoryBarrier().beforeAccess,
             rhi::ResourceAccessType::IndirectArgument };
         cmd.Barriers(rhi::BarrierBatch{ {}, {}, { &wait, 1u } });
