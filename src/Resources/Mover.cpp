@@ -139,6 +139,7 @@ struct Mover::Worker {
     std::map<std::pair<const void*, uint32_t>, DrainPlan> pools;  // by pool, or by vector for the allocator's own blocks
     std::pair<const void*, uint32_t> lastPool{};                  // whose turn was last
     std::vector<rhi::HeapHandle> draining;                        // as the allocator was told
+    DrainPlan::Freed freedBefore;                                 // by plans dropped since
 };
 
 Mover& Mover::Get() {
@@ -154,6 +155,7 @@ Mover::~Mover() { Stop(); }
 void Mover::Start(const MoverSettings& settings) {
     Stop();
     m_settings = settings;
+    m_sharedOn.store(settings.shared.on, std::memory_order_relaxed);
     m_planned = std::make_unique<Worker>();
     if (!m_registered) {
         // The service holds sources by shared_ptr. The mover is never destroyed, so the pointer does not own it.
@@ -245,25 +247,45 @@ void Mover::Plan(Batch& batch) {
         std::vector<uint32_t> sources;  // of them, those with something to move now, the emptiest first
     };
     std::map<std::pair<const void*, uint32_t>, Pool> pools;
+    const bool sharedOn = m_sharedOn.load(std::memory_order_relaxed);
+    uint64_t spillBytes = 0, spillFree = 0;
     for (uint32_t b = 0; b < snapshot.blocks.size(); ++b) {
         const auto& block = snapshot.blocks[b];
+        if (block.spillPool) {
+            spillBytes += block.size;
+            spillFree += block.size - block.used;
+        }
         ++batch.blocks;
         batch.blockBytes += block.size;
         batch.slackBytes += block.size - block.used;
         // The memory groups' pools hold nothing that may move.
         const auto* settings = block.spillPool ? &m_settings.spill : !block.pool ? &m_settings.shared : nullptr;
-        if (!settings || !settings->on) continue;
+        if (!settings || !(settings == &m_settings.shared ? sharedOn : settings->on)) continue;
         const std::pair<const void*, uint32_t> key{block.pool, block.pool ? 0 : block.vector};
         auto& pool = pools[key];
         pool.key = key;
         pool.settings = settings;
         pool.blocks.push_back(b);
     }
+    m_figures.blockBytes.store(batch.blockBytes, std::memory_order_relaxed);
+    m_figures.freeBytes.store(batch.slackBytes, std::memory_order_relaxed);
+    m_figures.spillBlockBytes.store(spillBytes, std::memory_order_relaxed);
+    m_figures.spillFreeBytes.store(spillFree, std::memory_order_relaxed);
+    m_figures.looks.fetch_add(1, std::memory_order_release);
+    // A plan kept while its pool is off would count every block freed meanwhile as one it drained.
+    if (!sharedOn)
+        std::erase_if(m_planned->pools, [&](const auto& entry) {
+            if (entry.first.first) return false;  // a pool of its own
+            const auto freed = entry.second.FreedBlocks();
+            m_planned->freedBefore.blocks += freed.blocks;
+            m_planned->freedBefore.bytes += freed.bytes;
+            return true;
+        });
     const auto now = Clock::now();
     const auto rest = std::chrono::seconds(m_settings.restSeconds);
     std::vector<rhi::HeapHandle> draining;
     uint64_t drainingUsed = 0;
-    DrainPlan::Freed freed;
+    DrainPlan::Freed freed = m_planned->freedBefore;
     for (auto& [key, pool] : pools) {
         std::vector<DrainBlock> blocks;
         blocks.reserve(pool.blocks.size());
@@ -395,6 +417,16 @@ std::unique_ptr<Relocation> Mover::Prepare(Batch& batch, const std::weak_ptr<Res
         return nullptr;
     }
     return MakeGraphRelocation(moving, Source::Mover, &why);
+}
+
+Mover::BlockFigures Mover::Figures() const noexcept {
+    BlockFigures figures;
+    figures.looks = m_figures.looks.load(std::memory_order_acquire);
+    figures.blockBytes = m_figures.blockBytes.load(std::memory_order_relaxed);
+    figures.freeBytes = m_figures.freeBytes.load(std::memory_order_relaxed);
+    figures.spillBlockBytes = m_figures.spillBlockBytes.load(std::memory_order_relaxed);
+    figures.spillFreeBytes = m_figures.spillFreeBytes.load(std::memory_order_relaxed);
+    return figures;
 }
 
 void Mover::BeginCommit() {

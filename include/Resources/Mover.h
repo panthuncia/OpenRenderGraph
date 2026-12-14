@@ -69,6 +69,19 @@ public:
     // Owner thread. Stops the worker. A batch not taken yet is dropped. The host calls it before the device goes.
     void Stop();
     bool Running() const noexcept { return m_worker.joinable(); }
+    // Any thread. Whether the shared blocks are compacted, from the worker's next look. Start sets it to its settings' shared.on.
+    // Off, the blocks it was emptying take allocations again.
+    void SetSharedOn(bool on) noexcept { m_sharedOn.store(on, std::memory_order_relaxed); }
+
+    // The device-local blocks at the worker's last look.
+    struct BlockFigures {
+        uint64_t blockBytes = 0;  // every device-local block, all pools
+        uint64_t freeBytes = 0;   // free space inside them
+        uint64_t spillBlockBytes = 0, spillFreeBytes = 0;  // of those, the spill pool's
+        uint64_t looks = 0;  // 0: none yet, and the rest is 0
+    };
+    // Any thread. The figures are read one by one, so two of them may come from different looks.
+    BlockFigures Figures() const noexcept;
 
     // IRelocationSource.
     void BeginCommit() override;
@@ -101,6 +114,7 @@ private:
     std::atomic<Batch*> m_ready{nullptr};
     // A batch is taken and not switched yet: the worker plans none meanwhile, so it never plans against moves in flight.
     std::atomic<bool> m_inFlight{false};
+    std::atomic<bool> m_sharedOn{false};
     std::unique_ptr<Batch> m_taken;  // owner thread: what Poll has not given out yet
     size_t m_takenCursor = 0;        // owner thread
     size_t m_given = 0;              // owner thread: moves a commit took and EndCommit did not give back yet
@@ -111,6 +125,9 @@ private:
         std::atomic<uint32_t> draining{0};
         std::atomic<uint64_t> usedBytes{0}, freedBlocks{0}, freedBytes{0};
     } m_drains;
+    struct {
+        std::atomic<uint64_t> blockBytes{0}, freeBytes{0}, spillBlockBytes{0}, spillFreeBytes{0}, looks{0};
+    } m_figures;
 };
 
 } // namespace org::relocation

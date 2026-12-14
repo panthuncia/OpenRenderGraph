@@ -790,7 +790,17 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     buffers[Cache].clear();
     const auto generation = Backed(buffers[Window][0]).GetBackingGeneration();
     auto& mover = org::relocation::Mover::Get();
-    mover.Start({.periodMilliseconds = 10, .shared = {.startFreeFraction = 0, .moveBuffers = true}});
+    mover.Start({.periodMilliseconds = 10, .shared = {.on = false, .startFreeFraction = 0, .moveBuffers = true}});
+    // Off, it looks and reports the blocks, and moves nothing. SetSharedOn turns it on while it runs.
+    for (int i = 0; i < 200 && mover.Figures().looks < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        scene.Seal();
+        LetGo(*runtime);
+    }
+    const auto figures = mover.Figures();
+    CHECK(figures.looks >= 4 && figures.freeBytes > figures.spillFreeBytes && figures.blockBytes > figures.freeBytes);
+    CHECK(Backed(buffers[Window][0]).GetBackingGeneration() == generation);
+    mover.SetSharedOn(true);
     uint64_t after = before;
     for (int i = 0; i < 200 && after + released > before; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
