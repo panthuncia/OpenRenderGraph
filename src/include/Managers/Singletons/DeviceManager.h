@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -92,9 +93,10 @@ public:
 	static constexpr uint64_t MemoryGroupBlockBytes(MemoryGroup group) noexcept {
 		return group == MemoryGroup::MappedLarge ? 0 : 32ull << 20;
 	}
+	// Fixed takes up to half a block: a larger allocation that never moves wastes less in memory of its own than at a block's end.
 	static constexpr bool MemoryGroupTakes(MemoryGroup group, uint64_t bytes) noexcept {
 		const auto blockBytes = MemoryGroupBlockBytes(group);
-		return blockBytes == 0 || bytes <= blockBytes;
+		return blockBytes == 0 || bytes <= (group == MemoryGroup::Fixed ? blockBytes / 2 : blockBytes);
 	}
 
 	/**
@@ -102,7 +104,12 @@ public:
 	 * @return Null for MemoryGroup::Default (the allocator's own blocks), for a heap type the group has no pool for, before the
 	 * allocator exists, or when the pool could not be made. The caller then allocates from the allocator's own blocks.
 	 */
-	rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
+	rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType, bool textures = false) noexcept;
+
+	// Any thread. Whether device-local buffers with no group chosen go to MemoryGroup::Fixed: for a host whose mover leaves buffers
+	// where they are, so that they never keep a shared block. Set it before the first buffer; a backing made earlier keeps its memory.
+	void SetBuffersFixed(bool fixed) noexcept { m_buffersFixed.store(fixed, std::memory_order_relaxed); }
+	bool BuffersFixed() const noexcept { return m_buffersFixed.load(std::memory_order_relaxed); }
 
 	/**
 	 * @brief Adds up the block statistics of a memory group's pools. Any thread.
@@ -114,9 +121,11 @@ public:
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
 
 private:
-	// One pool per group with pools (PerFrame, Mapped, MappedLarge) and heap type (indexed by the rhi::HeapType value).
+	// One pool per group with pools (PerFrame, Mapped, MappedLarge, Fixed's buffers, Fixed's textures) and heap type (indexed by
+	// the rhi::HeapType value).
 	static constexpr size_t kPoolHeapTypes = 8;
-	static constexpr size_t kPoolGroups = 3;
+	static constexpr size_t kPoolGroups = 5;
+	std::atomic<bool> m_buffersFixed{false};
 	mutable std::mutex m_poolMutex;
 	std::array<std::array<rhi::ma::Pool*, kPoolHeapTypes>, kPoolGroups> m_groupPools{};
 	std::array<std::array<bool, kPoolHeapTypes>, kPoolGroups> m_groupPoolFailed{};

@@ -154,9 +154,13 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 
 namespace {
 
-// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
-// Others keep the allocator's own blocks.
-const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
+// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and
+// MappedLarge, video memory for Fixed. Others keep the allocator's own blocks.
+const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType, bool textures) noexcept {
+    if (group == MemoryGroup::Fixed) {
+        if (heapType != rhi::HeapType::DeviceLocal) return nullptr;
+        return textures ? "ORG Fixed textures (DeviceLocal)" : "ORG Fixed buffers (DeviceLocal)";
+    }
     if (group == MemoryGroup::PerFrame) {
         switch (heapType) {
         case rhi::HeapType::DeviceLocal: return "ORG PerFrame (DeviceLocal)";
@@ -185,21 +189,22 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     return nullptr;
 }
 
-// The group's row in the pool arrays, or -1 for a group without pools.
-int PoolRow(MemoryGroup group) noexcept {
+// The group's row in the pool arrays, or -1 for a group without pools. Only Fixed keeps textures, in a row of their own.
+int PoolRow(MemoryGroup group, bool textures) noexcept {
     switch (group) {
-    case MemoryGroup::PerFrame: return 0;
-    case MemoryGroup::Mapped: return 1;
-    case MemoryGroup::MappedLarge: return 2;
+    case MemoryGroup::PerFrame: return textures ? -1 : 0;
+    case MemoryGroup::Mapped: return textures ? -1 : 1;
+    case MemoryGroup::MappedLarge: return textures ? -1 : 2;
+    case MemoryGroup::Fixed: return textures ? 4 : 3;
     default: return -1;
     }
 }
 
 } // namespace
 
-rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept {
-    const int row = PoolRow(group);
-    const char* name = GroupPoolName(group, heapType);
+rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType, bool textures) noexcept {
+    const int row = PoolRow(group, textures);
+    const char* name = GroupPoolName(group, heapType, textures);
     const auto index = static_cast<size_t>(heapType);
     if (row < 0 || !name || index >= kPoolHeapTypes) return nullptr;
     std::scoped_lock lock(m_poolMutex);
@@ -210,8 +215,10 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     desc.heapType = heapType;
     desc.blockSize = MemoryGroupBlockBytes(group);
     if (desc.blockSize == 0) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
-    // Buffers only, which D3D12 resource heap tier 1 needs and tier 2 allows.
-    desc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+    // One resource class a pool, which D3D12 resource heap tier 1 needs and tier 2 allows: buffers, or textures that are no render
+    // or depth targets.
+    desc.heapFlags = textures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures
+                              : rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
     desc.debugName = name;
     rhi::ma::Pool* pool = nullptr;
     const auto result = m_allocator->CreatePool(&desc, &pool);
@@ -230,23 +237,13 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept {
     out = {};
-    const int row = PoolRow(group);
     const auto index = static_cast<size_t>(heapType);
-    if (row < 0 || index >= kPoolHeapTypes) return false;
-    std::scoped_lock lock(m_poolMutex);
-    auto* pool = m_groupPools[row][index];
-    if (!pool) return false;
-    pool->GetStatistics(&out);
-    return true;
-}
-
-bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept {
-    out = {};
-    const int row = PoolRow(group);
-    if (row < 0) return false;
+    if (index >= kPoolHeapTypes) return false;
     std::scoped_lock lock(m_poolMutex);
     bool any = false;
-    for (auto* pool : m_groupPools[row]) {
+    for (const bool textures : {false, true}) {
+        const int row = PoolRow(group, textures);
+        auto* pool = row < 0 ? nullptr : m_groupPools[row][index];
         if (!pool) continue;
         rhi::ma::Statistics stats{};
         pool->GetStatistics(&stats);
@@ -255,6 +252,27 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics
         out.blockBytes += stats.blockBytes;
         out.allocationBytes += stats.allocationBytes;
         any = true;
+    }
+    return any;
+}
+
+bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept {
+    out = {};
+    std::scoped_lock lock(m_poolMutex);
+    bool any = false;
+    for (const bool textures : {false, true}) {
+        const int row = PoolRow(group, textures);
+        if (row < 0) continue;
+        for (auto* pool : m_groupPools[row]) {
+            if (!pool) continue;
+            rhi::ma::Statistics stats{};
+            pool->GetStatistics(&stats);
+            out.blockCount += stats.blockCount;
+            out.allocationCount += stats.allocationCount;
+            out.blockBytes += stats.blockBytes;
+            out.allocationBytes += stats.allocationBytes;
+            any = true;
+        }
     }
     return any;
 }

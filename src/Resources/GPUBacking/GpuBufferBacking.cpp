@@ -90,15 +90,21 @@ GpuBufferBacking::GpuBufferBacking(
     else {
         rhi::ma::AllocationDesc allocationDesc;
         allocationDesc.heapType = accessType;
+        MemoryGroup chosen = group;
+        if (chosen == MemoryGroup::Default && accessType == rhi::HeapType::DeviceLocal && !shared && !ownMemory && !compaction
+            && DeviceManager::GetInstance().BuffersFixed())
+            chosen = MemoryGroup::Fixed;
+        const bool ownAllocation = ownMemory || (chosen == MemoryGroup::Fixed && !DeviceManager::MemoryGroupTakes(chosen, bufferSize));
         // A group of its own: the group's pool, and an owner label that names the group in the allocator's owner report. A buffer
-        // larger than the pool's blocks takes the allocator's own blocks; its owner still pins it by its group.
+        // larger than the pool takes takes the allocator's own blocks, and its owner still pins it by its group; a Fixed one gets
+        // memory of its own instead, so that it keeps no shared block.
         std::string groupOwner;
-        if (group != MemoryGroup::Default && !shared && DeviceManager::MemoryGroupTakes(group, bufferSize)) {
-            if (auto* pool = DeviceManager::GetInstance().MemoryGroupPool(group, accessType)) {
+        if (chosen != MemoryGroup::Default && !shared && !ownAllocation && DeviceManager::MemoryGroupTakes(chosen, bufferSize)) {
+            if (auto* pool = DeviceManager::GetInstance().MemoryGroupPool(chosen, accessType)) {
                 allocationDesc.customPool = pool;
                 const char* scope = rhi::ma::CurrentAllocationOwner();
-                groupOwner = scope && scope[0] ? std::string(scope) + " [" + MemoryGroupName(group) + "]"
-                                               : std::string("[") + MemoryGroupName(group) + "]";
+                groupOwner = scope && scope[0] ? std::string(scope) + " [" + MemoryGroupName(chosen) + "]"
+                                               : std::string("[") + MemoryGroupName(chosen) + "]";
                 allocationDesc.owner = groupOwner.c_str();
             }
         }
@@ -109,12 +115,12 @@ GpuBufferBacking::GpuBufferBacking(
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 			allocationDesc.extraHeapFlags = rhi::HeapFlags::Shared;
 		}
-        if (ownMemory) allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+        if (ownAllocation) allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
         if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
         BT_ZONE_SCOPE("GpuBufferBacking::CreateResource");
         BT_ZONE_VALUE(static_cast<int64_t>(bufferSize));
         if (allocationDesc.customPool) {
-            trackDesc.attach.Set<MemoryStatisticsComponents::AllocationGroup>({ group });
+            trackDesc.attach.Set<MemoryStatisticsComponents::AllocationGroup>({ chosen });
         }
         auto result = DeviceManager::GetInstance().CreateResourceTracked(
             allocationDesc,
@@ -127,14 +133,14 @@ GpuBufferBacking::GpuBufferBacking(
         if (!rhi::IsOk(result) && allocationDesc.customPool) {
             // The group's pool refused it (a heap the device lacks, or no memory for a new block). The allocator's own blocks
             // take it, as a Default allocation.
-            spdlog::warn("GpuBufferBacking: the {} pool refused a {}-byte buffer ({}); it goes to the shared blocks", MemoryGroupName(group),
+            spdlog::warn("GpuBufferBacking: the {} pool refused a {}-byte buffer ({}); it goes to the shared blocks", MemoryGroupName(chosen),
                 bufferSize, rhi::ResultName(result));
             allocationDesc.customPool = nullptr;
             allocationDesc.owner = nullptr;
             trackDesc.attach.Set<MemoryStatisticsComponents::AllocationGroup>({ MemoryGroup::Default });
             result = DeviceManager::GetInstance().CreateResourceTracked(allocationDesc, desc, 0, nullptr, m_bufferAllocation, trackDesc);
         } else if (allocationDesc.customPool) {
-            m_memoryGroup = group;
+            m_memoryGroup = chosen;
         }
         if (!rhi::IsOk(result)) {
             throw std::runtime_error("Failed to create committed buffer resource backing");

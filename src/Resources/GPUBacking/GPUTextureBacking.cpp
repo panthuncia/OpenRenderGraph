@@ -251,14 +251,37 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 		}
 
 		if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
+		// A texture that never moves keeps no shared block: the Fixed pool, or memory of its own when it is large.
+		std::string groupOwner;
+		const bool fixed = desc.memoryGroup == MemoryGroup::Fixed && !desc.hasRTV && !desc.hasDSV && !compaction;
+		if (fixed && !DeviceManager::MemoryGroupTakes(MemoryGroup::Fixed, allocInfo.sizeInBytes)) {
+			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+		} else if (fixed) {
+			if (auto* pool = DeviceManager::GetInstance().MemoryGroupPool(MemoryGroup::Fixed, rhi::HeapType::DeviceLocal, true)) {
+				allocationDesc.customPool = pool;
+				const char* scope = rhi::ma::CurrentAllocationOwner();
+				groupOwner = scope && scope[0] ? std::string(scope) + " [Fixed]" : std::string("[Fixed]");
+				allocationDesc.owner = groupOwner.c_str();
+				trackDesc.attach.Set<MemoryStatisticsComponents::AllocationGroup>({ MemoryGroup::Fixed });
+			}
+		}
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
-		const auto result = DeviceManager::GetInstance().CreateResourceTracked(
+		auto result = DeviceManager::GetInstance().CreateResourceTracked(
 			allocationDesc,
 			textureDesc,
 			castableCount,
 			castable,
 			m_textureHandle,
 			trackDesc);
+		if (!rhi::IsOk(result) && allocationDesc.customPool) {
+			// The pool refused it (no memory for a new block): the allocator's own blocks take it.
+			spdlog::warn("GpuTextureBacking: the Fixed pool refused a {}-byte texture ({}); it goes to the shared blocks", allocInfo.sizeInBytes,
+				rhi::ResultName(result));
+			allocationDesc.customPool = nullptr;
+			allocationDesc.owner = nullptr;
+			trackDesc.attach.Set<MemoryStatisticsComponents::AllocationGroup>({ MemoryGroup::Default });
+			result = DeviceManager::GetInstance().CreateResourceTracked(allocationDesc, textureDesc, castableCount, castable, m_textureHandle, trackDesc);
+		}
 		if (!rhi::IsOk(result)) {
 			if (compaction) throw relocation::NoRoom("no hole for the texture");
 			throw std::runtime_error("Failed to create committed texture resource backing");
