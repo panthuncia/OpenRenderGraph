@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -974,7 +975,7 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 	if (rhi::Failed(m_copyQueue.Submit(lists, { .waits = { waits.data(), static_cast<uint32_t>(waits.size()) },
 			.signals = { signals.data(), static_cast<uint32_t>(signals.size()) } }))) {
 		spdlog::error("CopyQueueUploadService '{}': copy queue submission failed{}", m_config.debugName,
-			externalSignals ? fmt::format("; {} external signals dropped (their waiters will not proceed)", externalSignals) : std::string());
+			externalSignals ? std::format("; {} external signals dropped (their waiters will not proceed)", externalSignals) : std::string());
 		FinishBatch(batch, true);
 		return false;
 	}

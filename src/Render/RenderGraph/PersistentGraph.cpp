@@ -1,7 +1,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/PreparedPass.h"
 #include <stdexcept>
-#include <spdlog/fmt/fmt.h>
+#include <format>
 #include <exception>
 #include <algorithm>
 #include <iterator>
@@ -906,7 +906,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         // the selected executable has never checked these physical overlaps.
         if (binding.admission->aliasSize || binding.admission->aliasHeapIdentity || binding.admission->aliasPoolID
             || binding.admission->aliasOffset)
-            throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} was not placed "
+            throw std::invalid_argument(std::format("Binding replacement requires a structural alias edit: resource {} was not placed "
                 "and is now at pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), binding.admission->aliasPoolID,
                 binding.admission->aliasOffset, binding.admission->aliasSize));
     }
@@ -917,7 +917,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         if (!(previous->aliasHeapIdentity == next.aliasHeapIdentity && previous->aliasPoolID == next.aliasPoolID
             && previous->aliasOffset == next.aliasOffset && previous->aliasSize == next.aliasSize
             && previous->aliasContinues == next.aliasContinues))
-            throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} moved from pool {:#x} "
+            throw std::invalid_argument(std::format("Binding replacement requires a structural alias edit: resource {} moved from pool {:#x} "
                 "offset {} size {} to pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), previous->aliasPoolID,
                 previous->aliasOffset, previous->aliasSize, next.aliasPoolID, next.aliasOffset, next.aliasSize));
     }

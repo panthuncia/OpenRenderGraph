@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <list>
 #include <mutex>
 #include <new>
@@ -553,13 +554,13 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
         used += block.used;
     }
     for (const auto& family : families) idle += family.bytesBy[static_cast<size_t>(Stays::Idle)];
-    lines.push_back(fmt::format("{} blocks, {:.0f} MB, {:.0f} MB used, {:.0f} MB idle (pools and empty blocks); the process uses {:.0f} of its {:.0f} MB budget; "
+    lines.push_back(std::format("{} blocks, {:.0f} MB, {:.0f} MB used, {:.0f} MB idle (pools and empty blocks); the process uses {:.0f} of its {:.0f} MB budget; "
                                 "the host held still {:.2f} ms, frees waited {:.2f} ms, planned in {:.2f} ms",
         blocks.size(), Megabytes(bytes), Megabytes(used), Megabytes(idle), Megabytes(usageBytes), Megabytes(budgetBytes), stillMilliseconds,
         readMilliseconds, planMilliseconds));
     lines.insert(lines.end(), ranges.begin(), ranges.end());
-    const auto released = [](const Released& value) { return fmt::format("{} ({:.0f} MB)", value.blocks, Megabytes(value.bytes)); };
-    lines.push_back(fmt::format("blocks that moves would release: {} today; {} if everything written could move; {} if what was left behind were let go; "
+    const auto released = [](const Released& value) { return std::format("{} ({:.0f} MB)", value.blocks, Megabytes(value.bytes)); };
+    lines.push_back(std::format("blocks that moves would release: {} today; {} if everything written could move; {} if what was left behind were let go; "
                                 "{} if idle storage were trimmed; {} if everything could. Empty already: {}",
         released(now), released(ifWritten), released(ifKeptLetGo), released(ifIdleTrimmed), released(ifAll), released(empty)));
     if (sharedBlocks) {
@@ -567,16 +568,16 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
         std::string kinds;
         for (size_t k = 0; k < sharedKinds.size(); ++k)
             if (sharedKinds[k].count)
-                kinds += fmt::format("{}{} {:.1f} MB ({} in {} blocks)", kinds.empty() ? "" : "; ", kKindNames[k], Megabytes(sharedKinds[k].bytes), sharedKinds[k].count,
+                kinds += std::format("{}{} {:.1f} MB ({} in {} blocks)", kinds.empty() ? "" : "; ", kKindNames[k], Megabytes(sharedKinds[k].bytes), sharedKinds[k].count,
                     sharedKinds[k].blocks);
-        lines.push_back(fmt::format("shared blocks: {} blocks, {:.0f} MB, {:.0f} MB used{}: {}", sharedBlocks, Megabytes(sharedBytes), Megabytes(sharedUsed),
+        lines.push_back(std::format("shared blocks: {} blocks, {:.0f} MB, {:.0f} MB used{}: {}", sharedBlocks, Megabytes(sharedBytes), Megabytes(sharedUsed),
             buffersMove ? "" : ", buffers stay", kinds));
-        lines.push_back(fmt::format("shared blocks that moves would release with buffers and native-handle textures in blocks of their own: {}; with the pinned and "
+        lines.push_back(std::format("shared blocks that moves would release with buffers and native-handle textures in blocks of their own: {}; with the pinned and "
                                     "written textures too: {}",
             released(ifFixedApart), released(ifOnlyMovable)));
     }
     if (unknownBytes || oldestLeftSeconds > 0)
-        lines.push_back(fmt::format("left behind: the oldest {:.1f} s ago; {:.1f} MB have a keeper nobody named", oldestLeftSeconds, Megabytes(unknownBytes)));
+        lines.push_back(std::format("left behind: the oldest {:.1f} s ago; {:.1f} MB have a keeper nobody named", oldestLeftSeconds, Megabytes(unknownBytes)));
     for (size_t reason = 0; reason < static_cast<size_t>(HoldReason::Count); ++reason) {
         uint32_t count = 0;
         uint64_t held = 0;
@@ -586,13 +587,13 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
                     ++count;
                     held += resident.size;
                 }
-        if (count) lines.push_back(fmt::format("held by {}: {} allocations, {:.1f} MB", HoldReasonName(static_cast<HoldReason>(reason)), count, Megabytes(held)));
+        if (count) lines.push_back(std::format("held by {}: {} allocations, {:.1f} MB", HoldReasonName(static_cast<HoldReason>(reason)), count, Megabytes(held)));
     }
     for (const auto& entry : pending)
-        lines.push_back(fmt::format("the GPU has not finished: {} at {} of {}", entry.queue, entry.completed, entry.submitted));
+        lines.push_back(std::format("the GPU has not finished: {} at {} of {}", entry.queue, entry.completed, entry.submitted));
     for (const auto& failed : failedPlacements) {
         const auto& resident = blocks[failed.block].residents[failed.resident];
-        lines.push_back(fmt::format("pool {}: block {} is the next to empty, but '{}' ({}, {:.2f} MB) fits nowhere: the largest hole elsewhere is {:.2f} MB",
+        lines.push_back(std::format("pool {}: block {} is the next to empty, but '{}' ({}, {:.2f} MB) fits nowhere: the largest hole elsewhere is {:.2f} MB",
             blocks[failed.block].pool, failed.block, resident.name, FamilyOf(resident).name, Megabytes(resident.size), Megabytes(failed.largestHole)));
     }
     std::vector<const Family*> sorted;
@@ -604,11 +605,11 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
     for (const auto* family : sorted) {
         std::string by;
         for (size_t i = 0; i < family->bytesBy.size(); ++i)
-            if (family->bytesBy[i]) by += fmt::format("{}{} {:.1f}", by.empty() ? "" : ", ", StaysName(static_cast<Stays>(i)), Megabytes(family->bytesBy[i]));
-        lines.push_back(fmt::format("family '{}': {:.1f} MB in {} blocks ({}); if its written ones could move: {} more blocks, {:.0f} MB", family->name,
+            if (family->bytesBy[i]) by += std::format("{}{} {:.1f}", by.empty() ? "" : ", ", StaysName(static_cast<Stays>(i)), Megabytes(family->bytesBy[i]));
+        lines.push_back(std::format("family '{}': {:.1f} MB in {} blocks ({}); if its written ones could move: {} more blocks, {:.0f} MB", family->name,
             Megabytes(family->bytes), family->blocks, by, family->releasedIfWritten, Megabytes(family->releasedIfWrittenBytes)));
         if (family->releasedIfPinned)
-            lines.back() += fmt::format("; if its pinned ones could: {} more blocks, {:.0f} MB", family->releasedIfPinned, Megabytes(family->releasedIfPinnedBytes));
+            lines.back() += std::format("; if its pinned ones could: {} more blocks, {:.0f} MB", family->releasedIfPinned, Megabytes(family->releasedIfPinnedBytes));
     }
     size_t listed = 0, unlisted = 0;
     for (size_t b = 0; b < blocks.size(); ++b) {
@@ -619,9 +620,9 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
             continue;
         }
         ++listed;
-        auto line = fmt::format("block {} (pool {}{}): {:.1f} of {:.0f} MB used, largest hole {:.2f} MB{}; today {}; with the written ones moving {}", b, block.pool,
+        auto line = std::format("block {} (pool {}{}): {:.1f} of {:.0f} MB used, largest hole {:.2f} MB{}; today {}; with the written ones moving {}", b, block.pool,
             block.spillPool ? ", spill" : "", Megabytes(block.used), Megabytes(block.size), Megabytes(block.largestHole),
-            block.drainingSeconds >= 0 ? fmt::format(", draining for {:.0f} s", block.drainingSeconds) : "", FateName(block.now), FateName(block.ifWritten));
+            block.drainingSeconds >= 0 ? std::format(", draining for {:.0f} s", block.drainingSeconds) : "", FateName(block.now), FateName(block.ifWritten));
         // The largest of those that don't leave, and what is held for now.
         std::vector<const Resident*> staying;
         for (const auto& resident : block.residents)
@@ -630,21 +631,21 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
         constexpr size_t kNamed = 6;
         for (size_t i = 0; i < staying.size() && i < kNamed; ++i) {
             const auto& resident = *staying[i];
-            line += fmt::format("; '{}' ({}) {:.2f} MB {}", resident.name, FamilyOf(resident).name, Megabytes(resident.size), StaysName(resident.stays));
+            line += std::format("; '{}' ({}) {:.2f} MB {}", resident.name, FamilyOf(resident).name, Megabytes(resident.size), StaysName(resident.stays));
             std::string by;
             const auto name = [&](std::string_view who) { by.append(by.empty() ? " by " : ", ").append(who); };
             for (const auto& keeper : resident.keepers) name(keeper.who);
             for (size_t reason = 0; reason < resident.holds.size(); ++reason)
                 if (resident.holds[reason]) name(HoldReasonName(static_cast<HoldReason>(reason)));
-            if (resident.unknownKeepers) name(fmt::format("{} nobody named", resident.unknownKeepers));
+            if (resident.unknownKeepers) name(std::format("{} nobody named", resident.unknownKeepers));
             line += by;
-            if (resident.leftSeconds > 0) line += fmt::format(", for {:.1f} s", resident.leftSeconds);
-            if (resident.resourceHeld) line += fmt::format(" (its resource is held {} times)", resident.resourceHeld);
+            if (resident.leftSeconds > 0) line += std::format(", for {:.1f} s", resident.leftSeconds);
+            if (resident.resourceHeld) line += std::format(" (its resource is held {} times)", resident.resourceHeld);
         }
-        if (staying.size() > kNamed) line += fmt::format("; {} more", staying.size() - kNamed);
+        if (staying.size() > kNamed) line += std::format("; {} more", staying.size() - kNamed);
         lines.push_back(std::move(line));
     }
-    if (unlisted) lines.push_back(fmt::format("{} more blocks stay", unlisted));
+    if (unlisted) lines.push_back(std::format("{} more blocks stay", unlisted));
     return lines;
 }
 

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <format>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -105,9 +106,9 @@ bool LatchPointsReached(uint32_t lease, std::string& detail) {
 		const uint64_t completed = (*timeline)->GetCompletedValue();
 		if (completed == UINT64_MAX || completed >= value) continue;
 		reached = false;
-		detail += fmt::format("{}timeline {} completed {} < {}", detail.empty() ? "" : "; ", static_cast<const void*>(timeline.get()), completed, value);
+		detail += std::format("{}timeline {} completed {} < {}", detail.empty() ? "" : "; ", static_cast<const void*>(timeline.get()), completed, value);
 	}
-	if (!reached) detail += fmt::format(" (submission #{})", submission);
+	if (!reached) detail += std::format(" (submission #{})", submission);
 	return reached;
 }
 
@@ -2404,7 +2405,7 @@ relocation::BlockReport GraphHost::Impl::ReportBlocksNow() {
 	report.stillMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 	for (auto& point : m_desc.runtime->Frontier()) {
 		if (!point.timeline.IsValid() || m_desc.runtime->Reached(point)) continue;
-		report.pending.push_back({fmt::format("{} {}", point.source ? point.source : "timeline", point.sourceIndex), point.timeline.GetCompletedValue(), point.value});
+		report.pending.push_back({std::format("{} {}", point.source ? point.source : "timeline", point.sourceIndex), point.timeline.GetCompletedValue(), point.value});
 	}
 	relocation::PlanReleases(report);
 	return report;

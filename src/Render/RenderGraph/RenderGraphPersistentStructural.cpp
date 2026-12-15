@@ -4,6 +4,7 @@
 #include <rhi_interop_dx12.h>
 #include <array>
 #include <bit>
+#include <format>
 #include <functional>
 #include <map>
 #include <tuple>
@@ -727,10 +728,10 @@ std::string persistent_impl::AliasPlacementHistory(const void* resource) {
 	std::string out;
 	for (uint32_t i = first; i < events.count; ++i) {
 		const auto& e = events.events[i % size];
-		out += fmt::format("{}{} by epoch {} at frame {}", out.empty() ? "" : "; ", e.what,
+		out += std::format("{}{} by epoch {} at frame {}", out.empty() ? "" : "; ", e.what,
 			e.epoch == UINT32_MAX ? std::string("(none)") : std::to_string(e.epoch), e.frame);
-		if (e.size) out += fmt::format(" (pool {:#x} offset {} size {})", e.poolID, e.offset, e.size);
-		out += fmt::format(", generation {}", e.generation);
+		if (e.size) out += std::format(" (pool {:#x} offset {} size {})", e.poolID, e.offset, e.size);
+		out += std::format(", generation {}", e.generation);
 	}
 	return out;
 }

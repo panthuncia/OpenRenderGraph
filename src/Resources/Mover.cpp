@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <format>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -163,7 +164,7 @@ void Mover::Start(const MoverSettings& settings) {
         m_registered = true;
     }
     const auto limits = [](const MoverPoolSettings& pool) {
-        return pool.on ? fmt::format("{} moves and {} MB a batch, from {:.0f} % free{}", pool.maxMovesPerBatch, pool.maxBytesPerBatch >> 20,
+        return pool.on ? std::format("{} moves and {} MB a batch, from {:.0f} % free{}", pool.maxMovesPerBatch, pool.maxBytesPerBatch >> 20,
                              pool.startFreeFraction * 100.0, pool.moveBuffers ? ", buffers too" : "") : std::string("off");
     };
     spdlog::info("ORG relocation: the mover is on, a look every {} ms. Shared blocks: {}. Spill pool: {}", settings.periodMilliseconds,
@@ -457,7 +458,7 @@ size_t Mover::Poll(std::span<Relocation> out) {
             std::string ignored;
             for (size_t i = 0; i < batch->ignored.size(); ++i)
                 if (batch->ignored[i])
-                    ignored += fmt::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), batch->ignored[i]);
+                    ignored += std::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), batch->ignored[i]);
             spdlog::info("ORG relocation: mover batch: {} device-local blocks ({} MB, {} MB free in them), {} draining; {} planned, {} prepared{}{}; "
                          "visit hold {} us, plan {:.2f} ms, preparation {:.2f} ms",
                 batch->blocks, batch->blockBytes >> 20, batch->slackBytes >> 20, batch->draining, batch->planned, batch->moves.size(),
@@ -520,8 +521,8 @@ void Mover::LogTotals(bool force) {
         std::string ignored;
         for (size_t i = 0; i < totals.ignored.size(); ++i)
             if (totals.ignored[i])
-                ignored += fmt::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), totals.ignored[i]);
-        const auto part = [](const Service::CommitTimings::Part& value) { return fmt::format("{:.3f} / {:.3f} / {:.3f}", value.average, value.p95, value.max); };
+                ignored += std::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), totals.ignored[i]);
+        const auto part = [](const Service::CommitTimings::Part& value) { return std::format("{:.3f} / {:.3f} / {:.3f}", value.average, value.p95, value.max); };
         spdlog::info("ORG relocation: mover, last {:.0f} s: {} batches, {} planned, {} prepared, {} moved ({:.1f} MB), {} skipped at the commit{}{}; "
                      "device-local blocks {} -> {}, free in them {} -> {} MB; visit hold max {} us, plan max {:.2f} ms, "
                      "preparation max {:.2f} ms. Commits with moves: {} ({} copies queued, {} switched), {} waits for another thread; ms average / p95 / max: "

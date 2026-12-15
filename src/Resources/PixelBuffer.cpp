@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <format>
 #include <stdexcept>
 #include <string>
 
@@ -84,7 +85,7 @@ PixelBuffer::PixelBuffer(const TextureDescription& desc, bool materialize)
     RequireValidMultisampling(desc, m_mipLevels);
     // Every texture states how long its contents live; BasicRHI would refuse its backing later, far from here.
     if (desc.contentLifetime == rhi::ContentLifetime::Unspecified)
-        throw std::invalid_argument(fmt::format("A {}x{} texture of format {} was described without a content lifetime "
+        throw std::invalid_argument(std::format("A {}x{} texture of format {} was described without a content lifetime "
             "(TextureDescription::contentLifetime)", desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].width,
             desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].height, static_cast<uint32_t>(desc.format)));
     SetContentLifetime(desc.contentLifetime);

@@ -1,6 +1,7 @@
 // Persistent execution, frame preparation: installing passes into the program, polling declarations, resolver groups and
 // backings, and preparing the frame's invocations and dynamic segments. See RenderGraphPersistentState.h.
 #include "RenderGraphPersistentState.h"
+#include <format>
 
 namespace org {
 
@@ -1420,15 +1421,15 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 					bound = BindEntry(state, transaction, index);
 				} catch (const std::invalid_argument& error) {
 					// A refused alias change names its resource, what this graph placed, and the resource's recent placements.
-					std::string context = fmt::format(" (epoch {}, frame {}, '{}'", m_passEpochFilter, state.frameNumber,
+					std::string context = std::format(" (epoch {}, frame {}, '{}'", m_passEpochFilter, state.frameNumber,
 						entry.resource->GetName());
 					auto* concrete = UnwrapDynamic(entry.resource);
 					if (const auto placed = state.aliasPlaced.find(concrete); placed != state.aliasPlaced.end())
-						context += fmt::format(", which this graph placed at pool {:#x} offset {} with backing generation {}", placed->second.poolID,
+						context += std::format(", which this graph placed at pool {:#x} offset {} with backing generation {}", placed->second.poolID,
 							placed->second.offset, placed->second.generation);
 					else context += ", which this graph did not place";
 					if (const auto* backed = dynamic_cast<const BackedResource*>(concrete))
-						context += fmt::format("; its backing is now generation {}", backed->GetBackingGeneration());
+						context += std::format("; its backing is now generation {}", backed->GetBackingGeneration());
 					if (const auto history = AliasPlacementHistory(concrete); !history.empty()) context += "; its history: " + history;
 					throw std::invalid_argument(std::string(error.what()) + context + ")");
 				}

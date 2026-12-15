@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <format>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -756,7 +757,7 @@ void Service::NoteOverlapMiss(const char* format, std::string_view name, std::st
     basic_telemetry::AddCounter("ORG.Relocation.OverlapMisses");
     if (misses > 32) return;
     try {
-        spdlog::error(fmt::runtime(std::string("ORG overlap check: ") + format), name, detail);
+        spdlog::error("{}", std::vformat(std::string("ORG overlap check: ") + format, std::make_format_args(name, detail)));
     } catch (...) {
     }
 }
@@ -1023,7 +1024,7 @@ void Service::LogVerification() noexcept {
         std::string ignored;
         for (size_t i = 0; i < stats.ignored.size(); ++i)
             if (stats.ignored[i])
-                ignored += fmt::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), stats.ignored[i]);
+                ignored += std::format("{}{} {}", ignored.empty() ? "" : ", ", IgnoreReasonName(static_cast<IgnoreReason>(i)), stats.ignored[i]);
         size_t candidates = 0;
         {
             std::scoped_lock lock(m_candidates->mutex);

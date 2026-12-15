@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-#include <spdlog/fmt/fmt.h>
+#include <format>
 #include <spdlog/spdlog.h>
 
 #include "Render/RenderGraph/FrameAliasArena.h"
@@ -264,7 +264,7 @@ void FramePlacement::LogMemory(PersistentAliasArena* pools, const std::string& g
 			poolBytes += pool.capacityBytes;
 			const auto required = PersistentAliasArena::Required(pool);
 			poolRequired += required;
-			poolList += (poolList.empty() ? "" : "; ") + fmt::format("{:#x} class {} {:.2f}/{:.2f} MB gen {} graphs {}{}", poolID, pool.resourceClass,
+			poolList += (poolList.empty() ? "" : "; ") + std::format("{:#x} class {} {:.2f}/{:.2f} MB gen {} graphs {}{}", poolID, pool.resourceClass,
 				MB(required), MB(pool.capacityBytes), pool.generation, pool.required.size(), pool.idleSinceFrame ? " idle" : "");
 		}
 		poolsStale = locked.stale.size();
@@ -279,10 +279,10 @@ void FramePlacement::LogMemory(PersistentAliasArena* pools, const std::string& g
 		std::string held = "no resources";
 		if (found != holders.end()) {
 			std::string epochs;
-			for (const auto& [epoch, count] : found->second.byEpoch) epochs += (epochs.empty() ? "" : ",") + fmt::format("{}x{}", epoch, count);
+			for (const auto& [epoch, count] : found->second.byEpoch) epochs += (epochs.empty() ? "" : ",") + std::format("{}x{}", epoch, count);
 			std::string names;
 			for (const auto& name : found->second.names) names += (names.empty() ? "'" : ", '") + name + "'";
-			held = fmt::format("{} resources {:.2f} MB (by placing epoch {}: {}{})", found->second.count, MB(found->second.bytes), epochs, names,
+			held = std::format("{} resources {:.2f} MB (by placing epoch {}: {}{})", found->second.count, MB(found->second.bytes), epochs, names,
 				found->second.count > found->second.names.size() ? ", ..." : "");
 		}
 		// What the current version packs for the heap's class and backends.
@@ -293,7 +293,7 @@ void FramePlacement::LogMemory(PersistentAliasArena* pools, const std::string& g
 		spdlog::info("Frame placement memory: heap class {} backends {:#x} generation {} {}: reserved {:.2f} MB, current version packs "
 					 "{:.2f} MB{}; held by {} (references {})",
 			heap.memoryClass, heap.backendMask, heap.generation, heap.current ? "current" : "replaced", MB(heap.capacity), MB(packed),
-			heap.current && heap.needed ? fmt::format(", last taken by version {} for {:.2f} MB", heap.neededBy, MB(heap.needed)) : std::string(),
+			heap.current && heap.needed ? std::format(", last taken by version {} for {:.2f} MB", heap.neededBy, MB(heap.needed)) : std::string(),
 			held, heap.references);
 	}
 	if (!poolList.empty()) spdlog::info("Frame placement memory: shared arena pools: {}", poolList);

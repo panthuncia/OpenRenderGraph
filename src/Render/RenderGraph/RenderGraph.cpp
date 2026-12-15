@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <format>
 
 #include "RenderGraphInternal.h"
 #include "RenderGraphPersistentState.h"
@@ -1540,7 +1541,7 @@ QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueA
 	const auto existing = m_impl->m_queueRegistry.FindNamedOwnedSlot(kind, logicalName);
 	if (ToUnderlying(existing) != 0xFF) {
 		if (m_impl->m_queueRegistry.GetAutoAssignmentPolicy(existing) != autoAssignmentPolicy) {
-			throw std::runtime_error(fmt::format(
+			throw std::runtime_error(std::format(
 				"Queue '{}' was recreated with a different automatic scheduling policy",
 				logicalName));
 		}
@@ -1566,7 +1567,7 @@ QueueSlotIndex RenderGraph::CreateQueue(QueueKind kind, const char* name, QueueA
 		}
 	}
 	if (result != rhi::Result::Ok) {
-		throw std::runtime_error(fmt::format(
+		throw std::runtime_error(std::format(
 			"Failed to create queue '{}' for kind {}: {}",
 			name ? name : "UserQueue",
 			static_cast<int>(kind),
