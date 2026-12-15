@@ -186,6 +186,18 @@ void LatchBlock::ResetStableRun(uint32_t lease) {
 	live.insert(live.end(), kept.begin(), kept.end());
 }
 
+void LatchBlock::VisitStableRuns(const RegionVisitor& visit, bool all) {
+	std::scoped_lock registry(RegistryMutex());
+	for (const auto* block : Registry()) {
+		std::scoped_lock lock(block->m_mutex);
+		for (uint32_t lease = 0; lease < block->m_stable.size(); ++lease) {
+			const auto& entry = block->m_stable[lease];
+			const auto bytes = (std::min)(entry.high, entry.region.size);
+			if (entry.region && bytes && (all || !entry.region.buffer)) visit(*block, lease, {entry.region.mapped, bytes});
+		}
+	}
+}
+
 void LatchBlock::MarkHostOnlyRun(uint32_t lease) {
 	std::scoped_lock lock(HostOnlyMutex());
 	if (HostOnly().size() <= lease) HostOnly().resize(size_t{lease} + 1);

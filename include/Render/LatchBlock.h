@@ -139,6 +139,11 @@ public:
 	using StableRunProbe = std::function<bool(uint32_t lease, std::string& detail)>;
 	static void SetStableRunProbe(StableRunProbe probe);
 	static bool WriteCheckEnabled() noexcept;
+	// Diagnostic. The written bytes of every arena block's stable regions, whose values hold until the region is next cleared. Host-only
+	// regions (staging) are plain memory; others are GPU-visible and slow to read, and are visited only with all. Host's writing thread,
+	// between runs. visit must not use the blocks.
+	using RegionVisitor = std::function<void(const LatchBlock& block, uint32_t lease, std::span<const std::byte> bytes)>;
+	static void VisitStableRuns(const RegionVisitor& visit, bool all = false);
 	// A dedicated block's buffer, its view and its bytes (null, 0 and empty for an arena block).
 	const std::shared_ptr<Buffer>& Resource() const noexcept { return m_buffer; }
 	uint32_t SrvIndex() const noexcept { return m_srvIndex; }

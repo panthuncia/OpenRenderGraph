@@ -7,6 +7,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/BufferBarrierHelpers.h"
 #include "Render/CommandListPool.h"
+#include "Render/PassNotes.h"
 #include "Render/Runtime/IStatisticsService.h"
 #include <algorithm>
 #include <chrono>
@@ -631,7 +632,8 @@ public:
 private:
     // Records the late batch's barriers and passes into a_list (again, for a replayable packet). Commits nothing. Returns the
     // passes recorded (not skipped).
-    size_t RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr) const;
+    size_t RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr,
+        bool a_keptList = false) const;
     // An inline late batch: begins its own list (again, for a replayable packet), records it and closes it. A null list
     // when that failed.
     rhi::CommandList RecordInline(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept;
@@ -1175,7 +1177,8 @@ inline RecordingContext MakeOwnedRecordingContext(rhi::CommandList list, const O
 // a_skips: with a_atExecution, the passes' answers, asked by the submission already (empty: asked here). a_untouched: with
 // a_atExecution, the resources no running pass of the execution touches; their barriers are left out (UntouchedResources).
 inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const OwnedRecordingList& recording, rhi::Queue queue, bool replayable,
-    bool a_again = false, bool a_atExecution = false, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr) {
+    bool a_again = false, bool a_atExecution = false, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr,
+    bool a_keptList = true) {
     struct TracyGpuZoneScope {
         rhi::CommandList& commands;
         bool open = false;
@@ -1387,6 +1390,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
                 subRanges.passName = debugName.empty() ? "<unnamed>" : debugName.data();
             }
             runtime::RecordingRangeScope subRangeScope(ownedQueries || ranges ? &subRanges : nullptr);
+            const PassNotes::Scope notes(passLabel, a_atExecution, a_keptList);
             if (a_again) recording.passes[passIndex].RecordAgain(context);
             else recording.passes[passIndex].Record(context);
         }
@@ -1453,7 +1457,7 @@ inline void PreparedRhiExecutionBatch::AskSkips(std::vector<uint8_t>& a_out) con
 }
 
 inline size_t PreparedRhiExecutionBatch::RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips,
-    const UntouchedResources* a_untouched) const {
+    const UntouchedResources* a_untouched, bool a_keptList) const {
     const bool again = m_deferredRecorded.exchange(true);
     if (again && !m_replayable) throw std::logic_error("A deferred packet is recorded once, unless it is replayable");
     // A kept recording's own queries start over in each list that records it. The last execution's queries were read
@@ -1466,7 +1470,7 @@ inline size_t PreparedRhiExecutionBatch::RecordDeferredCommands(rhi::CommandList
         owned.overflow = 0;
     }
     auto context = MakeOwnedRecordingContext(a_list, *m_deferred);
-    const size_t recorded = RecordOwnedRecordingCommands(context, *m_deferred, m_queue, false, again, true, a_skips, a_untouched);
+    const size_t recorded = RecordOwnedRecordingCommands(context, *m_deferred, m_queue, false, again, true, a_skips, a_untouched, a_keptList);
     // Its queries are in a_list now. Its frame slot's completion publishes them (OwnedRecordingStatistics::atCompletion).
     if (m_deferred->statistics) m_deferred->statistics->recorded.store(true, std::memory_order_release);
     return recorded;
@@ -1492,6 +1496,9 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         // barriers it leaves out.
         std::vector<uint8_t> skips(a_skips.begin(), a_skips.end());
         if (skips.size() != m_deferred->passes.size()) AskSkips(skips);
+        if (auto* observer = PassNotes::Observer().load(std::memory_order_acquire); observer && observer->WantsRuns())
+            for (size_t i = 0; i < skips.size(); ++i)
+                if (!skips[i]) observer->Ran(m_deferred->passes[i].DebugName());
         const uint64_t untouched = a_untouched ? a_untouched->signature : 0;
         // Keyed this run: every pass not keyed by its answer is skipped.
         const bool keyed = m_keyedBySkips && std::ranges::all_of(m_unkeyedPasses, [&](uint32_t pass) { return skips[pass] != 0; });
@@ -1558,7 +1565,7 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         if (target->recorded && target->retention) target->retention->Release();
         m_deferred->retention = target->retention;
         auto list = allocation.pair.list.Get();
-        (void)RecordDeferredCommands(list, skips, a_untouched);
+        (void)RecordDeferredCommands(list, skips, a_untouched, keyed);
         target->recorded = true;
         const auto closed = [&] {
             BT_ZONE_SCOPE("ORG.Execution.RecordInline.End");

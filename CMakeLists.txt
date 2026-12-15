@@ -384,6 +384,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         OpenRenderGraph/Runtime.h
         Render/FrameArena.h
         Render/LatchBlock.h
+        Render/PassNotes.h
         Render/RenderGraph/RenderGraph.h
         Render/RenderGraph/RenderGraphExtension.h
         Render/RenderGraph/RenderGraphTypes.h
