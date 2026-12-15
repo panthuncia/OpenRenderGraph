@@ -157,6 +157,33 @@ int TestAlignment() {
     return 0;
 }
 
+// A buffer stays while the mover leaves buffers, and a texture another API holds stays always. In blocks of their own, the block
+// with them and a movable texture is released; with the pinned and written textures apart too, more go.
+int TestFixedApart() {
+    Report report;
+    report.AddBlock();
+    report.Put("texture", 8 * MiB);
+    report.Put("buffer", 1 * MiB).buffer = true;
+    report.Put("engine", 2 * MiB, Stays::NativeHandle);
+    report.AddBlock();
+    report.Put("texture", 6 * MiB);
+    report.Put("target", 6 * MiB, Stays::Written);
+    report.AddBlock();
+    report.Put("pinned", 50 * MiB, Stays::Pinned);
+    report.AddBlock(5);
+    report.blocks.back().groupPool = true;
+    report.Put("buffer", 1 * MiB).buffer = true;
+    org::relocation::PlanReleases(report);
+    CHECK(report.now.blocks == 0 && report.ifFixedApart.blocks == 1 && report.ifOnlyMovable.blocks >= 2);
+    CHECK(report.sharedBlocks == 3 && report.sharedKinds[static_cast<size_t>(BlockReport::Kind::Buffer)].count == 1);
+    CHECK(report.sharedKinds[static_cast<size_t>(BlockReport::Kind::Moves)].blocks == 2);
+    CHECK(report.Says("shared blocks: 3 blocks"));
+    report.buffersMove = true;
+    org::relocation::PlanReleases(report);
+    CHECK(report.blocks[0].now == Fate::Blocked);
+    return 0;
+}
+
 // About what a game session holds. How long the plan takes is printed, not checked.
 int TestLarge() {
     Report report;
@@ -189,7 +216,7 @@ int TestLarge() {
 }  // namespace
 
 int main() {
-    for (const auto test : {TestSparseBlock, TestBothCauses, TestFamilies, TestKinds, TestAlignment, TestLarge})
+    for (const auto test : {TestSparseBlock, TestBothCauses, TestFamilies, TestKinds, TestAlignment, TestFixedApart, TestLarge})
         if (const int line = test()) return line;
     return 0;
 }

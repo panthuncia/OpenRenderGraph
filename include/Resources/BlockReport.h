@@ -90,6 +90,7 @@ struct BlockReport {
         std::string name;
         uint64_t offset = 0, size = 0, alignment = 1;
         Stays stays = Stays::No;
+        bool buffer = false;
         std::array<uint32_t, static_cast<size_t>(HoldReason::Count)> holds{};
         std::vector<Keeper> keepers;  // of what is left behind, idle, or a move's destination
         // Of what is left behind: references to its version that no keeper named. 1 when there is no version to ask and no keeper.
@@ -110,6 +111,7 @@ struct BlockReport {
     struct Block {
         uint32_t pool = 0;  // Blocks with the same number share a pool: only they take each other's allocations.
         bool spillPool = false;
+        bool groupPool = false;  // a memory group's pool (MemoryGroup), whose blocks the mover leaves alone
         uint64_t size = 0, used = 0, largestHole = 0;
         double drainingSeconds = -1;  // since new allocations avoid it, below 0 when they don't
         std::vector<Resident> residents;
@@ -148,6 +150,19 @@ struct BlockReport {
     // What moves would release: today, and with one thing more.
     Released now, ifWritten, ifKeptLetGo, ifIdleTrimmed;
     Released ifAll;  // with everything movable or let go: the packing alone decides
+    // The shared blocks if what never moves had blocks of its own: buffers (while the mover leaves them) and textures with a native
+    // handle; then also the pinned and written textures, which leaves only what may move.
+    Released ifFixedApart, ifOnlyMovable;
+    // The shared blocks' residents by kind, and how many blocks have one of the kind.
+    enum class Kind : uint8_t { Buffer, NativeHandle, Pinned, Written, Moves, Other, Count };
+    struct KindFigures {
+        uint64_t bytes = 0;
+        uint32_t count = 0, blocks = 0;
+    };
+    std::array<KindFigures, static_cast<size_t>(Kind::Count)> sharedKinds{};
+    uint32_t sharedBlocks = 0;
+    uint64_t sharedBytes = 0, sharedUsed = 0;
+    bool buffersMove = false;  // the mover's shared pool moves buffers
     std::vector<FailedPlacement> failedPlacements;  // with what may move today, one a pool at most
     std::vector<Pending> pending;                   // the queues with work that the GPU has not finished
     uint64_t budgetBytes = 0, usageBytes = 0;

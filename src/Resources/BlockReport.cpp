@@ -164,6 +164,7 @@ struct BlockReader {
             BlockReport::Block block;
             block.pool = visited.vector;
             block.spillPool = visited.spillPool;
+            block.groupPool = visited.pool != nullptr;
             block.size = visited.size;
             block.used = visited.usedBytes;
             block.drainingSeconds = visited.draining ? visited.drainingSeconds : -1.0;
@@ -200,6 +201,7 @@ struct BlockReader {
         const auto has = [&](Keep keep) { return kept && std::ranges::any_of(kept->names, [&](const auto& name) { return name.keep == keep; }); };
         const auto* record = allocation.GetOwnerRecord<RelocationRecord>();
         if (record) {
+            resident.buffer = record->IsBuffer();
             const auto weak = record->OwnerWeak();
             auto owner = weak.lock();
             auto version = kept ? kept->version : nullptr;
@@ -294,6 +296,7 @@ BlockReport ReadBlocks(Keepers& keepers) {
     allocator->GetBudget(&local, &nonLocal);
     report.budgetBytes = local.budgetBytes;
     report.usageBytes = local.usageBytes;
+    report.buffersMove = Mover::Get().SharedBuffersMove();
     if (const auto* pool = RangePool::Active()) report.ranges = pool->MakeReport().Lines();
     return std::move(report);
 }
@@ -405,7 +408,9 @@ Plan PlanWith(const BlockReport& report, std::span<const uint32_t> pool, Leaving
     return plan;
 }
 
-Leaves Today(const BlockReport::Resident& resident) noexcept {
+// A buffer stays while the mover leaves the shared blocks' buffers, whatever the report thinks of it otherwise.
+Leaves Today(const BlockReport& report, const BlockReport::Resident& resident) noexcept {
+    if (resident.buffer && !report.buffersMove && resident.stays != Stays::UntilGpuDone) return Leaves::No;
     switch (resident.stays) {
     case Stays::No:
     case Stays::Held: return Leaves::Moves;
@@ -414,12 +419,29 @@ Leaves Today(const BlockReport::Resident& resident) noexcept {
     }
 }
 
+using Kind = BlockReport::Kind;
+
+Kind KindOf(const BlockReport::Resident& resident) noexcept {
+    if (resident.buffer) return Kind::Buffer;
+    switch (resident.stays) {
+    case Stays::NativeHandle: return Kind::NativeHandle;
+    case Stays::Pinned: return Kind::Pinned;
+    case Stays::Written: return Kind::Written;
+    case Stays::No:
+    case Stays::Held: return Kind::Moves;
+    default: return Kind::Other;
+    }
+}
+
 } // namespace
 
 void PlanReleases(BlockReport& report) {
     BT_ZONE_SCOPE("ORG.Relocation.PlanReleases");
     const auto start = Clock::now();
-    report.empty = report.now = report.ifWritten = report.ifKeptLetGo = report.ifIdleTrimmed = report.ifAll = {};
+    report.empty = report.now = report.ifWritten = report.ifKeptLetGo = report.ifIdleTrimmed = report.ifAll = report.ifFixedApart = report.ifOnlyMovable = {};
+    report.sharedKinds = {};
+    report.sharedBlocks = 0;
+    report.sharedBytes = report.sharedUsed = 0;
     report.failedPlacements.clear();
     report.unknownBytes = 0;
     report.oldestLeftSeconds = 0;
@@ -449,12 +471,43 @@ void PlanReleases(BlockReport& report) {
         to.blocks += more.blocks;
         to.bytes += more.bytes;
     };
+    for (uint32_t b = 0; b < report.blocks.size(); ++b) {
+        const auto& block = report.blocks[b];
+        if (block.spillPool || block.groupPool) continue;
+        ++report.sharedBlocks;
+        report.sharedBytes += block.size;
+        report.sharedUsed += block.used;
+        std::array<bool, static_cast<size_t>(Kind::Count)> seen{};
+        for (const auto& resident : block.residents) {
+            const auto kind = static_cast<size_t>(KindOf(resident));
+            auto& figures = report.sharedKinds[kind];
+            figures.bytes += resident.size;
+            ++figures.count;
+            if (!std::exchange(seen[kind], true)) ++figures.blocks;
+        }
+    }
     for (const auto& [pool, blocks] : pools) {
+        if (!report.blocks[blocks.front()].spillPool && !report.blocks[blocks.front()].groupPool) {
+            // Gone from these blocks rather than moved: the estimate keeps today's layout, with their ranges free.
+            const auto apart = [&](bool alsoStaying) {
+                return PlanWith(report, blocks, [&](const BlockReport::Resident& resident) {
+                    switch (KindOf(resident)) {
+                    case Kind::Buffer:
+                    case Kind::NativeHandle: return Leaves::Freed;
+                    case Kind::Pinned:
+                    case Kind::Written: return alsoStaying ? Leaves::Freed : Today(report, resident);
+                    default: return Today(report, resident);
+                    }
+                });
+            };
+            add(report.ifFixedApart, apart(false).released);
+            add(report.ifOnlyMovable, apart(true).released);
+        }
         // Today's plan, with one kind that stays today leaving too.
         const auto besides = [&](Stays what, Leaves leaves) {
-            return PlanWith(report, blocks, [&](const BlockReport::Resident& resident) { return resident.stays == what ? leaves : Today(resident); });
+            return PlanWith(report, blocks, [&](const BlockReport::Resident& resident) { return resident.stays == what ? leaves : Today(report, resident); });
         };
-        const auto now = PlanWith(report, blocks, Today);
+        const auto now = PlanWith(report, blocks, [&](const BlockReport::Resident& resident) { return Today(report, resident); });
         const auto written = besides(Stays::Written, Leaves::Moves);
         const auto all = PlanWith(report, blocks, [](const BlockReport::Resident& resident) {
             return resident.stays == Stays::UntilGpuDone || resident.stays == Stays::Kept || resident.stays == Stays::Idle ? Leaves::Freed : Leaves::Moves;
@@ -476,7 +529,7 @@ void PlanReleases(BlockReport& report) {
         }
         const auto alone = [&](uint32_t f, Stays what, uint32_t& released, uint64_t& bytes) {
             const auto plan = PlanWith(report, blocks, [&](const BlockReport::Resident& resident) {
-                return resident.stays == what && resident.family == f ? Leaves::Moves : Today(resident);
+                return resident.stays == what && resident.family == f ? Leaves::Moves : Today(report, resident);
             });
             // It may release fewer: a block chosen now can take the holes that two others needed.
             if (plan.released.bytes <= now.released.bytes) return;
@@ -509,6 +562,19 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
     lines.push_back(fmt::format("blocks that moves would release: {} today; {} if everything written could move; {} if what was left behind were let go; "
                                 "{} if idle storage were trimmed; {} if everything could. Empty already: {}",
         released(now), released(ifWritten), released(ifKeptLetGo), released(ifIdleTrimmed), released(ifAll), released(empty)));
+    if (sharedBlocks) {
+        static constexpr const char* kKindNames[] = {"buffers", "textures with a native handle", "pinned textures", "written textures", "textures that may move", "other"};
+        std::string kinds;
+        for (size_t k = 0; k < sharedKinds.size(); ++k)
+            if (sharedKinds[k].count)
+                kinds += fmt::format("{}{} {:.1f} MB ({} in {} blocks)", kinds.empty() ? "" : "; ", kKindNames[k], Megabytes(sharedKinds[k].bytes), sharedKinds[k].count,
+                    sharedKinds[k].blocks);
+        lines.push_back(fmt::format("shared blocks: {} blocks, {:.0f} MB, {:.0f} MB used{}: {}", sharedBlocks, Megabytes(sharedBytes), Megabytes(sharedUsed),
+            buffersMove ? "" : ", buffers stay", kinds));
+        lines.push_back(fmt::format("shared blocks that moves would release with buffers and native-handle textures in blocks of their own: {}; with the pinned and "
+                                    "written textures too: {}",
+            released(ifFixedApart), released(ifOnlyMovable)));
+    }
     if (unknownBytes || oldestLeftSeconds > 0)
         lines.push_back(fmt::format("left behind: the oldest {:.1f} s ago; {:.1f} MB have a keeper nobody named", oldestLeftSeconds, Megabytes(unknownBytes)));
     for (size_t reason = 0; reason < static_cast<size_t>(HoldReason::Count); ++reason) {

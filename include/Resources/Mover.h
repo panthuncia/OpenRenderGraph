@@ -72,6 +72,8 @@ public:
     // Any thread. Whether the shared blocks are compacted, from the worker's next look. Start sets it to its settings' shared.on.
     // Off, the blocks it was emptying take allocations again.
     void SetSharedOn(bool on) noexcept { m_sharedOn.store(on, std::memory_order_relaxed); }
+    // Owner thread. Whether the shared blocks' buffers may move, as the last Start set it.
+    bool SharedBuffersMove() const noexcept { return m_settings.shared.moveBuffers; }
 
     // The device-local blocks at the worker's last look.
     struct BlockFigures {
