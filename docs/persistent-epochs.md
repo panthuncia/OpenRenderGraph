@@ -195,6 +195,31 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
 
     Either one still enters from Undefined when another transient used its bytes since its last use, for example when the
     earlier epoch did not run.
+-   A new frame placement takes effect in every graph at once, when the application says so. The host proposes one
+    (`ProposedFramePlacement`) and changes nothing. The application has the graphs it changes built for it (`BuildForPlacement`),
+    makes new versions of the versioned resources it moves (`ChangedVersions`, `MaterializeAtPlacement`), stages the graphs, records
+    on them if it keeps recordings, and attaches them together, which adopts it. Until then the running graphs keep the layout they
+    were built for. `AttachStagedEpochGraphs` refuses a set that would mix two layouts (`PlacementMixed`, `PlacementIncomplete`,
+    `PlacementStale`). Old and new resources may share bytes, and the alias ledger orders them. Test:
+    `PersistentVulkanHostTests staged`, and `staged versions`.
+-   Only versioned resources are placed for several epochs. A plain transient that several graphs use gets memory of its own, since a
+    graph that placed it would move it under the others. Nothing a graph placed for itself is shared either, so each graph's own
+    transients move with its build.
+-   When an epoch starts to use a versioned resource that the layout places for other epochs only, the resource leaves its place
+    at once for memory of its own: its bytes may belong to another resource around that use. The move does not keep its contents, and
+    the next layout knows the use. Test: `PersistentVulkanHostTests declined` and `declined versioned`.
+-   A new frame placement leaves every resource where it was if it can: one that comes, goes or changes size moves no other. Its
+    blocks keep their memory, and what does not fit goes in a new block. A version of a versioned resource counts as its slot, so
+    adopting one of the same size changes no placement. `PlacementHash` tells whether anything has to move.
+-   Gaps this leaves are closed by a proposal like any other, which empties one block (`FramePlacementVersion::Compact`). It comes
+    once the layouts have been quiet for a while and the gaps are large (`compactMilliseconds`, `Fragmented`), or at once while the
+    application reports that memory is short (`SetFramePlacementMemoryShort`). Test: `PersistentVulkanHostTests placement`.
+-   A move in place is a relocation like any other: the old backing version becomes a replica, the journal names the resource,
+    and kept recordings that bound the old place are no longer current. Give a resource another backing only through `LeaveBacking`
+    and `TakeBacking` (`BackingVersionOwner`). `FramePlacementSettings::checkUses` logs and counts each submission that still uses an
+    old place.
+-   Resources that trade places without keeping their contents switch together with `relocation::Service::AdoptSet`: every member or
+    none, and nothing recorded for an old place runs afterwards.
 -   A pass instance belongs to one epoch. Work that runs in two epochs is registered twice, with its epoch fixed per
     instance.
 

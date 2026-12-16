@@ -1,5 +1,6 @@
 // Persistent execution, the synchronous route: admission, recording and submission of a frame's segment, and retirement.
 #include "RenderGraphPersistentState.h"
+#include "PlacementUseCheck.h"
 
 namespace org {
 
@@ -595,6 +596,7 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	{
 		BT_ZONE_SCOPE("ORG.Persistent.CommitAdmission");
 		state.admission->Commit(admission, *execution);
+		placement_check::NoteCommitted(m_persistentEpoch, admission.publication, segment.rebindings);
 	}
 	// Host-owned textures last used off the graphics queue, acquired back on it after their producers (external home states).
 	if (const auto& home = admission.barriers.homeAcquires; !home.textures.empty()) {

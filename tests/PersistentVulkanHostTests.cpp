@@ -570,6 +570,115 @@ private:
 	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
 };
 
+// "declined": a resource the graphs of two epochs use, plain or versioned. Epoch 1 writes it and copies it to its host buffer.
+// Epoch 0, earlier in the frame, writes a scratch buffer of its own and then copies what epoch 1 left there in the frame before.
+// A frame placement made for epoch 1 alone places the shared resource. One that knows both does not: its first use reads.
+class DeclinedExtension final : public org::RenderGraph::IRenderGraphExtension {
+public:
+	struct Resources {
+		std::array<std::shared_ptr<org::Buffer>, 2> inputs;
+		std::shared_ptr<org::Buffer> shared, own;
+		std::shared_ptr<const org::VersionedBuffer> versions;  // The shared resource, when it is versioned.
+		std::array<std::shared_ptr<org::ExternalBufferResource>, 2> outputs;
+	};
+	DeclinedExtension(Resources resources, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision)
+		: m_resources(std::move(resources)), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)) {}
+	void PrepareForBuild(org::RenderGraph& graph) override {
+		for (size_t epoch = 0; epoch < 2; ++epoch) {
+			graph.RegisterResource(org::ResourceIdentifier("test.declined.input." + std::to_string(epoch)), m_resources.inputs[epoch]);
+			graph.RegisterResource(org::ResourceIdentifier("test.declined.output." + std::to_string(epoch)), m_resources.outputs[epoch]);
+		}
+		graph.RegisterResource(org::ResourceIdentifier("test.declined.own"), m_resources.own);
+		if (!m_resources.versions) graph.RegisterResource(org::ResourceIdentifier("test.declined.shared"), m_resources.shared);
+	}
+	void GatherStructuralPasses(org::RenderGraph&, std::vector<org::RenderGraph::ExternalPassDesc>& out) override {
+		const auto& r = m_resources;
+		const auto pass = [](std::shared_ptr<org::RenderPass> made) { return made; };
+		out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.declined.own", pass(std::make_shared<WritePass>(r.inputs[0], r.own, m_program))).Epoch(0));
+		out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.declined.previous",
+			pass(std::make_shared<CopyToHostPass>(r.shared, r.outputs[0], m_outputRevision, r.versions))).Epoch(0));
+		out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.declined.write",
+			pass(std::make_shared<WritePass>(r.inputs[1], r.shared, m_program, r.versions))).Epoch(1));
+		out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.declined.copy",
+			pass(std::make_shared<CopyToHostPass>(r.shared, r.outputs[1], m_outputRevision, r.versions))).Epoch(1));
+	}
+private:
+	Resources m_resources;
+	std::shared_ptr<const ComputeProgram> m_program;
+	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
+};
+
+// Runs frames until the host proposes a layout, then builds every epoch it changes for it and attaches them together. `versions`
+// makes and adopts the versions the layout places, just before.
+std::shared_ptr<const org::FramePlacementVersion> AdoptProposal(org::GraphHost& host, const std::function<bool()>& frame,
+	const std::function<void(const org::FramePlacementVersion&)>& versions = {}) {
+	for (int wait = 0; wait < 400; ++wait) {
+		if (!frame()) return nullptr;
+		const auto proposed = host.ProposedFramePlacement();
+		if (!proposed) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			continue;
+		}
+		const auto epochs = host.BuildForPlacement(proposed, "test: a proposal");
+		if (versions) versions(*proposed);
+		for (const auto epoch : epochs) {
+			auto graph = host.BuildEpochGraph(epoch, "test: built for a proposal");
+			if (!graph || !graph->Built() || !host.StageEpochGraph(graph).staged) return nullptr;
+		}
+		return host.AttachStagedEpochGraphs(epochs).attached && host.AdoptedFramePlacement() == proposed ? proposed : nullptr;
+	}
+	return nullptr;
+}
+
+// "staged": epoch 0 writes a scratch buffer of its own and a versioned buffer that epoch 1 copies to its host buffer, and copies its
+// scratch after that. So both are live together.
+class MovedExtension final : public org::RenderGraph::IRenderGraphExtension {
+public:
+	struct Resources {
+		std::shared_ptr<org::Buffer> input, scratch;
+		std::shared_ptr<org::Buffer> own;  // epoch 1 writes and reads this one instead of reading `shared`
+		std::shared_ptr<org::Buffer> relay;  // with own: epoch 0 writes it and epoch 1 copies it, so no graph may place it
+		std::shared_ptr<org::VersionedBuffer> shared;
+		std::array<std::shared_ptr<org::ExternalBufferResource>, 2> outputs;
+	};
+	MovedExtension(Resources resources, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision)
+		: m_resources(std::move(resources)), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)) {}
+	void PrepareForBuild(org::RenderGraph& graph) override {
+		for (size_t epoch = 0; epoch < 2; ++epoch)
+			graph.RegisterResource(org::ResourceIdentifier("test.moved.output." + std::to_string(epoch)), m_resources.outputs[epoch]);
+		graph.RegisterResource(org::ResourceIdentifier("test.moved.input"), m_resources.input);
+		graph.RegisterResource(org::ResourceIdentifier("test.moved.scratch"), m_resources.scratch);
+		if (m_resources.own) graph.RegisterResource(org::ResourceIdentifier("test.moved.own"), m_resources.own);
+		if (m_resources.relay) graph.RegisterResource(org::ResourceIdentifier("test.moved.relay"), m_resources.relay);
+	}
+	void GatherStructuralPasses(org::RenderGraph&, std::vector<org::RenderGraph::ExternalPassDesc>& out) override {
+		const auto& r = m_resources;
+		const auto pass = [](std::shared_ptr<org::RenderPass> made) { return made; };
+		out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.moved.scratch", pass(std::make_shared<WritePass>(r.input, r.scratch, m_program))).Epoch(0));
+		if (r.own) {
+			out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.moved.own",
+				pass(std::make_shared<CopyToHostPass>(r.scratch, r.outputs[0], m_outputRevision))).Epoch(0));
+			out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.moved.write", pass(std::make_shared<WritePass>(r.input, r.own, m_program))).Epoch(1));
+			out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.moved.read",
+				pass(std::make_shared<CopyToHostPass>(r.own, r.outputs[1], m_outputRevision))).Epoch(1));
+			if (!r.relay) return;
+			out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.moved.relay-write", pass(std::make_shared<WritePass>(r.input, r.relay, m_program))).Epoch(0));
+			out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.moved.relay-read",
+				pass(std::make_shared<CopyToHostPass>(r.relay, r.outputs[1], m_outputRevision))).Epoch(1));
+			return;
+		}
+		out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.moved.write", pass(std::make_shared<WritePass>(r.input, nullptr, m_program, r.shared))).Epoch(0));
+		out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.moved.own",
+			pass(std::make_shared<CopyToHostPass>(r.scratch, r.outputs[0], m_outputRevision))).Epoch(0));
+		out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.moved.read",
+			pass(std::make_shared<CopyToHostPass>(nullptr, r.outputs[1], m_outputRevision, r.shared))).Epoch(1));
+	}
+private:
+	Resources m_resources;
+	std::shared_ptr<const ComputeProgram> m_program;
+	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
+};
+
 // "built", staged sets: a write into a versioned buffer, in one epoch only. GraphHost::EpochsDeclaring finds that epoch for it.
 class VersionedWriteExtension final : public org::RenderGraph::IRenderGraphExtension {
 public:
@@ -749,6 +858,12 @@ static int Run(int argc, char** argv) {
 	// are both placed from it, the first plan places from the first version, a rebuilt graph's new resources take their
 	// predecessors' entries, new versions are taken in place without a rebuild, and heaps grown with headroom are trimmed.
 	const bool placement = argc > 1 && std::strcmp(argv[1], "placement") == 0;
+	// "declined": a resource one frame placement places and the next does not (DeclinedExtension). It leaves the bytes it had,
+	// which the next placement gives to another resource. "versioned" after it: the resource is a versioned buffer.
+	const bool declined = argc > 1 && std::strcmp(argv[1], "declined") == 0;
+	// "staged": a new frame placement moves both epochs' transients while their graphs run. Both are built for it beside the running
+	// ones, and one attach switches them and the layout (FramePlacementSettings::staged).
+	const bool stagedPlacement = argc > 1 && std::strcmp(argv[1], "staged") == 0;
 	// "split": a host of two epochs, each its own graph: the write pass in the first and the copy to the host buffer in the
 	// second (SplitEpochsScenario).
 	const bool split = argc > 1 && std::strcmp(argv[1], "split") == 0;
@@ -1463,7 +1578,8 @@ static int Run(int argc, char** argv) {
 				org::GraphHost::FramePlacementSettings settings;
 				settings.enabled = true;
 				settings.settleMilliseconds = 20;
-				settings.heapTrimMilliseconds = 100;
+				settings.restMilliseconds = 20;
+				settings.compactMilliseconds = 100;
 				host.SetFramePlacement(settings);
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
@@ -1510,22 +1626,26 @@ static int Run(int argc, char** argv) {
 					return 0;
 				};
 				const auto use = [&] { return host.FramePlacementInUse(0); };
-				// The current heap for buffers, and its capacity.
-				const auto bufferHeap = [&]() -> uint64_t {
+				// The memory of the layout's blocks.
+				const auto heapBytes = [&]() -> uint64_t {
+					uint64_t bytes = 0;
 					for (const auto& heap : host.FramePlacementHeaps())
-						if (heap.current && heap.memoryClass == 1) return heap.capacity;
-					return 0;
+						if (heap.current) bytes += heap.capacity;
+					return bytes;
 				};
+				const auto adopt = [&] { return AdoptProposal(host, [&] { return run() == 0; }); };
 
-				// 1. The first plan places both from the first version, published at once, and its heap is the need.
+				// 1. Until a layout is adopted the graph places on its own. Then both are placed from it, in memory of just its need.
 				if (const int failed = run()) return failed;
-				const auto firstVersion = host.LatestFramePlacement();
-				REQUIRE(firstVersion && use().version == firstVersion->Id(), "placement: the first plan places from the first version");
-				REQUIRE(use().placed == 2, "placement: both scratch buffers of one name and description are placed from it");
+				REQUIRE(use().version == 0 && use().placed == 0 && heapBytes() == 0, "placement: no layout before one is adopted");
+				const auto firstVersion = adopt();
+				REQUIRE(firstVersion, "placement: the first layout is proposed and adopted");
+				if (const int failed = run()) return failed;
+				REQUIRE(use().version == firstVersion->Id() && use().placed == 2, "placement: both scratch buffers of one name and description are placed from it");
 				size_t placedEntries = 0;
 				for (const auto& entry : firstVersion->Entries()) placedEntries += entry.placed && entry.name == "test.placement.scratch";
 				REQUIRE(placedEntries == 2, "placement: the version has an entry for each");
-				REQUIRE(bufferHeap() == firstVersion->BytesOfClass(1), "placement: a first heap is the need");
+				REQUIRE(heapBytes() == firstVersion->Bytes() && firstVersion->Blocks().size() == 1, "placement: one block of the need");
 
 				// 2. A rebuild with new resources of the same names and sizes: their keys find their predecessors' entries.
 				const auto builds = host.BuildGeneration(0);
@@ -1541,43 +1661,470 @@ static int Run(int argc, char** argv) {
 				host.RequestRebuild(0);
 				if (const int failed = run()) return failed;
 				REQUIRE(use().version == firstVersion->Id() && use().placed == 2, "placement: new resources that fit go in the version's block");
-				REQUIRE(bufferHeap() == firstVersion->BytesOfClass(1), "placement: the heap is unchanged");
 
-				// 3. Larger resources that do not fit: new keys the version does not know. The plan's summary reports them uncovered,
-				// so the host computes the next version at once and the plan places them from it. The heap grows to the need (more
-				// than headroom times its old size).
-				makePairs(24 * kMB);
+				// 3. Larger resources that do not fit go in the graph's own pools, until the next layout gives them a block of their own.
+				makePairs(64 * kMB);
 				host.RequestRebuild(0);
 				if (const int failed = run()) return failed;
-				const auto grown = host.LatestFramePlacement();
-				REQUIRE(grown && grown->Id() != firstVersion->Id() && use().version == grown->Id() && use().placed == 2,
-					"placement: resources that do not fit are placed from a version made for them at once");
-				REQUIRE(bufferHeap() == grown->BytesOfClass(1), "placement: a heap that grows past its headroom takes the need");
+				REQUIRE(use().version == firstVersion->Id() && use().placed == 0 && heapBytes() == firstVersion->Bytes(),
+					"placement: what does not fit stays out of the layout in use");
+				std::shared_ptr<const org::FramePlacementVersion> grown = adopt();
+				if (grown && grown->Bytes() < 64 * kMB) grown = adopt();  // one for the smaller resources may have come first
+				REQUIRE(grown, "placement: a layout for the larger resources");
+				if (const int failed = run()) return failed;
+				REQUIRE(use().version == grown->Id() && use().placed == 2, "placement: they are placed from it");
+				REQUIRE(heapBytes() == grown->Bytes() && grown->Blocks()[0].poolID != firstVersion->Blocks()[0].poolID, "placement: the block nothing uses goes");
 
-				// 4. A little larger again: the heap grows with headroom (the larger of the need and 1.25 times its size), and once
-				// quiet the layout is published again on a heap of its need. Both are taken in place.
-				makePairs(25 * kMB);
+				// 4. Small ones again leave the block mostly empty. Once quiet, a layout that empties it is proposed.
+				makePairs(1 * kMB);
 				host.RequestRebuild(0);
 				if (const int failed = run()) return failed;
-				const auto rebuilt = host.BuildGeneration(0);
-				bool headroom = false, trimmed = false;
-				for (int wait = 0; wait < 400 && !trimmed; ++wait) {
+				std::shared_ptr<const org::FramePlacementVersion> compact;
+				for (int i = 0; i < 2 && (!compact || compact->Emptied().empty()); ++i) compact = adopt();
+				REQUIRE(compact && !compact->Emptied().empty() && compact->Bytes() < 4 * kMB, "placement: the gap is closed");
+				if (const int failed = run()) return failed;
+				REQUIRE(use().version == compact->Id() && use().placed == 2 && heapBytes() == compact->Bytes(), "placement: in a block of the need");
+				std::printf("placement: %llu bytes grown, %llu compacted\n", static_cast<unsigned long long>(grown->Bytes()),
+					static_cast<unsigned long long>(compact->Bytes()));
+				for (int i = 0; i < 40; ++i) {
 					if (const int failed = run()) return failed;
-					const auto latest = host.LatestFramePlacement();
-					const auto heap = bufferHeap();
-					if (latest && heap > latest->BytesOfClass(1) + org::FramePlacementMemory::TrimSlack(latest->BytesOfClass(1))) headroom = true;
-					trimmed = latest && latest->ExactHeaps() && use().version == latest->Id() && use().placed == 2 && heap == latest->BytesOfClass(1);
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
-				std::printf("placement: first version %llu, now %llu, buffer heap %llu bytes\n", static_cast<unsigned long long>(firstVersion->Id()),
-					static_cast<unsigned long long>(use().version), static_cast<unsigned long long>(bufferHeap()));
-				REQUIRE(headroom, "placement: a heap that grows takes headroom");
-				REQUIRE(trimmed, "placement: once quiet, the heap is trimmed to the need and the graph places from that version");
-				REQUIRE(host.BuildGeneration(0) == rebuilt, "placement: new versions are taken in place, without a rebuild");
-				REQUIRE(host.StaleAliasPlacementEpochs().empty(), "placement: an older frame placement is not reported stale");
+				REQUIRE(!host.ProposedFramePlacement() && use().version == compact->Id(), "placement: then it stays as it is");
+				REQUIRE(host.StaleAliasPlacementEpochs().empty(), "placement: nothing is reported stale");
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
-				std::puts("placement: one name, two resources, the first version at once, rebuilds, in-place versions and a trim");
+				std::puts("placement: ok");
+			}
+			runtime.reset();
+		} else if (declined) {
+			auto aliasing = org::runtime::GetOpenRenderGraphSettings();
+			aliasing.autoAliasMode = 3;
+			org::runtime::SetOpenRenderGraphSettings(aliasing);
+			const bool versioned = argc > 2 && std::strcmp(argv[2], "versioned") == 0;
+			const char* form = versioned ? "versioned" : "plain";
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1},
+					.sharedAliasArena = true});
+				host.SetFramePositions({{0, 0, false}, {1, 1, false}});
+				org::GraphHost::FramePlacementSettings settings;
+				settings.enabled = true;
+				settings.settleMilliseconds = 20;
+				settings.restMilliseconds = 20;
+				settings.missingEpochMilliseconds = 50;
+				settings.compactMilliseconds = 0;
+				host.SetFramePlacement(settings);
+				auto program = CreateProgram(device.Get());
+				REQUIRE(program, "compute program");
+				const auto buffer = [](const std::string& name, uint64_t bytes, bool written) {
+					auto made = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, bytes, written);
+					org::BufferBase::DescriptorRequirements views{};
+					views.createSRV = true;
+					views.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = 4}};
+					views.createUAV = written;
+					if (written) views.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					made->SetDescriptorRequirements(views);
+					made->SetName(name);
+					if (written) made->SetAllowAlias(true);
+					return made;
+				};
+				DeclinedExtension::Resources resources;
+				resources.inputs = {buffer("test.declined.input.0", 16, false), buffer("test.declined.input.1", 16, false)};
+				resources.own = buffer("test.declined.own", 1024 * 1024, true);
+				resources.shared = buffer("test.declined.shared", 1024 * 1024, true);
+				std::shared_ptr<org::VersionedBuffer> versions;
+				if (versioned) {
+					resources.shared->Materialize();
+					resources.versions = versions = org::VersionedBuffer::Create(resources.shared);
+				}
+				resources.outputs = {ImportHostBuffer(device.Get(), first, "test.declined.output.0"),
+					ImportHostBuffer(device.Get(), second, "test.declined.output.1")};
+				REQUIRE(resources.outputs[0] && resources.outputs[1], "import host buffers");
+				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
+				host.AddExtension("test.declined", [&] { return std::make_unique<DeclinedExtension>(resources, program, outputRevision); });
+				std::array<uint32_t, 2> values{};
+				const auto execute = [&](uint32_t epoch, uint32_t value) {
+					values[epoch] = value;
+					host.ExecuteFrame(nullptr, [&, epoch](org::RenderGraph&) {
+						BUFFER_UPLOAD(&values[epoch], sizeof(uint32_t), org::runtime::UploadTarget::FromShared(resources.inputs[epoch]), 0);
+					}, epoch);
+				};
+				const auto placed = [&] {
+					const auto adopted = host.AdoptedFramePlacement();
+					return adopted && std::ranges::any_of(adopted->Entries(), [](const auto& entry) { return entry.placed && entry.name == "test.declined.shared"; });
+				};
+				const auto makeVersions = [&](const org::FramePlacementVersion& placement) {
+					const auto adopted = host.AdoptedFramePlacement();
+					for (const auto& changed : placement.ChangedVersions(adopted.get())) {
+						auto made = buffer("test.declined.shared", 1024 * 1024, true);
+						if (!org::MaterializeAtPlacement(placement, changed.slotID, *made)) made->Materialize();
+						versions->Adopt(versions->Make(std::move(made)));
+					}
+				};
+				uint32_t frame = 0, left = 0;
+				bool both = false, moves = false;
+				const auto run = [&]() -> bool {
+					const auto previous = left;
+					left = 30000u + 10u * frame++;
+					if (both) {
+						execute(0, 60000u + 10u * frame);
+						if (device->WaitIdle() != rhi::Result::Ok) return false;
+						// A frame that moves the shared resource keeps none of its contents.
+						if (!std::exchange(moves, false) && !Matches(first, previous)) {
+							std::printf("declined (%s): frame %u reads %u, not the %u epoch 1 left\n", form, frame, *static_cast<const uint32_t*>(first.mapped), previous);
+							return false;
+						}
+					}
+					execute(1, left);
+					return device->WaitIdle() == rhi::Result::Ok && Matches(second, left);
+				};
+				REQUIRE(AdoptProposal(host, run, makeVersions) && placed(), "declined: epoch 1 alone has the shared resource placed");
+				for (int i = 0; i < 3; ++i) REQUIRE(run(), "declined: epoch 1 copies what it wrote");
+				// Epoch 0 starts to read what epoch 1 left, which the layout in use does not know.
+				both = moves = true;
+				REQUIRE(run(), "declined: the first frame with both");
+				for (int i = 0; i < 4; ++i) REQUIRE(run(), "declined: what epoch 1 left is not overwritten by epoch 0's own scratch");
+				const auto next = AdoptProposal(host, run, makeVersions);
+				REQUIRE(next && !placed(), "declined: a placement that knows both epochs does not place it");
+				moves = true;
+				for (int i = 0; i < 6; ++i) REQUIRE(run(), "declined: what epoch 1 left is still there");
+				REQUIRE(host.FramePlacementInUse(0).placed == 1, "declined: epoch 0's own scratch is placed");
+				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
+				host.DestroyGraph();
+				std::printf("declined (%s): a resource the next placement does not place leaves the bytes it had\n", form);
+			}
+			runtime.reset();
+		} else if (stagedPlacement) {
+			auto aliasing = org::runtime::GetOpenRenderGraphSettings();
+			aliasing.autoAliasMode = 3;
+			org::runtime::SetOpenRenderGraphSettings(aliasing);
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1},
+					.sharedAliasArena = true, .reuseRecordings = true});
+				// Epoch 2 never has a graph, which must not hold back the first layout.
+				host.SetFramePositions({{0, 0, false}, {1, 1, false}, {2, 2, false}});
+				org::GraphHost::FramePlacementSettings settings;
+				settings.enabled = true;
+				settings.settleMilliseconds = 20;
+				settings.missingEpochMilliseconds = 100;
+				settings.restMilliseconds = 20;
+				settings.compactMilliseconds = 0;
+				settings.checkUses = true;
+				host.SetFramePlacement(settings);
+				auto program = CreateProgram(device.Get());
+				REQUIRE(program, "compute program");
+				const auto buffer = [](const std::string& name, uint64_t bytes, bool written) {
+					auto made = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, bytes, written);
+					org::BufferBase::DescriptorRequirements views{};
+					views.createSRV = true;
+					views.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = 4}};
+					views.createUAV = written;
+					if (written) views.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					made->SetDescriptorRequirements(views);
+					made->SetName(name);
+					if (written) made->SetAllowAlias(true);
+					return made;
+				};
+				constexpr uint64_t kMB = 1024ull * 1024ull;
+				MovedExtension::Resources resources;
+				resources.input = buffer("test.moved.input", 16, false);
+				resources.scratch = buffer("test.moved.scratch", kMB / 2, true);
+				resources.shared = org::VersionedBuffer::Create(buffer("test.moved.shared", kMB, true));
+				// "versions" after it: epoch 1 reads the versioned buffer that epoch 0 writes. The layout moves it by a new
+				// version that is made at its place while both graphs run on the one before.
+				const bool stagedVersions = argc > 2 && std::strcmp(argv[2], "versions") == 0;
+				if (!stagedVersions) {
+					resources.own = buffer("test.moved.own", kMB, true);
+					resources.relay = buffer("test.moved.relay", kMB / 4, true);
+				}
+				if (stagedVersions) dynamic_cast<org::Buffer&>(*resources.shared->Current()->resource).Materialize();
+				resources.outputs = {ImportHostBuffer(device.Get(), first, "test.moved.output.0"), ImportHostBuffer(device.Get(), second, "test.moved.output.1")};
+				REQUIRE(resources.outputs[0] && resources.outputs[1], "import host buffers");
+				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
+				host.AddExtension("test.moved", [&] { return std::make_unique<MovedExtension>(resources, program, outputRevision); });
+				host.SetAsyncEpochs({0, 1}, {1});
+				uint32_t frame = 0;
+				const auto record = [&](uint64_t generation = 0, std::shared_ptr<const org::BufferVersion> named = nullptr) -> std::shared_ptr<const org::GraphHost::EpochRecording> {
+					std::atomic<int> state{0};
+					std::shared_ptr<const org::GraphHost::EpochRecording> result;
+					auto revision = std::make_shared<TestRevision>();
+					if (named) {
+						revision->versioned = resources.shared->Key();
+						revision->target = std::move(named);
+					}
+					if (!host.RequestEpochRecording(1, std::move(revision), [&](std::shared_ptr<const org::GraphHost::EpochRecording> made, std::exception_ptr error) {
+							result = std::move(made);
+							try {
+								if (error) std::rethrow_exception(error);
+							} catch (const std::exception& failure) {
+								std::printf("staged: frame %u: epoch 1's recording failed: %s\n", frame, failure.what());
+							}
+							state.store(error ? 2 : 1, std::memory_order_release);
+						}, org::RunRef::kNoCopy, generation))
+						return nullptr;
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (!state.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+					return state.load(std::memory_order_acquire) == 1 ? result : nullptr;
+				};
+				std::shared_ptr<const org::GraphHost::EpochRecording> recording;
+				uint32_t recordings = 0, wrong = 0;
+				uint32_t value = 0;
+				const auto run = [&](bool wait = true) -> int {
+					value = 70000u + 10u * frame;
+					host.SubmitEpoch(0, [&](org::RenderGraph&) {
+						BUFFER_UPLOAD(&value, sizeof(value), org::runtime::UploadTarget::FromShared(resources.input), 0);
+					});
+					bool current = static_cast<bool>(recording);
+					// While a graph is staged the attached one keeps what it bound, and its recording runs on.
+					if (!host.StagedGeneration(1))
+						for (uint32_t copy = 0; current && copy < recording->copies.size(); ++copy) current = host.EpochRecordingBackingsCurrent(*recording, copy);
+					if (!current) {
+						recording = record();
+						++recordings;
+						REQUIRE(recording, "staged: epoch 1's recording");
+					}
+					host.SubmitEpoch(1, {}, {}, recording);
+					host.SealSubmitted();
+					if (!wait) {
+						++frame;
+						return 0;
+					}
+					REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, value), "staged: epoch 0 reads its own scratch");
+					if (!Matches(second, value)) {
+						if (!wrong++) std::printf("staged: frame %u: epoch 1 reads %u, not %u\n", frame, *static_cast<const uint32_t*>(second.mapped), value);
+					}
+					++frame;
+					return 0;
+				};
+				{
+					using Refusal = org::GraphHost::AttachRefusal;
+					const auto frames = [&](uint32_t count) -> int {
+						for (uint32_t i = 0; i < count; ++i) {
+							if (const int failed = run()) return failed;
+							std::this_thread::sleep_for(std::chrono::milliseconds(10));
+						}
+						return 0;
+					};
+					// The graphs run while the host settles on a layout for what they use.
+					const auto proposal = [&](std::shared_ptr<const org::FramePlacementVersion>& proposed) -> int {
+						for (uint32_t i = 0; i < 50; ++i) {
+							if (const int failed = frames(1)) return failed;
+							proposed = host.ProposedFramePlacement();
+							if (proposed && host.EpochsChangedBy(*proposed).size() == 2) break;
+						}
+						REQUIRE(proposed, "staged: a layout is proposed");
+						REQUIRE((host.EpochsChangedBy(*proposed) == std::vector<uint32_t>{0, 1}), "staged: the layout changes both epochs");
+						return 0;
+					};
+					const auto stage = [&](uint32_t epoch, const std::shared_ptr<const org::FramePlacementVersion>& placement) {
+						auto graph = host.BuildEpochGraph(epoch, "test: built for a frame placement", nullptr, placement);
+						if (!graph || !graph->Built()) return uint64_t{0};
+						const auto staging = host.StageEpochGraph(graph);
+						return staging.staged ? staging.generation : uint64_t{0};
+					};
+					const std::array<uint32_t, 2> both{0, 1};
+					const std::array<uint32_t, 1> justOne{1};
+					uint64_t sharedBytes = kMB;
+					// The blocks of the layout before that the one in use doesn't have are gone, once nothing is placed in them.
+					const auto onlyCurrent = [&] {
+						const auto heaps = host.FramePlacementHeaps();
+						return std::ranges::all_of(heaps, [](const auto& heap) { return heap.current; })
+							&& heaps.size() == host.AdoptedFramePlacement()->Blocks().size();
+					};
+					const auto settle = [&]() -> int {
+						for (int wait = 0; wait < 100 && !onlyCurrent(); ++wait) {
+							if (const int failed = frames(1)) return failed;
+							runtime->WakeDeleter();
+						}
+						REQUIRE(onlyCurrent(), "staged: the layout before leaves no memory");
+						return 0;
+					};
+					const auto adopt = [&](const std::shared_ptr<const org::FramePlacementVersion>& proposed) -> int {
+						const auto changed = proposed->ChangedVersions(host.AdoptedFramePlacement().get());
+						const auto epochs = host.BuildForPlacement(proposed, "test: a proposal");
+						uint64_t generation = 0;
+						for (const auto epoch : epochs) {
+							const auto staged = stage(epoch, nullptr);
+							REQUIRE(staged, "staged: a build for the proposal");
+							if (epoch == 1) generation = staged;
+						}
+						std::shared_ptr<const org::BufferVersion> version;
+						for (const auto& moved : changed) {
+							auto made = buffer("test.moved.shared", sharedBytes, true);
+							REQUIRE(org::MaterializeAtPlacement(*proposed, moved.slotID, *made), "staged: a version at its place");
+							version = resources.shared->Make(std::move(made));
+						}
+						auto next = generation ? record(generation, version) : nullptr;
+						REQUIRE(!generation || next, "staged: a recording on the staged graph");
+						// The frame before the attach may still run when the first one after it starts.
+						if (const int failed = run(false)) return failed;
+						REQUIRE(host.AttachStagedEpochGraphs(epochs).attached && host.AdoptedFramePlacement() == proposed, "staged: the proposal is adopted");
+						if (version) resources.shared->Adopt(version);
+						if (next) recording = std::move(next);
+						return run();
+					};
+					const uint32_t rounds = stagedVersions ? 6 : 4;
+					for (uint32_t round = 0; round < rounds; ++round) {
+						uint64_t staleBefore = 0;
+						if (resources.relay) {
+							// Epoch 0 places a new relay, and epoch 1's first plan then gives it memory of its own: the first frames
+							// may read what that loses.
+							if (const int failed = frames(3)) return failed;
+							REQUIRE(host.FramePlacementInUse(0).placed == 0, "staged: epoch 0 leaves the new relay out of the layout's free bytes");
+							wrong = 0;
+							staleBefore = host.FramePlacementStaleUses();
+						}
+						std::shared_ptr<const org::FramePlacementVersion> proposed;
+						if (const int failed = proposal(proposed)) return failed;
+						for (const auto& entry : proposed->Entries())
+							REQUIRE(!entry.placed || entry.name != "test.moved.relay", "staged: no layout places a transient both epochs use");
+						const auto adoptedBefore = host.AdoptedFramePlacement();
+						REQUIRE(adoptedBefore != proposed && (round != 0 || !adoptedBefore), "staged: a proposal changes nothing by itself");
+						if (round == 1) {
+							REQUIRE(stage(0, nullptr) && stage(1, proposed), "staged: graphs for two layouts");
+							REQUIRE(host.AttachStagedEpochGraphs(both).refusal == Refusal::PlacementMixed, "staged: one set has one layout");
+							REQUIRE(host.AttachStagedEpochGraphs(justOne).refusal == Refusal::PlacementIncomplete, "staged: the set has every epoch the layout changes");
+							REQUIRE(host.AdoptedFramePlacement() == adoptedBefore, "staged: a refused attach adopts nothing");
+						}
+						// From the third round the host gives the builds the layout itself (BuildForPlacement). The fourth gives up once first.
+						const bool hostPins = round >= 2;
+						if (round == 3) {
+							auto before = host.BuildEpochGraph(0, "test: started before the builds are for the proposal");
+							REQUIRE(host.BuildForPlacement(proposed, "test: a proposal") == std::vector<uint32_t>(both.begin(), both.end()), "staged: the proposal's epochs");
+							REQUIRE(host.StageEpochGraph(before).refusal == Refusal::PlacementStale, "staged: a build started before is refused");
+							REQUIRE(stage(0, nullptr) && host.EpochsAwaitingPlacement() == std::vector<uint32_t>{1}, "staged: epoch 1's build is missing");
+							REQUIRE(host.BuildForPlacement(nullptr, "test: gave up").empty() && host.RebuildRequested(0) && host.RebuildRequested(1),
+								"staged: giving up asks for both epochs again");
+							REQUIRE(stage(0, nullptr) && stage(1, nullptr) && host.AttachStagedEpochGraphs(both).attached && host.AdoptedFramePlacement() == adoptedBefore,
+								"staged: graphs for the layout in use attach");
+							recording.reset();
+							if (const int failed = frames(2)) return failed;
+						}
+						if (hostPins) (void)host.BuildForPlacement(proposed, "test: a proposal");
+						REQUIRE(stage(0, hostPins ? nullptr : proposed), "staged: epoch 0's build");
+						const auto generation = stage(1, hostPins ? nullptr : proposed);
+						REQUIRE(host.EpochsAwaitingPlacement().empty(), "staged: no build is missing");
+						REQUIRE(generation, "staged: epoch 1's build");
+						std::shared_ptr<const org::BufferVersion> version;
+						const auto changedVersions = proposed->ChangedVersions(adoptedBefore.get());
+						REQUIRE(changedVersions.size() == (stagedVersions ? 1u : 0u), "staged: the versioned resources the layout moves");
+						if (stagedVersions) {
+							REQUIRE(changedVersions[0].slotID == resources.shared->SlotID() && changedVersions[0].placed, "staged: the shared buffer moves");
+							REQUIRE(!org::MaterializeAtPlacement(*proposed, resources.shared->SlotID(), *buffer("test.moved.shared", 7 * kMB, true)),
+								"staged: no place for a version of another size");
+							auto made = buffer("test.moved.shared", sharedBytes, true);
+							REQUIRE(org::MaterializeAtPlacement(*proposed, resources.shared->SlotID(), *made), "staged: a version at its place");
+							version = resources.shared->Make(std::move(made));
+						}
+						auto next = record(generation, version);
+						REQUIRE(next, "staged: a recording on epoch 1's staged graph");
+						// It binds the version before until it is gone, so only one round has it.
+						auto late = round == 0 ? host.BuildEpochGraph(1, "test: started before the layout is adopted") : nullptr;
+						REQUIRE(round != 0 || (late && late->Built()), "staged: a later build for the layout before");
+						// The running graphs go on where they were.
+						if (const int failed = frames(4)) return failed;
+						REQUIRE(wrong == 0 && host.AdoptedFramePlacement() == adoptedBefore, "staged: the running graphs keep their layout");
+						if (const int failed = run(false)) return failed;
+						const auto attached = host.AttachStagedEpochGraphs(both);
+						REQUIRE(attached.attached, "staged: the set attaches");
+						std::weak_ptr<const org::ResourceVersion> replaced;
+						if (stagedVersions) replaced = resources.shared->Current();
+						if (version) resources.shared->Adopt(version);
+						REQUIRE(host.AdoptedFramePlacement() == proposed, "staged: the attach adopts the layout");
+						recording = std::move(next);
+						const auto recordingsBefore = recordings;
+						if (const int failed = frames(4)) return failed;
+						REQUIRE(recordings == recordingsBefore, "staged: the recording made before the attach runs after it");
+						REQUIRE(host.FramePlacementInUse(0).placed == (stagedVersions ? 2u : 1u) && host.FramePlacementInUse(1).placed == 1, "staged: both epochs place from the layout");
+						// What the layout before used goes once the graphs it ran are gone: its versions, and its heap when that was replaced.
+						for (int wait = 0; wait < 100 && (!replaced.expired() || !onlyCurrent()); ++wait) {
+							if (const int failed = frames(1)) return failed;
+							runtime->WakeDeleter();
+						}
+						REQUIRE(round == 0 || (replaced.expired() && onlyCurrent()), "staged: nothing holds the layout before");
+						REQUIRE(round != 0 || host.StageEpochGraph(late).staged, "staged: the later build");
+						REQUIRE(round != 0 || host.AttachStagedEpochGraphs(justOne).refusal == Refusal::PlacementStale, "staged: a graph for the layout before");
+						if (round == 0) {
+							REQUIRE(stage(1, nullptr) && host.AttachStagedEpochGraphs(justOne).attached, "staged: one for the layout in use takes its place");
+							recording.reset();
+							if (const int failed = frames(1)) return failed;
+						}
+						std::printf("staged: round %u: layout %llu adopted, %u wrong frames, %llu stale uses\n", round,
+							static_cast<unsigned long long>(proposed->Id()), wrong, static_cast<unsigned long long>(host.FramePlacementStaleUses()));
+						REQUIRE(wrong == 0 && host.FramePlacementStaleUses() == staleBefore, "staged: no submission reads an old place");
+						// Other sizes for what both epochs use: larger ones get a block of their own, and smaller ones find room in the blocks there
+						// are, over the bytes the layout before used.
+						resources.scratch = buffer("test.moved.scratch", round < 3 ? (2 + round) * 2 * kMB : round % 2 ? kMB : kMB / 2, true);
+						sharedBytes = (round < 3 ? 2 + round : round % 2 ? 3 : 2) * kMB;
+						if (stagedVersions) {
+							auto made = buffer("test.moved.shared", sharedBytes, true);
+							made->Materialize();
+							resources.shared->Adopt(resources.shared->Make(std::move(made)));
+							recording.reset();
+						} else resources.own = buffer("test.moved.own", sharedBytes, true);
+						if (resources.relay) {
+							// A new one under the same name, as after a resize. The layout in use knows only the one before.
+							resources.relay = buffer("test.moved.relay", (round + 2) * kMB / 4, true);
+							recording.reset();
+							REQUIRE(stage(0, nullptr) && stage(1, nullptr) && host.AttachStagedEpochGraphs(both).attached, "staged: graphs with the new relay");
+						} else {
+							host.RequestRebuild(0);
+						}
+					}
+					// Same-size versions take the place of the one before, so they change no layout.
+					if (stagedVersions) {
+						std::shared_ptr<const org::FramePlacementVersion> settled;
+						if (const int failed = proposal(settled)) return failed;
+						if (const int failed = adopt(settled)) return failed;
+						for (int i = 0; i < 3; ++i) {
+							auto made = buffer("test.moved.shared", sharedBytes, true);
+							REQUIRE(org::MaterializeAtPlacement(*settled, resources.shared->SlotID(), *made), "staged: a same-size version at its place");
+							resources.shared->Adopt(resources.shared->Make(std::move(made)));
+							recording.reset();
+							if (const int failed = frames(4)) return failed;
+						}
+						REQUIRE(!host.ProposedFramePlacement() && host.AdoptedFramePlacement() == settled && wrong == 0, "staged: same-size versions change no layout");
+					}
+					// With memory short, every gap worth a block is closed, one block at a time, while the frames run on.
+					if (resources.relay) {
+						// The last relay is new too.
+						if (const int failed = frames(3)) return failed;
+						wrong = 0;
+					}
+					const auto staleBefore = host.FramePlacementStaleUses();
+					settings.compactMilliseconds = 1000;
+					host.SetFramePlacement(settings);
+					host.SetFramePlacementMemoryShort(true);
+					uint32_t steps = 0;
+					for (uint32_t quiet = 0; quiet < 40; ++quiet) {
+						if (const int failed = frames(1)) return failed;
+						const auto proposed = host.ProposedFramePlacement();
+						if (!proposed) continue;
+						const auto before = host.AdoptedFramePlacement();
+						if (const int failed = adopt(proposed)) return failed;
+						if (const int failed = frames(4)) return failed;
+						if (!proposed->Emptied().empty()) {
+							REQUIRE(++steps < 10 && proposed->Bytes() < before->Bytes(), "staged: closing gaps gives memory back each time, and ends");
+							if (const int failed = settle()) return failed;
+						}
+						quiet = 0;
+					}
+					const auto last = host.AdoptedFramePlacement();
+					std::printf("staged: %u blocks emptied, %llu bytes left, %llu packed afresh, %u wrong frames\n", steps, static_cast<unsigned long long>(last->Bytes()),
+						static_cast<unsigned long long>(last->FreshBytes()), wrong);
+					REQUIRE(steps && wrong == 0 && host.FramePlacementStaleUses() == staleBefore && last->Bytes() < last->FreshBytes() + 2 * kMB, "staged: the gaps are closed");
+					host.SetAsyncEpochs({});
+					host.DestroyGraph();
+					std::puts("staged: ok");
+				}
 			}
 			runtime.reset();
 		} else if (several) {

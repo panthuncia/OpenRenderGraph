@@ -602,6 +602,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
     ProbeVirtualShadowBufferStep(GetName(), "after descriptor refresh");
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    TakeBacking(GetGlobalResourceID(), m_dataBuffer->GetAPIResource().GetHandle());
     OnBackingMaterialized();
 }
 
@@ -691,7 +692,7 @@ void BufferBase::Dematerialize() {
 	RotateDescriptorSlotsForPublication();
     m_dataBuffer.reset();
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    LeaveBacking();
 }
 
 void BufferBase::SetDescriptorRequirements(const DescriptorRequirements& requirements) {
@@ -849,8 +850,9 @@ void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t 
     RefreshDescriptorContents();
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    LeaveBacking();
     if (m_dataBuffer) {
+        TakeBacking(GetGlobalResourceID(), m_dataBuffer->GetAPIResource().GetHandle());
         OnBackingMaterialized();
     }
 }

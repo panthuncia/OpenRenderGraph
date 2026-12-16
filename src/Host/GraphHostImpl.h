@@ -33,6 +33,7 @@ struct GraphHost::Impl {
 		// what the epoch's graph is built from (its extensions, whether its epoch is external), moved under m_configMutex.
 		std::shared_ptr<std::atomic<uint64_t>> requests = std::make_shared<std::atomic<uint64_t>>(0);
 		std::shared_ptr<std::atomic<uint64_t>> configuration = std::make_shared<std::atomic<uint64_t>>(0);
+		std::shared_ptr<FramePlacementPin> placement;  // the layout its graph was built for
 		uint64_t attachedSerial = 0;  // the build serial of the graph it runs (AttachEpochGraph refuses older ones)
 		// StageEpochGraph: the graph staged for the epoch and the generation it takes at its attach. lastGeneration is the highest
 		// generation given out, attached or staged, so every build's generation is new.
@@ -66,6 +67,18 @@ struct GraphHost::Impl {
 	// An attach inside a hold of the host's thread would swap a graph its thread still runs (it was not detached): it throws.
 	void CheckNotHolding(const char* api) const;
 	mutable std::atomic<std::thread::id> m_ownerThread{};  // SetOwnerThread's, or the first checked call's; none before
+	// Whether these graphs may be attached together. On success `adopt` is the layout they bring, null
+	// when it is the one the host runs.
+	struct PlacementMember {
+		uint32_t epoch = UINT32_MAX;
+		FramePlacementPin* pin = nullptr;  // null for a graph built while the frame placement was off
+	};
+	AttachResult CheckPlacement(std::span<const PlacementMember> members, std::shared_ptr<const FramePlacementVersion>& adopt);
+	// Owner thread, while no graph is prepared: the layout becomes the host's, and the graphs it changes nothing for move on to it.
+	void AdoptPlacement(std::shared_ptr<const FramePlacementVersion> placement);
+	// BuildForPlacement: the layout builds of these epochs are for, set on the owner thread under m_configMutex. Null: the host's.
+	std::shared_ptr<const FramePlacementVersion> m_buildPlacement;
+	std::vector<uint32_t> m_buildPlacementEpochs;
 	// Counts a refusal and returns it as an AttachResult.
 	AttachResult Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept;
 	// EpochsDeclaring's view, per instance (index as m_instances). Written on the owner thread under the mutex.
@@ -105,13 +118,15 @@ struct GraphHost::Impl {
 	bool BuildInstance(size_t index);
 	// What a build of one instance is made from, taken under m_configMutex (any thread).
 	struct BuildInputs;
-	BuildInputs SnapshotBuildInputs(size_t index);
+	// attached: the graph runs at once, so it is for the layout the host runs whatever BuildForPlacement says.
+	BuildInputs SnapshotBuildInputs(size_t index, bool attached);
 	// Any thread: makes the instance's graph from a snapshot, through Setup. With detached it also runs the first build
 	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
 	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads);
 	// Owner thread, the instance not in the host's thread's hands: the graph replaces the instance's. The old one is retired by
 	// the work submitted so far.
-	void InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, uint64_t generation = 0);
+	void InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, std::shared_ptr<FramePlacementPin> placement,
+		uint64_t generation = 0);
 	// Owner thread: whether the instance runs nothing (its own failure, or its async epoch's).
 	bool InstanceFailed(size_t index) const noexcept;
 	// Any thread: queues a failure for PollEpochFailures.

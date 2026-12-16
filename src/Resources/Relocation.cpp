@@ -75,6 +75,7 @@ const char* SourceName(Source value) noexcept {
     case Source::Owner: return "Owner";
     case Source::Stress: return "Stress";
     case Source::Mover: return "Mover";
+    case Source::Replaced: return "Replaced";
     default: return "Unknown";
     }
 }
@@ -112,13 +113,16 @@ bool KindMayMove(Resource& resource, IgnoreReason* why) {
 
 // ---- journal ----
 
-void RelocationJournal::Append(JournalEntry entry) noexcept {
+void RelocationJournal::Append(std::span<JournalEntry> entries) noexcept {
     std::scoped_lock lock(m_mutex);
-    entry.sequence = m_head.load(std::memory_order_relaxed);
-    m_entries[entry.sequence % m_entries.size()] = entry;
-    // Before the head: whoever sees the head past this entry (MovedInPlace) sees what kind it is.
-    if (!entry.replacementID) m_inPlaceHead.store(entry.sequence + 1, std::memory_order_release);
-    m_head.store(entry.sequence + 1, std::memory_order_release);
+    auto head = m_head.load(std::memory_order_relaxed);
+    for (auto& entry : entries) {
+        entry.sequence = head++;
+        m_entries[entry.sequence % m_entries.size()] = entry;
+        // Before the head: whoever sees the head past this entry (MovedInPlace) sees what kind it is.
+        if (!entry.replacementID) m_inPlaceHead.store(entry.sequence + 1, std::memory_order_release);
+    }
+    m_head.store(head, std::memory_order_release);
 }
 
 bool RelocationJournal::Read(uint64_t& cursor, std::vector<JournalEntry>& out) const {
@@ -1267,6 +1271,67 @@ bool Service::AdoptReversion(Batch& batch, size_t index) {
     relocation.toGeneration = 1;
     detail::NoteMoved(relocation.sizeBytes);
     return true;
+}
+
+std::optional<IgnoreReason> Service::AdoptSet(const DiscardMoves& set) {
+    BT_ZONE_SCOPE("ORG.Relocation.AdoptSet");
+    if (set.members.empty() || !set.adopt) return IgnoreReason::Unsupported;
+    const auto refuse = [](IgnoreReason why) {
+        detail::NoteIgnored(why);
+        return why;
+    };
+    std::vector<JournalEntry> entries;
+    entries.reserve(set.members.size());
+    std::unordered_set<const Resource*> named;
+    for (const auto& member : set.members) {
+        const auto from = VersionOf(member.from), to = VersionOf(member.to);
+        if (!from || !from->MaySubmit() || !to || to->State() != VersionState::Prepared || !named.insert(member.from.get()).second
+            || !named.insert(member.to.get()).second)
+            return refuse(IgnoreReason::Unsupported);
+        if (m_underWay.contains(member.from->GetGlobalResourceID())) return refuse(IgnoreReason::Busy);
+    }
+    // Whoever comes to hold a marked member waits or sees the new resource. Every mark goes when this returns.
+    struct Marks {
+        std::span<const DiscardMoves::Member> members;
+        size_t count = 0;
+        ~Marks() {
+            for (const auto& member : members.first(count)) member.from->EndRelocation();
+        }
+    } marks{set.members};
+    for (const auto& member : set.members) {
+        if (!member.from->QueueMove()) return refuse(IgnoreReason::Held);
+        if (!member.from->TryBeginRelocation()) {
+            member.from->CallOffMove();
+            return refuse(IgnoreReason::Held);
+        }
+        ++marks.count;
+    }
+    try {
+        if (!set.adopt()) return refuse(IgnoreReason::Stale);
+    } catch (const std::exception& error) {
+        spdlog::error("ORG relocation: adopting a set of {} moves failed: {}", set.members.size(), error.what());
+        return refuse(IgnoreReason::Failed);
+    }
+    const uint64_t number = ++m_lastSet;
+    for (const auto& member : set.members) {
+        auto& left = dynamic_cast<BackingVersionOwner&>(*member.from);
+        auto& taken = dynamic_cast<BackingVersionOwner&>(*member.to);
+        JournalEntry entry{.resourceID = member.from->GetGlobalResourceID(), .replacementID = member.to->GetGlobalResourceID(),
+            .fromGeneration = left.GetBackingGeneration(), .toGeneration = taken.GetBackingGeneration(),
+            .fromCompatibility = left.CompatibilityNumber(), .reason = set.source, .set = number};
+        taken.TakePlaceOf(left, true);
+        entry.toCompatibility = taken.CompatibilityNumber();
+        uint64_t bytes = 0;
+        if (member.from->TryGetBufferByteSize(bytes)) {
+            entry.oldAddress = DeviceAddressOf(CurrentHandle(*member.from));
+            entry.newAddress = DeviceAddressOf(CurrentHandle(*member.to));
+        }
+        detail::NoteMoved(0);  // nothing is copied
+        entries.push_back(entry);
+    }
+    m_journal.Append(entries);
+    detail::NoteJournalHead(m_journal.Head());
+    return std::nullopt;
 }
 
 size_t Service::SwitchBatch(Batch& batch) {

@@ -440,12 +440,29 @@ BackingVersionOwner::KnownVersion BackingVersionOwner::GetKnownVersion() {
     return known;
 }
 
-void BackingVersionOwner::ForgetPublishedAllocation() {
-    std::shared_ptr<const BackingVersion> kept;  // freed without the lock
+void BackingVersionOwner::LeaveBacking() {
+    std::shared_ptr<const BackingVersion> version, kept;  // freed without the lock
     std::scoped_lock lock(m_publicationMutex);
     kept = std::move(m_keptVersion);
+    version = m_publishedVersion.lock();
+    // Left twice before it took another one: what was bound is the first.
+    if (!m_left || !m_left->captured)
+        m_left = Left{.generation = version ? m_publishedGeneration : 0, .address = version ? version->DeviceAddress() : 0, .captured = static_cast<bool>(version)};
+    if (version) version->Advance(VersionState::Replica);
     m_publishedVersion.reset();
     m_publishedGeneration = UINT64_MAX;
+}
+
+void BackingVersionOwner::TakeBacking(uint64_t resourceID, rhi::ResourceHandle buffer) {
+    std::scoped_lock lock(m_publicationMutex);
+    if (!m_left) return;
+    const auto left = *std::exchange(m_left, std::nullopt);
+    // Nobody can know the address of a buffer whose backing was never captured. A texture's native handle is also taken without a capture.
+    if (buffer.valid() && !left.captured) return;
+    const auto compatibility = Compatibility()->number;
+    relocation::Service::Get().NoteReplaced({.resourceID = resourceID, .fromGeneration = left.generation, .toGeneration = GetBackingGeneration(),
+        .fromCompatibility = compatibility, .toCompatibility = compatibility, .reason = relocation::Source::Replaced, .oldAddress = left.address,
+        .newAddress = buffer.valid() ? DeviceManager::GetInstance().GetDevice().GetBufferDeviceAddress({buffer, 0}) : 0});
 }
 
 void BackingVersionOwner::MoveBackingVersion(uint64_t fromGeneration) {

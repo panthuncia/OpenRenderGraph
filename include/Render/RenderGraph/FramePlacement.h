@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <cstdint>
 #include <memory>
@@ -24,7 +25,8 @@ struct PlacementUse {
 	// memory class, backends) and its ordinal among the graph's candidates with the same name and description, in first-use
 	// order. A new build makes new resources, so their identities change, but their keys do not. Unique in the summary.
 	uint64_t key = 0;
-	// The resource's identity (Resource::GetGlobalResourceID plus one; 0 for none). Graphs of several epochs that use one
+	// The resource's identity (Resource::GetGlobalResourceID plus one; 0 for none), or its slot's for a version of a versioned
+	// resource (IVersionedResource::SlotID plus one). Graphs of several epochs that use one
 	// resource give the same identity, so it is matched across epochs by identity, never by name.
 	uint64_t objectId = 0;
 	std::string name;
@@ -47,6 +49,7 @@ struct PlacementUse {
 	// 1 buffers, 2 render target and depth textures, 3 other textures. The planner's pools keep them apart.
 	uint8_t memoryClass = 0;
 	uint64_t backendMask = 0;
+	bool versioned = false;  // a version of a versioned resource
 };
 
 /** @brief A resource placed from a frame placement that is still at that placement (FramePlacedResidents). */
@@ -86,15 +89,14 @@ struct PlacementSummary {
 	uint64_t pooledBytes = 0;
 	// The bytes this graph placed from a frame placement (FramePlacementVersion) in its plan.
 	uint64_t framePlacedBytes = 0;
-	// Candidates the graph would pool that the version it placed from did not place: on its own path, or held back. While no
-	// summary has any, the version still serves every graph, and the host publishes a new one only when it is smaller.
-	uint32_t uncovered = 0;
-	// A hash of the epoch, the ranks, the uses and uncovered. Two summaries with the same hash lead to the same frame placement.
+	// A hash of the epoch, the ranks and the uses. Two summaries with the same hash lead to the same frame placement.
 	uint64_t hash = 0;
 
 	/** @brief Sorts the uses, merges repeated keys and sets hash. Call it once the summary is filled in. */
 	void Finish();
 };
+
+class FramePlacementVersion;
 
 /** @brief What a frame placement is computed from. */
 struct FramePlacementInputs {
@@ -106,107 +108,88 @@ struct FramePlacementInputs {
 	std::vector<std::shared_ptr<const PlacementSummary>> summaries;
 	// Beam search instead of the greedy packings (alias::PackBeamSearch).
 	bool beamSearch = false;
+	// The layout in use. Its resources keep their places where they can, so a change elsewhere moves nothing else, and its blocks keep
+	// their memory. Null: everything is packed afresh.
+	std::shared_ptr<const FramePlacementVersion> previous;
+	// Blocks of `previous` (their pool ids) that everything leaves, so their memory goes (FramePlacementVersion::Compact).
+	std::vector<uint64_t> emptied;
 };
 
-/** @brief One heap, current or replaced and still alive (FramePlacementMemory::Heaps). */
+/** @brief One memory block of a frame placement. Its memory never grows or moves. */
+struct FramePlacementBlock {
+	uint64_t backendMask = 0;
+	uint8_t memoryClass = 0;
+	uint64_t capacity = 0, alignment = 1;
+	// Its identity: layouts whose blocks have the same one place in the same memory. Also for memory statistics and the alias ledger.
+	uint64_t poolID = 0;
+	uint32_t members = 0;
+};
+
+/** @brief The memory of one block (FramePlacementMemory::Heaps). */
 struct FramePlacementHeapInfo {
 	uint8_t memoryClass = 0;
 	uint64_t backendMask = 0;
-	uint64_t capacity = 0, generation = 0;
-	// The capacity the latest version asked for when it took the heap (its block's packed bytes). 0 for a replaced heap.
-	uint64_t needed = 0;
-	uint64_t neededBy = 0;  // that version's id
-	bool current = false;
-	// Owners of the heap generation now: the placements made in it, the bindings and recordings that hold them, and
-	// FramePlacementMemory's own reference to a current heap.
+	uint64_t capacity = 0, poolID = 0;
+	bool current = false;  // false: no layout in use or on its way has the block, and what is still placed in it keeps it alive
+	// Owners of the heap now: the placements made in it, the bindings and recordings that hold them, and FramePlacementMemory's own
+	// reference to a current one.
 	long references = 0;
 	const AliasHeapGeneration* identity = nullptr;
 };
 
 /**
- * @brief One placement of every alias candidate of a frame, across all its epoch graphs.
+ * @brief The memory of the blocks of one host's layouts.
  *
- * The frame's timeline is the epochs in order, each a slot holding its ranks. A resource's lifetime is the union of its
- * uses across epochs. The resources are packed per memory class and backend set, one block each, so two resources share
- * bytes only when their lifetimes do not overlap in the frame.
- *
- * A version is immutable once computed, apart from its block memory. That is allocated when a graph first places into a
- * block (AcquireBlock), and freed when the version goes. Placements made in a block keep its memory alive through their
- * leases.
- *
- * Deterministic: the same inputs give the same layout and the same LayoutHash.
- */
-/**
- * @brief Block memory shared by the versions of one host.
- *
- * A version's block takes the heap an earlier version used for the same memory class and backend set when it is big enough.
- * So a new version with the same layout, or a similar one, allocates nothing. Graphs that still place from the earlier version
- * share the heap with the new one for a frame or two. The alias ledger orders their uses of the same bytes, as it does for
- * any placed resource. A heap too small, or too big (more than shrinkFactor times what it needs with headroom), is replaced.
- * The replaced memory stays alive through the placements made in it. Heaps lists the replaced ones that are still alive.
- *
- * A heap is made at its need. Only a heap that grows gets headroom (the larger of its need and headroom times its old size), so a burst of versions that grow a little reuses it. Once
- * the versions settle, the host trims the heaps to the need (FramePlacement::Settings::trimAfter): a version whose blocks take
- * exact heaps (Acquire's exact).
+ * A block is made when something is first placed in it. Layouts that have the same block (Block::poolID) share its memory, so a graph
+ * still on the layout before and one on the next may place over the same bytes. The alias ledger orders their uses, as for any
+ * placed resource. The host names the blocks it keeps. Another block's memory goes with the last placement made in it.
  *
  * Any thread.
  */
 class FramePlacementMemory {
 public:
-	/** @brief How heaps are sized. */
-	struct Sizing {
-		// A heap that grows takes the larger of its need and this many times its old capacity (as the planner's pools), so
-		// small growth between versions reuses it. A heap's first size is its need.
-		double headroom = 1.25;
-		// A heap more than this many times its need with headroom is replaced by a smaller one.
-		double shrinkFactor = 2.0;
-	};
 	using HeapInfo = FramePlacementHeapInfo;
 
 	FramePlacementMemory() = default;
 	~FramePlacementMemory();
 	FramePlacementMemory(const FramePlacementMemory&) = delete;
 	FramePlacementMemory& operator=(const FramePlacementMemory&) = delete;
-	/**
-	 * @brief A heap of at least capacity bytes. poolID and versionID are for memory statistics and the log. exact: a heap larger
-	 * than capacity (beyond TrimSlack) is replaced by one of capacity, and a new heap gets no headroom. Throws on failure.
-	 */
-	std::shared_ptr<const AliasHeapGeneration> Acquire(uint8_t memoryClass, uint64_t backendMask, uint64_t capacity, uint64_t alignment,
-		uint64_t poolID, uint64_t versionID, bool exact = false);
-	/**
-	 * @brief Whether a version with these blocks would trim a heap: a current heap is larger than its blocks' need by more than
-	 * TrimSlack, or no block of the version uses its class and backends.
-	 */
-	bool WouldTrim(const std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>>& needs) const;
-	/** @brief Drops the current heaps of the classes and backends no block in needs uses. Their placements keep them alive. */
-	void ReleaseUnused(const std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>>& needs);
-	// What a heap may exceed its need by before a trim replaces it: the larger of 4 MB and 1/64 of the need.
-	static uint64_t TrimSlack(uint64_t need) noexcept { return (std::max)(uint64_t{4} << 20, need / 64); }
-	/** @brief The current heaps' capacities, in bytes. Replaced heaps still alive are not counted (Heaps lists them). */
+	/** @brief The block's memory, allocated when there is none. versionID is for the log. Throws on failure. */
+	std::shared_ptr<const AliasHeapGeneration> Acquire(const FramePlacementBlock& block, uint64_t versionID);
+	/** @brief Keeps the memory of these blocks (pool ids) while nothing is placed in it, and no longer that of others. */
+	void Keep(const std::vector<uint64_t>& poolIDs);
+	/** @brief The kept blocks' memory, in bytes. */
 	uint64_t Bytes() const;
-	/** @brief The current heaps, then the replaced heaps that are still alive. Drops the records of replaced heaps that are gone. */
+	/** @brief The memory of every block, the kept ones first, then those only placements keep alive. */
 	std::vector<HeapInfo> Heaps() const;
-	/** @brief Sets how later heaps are sized. Heaps already made stay until a version replaces them. */
-	void SetSizing(Sizing sizing);
 
 private:
 	struct Heap {
-		uint64_t capacity = 0, alignment = 1, generation = 0;
-		uint64_t needed = 0, neededBy = 0;
-		TrackedHandle allocation;
-		std::shared_ptr<const AliasHeapGeneration> heap;
-	};
-	struct Replaced {
-		uint8_t memoryClass = 0;
-		uint64_t backendMask = 0, capacity = 0, generation = 0;
+		FramePlacementBlock block;
+		bool kept = false;
+		TrackedHandle allocation;                           // while kept
+		std::shared_ptr<const AliasHeapGeneration> keeper;  // while kept
 		std::weak_ptr<const AliasHeapGeneration> heap;
 	};
 	mutable std::mutex m_mutex;
-	Sizing m_sizing;
-	std::map<std::pair<uint8_t, uint64_t>, Heap> m_heaps;  // by memory class and backend mask
-	mutable std::vector<Replaced> m_replaced;
+	std::map<uint64_t, Heap> m_heaps;  // by pool id
 };
 
+/**
+ * @brief One placement of every alias candidate of a frame, across all its epoch graphs.
+ *
+ * The frame's timeline is the epochs in order, each a slot holding its ranks. A resource's lifetime is the union of its
+ * uses across epochs. The resources are packed per memory class and backend set, so two resources share
+ * bytes only when their lifetimes do not overlap in the frame. A resource several epochs use is placed only when it is
+ * versioned: a graph that placed it for itself would move it under the others.
+ *
+ * The first layout has one block per memory class and backend set. A later one keeps the blocks of the one before and adds a
+ * block for what does not fit, so growing moves nothing. Compact empties blocks again.
+ *
+ * A version is immutable once computed. Its blocks' memory is made when a graph first places into one (AcquireBlock).
+ *
+ * Deterministic: the same inputs give the same layout and the same LayoutHash.
+ */
 class FramePlacementVersion {
 public:
 	/** @brief An epoch's slot in the frame's timeline. */
@@ -217,14 +200,7 @@ public:
 		bool repeated = false;
 		PlacementMemory memory = PlacementMemory::PrivatePools;
 	};
-	/** @brief One memory block of the placement. */
-	struct Block {
-		uint64_t backendMask = 0;
-		uint8_t memoryClass = 0;
-		uint64_t capacity = 0, alignment = 1;
-		uint64_t poolID = 0;  // for memory statistics and the alias ledger's records
-		uint32_t members = 0;
-	};
+	using Block = FramePlacementBlock;
 	/** @brief A resource's ranks in one epoch. */
 	struct Use {
 		uint32_t epoch = 0;
@@ -250,6 +226,7 @@ public:
 		uint64_t offset = 0;
 		// Its contents cross runs (PlacementUse::loopCrossing): its lifetime spans the whole slot of every epoch that uses it.
 		bool acrossRuns = false;
+		bool versioned = false;  // a versioned resource: objectId is its slot's id and 1
 		// Why it is not placed. Empty when placed.
 		std::string reason;
 		bool MultiEpoch() const noexcept { return uses.size() > 1; }
@@ -257,11 +234,16 @@ public:
 		const Use* UseIn(uint32_t epoch) const noexcept;
 	};
 
-	/** @brief Computes the placement. id: the version's number, which names its blocks' pool ids. */
+	/** @brief Computes the placement. id: the version's number. */
 	static std::shared_ptr<FramePlacementVersion> Compute(const FramePlacementInputs& inputs, uint64_t id);
+	/**
+	 * @brief The same resources with one block of inputs.previous emptied: the one that gives back the most memory for each epoch that has
+	 * to change, in gaps of the other blocks or in a smaller new one. When no single block can go, all blocks of one memory class and
+	 * backend set are packed anew. Null when nothing gives back at least `least` bytes.
+	 */
+	static std::shared_ptr<FramePlacementVersion> Compact(FramePlacementInputs inputs, uint64_t id, uint64_t least);
 
 	FramePlacementVersion() = default;
-	~FramePlacementVersion();
 	FramePlacementVersion(const FramePlacementVersion&) = delete;
 	FramePlacementVersion& operator=(const FramePlacementVersion&) = delete;
 
@@ -273,45 +255,73 @@ public:
 	const Entry* Find(uint64_t key, uint32_t epoch) const noexcept;
 	/** @brief The entry for a resource identity (PlacementUse::objectId), or null. */
 	const Entry* FindObject(uint64_t objectId) const noexcept;
-	/** @brief Its blocks take heaps of exactly their need (FramePlacementMemory::Acquire's exact): a trim of the heaps. */
-	bool ExactHeaps() const noexcept { return m_exactHeaps; }
-	void SetExactHeaps(bool exact) noexcept { m_exactHeaps = exact; }
-	/** @brief Each block's class and backends with its capacity, summed per class and backends (FramePlacementMemory::WouldTrim). */
-	std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>> BlockNeeds() const;
+	/** @brief The blocks Compact emptied (FramePlacementInputs::emptied). Empty for any other layout. */
+	const std::vector<uint64_t>& Emptied() const noexcept { return m_emptied; }
+	/**
+	 * @brief The epochs that have a resource in another place here than in `from` (null: no layout), in ascending order. Placed or no
+	 * longer placed counts, and so does sharing it with other epochs or no longer. A graph of any other epoch runs the same on both.
+	 */
+	std::vector<uint32_t> ChangedEpochs(const FramePlacementVersion* from) const;
+	/** @brief A versioned resource that is in another place in one layout than in another (ChangedVersions). */
+	struct ChangedVersion {
+		uint64_t slotID = 0;  // IVersionedResource::SlotID
+		bool placed = false;  // false: its versions get memory of their own
+		std::string name;
+	};
+	/**
+	 * @brief The versioned resources that need a new version when this layout replaces `from` (null: no layout): made at its place
+	 * (MaterializeAtPlacement), or in memory of its own when this layout doesn't place it.
+	 */
+	std::vector<ChangedVersion> ChangedVersions(const FramePlacementVersion* from) const;
+	/** @brief The id of the layout this one was computed from (FramePlacementInputs::previous), 0 for none. */
+	uint64_t BaseId() const noexcept { return m_baseId; }
 	/** @brief Whether an epoch has a slot. */
 	bool HasEpoch(uint32_t epoch) const noexcept;
 	/** @brief A hash of the slots, blocks and entries. It leaves the id out, so two versions with one layout match. */
 	uint64_t LayoutHash() const noexcept { return m_layoutHash; }
+	/**
+	 * @brief A hash of where the placed resources are, and of nothing else: not their ranks, their identities or what is not placed.
+	 * While it stays the same, no resource has to move.
+	 */
+	uint64_t PlacementHash() const noexcept { return m_placementHash; }
+	/** @brief What the blocks would need if they were packed afresh. Less than Bytes when keeping resources in place left gaps. */
+	uint64_t FreshBytes() const noexcept { return m_freshBytes; }
+	/** @brief The gaps are worth moving resources for: the blocks are more than 10% and 32 MiB larger than a fresh packing. */
+	bool Fragmented() const noexcept;
 	/** @brief The blocks' capacities, in total and by memory class. */
 	uint64_t Bytes() const noexcept;
 	uint64_t BytesOfClass(uint8_t memoryClass) const noexcept;
-	/**
-	 * @brief The block's memory, allocated by the first call. Any thread. Throws when the memory cannot be allocated, or for a
-	 * block the version does not have.
-	 */
+	/** @brief The block's memory (FramePlacementMemory::Acquire). Any thread. Throws for a block the version does not have. */
 	std::shared_ptr<const AliasHeapGeneration> AcquireBlock(uint32_t block) const;
-	/** @brief Whether any block's memory is allocated now. */
-	bool Allocated() const;
-	/** @brief Takes block memory from memory (shared with the host's other versions) instead of allocating its own. Before any AcquireBlock. */
+	/** @brief Where its blocks' memory comes from. Before any AcquireBlock. */
 	void SetMemory(std::shared_ptr<FramePlacementMemory> memory) { m_memory = std::move(memory); }
 
 private:
+	bool SamePlace(const Entry& entry, const FramePlacementVersion& other, const Entry& there) const;
 	uint64_t m_id = 0;
+	uint64_t m_baseId = 0;
+	std::vector<uint64_t> m_emptied;
 	uint64_t m_layoutHash = 0;
+	uint64_t m_placementHash = 0;
+	uint64_t m_freshBytes = 0;
 	std::vector<Slot> m_slots;
 	std::vector<Block> m_blocks;
 	std::vector<Entry> m_entries;
 	std::map<std::pair<uint64_t, uint32_t>, uint32_t> m_entryByKey;  // by key and epoch
 	std::unordered_map<uint64_t, uint32_t> m_entryByObject;
-	bool m_exactHeaps = false;
-	// Block memory, made by AcquireBlock. Without shared memory (SetMemory) the version owns its blocks' memory. With it, the
-	// version only remembers the heaps its blocks took, weakly: the placements made in a heap keep it alive, and a version a
-	// graph still holds keeps no heap alive by itself. A block whose heap went takes one again at its next AcquireBlock.
-	mutable std::mutex m_memoryMutex;
-	mutable std::vector<TrackedHandle> m_allocations;
-	mutable std::vector<std::shared_ptr<const AliasHeapGeneration>> m_heaps;
-	mutable std::vector<std::weak_ptr<const AliasHeapGeneration>> m_sharedHeaps;
 	std::shared_ptr<FramePlacementMemory> m_memory;  // SetMemory
+};
+
+/**
+ * @brief Gives a resource that has no memory yet the place a layout has for a versioned resource, so it can be made that
+ * resource's next version. False, with nothing done, when the layout doesn't place it or the resource has another size or kind of
+ * memory than the layout planned for. The resource keeps the block's heap alive. Any thread; throws when it can't be made.
+ */
+bool MaterializeAtPlacement(const FramePlacementVersion& placement, uint64_t slotID, Resource& resource);
+
+/** @brief The layout a graph was built for. The host moves it on when a newer one changes nothing for it. */
+struct FramePlacementPin {
+	std::atomic<std::shared_ptr<const FramePlacementVersion>> version;
 };
 
 }  // namespace org

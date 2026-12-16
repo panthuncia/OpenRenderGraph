@@ -76,7 +76,7 @@ bool ExternalBackingResource::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBac
 std::unique_ptr<GpuBufferBacking> ExternalBackingResource::ReleaseBacking() {
     std::scoped_lock lock(m_impl->mutex);
     ++m_impl->generation;
-    ForgetPublishedAllocation();
+    LeaveBacking();
     return std::move(m_impl->backing);
 }
 

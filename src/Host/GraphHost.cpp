@@ -47,6 +47,7 @@
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
 #include "../Render/RenderGraph/AliasPacking.h"
+#include "../Render/RenderGraph/PlacementUseCheck.h"
 
 #include <unordered_map>
 
@@ -1464,9 +1465,11 @@ struct GraphHost::Impl::BuildInputs {
 	uint64_t hostConfiguration = 0, epochConfiguration = 0, requests = 0, serial = 0;
 	// A detached build's resolver capture context (BuildEpochGraph); null: the reshaped versions.
 	std::shared_ptr<const ResolverCaptureContext> captureContext;
+	// The frame placement the graph is built for, with FramePlacementSettings::staged. Null: it takes the host's, and each new one.
+	std::shared_ptr<FramePlacementPin> placement;
 };
 
-GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index) {
+GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index, bool attached) {
 	std::scoped_lock lock(m_configMutex);
 	// Host-wide: without the timelines no epoch can run.
 	EnsureTimelines();
@@ -1500,6 +1503,11 @@ GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index) 
 	inputs.epochConfiguration = instance.configuration->load(std::memory_order_acquire);
 	inputs.requests = instance.requests->load(std::memory_order_acquire);
 	inputs.serial = m_buildSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+	if (m_framePlacementSettings.enabled) {
+		inputs.placement = std::make_shared<FramePlacementPin>();
+		const bool proposed = !attached && m_buildPlacement && std::ranges::find(m_buildPlacementEpochs, instance.epoch) != m_buildPlacementEpochs.end();
+		inputs.placement->version.store(proposed ? m_buildPlacement : m_framePlacement->Current(), std::memory_order_release);
+	}
 	return inputs;
 }
 
@@ -1571,15 +1579,12 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 				summary.Finish();
 				if (const auto locked = placement.lock()) locked->Publish(std::move(summary));
 			});
-			// The version the graph's first plan takes: null while the frame placement is off.
-			graph->Internals().SetFramePlacementSource([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> std::shared_ptr<const FramePlacementVersion> {
-				const auto locked = placement.lock();
-				return locked ? locked->Current() : nullptr;
-			});
-			graph->Internals().SetFramePlacementProbe([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> uint64_t {
-				const auto locked = placement.lock();
-				return locked ? locked->CurrentId() : 0;
-			});
+			// The layout the graph was built for: null while the frame placement is off.
+			graph->Internals().SetFramePlacementSource(
+				[placement = std::weak_ptr<FramePlacement>(m_framePlacement), pin = inputs.placement]() -> std::shared_ptr<const FramePlacementVersion> {
+					const auto locked = placement.lock();
+					return pin && locked && locked->Enabled() ? pin->version.load(std::memory_order_acquire) : nullptr;
+				});
 			// Versioned slots are candidates only while the frame placement is on.
 			graph->Internals().SetFramePlacementEnabled([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> bool {
 				const auto locked = placement.lock();
@@ -1618,7 +1623,8 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 	return graph;
 }
 
-void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, uint64_t generation) {
+void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, std::shared_ptr<FramePlacementPin> placement,
+	uint64_t generation) {
 	auto& instance = m_instances[index];
 	// The graph it replaces: its own submitted work is what every queue has been given so far (the timelines are shared), taken
 	// while it is still listed. It is released once that is done, the other epochs running meanwhile.
@@ -1628,6 +1634,7 @@ void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> gr
 		++m_asyncStats.rebuilds;
 	}
 	instance.graph = std::move(graph);
+	instance.placement = std::move(placement);
 	instance.failed = false;
 	instance.failure.clear();
 	instance.attachedSerial = serial;
@@ -1650,7 +1657,7 @@ bool GraphHost::Impl::BuildInstance(size_t index) {
 		why += (why.empty() ? "" : "; ") + reason + (count > 1 ? " (x" + std::to_string(count) + ")" : std::string());
 	instance.rebuildReasons.clear();
 	if (why.empty()) why = replacing ? "no request named" : "first build";
-	const auto inputs = SnapshotBuildInputs(index);
+	const auto inputs = SnapshotBuildInputs(index, true);
 	// The new graph is built before the old one stops: a build that fails leaves the epoch its old graph.
 	std::unique_ptr<RenderGraph> graph;
 	std::string error;
@@ -1675,7 +1682,7 @@ bool GraphHost::Impl::BuildInstance(size_t index) {
 		ReportEpochFailure({instance.epoch, instance.buildGeneration, kept, std::move(error)});
 		return false;
 	}
-	InstallGraph(index, std::move(graph), inputs.serial);
+	InstallGraph(index, std::move(graph), inputs.serial, inputs.placement);
 	instance.rebuildRequested = false;
 	if (replacing)
 		spdlog::info("GraphHost: epoch {}'s graph built again (build {}) in {:.2f} ms; the other epochs' graphs kept; why: {}", epochName,
@@ -1700,6 +1707,11 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 
 std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch, std::string_view reason,
 	std::shared_ptr<const ResolverCaptureContext> captureContext) {
+	return BuildEpochGraph(epoch, reason, std::move(captureContext), nullptr);
+}
+
+std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch, std::string_view reason,
+	std::shared_ptr<const ResolverCaptureContext> captureContext, std::shared_ptr<const FramePlacementVersion> placement) {
 	BT_ZONE_SCOPE("ORG.Host.BuildEpochGraph");
 	const auto index = m_impl->m_desc.epochOrder.empty() && epoch == persistent::AllEpochs ? 0 : m_impl->InstanceOf(epoch);
 	if (index == Impl::kNoInstance) throw std::invalid_argument("BuildEpochGraph: epoch " + std::to_string(epoch) + " is not one of the host's");
@@ -1709,8 +1721,10 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 	result->m_index = index;
 	result->m_reason = reason.empty() ? std::string("unnamed request") : std::string(reason);
 	try {
-		auto inputs = m_impl->SnapshotBuildInputs(index);
+		auto inputs = m_impl->SnapshotBuildInputs(index, false);
 		inputs.captureContext = std::move(captureContext);
+		if (placement && inputs.placement) inputs.placement->version.store(std::move(placement), std::memory_order_release);
+		result->m_placement = inputs.placement;
 		result->m_hostConfiguration = inputs.hostConfiguration;
 		result->m_epochConfiguration = inputs.epochConfiguration;
 		result->m_requests = inputs.requests;
@@ -1742,6 +1756,9 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		return m_impl->Refuse(AttachRefusal::EpochConfiguration, instance.epoch, "the epoch's extensions or external state changed since its build started");
 	if (built->m_serial < instance.attachedSerial)
 		return m_impl->Refuse(AttachRefusal::NewerAttached, instance.epoch, "the epoch runs a graph whose build started later");
+	std::shared_ptr<const FramePlacementVersion> adopt;
+	const Impl::PlacementMember member{instance.epoch, built->m_placement.get()};
+	if (auto refused = m_impl->CheckPlacement({&member, 1}, adopt); !refused.attached) return refused;
 	const auto epochName = instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch);
 	const auto begin = std::chrono::steady_clock::now();
 	const bool replacing = static_cast<bool>(instance.graph);
@@ -1763,7 +1780,8 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		built->m_uploads = nullptr;
 		// A graph staged for the epoch is older than this attach's (or would have been rejected below): it goes.
 		m_impl->RetireStaged(index);
-		m_impl->InstallGraph(index, std::move(built->m_graph), built->m_serial);
+		m_impl->InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement);
+		if (adopt) m_impl->AdoptPlacement(std::exchange(adopt, nullptr));
 		// Requests made before the build started are answered by it. A later one stays.
 		if (instance.requests->load(std::memory_order_acquire) == built->m_requests) {
 			instance.rebuildRequested = false;
@@ -1787,8 +1805,6 @@ std::vector<uint32_t> GraphHost::StaleAliasPlacementEpochs() const {
 	m_impl->CheckOwner("StaleAliasPlacementEpochs");
 	std::vector<uint32_t> stale;
 	// An epoch with a staged graph is not stale: the staged graph's placement grew the pool, and it replaces the attached one.
-	// A graph placed from an older frame placement is not stale either: it places again from the current one in place, at its
-	// next preparation, before it records (RenderGraph::Impl::SetFramePlacementProbe).
 	for (const auto& instance : m_impl->m_instances)
 		if (instance.graph && !instance.staged && !instance.graph->Internals().PersistentAliasPlacementsCurrent()) stale.push_back(instance.epoch);
 	return stale;
@@ -1839,6 +1855,9 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		return result;
 	}
 	if (!built->m_graph) return refuse(AttachRefusal::BuildFailed, "its build failed: " + built->m_error);
+	if (built->m_placement && m_impl->m_buildPlacement && built->m_placement->version.load(std::memory_order_acquire) != m_impl->m_buildPlacement
+		&& std::ranges::find(m_impl->m_buildPlacementEpochs, built->m_epoch) != m_impl->m_buildPlacementEpochs.end())
+		return refuse(AttachRefusal::PlacementStale, "its build started before the epoch's builds were for a new frame placement");
 	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
 		return refuse(AttachRefusal::HostConfiguration, "the host's configuration changed since its build started");
 	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
@@ -1914,7 +1933,7 @@ bool GraphHost::Impl::SwapStagedIn(size_t index) {
 			m_async->stagedGraph[i] = nullptr;
 			m_async->stagedGeneration[i] = 0;
 		}
-	InstallGraph(index, std::move(built->m_graph), built->m_serial, generation);
+	InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement, generation);
 	// Without async epochs the requests made before the build started are answered here (with them, at the staging).
 	if (!m_async && instance.requests->load(std::memory_order_acquire) == built->m_requests) {
 		instance.rebuildRequested = false;
@@ -1960,6 +1979,10 @@ GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint3
 	if (!m_impl->m_desc.submissionThread && m_impl->m_submittingTicket && !indices.empty())
 		return m_impl->Refuse(AttachRefusal::BeingSubmitted, epochs.front(), "called inside a submission");
 	if (indices.empty()) return {true, {}};
+	std::shared_ptr<const FramePlacementVersion> adopt;
+	std::vector<Impl::PlacementMember> members;
+	for (const auto index : indices) members.push_back({m_impl->m_instances[index].epoch, m_impl->m_instances[index].staged->m_placement.get()});
+	if (auto refused = m_impl->CheckPlacement(members, adopt); !refused.attached) return refused;
 	const auto begin = std::chrono::steady_clock::now();
 	std::string names;
 	for (const auto index : indices) {
@@ -1968,9 +1991,15 @@ GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint3
 			+ (instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch)) + " (build "
 			+ std::to_string(instance.stagedGeneration) + ")";
 	}
-	if (m_impl->m_async) m_impl->ReplaceAsyncInstances(indices, [&](size_t i) { return m_impl->SwapStagedIn(i); });
+	const auto swap = [&](size_t i) {
+		const bool swapped = m_impl->SwapStagedIn(i);
+		// With the last one, while nothing is prepared.
+		if (i == indices.back() && adopt) m_impl->AdoptPlacement(std::exchange(adopt, nullptr));
+		return swapped;
+	};
+	if (m_impl->m_async) m_impl->ReplaceAsyncInstances(indices, swap);
 	else
-		for (const auto index : indices) (void)m_impl->SwapStagedIn(index);
+		for (const auto index : indices) (void)swap(index);
 	// Without async epochs: the set's graphs place in the host's epoch order (instances are in that order), before any prepares.
 	if (!m_impl->m_async) {
 		auto ordered = indices;
@@ -1983,6 +2012,102 @@ GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint3
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), m_impl->m_async ? m_impl->m_async->holdDrainMs : 0.0,
 		m_impl->m_async ? m_impl->m_async->holdWaitMs : 0.0);
 	return {true, {}};
+}
+
+GraphHost::AttachResult GraphHost::Impl::CheckPlacement(std::span<const PlacementMember> members, std::shared_ptr<const FramePlacementVersion>& adopt) {
+	const auto current = m_framePlacement ? m_framePlacement->Current() : nullptr;
+	std::shared_ptr<const FramePlacementVersion> brought;
+	uint32_t broughtBy = UINT32_MAX;
+	for (const auto& member : members) {
+		if (!member.pin) continue;
+		auto version = member.pin->version.load(std::memory_order_acquire);
+		if (version == current || (brought && version == brought)) continue;
+		if (!version || (current && version->Id() < current->Id())) {
+			// Built for a layout before the host's. It runs all the same when nothing of its epoch moved since.
+			if (std::ranges::binary_search(current->ChangedEpochs(version.get()), member.epoch))
+				return Refuse(AttachRefusal::PlacementStale, member.epoch, "a newer frame placement moved something of the epoch since its build started");
+			member.pin->version.store(current, std::memory_order_release);
+			continue;
+		}
+		if (brought) return Refuse(AttachRefusal::PlacementMixed, member.epoch, "the set's graphs were built for different frame placements");
+		brought = std::move(version);
+		broughtBy = member.epoch;
+	}
+	if (!brought) return {true, {}};
+	if (brought->BaseId() != (current ? current->Id() : 0))
+		return Refuse(AttachRefusal::PlacementStale, broughtBy, "the set's frame placement was computed from another one than the host runs");
+	const auto changed = brought->ChangedEpochs(current.get());
+	// One built for the host's layout runs the same on the new one, unless the new one moves something of its epoch.
+	for (const auto& member : members)
+		if (member.pin && member.pin->version.load(std::memory_order_acquire) != brought && std::ranges::binary_search(changed, member.epoch))
+			return Refuse(AttachRefusal::PlacementMixed, member.epoch, "the set's graphs were built for different frame placements");
+	for (const auto epoch : changed) {
+		if (std::ranges::any_of(members, [&](const auto& member) { return member.epoch == epoch; })) continue;
+		const auto index = InstanceOf(epoch);
+		if (index != kNoInstance && m_instances[index].graph)
+			return Refuse(AttachRefusal::PlacementIncomplete, epoch, "the set's frame placement moves something of the epoch, and it isn't in the set");
+	}
+	adopt = std::move(brought);
+	return {true, {}};
+}
+
+void GraphHost::Impl::AdoptPlacement(std::shared_ptr<const FramePlacementVersion> placement) {
+	for (auto& instance : m_instances)
+		if (instance.graph && instance.placement) instance.placement->version.store(placement, std::memory_order_release);
+	m_framePlacement->Adopt(std::move(placement));
+	std::scoped_lock lock(m_configMutex);
+	m_buildPlacement.reset();
+	m_buildPlacementEpochs.clear();
+}
+
+std::vector<uint32_t> GraphHost::BuildForPlacement(std::shared_ptr<const FramePlacementVersion> placement, std::string_view reason) {
+	m_impl->CheckOwner("BuildForPlacement");
+	auto epochs = placement ? EpochsChangedBy(*placement) : std::vector<uint32_t>{};
+	std::vector<uint32_t> ended;
+	if (m_impl->m_framePlacement) m_impl->m_framePlacement->SetBuilding(placement);
+	{
+		std::scoped_lock lock(m_impl->m_configMutex);
+		ended = std::exchange(m_impl->m_buildPlacementEpochs, epochs);
+		m_impl->m_buildPlacement = std::move(placement);
+	}
+	for (const auto epoch : epochs) RequestRebuild(epoch, reason);
+	for (const auto epoch : ended)
+		if (std::ranges::find(epochs, epoch) == epochs.end()) RequestRebuild(epoch, reason);
+	return epochs;
+}
+
+std::vector<uint32_t> GraphHost::EpochsAwaitingPlacement() {
+	m_impl->CheckOwner("EpochsAwaitingPlacement");
+	std::vector<uint32_t> awaiting;
+	for (const auto epoch : m_impl->m_buildPlacementEpochs) {
+		const auto index = m_impl->InstanceOf(epoch);
+		if (index == Impl::kNoInstance || !m_impl->m_instances[index].graph) continue;
+		const auto& instance = m_impl->m_instances[index];
+		if (instance.staged && instance.staged->m_placement
+			&& instance.staged->m_placement->version.load(std::memory_order_acquire) == m_impl->m_buildPlacement) continue;
+		awaiting.push_back(epoch);
+		if (!instance.rebuildRequested) RequestRebuild(epoch, "its graph for a new frame placement is missing");
+	}
+	return awaiting;
+}
+
+std::shared_ptr<const FramePlacementVersion> GraphHost::ProposedFramePlacement() const {
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Proposed() : nullptr;
+}
+
+std::shared_ptr<const FramePlacementVersion> GraphHost::AdoptedFramePlacement() const {
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Current() : nullptr;
+}
+
+std::vector<uint32_t> GraphHost::EpochsChangedBy(const FramePlacementVersion& placement) const {
+	m_impl->CheckOwner("EpochsChangedBy");
+	const auto current = AdoptedFramePlacement();
+	auto changed = placement.ChangedEpochs(current.get());
+	std::erase_if(changed, [&](uint32_t epoch) {
+		const auto index = m_impl->InstanceOf(epoch);
+		return index == Impl::kNoInstance || !m_impl->m_instances[index].graph;
+	});
+	return changed;
 }
 
 std::vector<uint32_t> GraphHost::EpochsDeclaring(std::span<const IVersionedResource* const> slots) const {
@@ -2083,6 +2208,9 @@ const char* GraphHost::AttachRefusalName(AttachRefusal refusal) noexcept {
 	case AttachRefusal::NewerStaged: return "newer build staged";
 	case AttachRefusal::BeingSubmitted: return "being submitted";
 	case AttachRefusal::SharedSetupFailed: return "shared setup failed";
+	case AttachRefusal::PlacementMixed: return "frame placements mixed";
+	case AttachRefusal::PlacementStale: return "frame placement stale";
+	case AttachRefusal::PlacementIncomplete: return "frame placement incomplete";
 	case AttachRefusal::Count: break;
 	}
 	return "?";
@@ -2789,8 +2917,8 @@ void GraphHost::SetFramePositions(std::vector<FramePosition> positions) {
 	}
 	m_impl->m_framePositions = std::move(positions);
 	m_impl->m_framePlacement->SetFrameArena(m_impl->m_frameAliasArena);
-	// The frame placement's worker makes no version until each epoch with a position has a summary (the first plan with
-	// candidates makes one at once).
+	// The frame placement's worker waits a bounded time for a summary of each epoch with a position before its first
+	// version.
 	std::vector<uint32_t> epochs;
 	for (const auto& entry : m_impl->m_framePositions) epochs.push_back(entry.epoch);
 	m_impl->m_framePlacement->SetFrameEpochs(std::move(epochs));
@@ -2996,14 +3124,19 @@ void GraphHost::Impl::ApplyFramePlacementSettings() {
 		applied.beamSearch = m_framePlacementSettings.beamSearch;
 		applied.logLifetimes = m_framePlacementSettings.logLifetimes;
 		applied.settle = std::chrono::milliseconds(m_framePlacementSettings.settleMilliseconds);
-		applied.sizing.headroom = m_framePlacementSettings.heapHeadroom;
-		applied.sizing.shrinkFactor = m_framePlacementSettings.heapShrinkFactor;
+		applied.missingEpochs = std::chrono::milliseconds(m_framePlacementSettings.missingEpochMilliseconds);
+		applied.rest = std::chrono::milliseconds(m_framePlacementSettings.restMilliseconds);
 		applied.memoryLogPeriod = std::chrono::seconds(m_framePlacementSettings.memoryLogSeconds);
-		applied.trimAfter = std::chrono::milliseconds(m_framePlacementSettings.heapTrimMilliseconds);
+		applied.compactAfter = std::chrono::milliseconds(m_framePlacementSettings.compactMilliseconds);
+		placement_check::SetOn(m_framePlacementSettings.enabled && m_framePlacementSettings.checkUses);
 	}
 	for (const auto& [epoch, most] : m_ticketsAhead)
 		if (std::ranges::find(applied.repeatedEpochs, epoch) == applied.repeatedEpochs.end()) applied.repeatedEpochs.push_back(epoch);
 	m_framePlacement->SetSettings(std::move(applied));
+}
+
+void GraphHost::SetFramePlacementMemoryShort(bool isShort) {
+	if (m_impl->m_framePlacement) m_impl->m_framePlacement->SetMemoryShort(isShort);
 }
 
 void GraphHost::LogFramePlacement(bool detailed) const {
@@ -3027,6 +3160,8 @@ GraphHost::FramePlacementUse GraphHost::FramePlacementInUse(uint32_t epoch) cons
 	}
 	return {};
 }
+
+uint64_t GraphHost::FramePlacementStaleUses() const { return placement_check::StaleUses(); }
 
 std::vector<FramePlacementHeapInfo> GraphHost::FramePlacementHeaps() const {
 	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Heaps() : std::vector<FramePlacementHeapInfo>{};

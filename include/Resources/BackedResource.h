@@ -177,10 +177,14 @@ protected:
     // Whether the owner holds its current version. One that does not (the version holds the owner) gives out the version its users
     // hold, and a new one when none of them does.
     virtual bool KeepsBackingVersion() const noexcept { return true; }
-    // A dematerialized resource lets go of its cached version. The version holds a lease on the old allocation, so keeping it would
-    // keep the memory of a backing given back until the next publication, which a resource no graph uses never gets. Publications
-    // already captured keep their own reference.
-    void ForgetPublishedAllocation();
+    // The resource gave its backing up, other than by a relocation: its planner or its owner takes it back, or is about to give it
+    // another. The version of that backing becomes a replica, so whoever bound it records again. The owner lets go of it: the version
+    // holds a lease on the allocation, which would otherwise live until the next capture. Each owner calls it with BackingMutex held.
+    void LeaveBacking();
+    // The resource has a new backing. If it left one before (LeaveBacking), the relocation journal says that it moved, so whoever keeps
+    // an index, a handle or an address follows. buffer: a buffer's new native buffer, for its address. With BackingMutex held, after the
+    // backing generation moved.
+    void TakeBacking(uint64_t resourceID, rhi::ResourceHandle buffer = {});
     // A relocation adopted a new backing in place of generation fromGeneration's: that generation's version, if one was made,
     // becomes a replica, and the next capture makes the new backing's. Each owner calls it with BackingMutex held.
     void MoveBackingVersion(uint64_t fromGeneration);
@@ -195,6 +199,12 @@ private:
     std::shared_ptr<const BackingVersion> m_keptVersion;  // m_publishedVersion, with KeepsBackingVersion
     std::shared_ptr<CompatibilityGeneration> m_compatibility;  // what its versions join; made with the first one
     bool m_leftBehind = false;  // another resource took its place (TakePlaceOf)
+    // The backing it left (LeaveBacking) until it takes the next one.
+    struct Left {
+        uint64_t generation = 0, address = 0;
+        bool captured = false;  // a version of it was made, so somebody may have kept its address
+    };
+    std::optional<Left> m_left;
 };
 
 // The version of the resource's current backing, a dynamic resource's current one included. Null without one. Any thread.

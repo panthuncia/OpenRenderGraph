@@ -14,6 +14,7 @@ namespace org {
 
 class GraphHost;
 class RenderGraph;
+struct FramePlacementPin;
 namespace detail { class HostUploadExtension; }
 
 /**
@@ -42,6 +43,7 @@ private:
 	detail::HostUploadExtension* m_uploads = nullptr;  // owned by m_graph
 	// The host's state the build saw. AttachEpochGraph compares it with the state at the attach.
 	uint64_t m_hostConfiguration = 0, m_epochConfiguration = 0, m_requests = 0, m_serial = 0;
+	std::shared_ptr<FramePlacementPin> m_placement;  // the frame placement it was built for (FramePlacementSettings::staged)
 	std::string m_reason, m_error;
 	double m_buildMs = 0.0;
 };
@@ -60,6 +62,9 @@ enum class AttachRefusal : uint8_t {
 	NewerStaged,         // a graph whose build started later is staged
 	BeingSubmitted,      // the call is inside a submission
 	SharedSetupFailed,   // the graph's shared setup failed
+	PlacementMixed,      // the set's graphs were built for different frame placements
+	PlacementStale,      // the frame placement the graph was built for is not the newest adopted one, and the epoch's places changed since
+	PlacementIncomplete, // the set brings a frame placement that moves something in an epoch outside the set
 	Count
 };
 

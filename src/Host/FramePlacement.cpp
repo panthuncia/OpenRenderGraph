@@ -63,10 +63,14 @@ void FramePlacement::SetSettings(Settings settings) {
 	{
 		std::lock_guard lock(m_mutex);
 		m_settings = std::move(settings);
-		m_memory->SetSizing(m_settings.sizing);
 		m_enabled.store(m_settings.enabled, std::memory_order_release);
-		// Disabled: graphs place on their own from their next plan. Enabled: the next computation publishes a version.
-		if (!m_settings.enabled) m_current.reset();
+		// Disabled: graphs place on their own from their next plan.
+		if (!m_settings.enabled) {
+			m_current.reset();
+			m_building.reset();
+			m_emptied.clear();
+			KeepBlocksLocked();
+		}
 		++m_changes;
 		m_lastChange = std::chrono::steady_clock::now();
 		if (!m_summaries.empty()) m_working = true;
@@ -104,76 +108,108 @@ FramePlacementInputs FramePlacement::InputsLocked(std::vector<std::shared_ptr<co
 	inputs.epochOrder = m_epochOrder;
 	inputs.repeatedEpochs = m_settings.repeatedEpochs;
 	inputs.beamSearch = m_settings.beamSearch;
+	inputs.previous = m_current;
+	inputs.emptied = m_emptied;
 	summaries.clear();
 	for (const auto& [epoch, summary] : m_summaries) summaries.push_back(summary);
 	inputs.summaries = summaries;
+	// The versioned resources in use now, with a use that has their current size.
+	std::map<uint64_t, const PlacementUse*> inUse;
+	for (const auto& summary : summaries)
+		for (const auto& use : summary->uses)
+			if (use.versioned) inUse.emplace(use.objectId, &use);
+	for (auto& summary : inputs.summaries) {
+		std::shared_ptr<PlacementSummary> with;
+		for (auto it = m_versionedUses.lower_bound({summary->epoch, 0}); it != m_versionedUses.end() && it->first.first == summary->epoch; ++it) {
+			const auto now = inUse.find(it->first.second);
+			if (now == inUse.end() || std::ranges::any_of(summary->uses, [&](const auto& use) { return use.objectId == it->first.second; })) continue;
+			if (!with) with = std::make_shared<PlacementSummary>(*summary);
+			auto use = it->second;
+			use.size = now->second->size;
+			use.alignment = now->second->alignment;
+			use.memoryClass = now->second->memoryClass;
+			use.backendMask = now->second->backendMask;
+			const uint32_t lastRank = with->rankCount ? with->rankCount - 1 : 0;
+			use.firstRank = (std::min)(use.firstRank, lastRank);
+			use.lastRank = (std::min)(use.lastRank, lastRank);
+			with->uses.push_back(std::move(use));
+		}
+		if (!with) continue;
+		with->Finish();
+		summary = std::move(with);
+	}
 	return inputs;
 }
 
 void FramePlacement::Publish(PlacementSummary summary) {
 	auto published = std::make_shared<const PlacementSummary>(std::move(summary));
-	std::shared_ptr<const FramePlacementVersion> first;
-	bool firstEver = false;
-	std::vector<std::shared_ptr<const PlacementSummary>> summaries;
-	bool detailed = false;
-	{
-		std::unique_lock lock(m_mutex);
-		auto& kept = m_summaries[published->epoch];
-		const bool changed = !kept || kept->hash != published->hash;
-		// The same uses give the same placement. The new summary is kept for its pooled bytes alone.
-		kept = std::move(published);
-		if (!changed) return;
-		++m_changes;
-		m_lastChange = std::chrono::steady_clock::now();
-		m_working = true;
-		// The first summary with candidates makes the first version now, from the summaries so far, so the plan that published
-		// it places from it instead of on its own path. With several frame epochs the later epochs' first plans then fit their
-		// candidates into the version's free bytes, and report what it leaves uncovered (a resource the earlier epoch shares
-		// with them: its span in the version ends in the earlier epoch). One with candidates the current version left uncovered
-		// (PlacementSummary::uncovered) makes the next version now, and its plan places from it at once. (Waiting for every
-		// epoch's summary instead put the first epochs' transients in pools beside the version's heaps for 120 frames.)
-		const bool uncovered = m_current && kept->uncovered != 0;
-		const bool firstVersion = !m_current && !kept->uses.empty();
-		if (m_settings.enabled && (firstVersion || uncovered)) {
-			const auto replacing = m_current;
-			const auto inputs = InputsLocked(summaries);
-			const auto changes = m_changes;
-			const auto id = m_nextId++;
-			detailed = m_settings.logLifetimes;
-			lock.unlock();
-			std::shared_ptr<FramePlacementVersion> computed;
-			try {
-				computed = FramePlacementVersion::Compute(inputs, id);
-				if (computed) computed->SetMemory(m_memory);
-			} catch (const std::exception& error) {
-				spdlog::error("Frame placement: the computation failed: {}", error.what());
-			}
-			lock.lock();
-			// Another thread may have published one meanwhile: that one stands.
-			if (computed && m_settings.enabled && m_current == replacing) {
-				if (m_computed < changes) m_computed = changes;
-				m_latest = computed;
-				m_current = computed;
-				m_currentId.store(computed->Id(), std::memory_order_release);
-				m_lastPublish = std::chrono::steady_clock::now();
-				firstEver = !replacing;
-				first = computed;
-			}
-		}
-	}
-	Wake();
-	if (first) {
-		std::string epochs;
-		for (const auto& summary : summaries) epochs += (epochs.empty() ? "" : ",") + std::to_string(summary->epoch);
-		spdlog::info("Frame placement {}: published at once, {} (summaries of epochs {})", first->Id(),
-			firstEver ? "the first" : "for a graph's uncovered candidates", epochs);
-		LogVersion(*first, summaries, detailed);
-	}
+	std::lock_guard lock(m_mutex);
+	auto& kept = m_summaries[published->epoch];
+	const bool changed = !kept || kept->hash != published->hash;
+	// The same uses give the same placement. The new summary is kept for its pooled bytes alone.
+	kept = std::move(published);
+	if (!changed) return;
+	for (const auto& use : kept->uses)
+		if (use.versioned && use.objectId) m_versionedUses[{kept->epoch, use.objectId}] = use;
+	++m_changes;
+	m_lastChange = std::chrono::steady_clock::now();
+	m_working = true;
+	WakeLocked();
 }
 
 std::shared_ptr<const FramePlacementVersion> FramePlacement::Current() const {
 	std::lock_guard lock(m_mutex);
 	return m_current;
+}
+
+std::shared_ptr<const FramePlacementVersion> FramePlacement::Proposed() const {
+	std::lock_guard lock(m_mutex);
+	if (!m_settings.enabled || !m_latest || m_latest == m_current) return nullptr;
+	// Computed from a layout adopted before the current one: what it leaves in place may be elsewhere. The next one is on its way.
+	if (m_latest->BaseId() != (m_current ? m_current->Id() : 0)) return nullptr;
+	// Nothing to place, or the same places: not worth a build.
+	if (m_current ? m_latest->PlacementHash() == m_current->PlacementHash() : m_latest->Blocks().empty()) return nullptr;
+	return m_latest;
+}
+
+void FramePlacement::Adopt(std::shared_ptr<const FramePlacementVersion> version) {
+	std::lock_guard lock(m_mutex);
+	if (!m_settings.enabled || !version || version == m_current) return;
+	const auto before = m_current ? m_current->Bytes() : 0;
+	const bool compacts = !version->Emptied().empty();
+	m_current = std::move(version);
+	m_building.reset();
+	m_emptied.clear();
+	m_lastAdoption = std::chrono::steady_clock::now();
+	KeepBlocksLocked();
+	spdlog::info("Frame placement {}: adopted{} (layout change {}): {:.2f} MB in {} blocks, {:.2f} MB before", m_current->Id(),
+		compacts ? " to close gaps" : "", ++m_adoptions, MB(m_current->Bytes()), m_current->Blocks().size(), MB(before));
+	// A layout computed meanwhile started from the one before.
+	if (m_latest != m_current) ++m_changes;
+	WakeLocked();
+}
+
+void FramePlacement::SetBuilding(std::shared_ptr<const FramePlacementVersion> version) {
+	std::lock_guard lock(m_mutex);
+	m_building = std::move(version);
+	KeepBlocksLocked();
+}
+
+void FramePlacement::SetMemoryShort(bool isShort) {
+	std::lock_guard lock(m_mutex);
+	if (m_memoryShort == isShort) return;
+	m_memoryShort = isShort;
+	m_compactChecked = UINT64_MAX;
+	WakeLocked();
+}
+
+void FramePlacement::KeepBlocksLocked() {
+	std::vector<uint64_t> kept;
+	if (m_settings.enabled)
+		for (const auto& version : {m_current, m_latest, m_building})
+			if (version)
+				for (const auto& block : version->Blocks()) kept.push_back(block.poolID);
+	m_memory->Keep(kept);
 }
 
 std::shared_ptr<const FramePlacementVersion> FramePlacement::Latest() const {
@@ -269,7 +305,7 @@ void FramePlacement::LogMemory(PersistentAliasArena* pools, const std::string& g
 		}
 		poolsStale = locked.stale.size();
 	}
-	spdlog::info("Frame placement memory: placement heaps {:.2f} MB current + {:.2f} MB replaced and still alive ({} heaps); frame arena "
+	spdlog::info("Frame placement memory: placement heaps {:.2f} MB kept + {:.2f} MB let go and still placed in ({} blocks); frame arena "
 				 "{:.2f} MB in {} blocks, {:.2f} MB of it reserved by {} ranges; shared arena pools {:.2f} MB in {} pools, {:.2f} MB required, "
 				 "{} graphs with placements in replaced pool generations; current version {}{}{}",
 		MB(currentBytes), MB(replacedBytes), heaps.size(), MB(arenaBytes), arenaBlocks, MB(arenaReserved), arenaRanges, MB(poolBytes), poolCount,
@@ -285,23 +321,19 @@ void FramePlacement::LogMemory(PersistentAliasArena* pools, const std::string& g
 			held = std::format("{} resources {:.2f} MB (by placing epoch {}: {}{})", found->second.count, MB(found->second.bytes), epochs, names,
 				found->second.count > found->second.names.size() ? ", ..." : "");
 		}
-		// What the current version packs for the heap's class and backends.
-		uint64_t packed = 0;
-		if (current)
-			for (const auto& block : current->Blocks())
-				if (block.memoryClass == heap.memoryClass && block.backendMask == heap.backendMask) packed += block.capacity;
-		spdlog::info("Frame placement memory: heap class {} backends {:#x} generation {} {}: reserved {:.2f} MB, current version packs "
-					 "{:.2f} MB{}; held by {} (references {})",
-			heap.memoryClass, heap.backendMask, heap.generation, heap.current ? "current" : "replaced", MB(heap.capacity), MB(packed),
-			heap.current && heap.needed ? std::format(", last taken by version {} for {:.2f} MB", heap.neededBy, MB(heap.needed)) : std::string(),
-			held, heap.references);
+		spdlog::info("Frame placement memory: block {:#x} class {} backends {:#x} {}: {:.2f} MB; held by {} (references {})", heap.poolID,
+			heap.memoryClass, heap.backendMask, heap.current ? "kept" : "let go", MB(heap.capacity), held, heap.references);
 	}
 	if (!poolList.empty()) spdlog::info("Frame placement memory: shared arena pools: {}", poolList);
 }
 
-std::optional<std::chrono::steady_clock::time_point> FramePlacement::TrimDueLocked() const {
-	if (!m_settings.enabled || !m_current || m_settings.trimAfter.count() <= 0 || m_trimChecked == m_current->Id()) return std::nullopt;
-	return (std::max)(m_lastChange, m_lastPublish) + m_settings.trimAfter;
+std::optional<std::chrono::steady_clock::time_point> FramePlacement::CompactionDueLocked() const {
+	// A layout on its way moves things already, and the next one starts from it.
+	if (!m_settings.enabled || !m_current || m_settings.compactAfter.count() <= 0 || m_compactChecked == m_changes || !m_latest
+		|| m_latest->PlacementHash() != m_current->PlacementHash() || m_building) return std::nullopt;
+	const bool gaps = m_memoryShort ? m_latest->Bytes() > m_latest->FreshBytes() : m_latest->Fragmented();
+	if (!gaps) return std::nullopt;
+	return m_memoryShort ? m_lastAdoption + m_settings.rest : (std::max)(m_lastChange, m_lastAdoption) + m_settings.compactAfter;
 }
 
 void FramePlacement::Step(uint64_t timer) {
@@ -322,7 +354,7 @@ void FramePlacement::Step(uint64_t timer) {
 		if (m_stopping) break;
 		if (m_stepAgain) continue;
 		if (due) {
-			// The settle or trim wait, as a delayed step. A wake before it starts a step of its own.
+			// The wait, as a delayed step. A wake before it starts a step of its own.
 			const auto delay = (std::max)(*due - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero());
 			const auto id = m_timer = ++m_timerSerial;
 			if (!m_tasks->ScheduleAfter(m_scope, delay, runtime::TaskPriority::Background, "ORG frame placement", [this, id] { Step(id); })) m_timer = 0;
@@ -335,61 +367,62 @@ void FramePlacement::Step(uint64_t timer) {
 std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(std::unique_lock<std::mutex>& lock) {
 	while (!m_stopping) {
 		if (m_changes == m_computed) {
-			// Quiet. Once the current version has been quiet for the trim time, heaps larger than its need (growth headroom, a
-			// class it no longer uses) are trimmed.
-			const auto trimDue = TrimDueLocked();
-			if (!trimDue) return std::nullopt;
-			if (std::chrono::steady_clock::now() < *trimDue) return trimDue;
-			const auto current = m_current;
-			m_trimChecked = current->Id();
-			// The latest layout (the current one, or a newer one the current version served in place of) on exact heaps, when
-			// that trims a heap or is a newer layout.
-			const auto latest = m_latest ? m_latest : current;
-			const auto needs = latest->BlockNeeds();
-			if (!m_memory->WouldTrim(needs) && latest->LayoutHash() == current->LayoutHash()) continue;
-			// The same layout under a new id, its blocks on exact heaps. Graphs take it in place at their next preparation, as
-			// any new version. The heaps no block uses go now: their placements keep them alive until they move.
+			// Quiet. Gaps the layouts left are closed by emptying a block, one at a time.
+			const auto compactDue = CompactionDueLocked();
+			if (!compactDue) return std::nullopt;
+			if (std::chrono::steady_clock::now() < *compactDue) return compactDue;
 			std::vector<std::shared_ptr<const PlacementSummary>> summaries;
-			const auto inputs = InputsLocked(summaries);
+			auto inputs = InputsLocked(summaries);
+			const auto changes = m_changes;
+			const auto base = m_current;
+			const uint64_t least = m_memoryShort ? uint64_t{1} << 20 : uint64_t{4} << 20;
 			const auto id = m_nextId++;
 			lock.unlock();
-			std::shared_ptr<FramePlacementVersion> trimmed;
+			std::shared_ptr<FramePlacementVersion> compacted;
 			try {
-				trimmed = FramePlacementVersion::Compute(inputs, id);
+				compacted = FramePlacementVersion::Compact(std::move(inputs), id, least);
+				if (compacted) compacted->SetMemory(m_memory);
 			} catch (const std::exception& error) {
-				spdlog::error("Frame placement: the trim's computation failed: {}", error.what());
+				spdlog::error("Frame placement: the computation to close gaps failed: {}", error.what());
 			}
 			lock.lock();
-			// Only while nothing changed meanwhile; otherwise a new computation is due. The trim takes the latest layout, which the
-			// current version may have served in its place (Run's serves).
-			if (!trimmed || m_changes != m_computed || m_current != current) continue;
-			trimmed->SetMemory(m_memory);
-			trimmed->SetExactHeaps(true);
-			m_memory->ReleaseUnused(needs);
-			m_latest = trimmed;
-			m_current = trimmed;
-			m_currentId.store(trimmed->Id(), std::memory_order_release);
-			m_lastPublish = std::chrono::steady_clock::now();
-			m_trimChecked = trimmed->Id();
-			lock.unlock();
-			spdlog::info("Frame placement {}: published once quiet, on heaps of its need ({:.2f} MB; the current version was {}); graphs "
-						 "place from it at their next preparation",
-				trimmed->Id(), MB(trimmed->Bytes()), current->Id());
-			lock.lock();
+			if (m_changes != changes || m_current != base) continue;
+			if (!compacted) {
+				m_compactChecked = changes;
+				continue;
+			}
+			m_emptied = compacted->Emptied();
+			m_latest = std::move(compacted);
+			KeepBlocksLocked();
+			spdlog::info("Frame placement {}: proposed to close gaps: {:.2f} MB in {} blocks, {:.2f} MB in {} now", m_latest->Id(), MB(m_latest->Bytes()),
+				m_latest->Blocks().size(), MB(base->Bytes()), base->Blocks().size());
 			continue;
 		}
 		// Wait until the summaries have been quiet for the settle time, so a burst of builds gives one computation.
-		const auto due = m_lastChange + m_settings.settle;
+		// A layout change is never urgent, so one follows another only after a rest, with all that changed meanwhile.
+		auto due = m_lastChange + m_settings.settle;
+		if (m_current) due = (std::max)(due, m_lastAdoption + m_settings.rest);
 		if (std::chrono::steady_clock::now() < due) return due;
-		// Without a plan's summary that made one at once, the first version waits for a summary of every frame epoch
-		// (SetFrameEpochs), so no version comes from no summary at all.
-		if (!m_current && !SummariesCompleteLocked()) {
-			m_computed = m_changes;
-			continue;
+		// The first version waits a bounded time for a summary of every frame epoch (SetFrameEpochs). An epoch that reports
+		// later gets a new version.
+		if (!m_current && !m_latest && !SummariesCompleteLocked()) {
+			if (m_summaries.empty()) {
+				m_computed = m_changes;
+				continue;
+			}
+			const auto latest = m_lastChange + (std::max)(m_settings.settle, m_settings.missingEpochs);
+			if (std::chrono::steady_clock::now() < latest) return latest;
+			if (!m_latest) {
+				std::string missing;
+				for (const auto epoch : m_frameEpochs.empty() ? m_epochOrder : m_frameEpochs)
+					if (!m_summaries.contains(epoch)) missing += (missing.empty() ? "" : ",") + std::to_string(epoch);
+				spdlog::info("Frame placement: the first version is made without epochs {}, which have reported no plan", missing);
+			}
 		}
 		std::vector<std::shared_ptr<const PlacementSummary>> summaries;
 		const auto inputs = InputsLocked(summaries);
 		const auto changes = m_changes;
+		const auto base = m_current;
 		const bool detailed = m_settings.logLifetimes;
 		const auto id = m_nextId++;
 		lock.unlock();
@@ -404,27 +437,21 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(s
 		lock.lock();
 		m_computed = changes;
 		if (!version) continue;
-		// An unchanged layout keeps the version already published, so graphs see no change.
-		const bool newLayout = !m_latest || m_latest->LayoutHash() != version->LayoutHash();
-		if (newLayout) m_latest = version;
-		// Each new version makes every graph place again (a structural edit at its next preparation). While the current one still
-		// places every candidate of every graph (each rebuilt graph found its entries or fitted its new transients into free
-		// bytes), a new layout is taken only when it needs clearly less memory. The trim publishes the settled layout later.
-		const bool uncovered = std::ranges::any_of(summaries, [](const auto& summary) { return summary->uncovered != 0; });
-		const bool smaller = m_current && m_latest->Bytes() + FramePlacementMemory::TrimSlack(m_current->Bytes()) < m_current->Bytes();
-		const bool serves = m_current && m_current->Slots().size() == m_latest->Slots().size() && !uncovered && !smaller;
-		bool published = false;
-		if (m_settings.enabled && (!m_current || m_current->LayoutHash() != m_latest->LayoutHash()) && !serves) {
-			m_current = m_latest;
-			m_currentId.store(m_current->Id(), std::memory_order_release);
-			m_lastPublish = std::chrono::steady_clock::now();
-			published = true;
+		// A layout was adopted meanwhile: this one started from the one before.
+		if (m_current != base) {
+			++m_changes;
+			continue;
 		}
-		if (!newLayout && !published) continue;
+		// An unchanged layout keeps the version already proposed, so graphs built for it stand.
+		const bool newLayout = !m_latest || m_latest->LayoutHash() != version->LayoutHash();
+		if (newLayout || m_latest->BaseId() != version->BaseId()) {
+			m_latest = version;
+			KeepBlocksLocked();
+		}
+		if (!newLayout) continue;
 		const auto toLog = m_latest;
 		lock.unlock();
-		if (published) spdlog::info("Frame placement {}: published; graphs place from it at their next alias plan", toLog->Id());
-		if (newLayout) LogVersion(*toLog, summaries, detailed);
+		LogVersion(*toLog, summaries, detailed);
 		lock.lock();
 	}
 	return std::nullopt;
@@ -467,11 +494,11 @@ void FramePlacement::LogVersion(const FramePlacementVersion& version, const std:
 	}
 	spdlog::info("Frame placement {}: {} epochs, {} candidates: {} placed ({} used by several epochs), {} previous-frame reads, {} with a "
 				 "first writer that may not write, {} not eligible. Whole-frame packing needs {:.2f} MB in {} blocks (buffers {:.2f}, "
-				 "targets {:.2f}, textures {:.2f}) for {:.2f} MB of resources. Today's own pools: shared arena {:.2f} MB (the largest "
+				 "targets {:.2f}, textures {:.2f}; {:.2f} packed afresh) for {:.2f} MB of resources. Today's own pools: shared arena {:.2f} MB (the largest "
 				 "epoch per class), private pools {:.2f} MB, frame arena {:.2f} MB of blocks ({:.2f} MB planned by its epochs); placed from "
 				 "a frame placement now {:.2f} MB",
 		version.Id(), version.Slots().size(), version.Entries().size(), placed, placedMulti, previousFrame, gated, other, MB(version.Bytes()),
-		version.Blocks().size(), MB(version.BytesOfClass(1)), MB(version.BytesOfClass(2)), MB(version.BytesOfClass(3)), MB(placedBytes),
+		version.Blocks().size(), MB(version.BytesOfClass(1)), MB(version.BytesOfClass(2)), MB(version.BytesOfClass(3)), MB(version.FreshBytes()), MB(placedBytes),
 		MB(sharedBytes), MB(privateBytes), MB(arenaBytes), MB(frameArenaPlanned), MB(framePlaced));
 	// Resources several epochs use whose first use in frame order reads: either they hold content across frames, or an epoch
 	// reads before the frame writes them. Always worth a line.

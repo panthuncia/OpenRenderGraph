@@ -38,18 +38,20 @@ struct FrameTransientGroup {
  * need against today's pools and frame arena.
  */
 struct FramePlacementSettings {
-	// Graphs place their transients from the frame placement (off by default). Each epoch graph's alias plan takes the
-	// current version. A candidate the version covers goes at the version's offset in its blocks, instead of in the graph's
-	// own pools, the shared arena or the frame arena. Everything else stays on those paths. A new version is taken in place:
-	// each graph places again from it at its next preparation, before it records. Off: graphs place exactly as without it.
-	// - The first plan with candidates makes the first version at once from the summaries so far, and places from it. A
-	//   later epoch's first plan fits its candidates into the version's free bytes; what it leaves uncovered (a resource an
-	//   earlier epoch shares with it) makes the next version at once, which that plan places from. Without a plan, the
-	//   worker thread makes none until every epoch with a frame position (SetFramePositions; without positions, every epoch
-	//   of the order) has a summary.
+	// Graphs place their transients from the frame placement (off by default), at its offsets in its blocks instead of in their
+	// own pools, the shared arena or the frame arena. Everything it does not place stays on those paths. Off: graphs place
+	// exactly as without it. Set it before the first build.
+	//
+	// The application decides when a new layout takes effect, so every graph it changes switches in the same frame. The host only
+	// proposes layouts (GraphHost::ProposedFramePlacement). The application builds the epochs a proposal changes for it
+	// (BuildForPlacement), stages them, and attaches them together, which adopts it. Until then every graph keeps the layout it was
+	// built with, and transients that layout doesn't know go into its free bytes or the graph's own pools.
+	// - Versioned resources move by new versions that the application makes at the proposal's places
+	//   (FramePlacementVersion::ChangedVersions, MaterializeAtPlacement) and adopts with the attach.
+	// - Other resources that several epochs use keep memory of their own: placing one again would move it under a graph that still
+	//   runs. Several epochs' uses are one resource only when they are one object (its identity).
 	// - A candidate's key is its name, memory description and ordinal among the graph's candidates with the same name and
-	//   description, so a rebuilt graph's new resources find their entries. Several epochs' uses are one resource only when
-	//   they are one object (its identity).
+	//   description, so a rebuilt graph's new resources find their entries.
 	bool enabled = false;
 	// Epochs that may run more than once a frame. A resource several epochs use spans the whole slot of a repeated epoch
 	// at either end of its lifetime. Epochs given several tickets ahead (SetEpochTicketsAhead) count as repeated too.
@@ -57,18 +59,23 @@ struct FramePlacementSettings {
 	// Beam search instead of the greedy packings.
 	bool beamSearch = false;
 	// One log line per resource and per epoch slot with each new layout. Also a memory breakdown every memoryLogSeconds: each
-	// frame placement heap (reserved against packed bytes, generation, what holds it), the frame arena and the shared pools.
+	// frame placement block (its bytes, what holds it), the frame arena and the shared pools.
 	bool logLifetimes = false;
 	uint32_t settleMilliseconds = 250;
-	// Frame placement heaps: a heap is made at its need, a heap that grows takes the larger of its need and heapHeadroom times
-	// its old capacity, and a heap more than heapShrinkFactor times its need with headroom is replaced by a smaller one.
-	double heapHeadroom = 1.25;
-	double heapShrinkFactor = 2.0;
-	// Once the versions have been quiet this long, heaps larger than their need (headroom, an unused class) are trimmed to
-	// it: the current layout is published again with exact heaps, under a new id. 0: never.
-	uint32_t heapTrimMilliseconds = 2000;
+	// The first layout waits for a summary of every frame epoch, but no longer than this once the summaries are quiet: an
+	// epoch the scene never runs has no graph, and one whose graph cannot build reports nothing.
+	uint32_t missingEpochMilliseconds = 3000;
+	// The least time from one adoption to the next proposal, so that a load or a resize gives few of them.
+	uint32_t restMilliseconds = 2000;
+	// Layouts leave resources in place and grow by adding blocks, which leaves gaps. Once the layouts have been quiet this long and
+	// the gaps are worth it (FramePlacementVersion::Fragmented), the host proposes one that empties a block. When memory is short
+	// (GraphHost::SetFramePlacementMemoryShort) it neither waits for quiet nor for large gaps. 0: never.
+	uint32_t compactMilliseconds = 5000;
 	// The memory breakdown's period while logLifetimes is set, in seconds. 0: never.
 	uint32_t memoryLogSeconds = 10;
+	// A development check: logs each epoch submitted with the old place of a resource that moved, and how long it went on
+	// (GraphHost::FramePlacementStaleUses counts them). It walks every submission's bindings.
+	bool checkUses = false;
 };
 
 /** @brief What a frame placement the epoch's attached graph's latest alias plan took. Owner thread. */

@@ -2,6 +2,7 @@
 #include "RenderGraphPersistentState.h"
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Render/Runtime/StagedUploadBatch.h"
+#include "PlacementUseCheck.h"
 #include "Resources/Relocation.h"
 
 namespace org {
@@ -410,13 +411,14 @@ bool RenderGraph::Impl::PersistentTicketCurrent(const PersistentTicket& ticket) 
 namespace {
 // A submitted ticket segment's commit, under the sequencer hold its submission took: the next admission (this graph's or
 // another's) starts from the states it leaves.
-void CommitTicketSegment(persistent::SynchronousAdmission& admission, RenderGraph::Impl::PersistentTicket::Segment& segment,
+void CommitTicketSegment(persistent::SynchronousAdmission& admission, uint32_t epoch, RenderGraph::Impl::PersistentTicket::Segment& segment,
 	std::span<const compiler::ExecutionBatchTimeline> batches) {
 	// The commit reads only the signals. The receipt is kept (render or submission thread), so a steady frame allocates nothing.
 	thread_local compiler::GraphExecutionTimeline receipt;
 	receipt.batches.resize(batches.size());
 	for (size_t i = 0; i < batches.size(); ++i) receipt.batches[i].signal = batches[i].signal;
 	admission.Commit(segment.admission, receipt);
+	placement_check::NoteCommitted(epoch, segment.admission.publication, segment.rebindings);
 	segment.committed = true;
 }
 }
@@ -1139,7 +1141,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 			}
 			execution.exitSplit = execution.exitSplit || std::ranges::any_of(afterStream, [](uint8_t after) { return after != 0; });
 			execution.keepAlive.push_back(segment.recording);
-			CommitTicketSegment(*state.admission, segment, batches);
+			CommitTicketSegment(*state.admission, ticket.epoch, segment, batches);
 			// Host-owned textures last used off the stream, acquired back in it after their producers (external home states).
 			const auto& home = admission.Barriers().homeAcquires;
 			if (!home.textures.empty()) {
@@ -1370,7 +1372,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 			group.push_back(i);
 		}
 		if (!flush(true)) return false;
-		CommitTicketSegment(*state.admission, segment, batches);
+		CommitTicketSegment(*state.admission, ticket.epoch, segment, batches);
 		// Host-owned textures last used off the graphics queue, acquired back on it after their producers (external home states).
 		const auto& home = admission.Barriers().homeAcquires;
 		if (!home.textures.empty()) {

@@ -1013,6 +1013,97 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     return 0;
 }
 
+// Sealed textures have blocks of their own, which the mover empties into each other as it does the allocator's own: whatever else the
+// allocator's blocks hold, and only while the shared blocks are compacted. The contents stay whole.
+int RunStaticTextures(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {});
+    if (const int line = Warm(scene)) return line;
+    auto client = MakeClient(scene, runtime);
+    constexpr uint32_t kSide = 1024;
+    std::vector<std::shared_ptr<org::PixelBuffer>> textures;
+    const auto blocks = [&] {
+        rhi::ma::Statistics statistics{};
+        (void)org::memory::MemoryGroupStatistics(org::MemoryGroup::StaticTextures, statistics);
+        return statistics;
+    };
+    for (int i = 0; i < 64; ++i) {
+        org::TextureDescription description{};
+        description.contentLifetime = rhi::ContentLifetime::Persistent;
+        description.imageDimensions = {{kSide, kSide, 0, 0}};
+        description.format = rhi::Format::R32_UInt;
+        description.channels = 1;
+        description.memoryGroup = org::MemoryGroup::StaticTextures;
+        textures.push_back(org::PixelBuffer::CreateShared(description));
+        textures.back()->SetName("static texture " + std::to_string(i));
+        Backed(textures.back()).NoteRelocationOwner();
+    }
+    const auto full = blocks();
+    CHECK(full.blockCount >= 3 && full.allocationCount == textures.size());
+    // One of each four stays, so every block is sparse.
+    for (size_t i = 0; i < textures.size(); ++i)
+        if (i % 4) textures[i].reset();
+    std::erase(textures, nullptr);
+    LetGo(*runtime);
+
+    const auto copy = [&](org::PixelBuffer& texture, org::Buffer& other, bool write) {
+        const org::ResourceState state = write ? org::ResourceState{rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}
+                                               : org::ResourceState{rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy};
+        const std::array<org::ExternalClient::Access, 1> accesses{{{&texture, {}, state}}};
+        (void)client->Submit(GraphicsSlot(scene), accesses, [&](rhi::CommandList& list) {
+            rhi::BufferTextureCopyFootprint region{};
+            region.texture = texture.GetAPIResource().GetHandle();
+            region.buffer = other.GetAPIResource().GetHandle();
+            region.x = region.y = kSide - kCount;
+            region.footprint = {0, static_cast<uint32_t>(kBytes), kCount, 1, 1};
+            if (write) list.CopyBufferToTexture(region);
+            else list.CopyTextureToBuffer(region);
+        }, {}, {}, {}, false);
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+    };
+    const auto staging = MakeBuffer(rhi::HeapType::Upload, "static textures.staging");
+    for (uint32_t i = 0; i < textures.size(); ++i) {
+        CHECK(Write(*staging, 0x5000 + i));
+        copy(*textures[i], *staging, true);
+        Backed(textures[i]).SetRelocationClass(org::relocation::Class::ReadOnly);
+    }
+    const auto report = scene.host.ReportBlocks();
+    for (const auto& texture : textures) CHECK(!report.blocks[Find(report, texture->GetName()).block].groupPool);
+
+    const auto before = blocks();
+    auto& mover = org::relocation::Mover::Get();
+    mover.Start({.periodMilliseconds = 10, .shared = {.on = false, .startFreeFraction = 0}});
+    const auto turn = [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        scene.Seal();
+        ENSURE(device.WaitIdle() == rhi::Result::Ok);
+        LetGo(*runtime);
+        rhi::ma::ReleasedBlocks released{};
+        (void)org::memory::ReleaseEmptyBlocks(rhi::MemorySegmentGroup::Local, released);
+    };
+    for (int i = 0; i < 20; ++i) turn();
+    const bool still = std::ranges::all_of(textures, [](const auto& texture) { return Backed(texture).GetBackingGeneration() == 1; });
+    mover.SetSharedOn(true);
+    auto now = blocks();
+    const auto done = [&] { return now.blockBytes * 2 <= before.blockBytes; };
+    for (int i = 0; i < 300 && !done(); ++i) {
+        turn();
+        now = blocks();
+    }
+    mover.Stop();
+    if (!done() || !still) {
+        std::fprintf(stderr, "static textures: %u blocks (%llu bytes) -> %u (%llu), still while off: %d\n", before.blockCount,
+            static_cast<unsigned long long>(before.blockBytes), now.blockCount, static_cast<unsigned long long>(now.blockBytes), still);
+        Print(scene.host.ReportBlocks());
+    }
+    CHECK(still && done());
+    const auto readback = MakeBuffer(rhi::HeapType::Readback, "static textures.readback");
+    for (uint32_t i = 0; i < textures.size(); ++i) {
+        copy(*textures[i], *readback, false);
+        CHECK(Read(*readback) == 0x5000 + i);
+    }
+    return 0;
+}
+
 // Every copy of the new recording is made before the history is copied, and first runs after it, from each state and queue the old
 // memory can be left in. `trace` brackets the runs after the commit, for a backend that can show the barriers.
 struct BarrierTrace {
@@ -2216,6 +2307,80 @@ int RunJournal(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime)
     return 0;
 }
 
+// Two resources that trade places: the history, and one the epoch doesn't use. A hold on either keeps both where they are, and adopting
+// the set refuses what was recorded for the old place. Nothing is copied, so the first run after it reads memory nobody wrote.
+int RunMoveSet(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, const Scene::Options& options) {
+    auto& service = org::relocation::GetService();
+    Scene scene(device, runtime, options);
+    const auto other = History::Create(options.texture);
+    const auto first = scene.history.Current(), otherFirst = other.Current();
+    const auto second = scene.history.Make("history.b"), otherSecond = other.Make("other.b");
+    CHECK(Backed(otherFirst->resource).CaptureBackingVersion() && Backed(second->resource).PrepareBackingVersion());
+    std::shared_ptr<const org::GraphHost::EpochRecording> old, fresh;
+    if (options.revisions) {
+        old = scene.Record(first);
+        fresh = scene.Record(second);
+        CHECK(old && fresh);
+    }
+    if (const int line = Warm(scene, old)) return line;
+    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the next ticket is prepared
+    (void)scene.host.TakeAsyncStats();
+    auto cursor = service.Journal().Head();
+    auto serial = org::BackingVersion::StrictSerial();
+    int asked = 0;
+    bool agree = false;
+    org::relocation::DiscardMoves set{.members = {{first->resource, second->resource}, {otherFirst->resource, otherSecond->resource}},
+        .adopt = [&] {
+            ++asked;
+            if (!agree) return false;
+            scene.history.Adopt(second);
+            other.Adopt(otherSecond);
+            return true;
+        }};
+    const auto untouched = [&] {
+        return service.Journal().Head() == cursor && org::BackingVersion::StrictSerial() == serial && scene.history.Current() == first
+            && other.Current() == otherFirst && StateOf(first->resource) == org::VersionState::Current
+            && StateOf(otherFirst->resource) == org::VersionState::Current && StateOf(second->resource) == org::VersionState::Prepared;
+    };
+    // The second member has no prepared destination yet.
+    CHECK(service.AdoptSet(set) == org::relocation::IgnoreReason::Unsupported && untouched());
+    CHECK(Backed(otherSecond->resource).PrepareBackingVersion());
+    serial = org::BackingVersion::StrictSerial();  // preparing moves it too
+    for (const auto& held : {first->resource, otherFirst->resource}) {
+        const org::relocation::Hold hold(held, org::relocation::HoldReason::Upload);
+        CHECK(service.AdoptSet(set) == org::relocation::IgnoreReason::Held && asked == 0 && untouched());
+    }
+    auto twice = set;
+    twice.members.push_back(set.members.front());
+    CHECK(service.AdoptSet(twice) == org::relocation::IgnoreReason::Unsupported && asked == 0 && untouched());
+    CHECK(service.AdoptSet(set) == org::relocation::IgnoreReason::Stale && asked == 1 && untouched());
+    CHECK(StateOf(otherSecond->resource) == org::VersionState::Prepared);
+    CHECK(scene.Run(old).Exact());
+    scene.Seal();
+    CHECK(scene.Run(old).Exact());
+
+    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    agree = true;
+    CHECK(!service.AdoptSet(set));
+    for (const auto& gone : {first, otherFirst}) CHECK(StateOf(gone->resource) == org::VersionState::Revoked);
+    for (const auto& taken : {second, otherSecond}) CHECK(StateOf(taken->resource) == org::VersionState::Current);
+    std::vector<org::relocation::JournalEntry> entries;
+    CHECK(service.Journal().Read(cursor, entries) && entries.size() == 2 && entries[0].set && entries[0].set == entries[1].set);
+    for (size_t i = 0; i < 2; ++i)
+        CHECK(entries[i].resourceID == set.members[i].from->GetGlobalResourceID() && entries[i].replacementID == set.members[i].to->GetGlobalResourceID()
+            && entries[i].toCompatibility == entries[i].fromCompatibility + 1);
+    if (options.revisions) CHECK(!scene.Run(old).ran);
+    CHECK(scene.Run(fresh).ran);
+    for (int i = 0; i < 8; ++i) {
+        scene.Seal();
+        CHECK(scene.Run(fresh).Exact());
+    }
+    if (!options.revisions) CHECK(scene.host.TakeAsyncStats().stale >= 1);
+    // Members that were revoked have no place to leave.
+    CHECK(service.AdoptSet(set) == org::relocation::IgnoreReason::Unsupported);
+    return 0;
+}
+
 // An epoch that stops running holds the memory its recordings bound: the kept ones, and the ticket prepared ahead for a run that does
 // not come. Memory that a move or a newer version left behind must go without another run of the epoch.
 enum class Left { Replaced, InPlace, Adopted };  // by a move to a new resource, a move in place, or a version of other contents
@@ -2448,6 +2613,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a report names a sleeping revision's recordings", [&] { return RunReportDormant(device, runtime, true); });
     run("a report of a game's blocks, and what it foretold", [&] { return RunReportWorkload(device, runtime); });
     run("the mover empties blocks of every pool", [&] { return RunEveryPool(device, runtime); });
+    run("the mover empties the sealed textures' blocks", [&] { return RunStaticTextures(device, runtime); });
     run("lost write, submission thread", [&] { return RunLostWrite(device, runtime, {.revisions = true, .submissionThread = true}); });
     run("lost write, live ticket, submission thread", [&] { return RunLostWrite(device, runtime, {.submissionThread = true}); });
     run("moves queued on a busy submission thread", [&] { return RunQueuedMoves(device, runtime); });
@@ -2461,6 +2627,12 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a strict move ends a chain of new resources", [&] { return RunChain(device, runtime, false); });
     run("a strict move ends a chain of moves in place", [&] { return RunChain(device, runtime, true); });
     run("a version keeps the storage another API lent", [&] { return RunLentStorage(device, runtime); });
+    for (const bool texture : {false, true}) {
+        const std::string kind = texture ? " (texture)" : " (buffer)";
+        run("a set of moves, revision recording" + kind, [&] { return RunMoveSet(device, runtime, {.texture = texture, .revisions = true}); });
+        run("a set of moves, live ticket" + kind, [&] { return RunMoveSet(device, runtime, {.texture = texture}); });
+        run("a set of moves, kept live recording" + kind, [&] { return RunMoveSet(device, runtime, {.texture = texture, .reuse = true}); });
+    }
     run("every move is in the journal", [&] { return RunJournal(device, runtime); });
     for (const bool revisions : {false, true})
         for (const auto left : {Left::Replaced, Left::InPlace, Left::Adopted})

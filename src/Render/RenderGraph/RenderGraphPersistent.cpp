@@ -1128,11 +1128,10 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 		if (!bootstrap && !state.pending) ReleaseReplacedVersionDeclarations();
 		// Alias re-placement when the packing strategy changed since the latest plan (plans run only on structural builds).
 		const bool packingChanged = m_getAutoAliasPackingStrategy && m_getAutoAliasPackingStrategy() != state.aliasPackingStrategy;
-		// Alias re-placement when the host published a new frame placement since this graph's plan took one.
-		const bool framePlacementChanged = m_framePlacementProbe && state.framePlacementTaken
-			&& m_framePlacementProbe() != (state.framePlacement ? state.framePlacement->Id() : 0);
-		// A resource several epochs share that this graph bound at another graph's placement, moved by that graph since (its
-		// re-placement for a newer version): this graph's executable must admit the new backing, which only a structural edit does.
+		// Alias re-placement when the frame placement was turned off. A new layout builds a new graph instead.
+		const bool framePlacementOff = state.framePlacement && !(m_framePlacementEnabled && m_framePlacementEnabled());
+		// A resource several epochs share that this graph bound at another graph's placement, moved by that graph since:
+		// this graph's executable must admit the new backing, which only a structural edit does.
 		bool adoptedMoved = false;
 		for (const auto& [concrete, adopted] : state.adoptedBackings) {
 			const auto resource = adopted.resource.lock();
@@ -1161,7 +1160,7 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 			spdlog::info("Persistent alias plan: epoch {} plans again, since another graph moved '{}', which it placed (frame {}){}{}",
 				m_passEpochFilter, placementMoved->GetName(), state.frameNumber, history.empty() ? "" : "; its history: ", history);
 		}
-		if ((packingChanged || framePlacementChanged || adoptedMoved || placementMoved) && !state.pending) {
+		if ((packingChanged || framePlacementOff || adoptedMoved || placementMoved) && !state.pending) {
 			BT_ZONE_SCOPE("ORG.Persistent.ForcedRealias");
 			auto forced = state.program.BeginEdit();
 			// Re-placement is only valid in a structural edit (the executable must
@@ -1169,31 +1168,32 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 			// the planner re-derives them for the new placements.
 			forced.ClearPlacementOrderings();
 			state.aliasEdges.clear();
-			// A packing strategy change re-places every pool in new memory. A new frame placement does not: the candidates it
-			// covers move to its heaps, and the rest stay in the graph's pools and frame arena ranges, which grow or shrink as for
-			// any plan. New pool memory here made a new pool generation at each version, so every other graph placed in the pool
-			// went stale and was built again, and the frame arena took new bytes beside the graph's current ranges.
+			// Only a packing strategy change re-places every pool in new memory. For the other reasons the pools grow or shrink as
+			// for any plan, so other graphs placed in them stay current.
 			state.forceNewAliasHeaps = packingChanged;
-			// The plan takes the host's current version again.
-			if (framePlacementChanged) state.framePlacementTaken = false;
 			auto ready = BuildPersistentStructural(forced);
 			state.forceNewAliasHeaps = false;
 			if (!ready || !state.program.Install(forced, ready)) throw std::runtime_error("Persistent forced alias re-placement failed to install");
 			++state.structuralBuilds;
 			spdlog::info("Persistent alias re-placement ({}): frame={}",
-				packingChanged ? "packing strategy changed" : framePlacementChanged ? "new frame placement"
+				packingChanged ? "packing strategy changed" : framePlacementOff ? "frame placement turned off"
 				: adoptedMoved ? "a shared resource another epoch placed moved"
 				: placementMoved ? "another graph moved a resource this graph placed" : "forced", state.frameNumber);
-		} else if (!state.pending && state.framePlacementTaken && m_framePlacementEnabled && m_framePlacementEnabled()) {
+		} else if (!state.pending && m_framePlacementPlanned.load(std::memory_order_acquire) && m_framePlacementEnabled && m_framePlacementEnabled()) {
 			// A versioned candidate whose current version changed since the latest plan (a new extent, a new version). The new
 			// version has a key of its own, so the graph plans again to publish it in its usage summary. It keeps the memory its
 			// maker gave it until a frame placement covers it. The graph's own pools do not change, so their heaps stay. As for
 			// the deferred placement, the plan runs against the live publication and builds only when it changed something.
 			bool versionsMoved = false;
-			for (const auto& entry : state.entries) {
+			for (auto& entry : state.entries) {
 				if (!entry.aliasPlannedVersion || entry.retired || !entry.versioned) continue;
-				const auto current = entry.versioned->SelectVersion(nullptr);
+				const auto current = entry.versioned->SelectVersion(m_resolverCaptureContext.get());
 				if (current && current->number != entry.aliasPlannedVersion) {
+					// The plan goes by the slot's place, which another version of the same size leaves as it is.
+					if (current->resource && AliasBytesOf(*current->resource) == entry.aliasPlannedBytes) {
+						entry.aliasPlannedVersion = current->number;
+						continue;
+					}
 					versionsMoved = true;
 					break;
 				}
@@ -1626,7 +1626,7 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
 			// images) belong to the host and get none, as before.
 			if (entry.multiDevice && !entry.versioned->PerFrame() && state.ensureRepresentations)
 				state.ensureRepresentations(*version->resource);
-			const bool continues = state.aliasContinues.contains(UnwrapDynamic(version->resource.get()));
+			const bool continues = entry.aliasContinues || state.aliasContinues.contains(UnwrapDynamic(version->resource.get()));
 			auto binding = BindVersion(entry, std::move(version), continues);
 			rebindings.push_back(std::move(binding.rebinding));
 			overlay.emplace_back(index, std::move(binding.binding));

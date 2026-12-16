@@ -121,18 +121,12 @@ struct RenderGraph::Impl {
 	// throw. The graph fills in epoch, ranks, uses and pooled bytes; the host fills in memory. Set before the first frame.
 	using PlacementSummaryObserver = std::function<void(PlacementSummary)>;
 	void SetPlacementSummaryObserver(PlacementSummaryObserver observer) { m_placementSummaryObserver = std::move(observer); }
-	// Frame placement (GraphHost::FramePlacementSettings::enabled). The graph's first alias plan asks source for the host's
-	// current version and keeps it until the host publishes a newer one (SetFramePlacementProbe). Each plan
-	// places the candidates the version covers at its offsets in its blocks. The rest go to the graph's own pools, as without
-	// it. A null source or version: the graph places on its own. Set before the first frame.
+	// Frame placement (GraphHost::FramePlacementSettings::enabled). Each alias plan asks source for the layout the graph was built
+	// for, and places the candidates it covers at its offsets in its blocks. The rest go to the graph's own pools, as without it.
+	// The host gives another one only when that changes nothing for this graph, and builds a new graph otherwise. A null source or
+	// layout: the graph places on its own. Set before the first frame.
 	using FramePlacementSource = std::function<std::shared_ptr<const FramePlacementVersion>()>;
 	void SetFramePlacementSource(FramePlacementSource source) { m_framePlacementSource = std::move(source); }
-	// The id of the version source would return now (0 for none). Each preparation compares it with the version the graph
-	// placed from. When they differ, the graph places its aliases again, from the new version, in a structural edit. So every
-	// graph moves to a new version before it records against it, and a resource that several epochs share never reaches a
-	// graph as a plain binding change. It must be cheap: it runs once per preparation.
-	using FramePlacementProbe = std::function<uint64_t()>;
-	void SetFramePlacementProbe(FramePlacementProbe probe) { m_framePlacementProbe = std::move(probe); }
 	// Whether the host places transients across the frame (GraphHost::FramePlacementSettings::enabled), even before its first
 	// version. Only then are the current versions of versioned slots alias candidates. A versioned resource is often used by
 	// several graphs, and a graph's own pools see only its own uses. So a version is placed only at a frame placement's offset,
@@ -584,7 +578,6 @@ struct RenderGraph::Impl {
 	uint32_t m_frameAliasLane = 0;
 	FrameTransientObserver m_frameTransientObserver;  // SetFrameTransientObserver
 	PlacementSummaryObserver m_placementSummaryObserver;  // SetPlacementSummaryObserver
-	FramePlacementProbe m_framePlacementProbe;            // SetFramePlacementProbe
 	FramePlacementSource m_framePlacementSource;          // SetFramePlacementSource
 	FramePlacementEnabled m_framePlacementEnabled;        // SetFramePlacementEnabled
 	// FramePlacementInUse, written by each alias plan.

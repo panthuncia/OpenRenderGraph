@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -54,6 +55,7 @@ enum class Source : uint8_t {
     Owner,     // An owner that rebuilt its resource itself (streaming windows).
     Stress,    // The ORG_RELOCATION_STRESS debug switch.
     Mover,     // The mover (relocation::Mover): Static backings compacted during play, prepared on its worker.
+    Replaced,  // Not a relocation: a planner placed the resource anew, or its owner gave it another backing. Its contents did not move along.
     Count
 };
 const char* SourceName(Source value) noexcept;
@@ -122,6 +124,20 @@ struct Relocation {
     bool skipped = false;
 };
 
+// Resources that trade places in memory without keeping their contents (Service::AdoptSet). One may take the bytes another leaves, so
+// they switch together or not at all. Nothing is copied: whoever made the new places orders the first use of each after the last use of
+// what was there before.
+struct DiscardMoves {
+    struct Member {
+        std::shared_ptr<Resource> from;  // may still be used until the set is adopted, and never after
+        std::shared_ptr<Resource> to;    // a resource of its own at the new place, prepared first (BackedResource::PrepareBackingVersion)
+    };
+    std::vector<Member> members;
+    // Makes every member's users take its new resource. False calls the set off, and then it must have changed nothing.
+    std::function<bool()> adopt;
+    Source source = Source::Owner;
+};
+
 // A producer of relocations. Registered with Service::AddSource.
 class IRelocationSource {
 public:
@@ -167,13 +183,17 @@ struct JournalEntry {
     // it (new = old + (newAddress - oldAddress) for an address inside the buffer). 0 when the buffer has none, and for textures.
     uint64_t oldAddress = 0;
     uint64_t newAddress = 0;
+    // Entries with the same number, not 0, switched together (DiscardMoves). One Read returns all of them.
+    uint64_t set = 0;
 };
 
 class RelocationJournal {
 public:
     explicit RelocationJournal(size_t capacity = 4096) : m_entries(capacity ? capacity : 1) {}
-    // Owner thread (Service::Commit). The entry's sequence is set here. Never allocates: the moves it tells of have happened.
-    void Append(JournalEntry entry) noexcept;
+    // Any thread. The entry's sequence is set here. Never allocates: the moves it tells of have happened.
+    void Append(JournalEntry entry) noexcept { Append(std::span(&entry, 1)); }
+    // The same for several, which no reader sees a part of. Sets their sequences.
+    void Append(std::span<JournalEntry> entries) noexcept;
     // Any thread. The sequence the next entry gets. A new client starts its cursor here.
     uint64_t Head() const noexcept { return m_head.load(std::memory_order_acquire); }
     // Any thread. The sequence after the last move in place, the only kind that gives a resource other indices and another handle.
@@ -241,6 +261,13 @@ public:
     // moves the sources have now. Returns how many relocations were switched. Never runs inside a preparation.
     size_t Commit(const CommitContext& context);
 
+    // Owner thread, outside a preparation: switches every member of the set now, or none. Adopting revokes the old versions, so
+    // recordings and tickets that bound one are refused from then on. Null when it switched. Otherwise why not, with every old version
+    // still current and every new one still prepared, so the caller may try again: Held (something holds a member), Busy (another
+    // move of a member is under way), Unsupported (a member has no prepared destination or no usable source, or is named twice),
+    // Stale (adopt said no) or Failed (adopt threw).
+    std::optional<IgnoreReason> AdoptSet(const DiscardMoves& set);
+
     // The overlap check (ORG_RELOCATION_OVERLAP_CHECK, a development switch read once; SetOverlapCheck overrides it). While it
     // is on, each of these is logged as an error and counted (OverlapMisses):
     // - a commit with submissions still held ahead of it (CommitContext::submissionsAhead),
@@ -295,6 +322,9 @@ public:
 
     // Any thread.
     const RelocationJournal& Journal() const noexcept { return m_journal; }
+    // Any thread: a resource was given another backing without a relocation (BackingVersionOwner::TakeBacking). For the journal's readers
+    // it moved in place.
+    void NoteReplaced(JournalEntry entry) noexcept { m_journal.Append(entry); }
 
     // Owner thread, for a report: the old versions it has not let go of yet, and the poisoned memory.
     void ListKept(Keepers& keepers) const;
@@ -357,6 +387,7 @@ private:
     std::mutex m_sourcesMutex;
     std::vector<std::shared_ptr<IRelocationSource>> m_sources;
     RelocationJournal m_journal;
+    uint64_t m_lastSet = 0;  // owner thread
     mutable std::shared_mutex m_movedMutex;
     // The relocating set, under m_movedMutex: per resource in a commit's relocation batch, the batch's signal (invalid until it is
     // submitted). A resource leaves once the GPU reached it. The uploader's batches wait for it (MoveInFlight). RunBatch holds the mutex

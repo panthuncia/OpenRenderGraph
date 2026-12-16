@@ -33,6 +33,126 @@ struct Hasher {
 uint64_t AlignUp(uint64_t value, uint64_t alignment) {
 	return alignment <= 1 ? value : (value + alignment - 1) / alignment * alignment;
 }
+
+// Where a layout puts the members of one memory class and backend set.
+struct Packed {
+	std::vector<FramePlacementVersion::Block> blocks;  // the previous layout's that still hold something, then at most one new one
+	std::vector<std::pair<uint32_t, uint64_t>> places;  // per member, its block in blocks and its offset, or UINT32_MAX
+};
+
+// Packs members into the previous layout's blocks, then a new one. A block's memory never grows or moves, so what stays in its block at
+// its offset keeps its memory. Members that cannot keep their place, and new ones, go to the lowest free offset of the first block they
+// fit in, largest first. What fits in none shares a new block. Two members conflict when their lifetimes meet.
+Packed PackAround(const std::vector<FramePlacementVersion::Entry*>& members, const FramePlacementInputs& inputs, uint32_t newOrdinal) {
+	using Entry = FramePlacementVersion::Entry;
+	Packed packed;
+	packed.places.assign(members.size(), {UINT32_MAX, 0});
+	const auto index = [&](size_t i) -> const Entry& { return *members[i]; };
+	const auto meet = [&](size_t a, size_t b) {
+		return index(a).frameFirst <= index(b).frameLast && index(b).frameFirst <= index(a).frameLast;
+	};
+	const auto* previous = inputs.previous.get();
+	std::unordered_map<uint32_t, uint32_t> carried;  // the previous layout's block: its index here
+	if (previous)
+		for (uint32_t b = 0; b < previous->Blocks().size(); ++b) {
+			const auto& block = previous->Blocks()[b];
+			if (block.memoryClass != index(0).memoryClass || block.backendMask != index(0).backendMask
+				|| std::ranges::find(inputs.emptied, block.poolID) != inputs.emptied.end()) continue;
+			carried.emplace(b, static_cast<uint32_t>(packed.blocks.size()));
+			packed.blocks.push_back(block);
+		}
+	std::vector<size_t> order(members.size());
+	for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+	// A resource of more epochs keeps its place first, as moving it makes more graphs build again.
+	std::ranges::sort(order, [&](size_t a, size_t b) {
+		return std::tuple(index(b).uses.size(), index(b).size, index(a).key, a) < std::tuple(index(a).uses.size(), index(a).size, index(b).key, b);
+	});
+	std::vector<std::vector<size_t>> placed(packed.blocks.size());
+	std::vector<size_t> rest;
+	std::unordered_set<const Entry*> claimed;
+	for (const auto i : order) {
+		const auto& entry = index(i);
+		// The same resource by any of its uses: the epoch it was first used in may be another one now.
+		const Entry* was = nullptr;
+		if (previous)
+			for (const auto& use : entry.uses)
+				if ((was = previous->Find(use.key, use.epoch))) break;
+		const auto block = was && was->placed ? carried.find(was->block) : carried.end();
+		const bool keeps = block != carried.end() && was->size == entry.size && was->alignment == entry.alignment
+			&& std::ranges::none_of(placed[block->second], [&](size_t other) {
+				   const auto offset = packed.places[other].second;
+				   return meet(i, other) && was->offset < offset + index(other).size && offset < was->offset + entry.size;
+			   })
+			&& claimed.insert(was).second;
+		if (!keeps) {
+			rest.push_back(i);
+			continue;
+		}
+		packed.places[i] = {block->second, was->offset};
+		placed[block->second].push_back(i);
+	}
+	std::ranges::stable_sort(rest, [&](size_t a, size_t b) { return index(a).size > index(b).size; });
+	std::vector<size_t> left, inTheWay;
+	for (const auto i : rest) {
+		bool found = false;
+		for (uint32_t b = 0; b < packed.blocks.size() && !found; ++b) {
+			if (packed.blocks[b].alignment < index(i).alignment) continue;
+			inTheWay.clear();
+			for (const auto other : placed[b])
+				if (meet(i, other)) inTheWay.push_back(other);
+			std::ranges::sort(inTheWay, {}, [&](size_t other) { return packed.places[other].second; });
+			uint64_t offset = 0;
+			for (const auto other : inTheWay) {
+				if (offset + index(i).size <= packed.places[other].second) break;
+				offset = (std::max)(offset, AlignUp(packed.places[other].second + index(other).size, index(i).alignment));
+			}
+			if (offset + index(i).size > packed.blocks[b].capacity) continue;
+			packed.places[i] = {b, offset};
+			placed[b].push_back(i);
+			found = true;
+		}
+		if (!found) left.push_back(i);
+	}
+	if (!left.empty()) {
+		std::ranges::sort(left);
+		std::vector<alias::PackingItem> items;
+		items.reserve(left.size());
+		for (const auto i : left) items.push_back({index(i).size, index(i).alignment, index(i).frameFirst, index(i).frameLast, index(i).key});
+		const auto fresh = inputs.beamSearch ? alias::PackBeamSearch(items) : alias::PackGreedy(items);
+		if (fresh.heapEnd) {
+			FramePlacementVersion::Block block;
+			block.backendMask = index(0).backendMask;
+			block.memoryClass = index(0).memoryClass;
+			block.alignment = (std::max)(fresh.alignment, kBlockGranularity);
+			block.capacity = AlignUp(fresh.heapEnd, kBlockGranularity);
+			// The same for two layouts computed from one that add the same block, so either finds the other's memory.
+			Hasher identity;
+			for (const auto part : {previous ? previous->Id() : uint64_t{0}, uint64_t{newOrdinal}, block.backendMask, uint64_t{block.memoryClass},
+					 block.capacity, block.alignment})
+				identity.Mix(part);
+			block.poolID = kFramePlacementPoolBase | (identity.h & 0xFFFFFFFFFFFFull);
+			placed.emplace_back();
+			for (size_t i = 0; i < left.size(); ++i) {
+				packed.places[left[i]] = {static_cast<uint32_t>(packed.blocks.size()), fresh.offsets[i]};
+				placed.back().push_back(left[i]);
+			}
+			packed.blocks.push_back(block);
+		}
+	}
+	// A block nothing is left in goes.
+	std::vector<uint32_t> kept(packed.blocks.size(), UINT32_MAX);
+	uint32_t count = 0;
+	for (uint32_t b = 0; b < packed.blocks.size(); ++b) {
+		if (placed[b].empty()) continue;
+		packed.blocks[b].members = static_cast<uint32_t>(placed[b].size());
+		packed.blocks[count] = packed.blocks[b];
+		kept[b] = count++;
+	}
+	packed.blocks.resize(count);
+	for (auto& [block, offset] : packed.places)
+		if (block != UINT32_MAX) block = kept[block];
+	return packed;
+}
 }  // namespace
 
 void PlacementSummary::Finish() {
@@ -60,7 +180,6 @@ void PlacementSummary::Finish() {
 	hasher.Mix(epoch);
 	hasher.Mix(rankCount);
 	hasher.Mix(static_cast<uint64_t>(memory));
-	hasher.Mix(uncovered);
 	for (const auto& use : uses) {
 		hasher.Mix(use.key);
 		// A new resource under a key changes the summary, so the host computes again: the version matches uses of several
@@ -68,7 +187,8 @@ void PlacementSummary::Finish() {
 		hasher.Mix(use.objectId);
 		hasher.Mix(use.firstRank);
 		hasher.Mix(use.lastRank);
-		hasher.Mix((use.firstUseWrites ? 1u : 0u) | (use.writeGuaranteed ? 2u : 0u) | (use.loopCrossing ? 4u : 0u) | (use.eligible ? 8u : 0u));
+		hasher.Mix((use.firstUseWrites ? 1u : 0u) | (use.writeGuaranteed ? 2u : 0u) | (use.loopCrossing ? 4u : 0u) | (use.eligible ? 8u : 0u)
+			| (use.versioned ? 16u : 0u));
 		hasher.Mix(use.size);
 		hasher.Mix(use.alignment);
 		hasher.Mix(use.memoryClass);
@@ -86,6 +206,7 @@ const FramePlacementVersion::Use* FramePlacementVersion::Entry::UseIn(uint32_t e
 std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const FramePlacementInputs& inputs, uint64_t id) {
 	auto version = std::make_shared<FramePlacementVersion>();
 	version->m_id = id;
+	if (inputs.previous) version->m_baseId = inputs.previous->Id();
 
 	// The slots: the epochs in frame order, then epochs not in the order. Each slot holds the epoch's ranks, with one free
 	// position after it, so the last rank of one epoch and the first of the next never coincide.
@@ -120,6 +241,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		std::string ineligible;
 		bool firstWriteGuaranteed = false;
 		bool loopCrossing = false;
+		bool versioned = false;
 		size_t firstSlot = 0;
 	};
 	// (identity, key, epoch): (identity, 0, 0) for a use with an identity, (0, key, epoch) otherwise.
@@ -142,6 +264,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 			}
 			pending.entry.uses.push_back({epoch, use.firstRank, use.lastRank, use.firstUseWrites, use.key});
 			pending.loopCrossing = pending.loopCrossing || use.loopCrossing;
+			pending.versioned = pending.versioned || use.versioned;
 			if (!use.eligible && pending.ineligible.empty())
 				pending.ineligible = "epoch " + std::to_string(epoch) + ": " + (use.exclusion.empty() ? std::string("not eligible") : use.exclusion);
 		}
@@ -160,6 +283,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		// slot there. A resource whose contents cross runs spans the whole slots at both ends, whether or not the host lists
 		// the epoch as repeated: the mark says it repeats.
 		entry.acrossRuns = pending.loopCrossing;
+		entry.versioned = pending.versioned;
 		const bool spansSlots = entry.MultiEpoch() || pending.loopCrossing;
 		if (spansSlots && (firstSlot.repeated || pending.loopCrossing)) entry.frameFirst = firstSlot.base;
 		if (spansSlots && (lastSlot.repeated || pending.loopCrossing))
@@ -169,6 +293,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 			entry.reason = "previous-frame read: its first use in frame order (epoch " + std::to_string(first.epoch) + ") reads";
 		else if (!pending.firstWriteGuaranteed)
 			entry.reason = "its first writer in frame order (epoch " + std::to_string(first.epoch) + ") may not write";
+		else if (entry.MultiEpoch() && !pending.versioned) entry.reason = "used by several epochs, and not versioned";
 		else entry.placed = true;
 	}
 
@@ -193,20 +318,15 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		std::vector<alias::PackingItem> items;
 		items.reserve(members.size());
 		for (const auto* entry : members) items.push_back({entry->size, entry->alignment, entry->frameFirst, entry->frameLast, entry->key});
-		const auto packed = inputs.beamSearch ? alias::PackBeamSearch(items) : alias::PackGreedy(items);
-		if (packed.heapEnd == 0) continue;
-		Block block;
-		block.backendMask = group.first;
-		block.memoryClass = group.second;
-		block.alignment = (std::max)(packed.alignment, kBlockGranularity);
-		block.capacity = AlignUp(packed.heapEnd, kBlockGranularity);
-		block.poolID = kFramePlacementPoolBase | ((id & 0xFFFFFFFFull) << 8) | (version->m_blocks.size() & 0xFFull);
-		block.members = static_cast<uint32_t>(members.size());
-		const auto blockIndex = static_cast<uint32_t>(version->m_blocks.size());
-		version->m_blocks.push_back(block);
+		const auto fresh = inputs.beamSearch ? alias::PackBeamSearch(items) : alias::PackGreedy(items);
+		version->m_freshBytes += AlignUp(fresh.heapEnd, kBlockGranularity);
+		const auto firstBlock = static_cast<uint32_t>(version->m_blocks.size());
+		const auto packed = PackAround(members, inputs, firstBlock);
+		version->m_blocks.insert(version->m_blocks.end(), packed.blocks.begin(), packed.blocks.end());
 		for (size_t i = 0; i < members.size(); ++i) {
-			members[i]->block = blockIndex;
-			members[i]->offset = packed.offsets[i];
+			if (packed.places[i].first == UINT32_MAX) continue;
+			members[i]->block = firstBlock + packed.places[i].first;
+			members[i]->offset = packed.places[i].second;
 		}
 	}
 	// A pack that produced no block (only empty resources) leaves them unplaced.
@@ -223,9 +343,6 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		if (pending->entry.objectId) version->m_entryByObject.emplace(pending->entry.objectId, index);
 		version->m_entries.push_back(std::move(pending->entry));
 	}
-	version->m_allocations.resize(version->m_blocks.size());
-	version->m_heaps.resize(version->m_blocks.size());
-	version->m_sharedHeaps.resize(version->m_blocks.size());
 
 	Hasher hasher;
 	for (const auto& slot : version->m_slots) {
@@ -239,6 +356,7 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		hasher.Mix(block.memoryClass);
 		hasher.Mix(block.capacity);
 		hasher.Mix(block.alignment);
+		hasher.Mix(block.poolID);
 	}
 	for (const auto& entry : version->m_entries) {
 		hasher.Mix(entry.key);
@@ -257,18 +375,58 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		}
 	}
 	version->m_layoutHash = hasher.h;
+
+	Hasher places;
+	for (const auto& entry : version->m_entries) {
+		if (!entry.placed) continue;
+		for (const auto& use : entry.uses) {
+			places.Mix(use.epoch);
+			places.Mix(use.key);
+		}
+		places.Mix(version->m_blocks[entry.block].poolID);
+		places.Mix(entry.offset);
+		places.Mix(entry.size);
+		places.Mix(entry.alignment);
+	}
+	version->m_placementHash = places.h;
 	return version;
 }
 
-FramePlacementVersion::~FramePlacementVersion() {
-	// The resources placed in a block keep its memory alive through their leases until they go.
-	for (auto& allocation : m_allocations) {
-		if (!allocation.GetAllocation()) continue;
-		try {
-			DeletionManager::GetInstance().MarkForDelete(std::move(allocation), "RenderGraph frame placement block");
-		} catch (...) {
-		}
+bool FramePlacementVersion::Fragmented() const noexcept {
+	const auto bytes = Bytes();
+	return bytes > m_freshBytes + (uint64_t{32} << 20) && bytes > m_freshBytes + m_freshBytes / 10;
+}
+
+std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compact(FramePlacementInputs inputs, uint64_t id, uint64_t least) {
+	if (!inputs.previous) return nullptr;
+	inputs.emptied.clear();
+	const auto as = Compute(inputs, id);
+	std::shared_ptr<FramePlacementVersion> best;
+	double bestGain = 0.0;
+	const auto consider = [&] {
+		auto version = Compute(inputs, id);
+		if (version->Bytes() + (std::max<uint64_t>)(least, 1) > as->Bytes()) return;
+		const auto epochs = version->ChangedEpochs(inputs.previous.get()).size();
+		const auto gain = static_cast<double>(as->Bytes() - version->Bytes()) / static_cast<double>((std::max<size_t>)(epochs, 1));
+		if (gain <= bestGain) return;
+		bestGain = gain;
+		version->m_emptied = inputs.emptied;
+		best = std::move(version);
+	};
+	for (const auto& block : as->m_blocks) {
+		inputs.emptied = {block.poolID};
+		consider();
 	}
+	// No block can be emptied for a gain by itself: all of one kind of memory at once, which holds twice its memory for a moment.
+	if (best) return best;
+	std::map<std::pair<uint64_t, uint8_t>, std::vector<uint64_t>> kinds;
+	for (const auto& block : as->m_blocks) kinds[{block.backendMask, block.memoryClass}].push_back(block.poolID);
+	for (auto& [kind, blocks] : kinds) {
+		if (blocks.size() < 2) continue;
+		inputs.emptied = std::move(blocks);
+		consider();
+	}
+	return best;
 }
 
 const FramePlacementVersion::Entry* FramePlacementVersion::Find(uint64_t key, uint32_t epoch) const noexcept {
@@ -282,10 +440,50 @@ const FramePlacementVersion::Entry* FramePlacementVersion::FindObject(uint64_t o
 	return found == m_entryByObject.end() ? nullptr : &m_entries[found->second];
 }
 
-std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>> FramePlacementVersion::BlockNeeds() const {
-	std::map<std::pair<uint8_t, uint64_t>, uint64_t> needs;
-	for (const auto& block : m_blocks) needs[{block.memoryClass, block.backendMask}] += block.capacity;
-	return {needs.begin(), needs.end()};
+// Whether an entry of this layout is where an entry of another one was: a block both have is the same memory.
+bool FramePlacementVersion::SamePlace(const Entry& entry, const FramePlacementVersion& other, const Entry& there) const {
+	return entry.offset == there.offset && entry.size == there.size && entry.alignment == there.alignment
+		&& m_blocks[entry.block].poolID == other.m_blocks[there.block].poolID;
+}
+
+std::vector<FramePlacementVersion::ChangedVersion> FramePlacementVersion::ChangedVersions(const FramePlacementVersion* from) const {
+	std::vector<ChangedVersion> changed;
+	if (from == this) return changed;
+	for (const auto& entry : m_entries) {
+		if (!entry.versioned || !entry.placed) continue;
+		const auto* other = from ? from->FindObject(entry.objectId) : nullptr;
+		if (!other || !other->placed || !SamePlace(entry, *from, *other)) changed.push_back({entry.objectId - 1, true, entry.name});
+	}
+	if (from)
+		for (const auto& entry : from->m_entries) {
+			if (!entry.versioned || !entry.placed) continue;
+			const auto* now = FindObject(entry.objectId);
+			if (!now || !now->placed) changed.push_back({entry.objectId - 1, false, entry.name});
+		}
+	return changed;
+}
+
+std::vector<uint32_t> FramePlacementVersion::ChangedEpochs(const FramePlacementVersion* from) const {
+	std::vector<uint32_t> changed;
+	if (from == this) return changed;
+	const auto note = [&](const FramePlacementVersion& a, const FramePlacementVersion* b) {
+		for (const auto& entry : a.m_entries)
+			for (const auto& use : entry.uses) {
+				const auto* other = b ? b->Find(use.key, use.epoch) : nullptr;
+				const bool otherPlaced = other && other->placed;
+				if (!entry.placed && !otherPlaced) continue;
+				const bool same = entry.placed && otherPlaced && (&a == this ? SamePlace(entry, *b, *other) : SamePlace(*other, a, entry))
+					&& entry.acrossRuns == other->acrossRuns && entry.MultiEpoch() == other->MultiEpoch()
+					&& (entry.uses.front().epoch == use.epoch) == (other->uses.front().epoch == use.epoch)
+					&& (entry.uses.back().epoch == use.epoch) == (other->uses.back().epoch == use.epoch);
+				if (!same) changed.push_back(use.epoch);
+			}
+	};
+	note(*this, from);
+	if (from) note(*from, this);
+	std::ranges::sort(changed);
+	changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+	return changed;
 }
 
 bool FramePlacementVersion::HasEpoch(uint32_t epoch) const noexcept {
@@ -307,17 +505,29 @@ uint64_t FramePlacementVersion::BytesOfClass(uint8_t memoryClass) const noexcept
 
 std::shared_ptr<const AliasHeapGeneration> FramePlacementVersion::AcquireBlock(uint32_t blockIndex) const {
 	if (blockIndex >= m_blocks.size()) throw std::out_of_range("A frame placement has no such block");
-	std::lock_guard lock(m_memoryMutex);
-	const auto& block = m_blocks[blockIndex];
-	if (m_memory) {
-		// The heap the block took before, while a placement still holds it. So every graph that places from this version at the
-		// same time places in the same heap.
-		if (auto heap = m_sharedHeaps[blockIndex].lock()) return heap;
-		auto heap = m_memory->Acquire(block.memoryClass, block.backendMask, block.capacity, block.alignment, block.poolID, m_id, m_exactHeaps);
-		m_sharedHeaps[blockIndex] = heap;
-		return heap;
+	if (!m_memory) throw std::logic_error("A frame placement without block memory places nothing");
+	return m_memory->Acquire(m_blocks[blockIndex], m_id);
+}
+
+namespace {
+void GiveUp(TrackedHandle& allocation) noexcept {
+	if (!allocation.GetAllocation()) return;
+	try {
+		DeletionManager::GetInstance().MarkForDelete(std::move(allocation), "RenderGraph frame placement block");
+	} catch (...) {
 	}
-	if (m_heaps[blockIndex]) return m_heaps[blockIndex];
+}
+}  // namespace
+
+FramePlacementMemory::~FramePlacementMemory() {
+	for (auto& [poolID, heap] : m_heaps) GiveUp(heap.allocation);
+}
+
+std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(const FramePlacementBlock& block, uint64_t versionID) {
+	std::lock_guard lock(m_mutex);
+	std::erase_if(m_heaps, [&](const auto& entry) { return entry.first != block.poolID && !entry.second.kept && entry.second.heap.expired(); });
+	auto& record = m_heaps[block.poolID];
+	if (auto heap = record.heap.lock()) return heap;
 	rhi::ma::AllocationDesc allocDesc{};
 	allocDesc.heapType = rhi::HeapType::DeviceLocal;
 	allocDesc.flags = rhi::ma::AllocationFlagCanAlias;
@@ -336,160 +546,63 @@ std::shared_ptr<const AliasHeapGeneration> FramePlacementVersion::AcquireBlock(u
 		throw std::runtime_error("Failed to allocate frame placement memory");
 	// Frame targets and per-frame working memory: over the OS budget, the costliest to leave in system memory.
 	DeviceManager::GetInstance().SetResidencyPriority(allocation, rhi::ResidencyPriorityHigh);
-	m_heaps[blockIndex] = AliasHeapGeneration::Capture(allocation, 1);
-	m_allocations[blockIndex] = std::move(allocation);
-	spdlog::info("Frame placement {}: block {:#x} allocated: class={} capacity={} resources={}", m_id, block.poolID, block.memoryClass,
+	const auto heap = AliasHeapGeneration::Capture(allocation, 1);
+	record.block = block;
+	record.heap = heap;
+	if (record.kept) {
+		record.keeper = heap;
+		record.allocation = std::move(allocation);
+	} else GiveUp(allocation);  // the placements made in it keep it alive through their leases
+	spdlog::info("Frame placement {}: block {:#x} allocated: class={} capacity={} resources={}", versionID, block.poolID, block.memoryClass,
 		block.capacity, block.members);
-	return m_heaps[blockIndex];
+	return heap;
 }
 
-FramePlacementMemory::~FramePlacementMemory() {
-	for (auto& [key, heap] : m_heaps) {
-		if (!heap.allocation.GetAllocation()) continue;
-		try {
-			DeletionManager::GetInstance().MarkForDelete(std::move(heap.allocation), "RenderGraph frame placement block");
-		} catch (...) {
-		}
-	}
-}
-
-std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(uint8_t memoryClass, uint64_t backendMask, uint64_t capacity,
-	uint64_t alignment, uint64_t poolID, uint64_t versionID, bool exact) {
+void FramePlacementMemory::Keep(const std::vector<uint64_t>& poolIDs) {
 	std::lock_guard lock(m_mutex);
-	auto& cached = m_heaps[{memoryClass, backendMask}];
-	// Room to grow a little, so small changes between versions reuse the heap.
-	const double headroom = (std::max)(m_sizing.headroom, 1.0);
-	const double shrinkFactor = (std::max)(m_sizing.shrinkFactor, 1.0);
-	const bool fits = cached.heap && cached.capacity >= capacity && cached.alignment >= alignment;
-	const bool tooBig = cached.heap
-		&& (exact ? cached.capacity > AlignUp(capacity, kBlockGranularity) + TrimSlack(capacity)
-				  : static_cast<double>(cached.capacity) > shrinkFactor * static_cast<double>(capacity) * headroom);
-	if (fits && !tooBig) {
-		cached.needed = capacity;
-		cached.neededBy = versionID;
-		return cached.heap;
+	for (auto& [poolID, heap] : m_heaps) {
+		if (!heap.kept || std::ranges::find(poolIDs, poolID) != poolIDs.end()) continue;
+		heap.kept = false;
+		if (heap.keeper)
+			spdlog::info("Frame placement: block {:#x} let go: class={} capacity={}", poolID, heap.block.memoryClass, heap.block.capacity);
+		heap.keeper.reset();
+		GiveUp(heap.allocation);
 	}
-	// A first heap and a trim take the need. A heap that grows takes the larger of the need and headroom times its old capacity,
-	// as the planner's pools do, so a burst of small growths reuses it; the trim once the versions settle gives the rest back.
-	const bool grow = cached.heap && !fits;
-	const double grown = grow && !exact ? static_cast<double>(cached.capacity) * headroom : 0.0;
-	const auto size = static_cast<uint64_t>((std::max)(static_cast<double>(capacity), grown) + 65535.0) / 65536ull * 65536ull;
-	rhi::ma::AllocationDesc allocDesc{};
-	allocDesc.heapType = rhi::HeapType::DeviceLocal;
-	allocDesc.flags = rhi::ma::AllocationFlagCanAlias;
-	allocDesc.extraHeapFlags = alias::AliasClassHeapFlags(memoryClass);
-	rhi::ResourceAllocationInfo allocInfo{};
-	allocInfo.alignment = (std::max)(alignment, cached.alignment);
-	allocInfo.sizeInBytes = size;
-	AllocationTrackDesc trackDesc(0);
-	trackDesc.attach
-		.Set<MemoryStatisticsComponents::ResourceName>({"RenderGraph Frame Placement"})
-		.Set<MemoryStatisticsComponents::ResourceType>({rhi::ResourceType::Unknown})
-		.Set<MemoryStatisticsComponents::ResourceUsage>({"RenderGraph alias pools"})
-		.Set<MemoryStatisticsComponents::AliasingPool>({poolID});
-	TrackedHandle allocation;
-	if (!rhi::IsOk(DeviceManager::GetInstance().AllocateMemoryTracked(allocDesc, allocInfo, allocation, trackDesc)))
-		throw std::runtime_error("Failed to allocate frame placement memory");
-	// Frame targets and per-frame working memory: over the OS budget, the costliest to leave in system memory.
-	DeviceManager::GetInstance().SetResidencyPriority(allocation, rhi::ResidencyPriorityHigh);
-	// The placements in the replaced heap keep it alive through their leases until they go. Heaps lists it while it lives.
-	if (cached.heap) m_replaced.push_back({memoryClass, backendMask, cached.capacity, cached.generation, cached.heap});
-	if (cached.allocation.GetAllocation())
-		DeletionManager::GetInstance().MarkForDelete(std::move(cached.allocation), "RenderGraph frame placement block (replaced)");
-	cached.allocation = std::move(allocation);
-	cached.capacity = size;
-	cached.alignment = allocInfo.alignment;
-	cached.needed = capacity;
-	cached.neededBy = versionID;
-	++cached.generation;
-	cached.heap = AliasHeapGeneration::Capture(cached.allocation, cached.generation);
-	spdlog::info("Frame placement {}: heap for class {} {}: capacity={} (needed {}) generation={}", versionID, memoryClass,
-		fits ? (exact ? "trimmed" : "shrank") : cached.generation == 1 ? "allocated" : "grew", size, capacity, cached.generation);
-	return cached.heap;
-}
-
-bool FramePlacementMemory::WouldTrim(const std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>>& needs) const {
-	std::lock_guard lock(m_mutex);
-	for (const auto& [key, heap] : m_heaps) {
-		if (!heap.heap) continue;
-		const auto found = std::ranges::find_if(needs, [&](const auto& need) { return need.first == key; });
-		if (found == needs.end()) return true;
-		// A heap smaller than the need grows when a graph places into it: nothing to trim.
-		if (heap.capacity > AlignUp(found->second, kBlockGranularity) + TrimSlack(found->second)) return true;
+	for (const auto poolID : poolIDs) {
+		auto& heap = m_heaps[poolID];
+		heap.kept = true;
+		if (!heap.keeper) heap.keeper = heap.heap.lock();
 	}
-	return false;
-}
-
-void FramePlacementMemory::ReleaseUnused(const std::vector<std::pair<std::pair<uint8_t, uint64_t>, uint64_t>>& needs) {
-	std::lock_guard lock(m_mutex);
-	for (auto it = m_heaps.begin(); it != m_heaps.end();) {
-		const auto& key = it->first;
-		if (std::ranges::any_of(needs, [&](const auto& need) { return need.first == key; })) {
-			++it;
-			continue;
-		}
-		auto& heap = it->second;
-		if (heap.heap) {
-			spdlog::info("Frame placement: heap for class {} released: capacity={} generation={} (no block uses it)", key.first, heap.capacity,
-				heap.generation);
-			m_replaced.push_back({key.first, key.second, heap.capacity, heap.generation, heap.heap});
-		}
-		if (heap.allocation.GetAllocation())
-			DeletionManager::GetInstance().MarkForDelete(std::move(heap.allocation), "RenderGraph frame placement block (unused)");
-		it = m_heaps.erase(it);
-	}
+	std::erase_if(m_heaps, [](const auto& entry) { return !entry.second.kept && entry.second.heap.expired(); });
 }
 
 uint64_t FramePlacementMemory::Bytes() const {
 	std::lock_guard lock(m_mutex);
 	uint64_t bytes = 0;
-	for (const auto& [key, heap] : m_heaps) bytes += heap.capacity;
+	for (const auto& [poolID, heap] : m_heaps)
+		if (heap.kept && heap.keeper) bytes += heap.block.capacity;
 	return bytes;
 }
 
 std::vector<FramePlacementMemory::HeapInfo> FramePlacementMemory::Heaps() const {
 	std::lock_guard lock(m_mutex);
 	std::vector<HeapInfo> out;
-	for (const auto& [key, heap] : m_heaps) {
-		if (!heap.heap) continue;
-		HeapInfo info;
-		info.memoryClass = key.first;
-		info.backendMask = key.second;
-		info.capacity = heap.capacity;
-		info.generation = heap.generation;
-		info.needed = heap.needed;
-		info.neededBy = heap.neededBy;
-		info.current = true;
-		info.references = heap.heap.use_count();
-		info.identity = heap.heap.get();
-		out.push_back(info);
-	}
-	std::erase_if(m_replaced, [](const Replaced& replaced) { return replaced.heap.expired(); });
-	for (const auto& replaced : m_replaced) {
-		const auto heap = replaced.heap.lock();
+	for (const auto& [poolID, record] : m_heaps) {
+		const auto heap = record.heap.lock();
 		if (!heap) continue;
 		HeapInfo info;
-		info.memoryClass = replaced.memoryClass;
-		info.backendMask = replaced.backendMask;
-		info.capacity = replaced.capacity;
-		info.generation = replaced.generation;
+		info.memoryClass = record.block.memoryClass;
+		info.backendMask = record.block.backendMask;
+		info.capacity = record.block.capacity;
+		info.poolID = poolID;
+		info.current = record.kept;
 		// Less the reference taken here.
 		info.references = heap.use_count() - 1;
 		info.identity = heap.get();
 		out.push_back(info);
 	}
+	std::ranges::stable_partition(out, [](const HeapInfo& info) { return info.current; });
 	return out;
-}
-
-void FramePlacementMemory::SetSizing(Sizing sizing) {
-	std::lock_guard lock(m_mutex);
-	m_sizing = sizing;
-}
-
-bool FramePlacementVersion::Allocated() const {
-	std::lock_guard lock(m_memoryMutex);
-	return std::ranges::any_of(m_heaps, [](const auto& heap) { return static_cast<bool>(heap); })
-		|| std::ranges::any_of(m_sharedHeaps, [](const auto& heap) { return !heap.expired(); });
 }
 
 }  // namespace org

@@ -264,6 +264,7 @@ void PixelBuffer::Materialize(const MaterializeOptions* options) {
 
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    TakeBacking(GetGlobalResourceID());
 }
 
 TextureDescription PixelBuffer::BackingDescription() const {
@@ -341,7 +342,7 @@ void PixelBuffer::Dematerialize() {
 	RotateDescriptorSlotsForPublication();
     m_backing.reset();
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    LeaveBacking();
 }
 
 void PixelBuffer::EnsureVirtualDescriptorSlotsAllocated() {

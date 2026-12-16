@@ -165,6 +165,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/AliasPacking.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FrameAliasArena.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FramePlacement.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PlacementUseCheck.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PlacementUseCheck.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/ScheduleTrace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/ScheduleTraceBuild.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/RenderGraph/ScheduleTrace.h"
@@ -690,6 +692,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Hold COMMAND OpenRenderGraphPersistentVulkanHostTests hold)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Several COMMAND OpenRenderGraphPersistentVulkanHostTests several)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Placement COMMAND OpenRenderGraphPersistentVulkanHostTests placement)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Staged COMMAND OpenRenderGraphPersistentVulkanHostTests staged)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedVersions COMMAND OpenRenderGraphPersistentVulkanHostTests staged versions)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Declined COMMAND OpenRenderGraphPersistentVulkanHostTests declined)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.DeclinedVersioned COMMAND OpenRenderGraphPersistentVulkanHostTests declined versioned)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Leases COMMAND OpenRenderGraphPersistentVulkanHostTests leases)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesOpen COMMAND OpenRenderGraphPersistentVulkanHostTests leases open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesWide COMMAND OpenRenderGraphPersistentVulkanHostTests leases-wide)

@@ -216,6 +216,12 @@ public:
 	 */
 	std::unique_ptr<EpochGraph> BuildEpochGraph(uint32_t epoch, std::string_view reason,
 		std::shared_ptr<const ResolverCaptureContext> captureContext);
+	/**
+	 * @brief As above, for a frame placement the host proposed (ProposedFramePlacement): the graph places from it, and attaching it
+	 * adopts it. Null: the one the host runs.
+	 */
+	std::unique_ptr<EpochGraph> BuildEpochGraph(uint32_t epoch, std::string_view reason,
+		std::shared_ptr<const ResolverCaptureContext> captureContext, std::shared_ptr<const FramePlacementVersion> placement);
 	using AttachRefusal = org::AttachRefusal;
 	/** @brief A short fixed name for the reason, for counters and logs. */
 	static const char* AttachRefusalName(AttachRefusal refusal) noexcept;
@@ -281,17 +287,16 @@ public:
 	 * - a graph is staged for it;
 	 * - the host's and the epoch's configuration are unchanged since the staged build started;
 	 * - it runs no graph whose build started later;
-	 * - the call is not inside a submission.
+	 * - the call is not inside a submission;
+	 * - with a frame placement, the graphs were built for one frame placement. When that is a proposed one, the set has
+	 *   every running epoch it changes, and the attach adopts it.
 	 *
 	 * If any check fails, nothing is attached and the result names the first refused epoch and why. A refusal drops no staged
 	 * graph: the caller decides what to do. Otherwise the host's thread is held once and every staged graph is swapped in with its
 	 * recordings. An empty set attaches nothing and succeeds.
 	 *
 	 * Without async epochs the swapped graphs then place their transients at once, in the host's epoch order (AttachEpochGraph does
-	 * the same for one graph). A frame placement version that a later epoch's graph makes, for a resource it now shares with an
-	 * earlier epoch, then exists before the earlier graph's next preparation, which takes it before it records. If the graphs placed
-	 * at their first preparations instead, the earlier graph would write the shared resource where the later one no longer reads it
-	 * in that frame.
+	 * the same for one graph). So a resource two of them share is placed before either records.
 	 */
 	AttachResult AttachStagedEpochGraphs(std::span<const uint32_t> epochs);
 	/**
@@ -329,8 +334,7 @@ public:
 	/**
 	 * @brief Owner thread: the epochs whose graph has alias placements in a pool generation another graph replaced (the pool
 	 * grew). With Desc::reportStaleAliasPlacements the application rebuilds them (BuildEpochGraph). Otherwise the next build
-	 * point does. A graph placed from a frame placement that is no longer current is not listed: it places again from the
-	 * current one in place, at its next preparation (FramePlacementSettings).
+	 * point does.
 	 */
 	std::vector<uint32_t> StaleAliasPlacementEpochs() const;
 
@@ -460,16 +464,38 @@ public:
 	/** @brief Owner thread. Kept across rebuilds. */
 	void SetFramePlacement(FramePlacementSettings settings);
 	FramePlacementSettings GetFramePlacement() const;
+	/** @brief Any thread: video memory is short, or no longer. The frame placement closes its gaps sooner while it is. */
+	void SetFramePlacementMemoryShort(bool isShort);
 	/** @brief Any thread: logs the latest frame placement against today's pools. detailed: one line per resource too. */
 	void LogFramePlacement(bool detailed = true) const;
 	/** @brief Any thread: the latest usage summary of each epoch, in ascending epoch order. */
 	std::vector<std::shared_ptr<const PlacementSummary>> PlacementSummaries() const;
 	/** @brief Any thread: the latest frame placement computed, or null. */
 	std::shared_ptr<const FramePlacementVersion> LatestFramePlacement() const;
-	/** @brief Any thread: the frame placement's heaps, the current ones first, then the replaced ones still alive. */
+	/** @brief Any thread: the memory of the frame placement's blocks, the kept ones first, then those only placements keep alive. */
 	std::vector<FramePlacementHeapInfo> FramePlacementHeaps() const;
 	using FramePlacementUse = org::EpochFramePlacementUse;
 	FramePlacementUse FramePlacementInUse(uint32_t epoch) const;
+	/** @brief Any thread: the newest layout that moves something, or null when there is none. */
+	std::shared_ptr<const FramePlacementVersion> ProposedFramePlacement() const;
+	/** @brief Any thread: the layout the host's graphs run, or null. */
+	std::shared_ptr<const FramePlacementVersion> AdoptedFramePlacement() const;
+	/** @brief Owner thread: the epochs with a graph that a proposed layout changes. They have to be built for it and attached together. */
+	std::vector<uint32_t> EpochsChangedBy(const FramePlacementVersion& placement) const;
+	/**
+	 * @brief Owner thread: from now on, builds of the epochs `placement` changes are for it (ProposedFramePlacement), and each of them is
+	 * asked for. Builds that started before are refused at their staging. It ends when the layout is adopted, or with null, which asks
+	 * for those epochs' builds again, for the layout the host runs. A build the host makes itself at a submission is always for the
+	 * layout it runs. Returns the epochs.
+	 */
+	std::vector<uint32_t> BuildForPlacement(std::shared_ptr<const FramePlacementVersion> placement, std::string_view reason);
+	/**
+	 * @brief Owner thread: the epochs of BuildForPlacement whose graph for the layout is not staged yet. One that isn't asked for
+	 * any more, because the host built it itself, is asked for again.
+	 */
+	std::vector<uint32_t> EpochsAwaitingPlacement();
+	/** @brief Any thread: submissions that bound the old place of a resource that moved (FramePlacementSettings::checkUses). */
+	uint64_t FramePlacementStaleUses() const;
 	/**
 	 * @brief Submitting thread, for a revision-driven async epoch: its runs take their published copies by the caller's index
 	 * from now on, starting with copy `copy` for the next SubmitEpoch.

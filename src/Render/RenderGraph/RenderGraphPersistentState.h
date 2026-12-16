@@ -71,6 +71,8 @@
 namespace org {
 
 namespace persistent_impl {
+// The bytes a transient texture or buffer takes where an alias plan places it.
+uint64_t AliasBytesOf(Resource& resource);
 
 using compiler::CompileRange;
 using compiler::CompileResourceShape;
@@ -408,6 +410,9 @@ struct RenderGraph::Impl::PersistentInstanceState {
 		// number. 0 when it was not a candidate. A preparation that finds another current version places again, so the new
 		// version gets a key of its own in the next usage summary.
 		uint64_t aliasPlannedVersion = 0;
+		uint64_t aliasPlannedBytes = 0;  // that version's size, by which a pinned graph tells that it has to plan again
+		// A versioned slot of a pinned graph whose versions enter without a discard (State::aliasContinues, for whichever version).
+		bool aliasContinues = false;
 		bool multiDevice = false;         // A pass on another device than the primary uses it: bound with representations.
 		bool retired = false;              // Slot removed from the program; the index may be reclaimed.
 		std::vector<uint32_t> subscribers; // Main pass indices resolving this slot.
@@ -540,16 +545,14 @@ struct RenderGraph::Impl::PersistentInstanceState {
 	std::unordered_set<Resource*> aliasContinues;
 	std::unordered_map<Resource*, AliasPlacementOwner> aliasPlacementOwners; // The same, for this state's end (ReleaseOwnAliasPlacements).
 	// Resources several epochs use that the latest plan bound where another epoch's graph placed them (keepBacking), with their
-	// backing generation then. When that graph re-places one (its own re-placement for a newer frame placement), this graph's
+	// backing generation then. When that graph re-places one, this graph's
 	// executable no longer admits the backing: the next preparation re-places this graph too (BindPersistentFrame).
 	std::unordered_map<Resource*, AliasPlacementOwner> adoptedBackings;
 	// With a frame alias arena (RenderGraph::Impl::SetFrameAliasRegion): the range reserved for each pool's transients, by pool id. Each
 	// plan reserves its ranges again and gives back the previous ones. The state's end gives back the last ones.
 	std::unordered_map<uint64_t, std::shared_ptr<FrameAliasArena::Reservation>> frameRegions;
-	// The frame placement the graph's first alias plan took (RenderGraph::Impl::SetFramePlacementSource), kept for its life. Null when
-	// there was none. framePlacementTaken: the first plan has run.
+	// The frame placement the latest alias plan placed from (RenderGraph::Impl::SetFramePlacementSource), or null.
 	std::shared_ptr<const FramePlacementVersion> framePlacement;
-	bool framePlacementTaken = false;
 	// Concrete resources a pass on another device uses. Their representations are committed allocations shared between the
 	// devices, so they are never alias candidates: a placement would be replaced by those, and rematerializing one drops them.
 	std::unordered_set<Resource*> multiDeviceResources;
