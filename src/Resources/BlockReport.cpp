@@ -156,6 +156,7 @@ struct BlockReader {
     // References taken while the frees wait. They may be the last ones, so they go after it.
     std::vector<std::shared_ptr<const void>> taken;
     bool failed = false;
+    const void* compacted = DeviceManager::GetInstance().CompactedPool();
 
     // Under a block vector's read lock: only plain values are copied.
     static void Visit(void* context, const rhi::ma::BlockVisit& visited, const rhi::ma::BlockAllocationVisit* allocations, uint32_t count) {
@@ -165,7 +166,7 @@ struct BlockReader {
             BlockReport::Block block;
             block.pool = visited.vector;
             block.spillPool = visited.spillPool;
-            block.groupPool = visited.pool != nullptr;
+            block.groupPool = visited.pool && visited.pool != self.compacted;
             block.size = visited.size;
             block.used = visited.usedBytes;
             block.drainingSeconds = visited.draining ? visited.drainingSeconds : -1.0;

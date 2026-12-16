@@ -249,6 +249,7 @@ void Mover::Plan(Batch& batch) {
     };
     std::map<std::pair<const void*, uint32_t>, Pool> pools;
     const bool sharedOn = m_sharedOn.load(std::memory_order_relaxed);
+    const void* const compacted = DeviceManager::GetInstance().CompactedPool();
     uint64_t spillBytes = 0, spillFree = 0;
     for (uint32_t b = 0; b < snapshot.blocks.size(); ++b) {
         const auto& block = snapshot.blocks[b];
@@ -259,8 +260,8 @@ void Mover::Plan(Batch& batch) {
         ++batch.blocks;
         batch.blockBytes += block.size;
         batch.slackBytes += block.size - block.used;
-        // The memory groups' pools hold nothing that may move.
-        const auto* settings = block.spillPool ? &m_settings.spill : !block.pool ? &m_settings.shared : nullptr;
+        // The other memory groups' pools hold nothing that may move.
+        const auto* settings = block.spillPool ? &m_settings.spill : !block.pool || block.pool == compacted ? &m_settings.shared : nullptr;
         if (!settings || !(settings == &m_settings.shared ? sharedOn : settings->on)) continue;
         const std::pair<const void*, uint32_t> key{block.pool, block.pool ? 0 : block.vector};
         auto& pool = pools[key];
@@ -276,7 +277,7 @@ void Mover::Plan(Batch& batch) {
     // A plan kept while its pool is off would count every block freed meanwhile as one it drained.
     if (!sharedOn)
         std::erase_if(m_planned->pools, [&](const auto& entry) {
-            if (entry.first.first) return false;  // a pool of its own
+            if (entry.first.first && entry.first.first != compacted) return false;  // the spill pool's
             const auto freed = entry.second.FreedBlocks();
             m_planned->freedBefore.blocks += freed.blocks;
             m_planned->freedBefore.bytes += freed.bytes;

@@ -53,7 +53,7 @@ struct MoverSettings {
     // A draining block that doesn't shrink over this many batches takes allocations again, and is left alone this long.
     uint32_t batchesWithoutProgress = 8;
     uint32_t restSeconds = 30;
-    // The allocator's own blocks: MemoryGroup::Default, textures included.
+    // The allocator's own blocks, MemoryGroup::Default with its textures, and the StaticTextures pool's.
     MoverPoolSettings shared;
     // The spill pool (rhi::ma::AllocationFlagSpillable).
     MoverPoolSettings spill{.maxFill = 0.5};

@@ -5,6 +5,8 @@
 
 #include <rhi.h>
 
+#include "Resources/MemoryGroup.h"
+
 
 namespace org {
 
@@ -48,6 +50,9 @@ struct TextureDescription {
 	// Unset: high for a texture the GPU writes (render targets, depth, UAVs), which over the OS budget are the costliest to
 	// leave in system memory, and normal otherwise. Placed in an alias pool, it has the pool's priority.
 	std::optional<rhi::ResidencyPriority> residencyPriority;
+
+	// StaticTextures or Default. The other groups are for buffers. A texture its pool refuses takes the allocator's own blocks.
+	MemoryGroup memoryGroup = MemoryGroup::Default;
 
 	bool generateMipMaps = false;
 	bool allowAlias = false;

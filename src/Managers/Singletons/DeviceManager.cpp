@@ -155,7 +155,7 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 namespace {
 
 // The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
-// Others keep the allocator's own blocks.
+// StaticTextures is video memory only. Others keep the allocator's own blocks.
 const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     if (group == MemoryGroup::PerFrame) {
         switch (heapType) {
@@ -182,6 +182,7 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
         default: return nullptr;
         }
     }
+    if (group == MemoryGroup::StaticTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG StaticTextures (DeviceLocal)" : nullptr;
     return nullptr;
 }
 
@@ -191,6 +192,7 @@ int PoolRow(MemoryGroup group) noexcept {
     case MemoryGroup::PerFrame: return 0;
     case MemoryGroup::Mapped: return 1;
     case MemoryGroup::MappedLarge: return 2;
+    case MemoryGroup::StaticTextures: return 3;
     default: return -1;
     }
 }
@@ -209,23 +211,30 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     rhi::ma::PoolDesc desc{};
     desc.heapType = heapType;
     desc.blockSize = MemoryGroupBlockBytes(group);
-    if (desc.blockSize == 0) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
-    // Buffers only, which D3D12 resource heap tier 1 needs and tier 2 allows.
-    desc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+    if (group == MemoryGroup::MappedLarge) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
+    // One kind of resource only, which D3D12 resource heap tier 1 needs and tier 2 allows.
+    desc.heapFlags = group == MemoryGroup::StaticTextures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures :
+                                                           rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
     desc.debugName = name;
     rhi::ma::Pool* pool = nullptr;
     const auto result = m_allocator->CreatePool(&desc, &pool);
     if (!rhi::IsOk(result) || !pool) {
-        // Tried once. Its buffers go to the allocator's own blocks.
+        // Tried once. Its resources go to the allocator's own blocks.
         m_groupPoolFailed[row][index] = true;
-        spdlog::warn("ORG memory: the pool '{}' could not be made ({}); its buffers share the allocator's blocks", name, rhi::ResultName(result));
+        spdlog::warn("ORG memory: the pool '{}' could not be made ({}); its resources share the allocator's blocks", name, rhi::ResultName(result));
         return nullptr;
     }
     pool->SetName(name);
     m_groupPools[row][index] = pool;
     if (desc.blockSize) spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, desc.blockSize >> 20);
-    else spdlog::info("ORG memory: pool '{}' made, one allocation per buffer", name);
+    else if (group == MemoryGroup::MappedLarge) spdlog::info("ORG memory: pool '{}' made, one allocation per buffer", name);
+    else spdlog::info("ORG memory: pool '{}' made", name);
     return pool;
+}
+
+const rhi::ma::Pool* DeviceManager::CompactedPool() noexcept {
+    std::scoped_lock lock(m_poolMutex);
+    return m_groupPools[PoolRow(MemoryGroup::StaticTextures)][static_cast<size_t>(rhi::HeapType::DeviceLocal)];
 }
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept {

@@ -252,13 +252,29 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 
 		if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
-		const auto result = DeviceManager::GetInstance().CreateResourceTracked(
+		// The pool takes plain sampled textures only (DeviceManager::MemoryGroupPool's heap flags).
+		const bool plain = !desc.hasRTV && !desc.hasDSV && !desc.hasUAV && !desc.hasNonShaderVisibleUAV && desc.sampleCount <= 1;
+		if (desc.memoryGroup == MemoryGroup::StaticTextures && plain)
+			allocationDesc.customPool = DeviceManager::GetInstance().MemoryGroupPool(desc.memoryGroup, allocationDesc.heapType);
+		if (allocationDesc.customPool) {
+			allocationBundle.Set<MemoryStatisticsComponents::AllocationGroup>({ desc.memoryGroup });
+			trackDesc.attach = allocationBundle;
+		}
+		auto result = DeviceManager::GetInstance().CreateResourceTracked(
 			allocationDesc,
 			textureDesc,
 			castableCount,
 			castable,
 			m_textureHandle,
 			trackDesc);
+		if (!rhi::IsOk(result) && allocationDesc.customPool && !compaction) {
+			spdlog::warn("GpuTextureBacking: the {} pool refused a texture ({}); it goes to the shared blocks", MemoryGroupName(desc.memoryGroup),
+				rhi::ResultName(result));
+			allocationDesc.customPool = nullptr;
+			allocationBundle.Set<MemoryStatisticsComponents::AllocationGroup>({ MemoryGroup::Default });
+			trackDesc.attach = allocationBundle;
+			result = DeviceManager::GetInstance().CreateResourceTracked(allocationDesc, textureDesc, castableCount, castable, m_textureHandle, trackDesc);
+		}
 		if (!rhi::IsOk(result)) {
 			if (compaction) throw relocation::NoRoom("no hole for the texture");
 			throw std::runtime_error("Failed to create committed texture resource backing");

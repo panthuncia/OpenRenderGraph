@@ -111,7 +111,7 @@ struct BlockReport {
     struct Block {
         uint32_t pool = 0;  // Blocks with the same number share a pool: only they take each other's allocations.
         bool spillPool = false;
-        bool groupPool = false;  // a memory group's pool (MemoryGroup), whose blocks the mover leaves alone
+        bool groupPool = false;  // a memory group's pool (MemoryGroup) whose blocks the mover leaves alone: all but StaticTextures
         uint64_t size = 0, used = 0, largestHole = 0;
         double drainingSeconds = -1;  // since new allocations avoid it, below 0 when they don't
         std::vector<Resident> residents;
