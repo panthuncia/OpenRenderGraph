@@ -32,4 +32,15 @@ void SetCurrentThreadPriority(ThreadPriority priority) noexcept {
 #endif
 }
 
+uint32_t CurrentThreadNumber() noexcept {
+#if defined(_WIN32)
+	return static_cast<uint32_t>(GetCurrentThreadId());
+#else
+	// One address per thread, folded to 32 bits. Never 0.
+	static thread_local const char tag = 0;
+	const auto address = reinterpret_cast<uintptr_t>(&tag);
+	return static_cast<uint32_t>(address ^ (address >> 32)) | 1u;
+#endif
+}
+
 } // namespace org

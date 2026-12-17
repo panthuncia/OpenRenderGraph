@@ -406,6 +406,16 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
     until its lease retires (`FrameArena::HoldForRun`). A stable run keeps it until the region is next cleared, copied over
     or written at the same offset, all of which happen only once the run's last submission is done. A dying block's owners
     go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`).
+-   **One writer per lease.** A lease index has at most one writer at a time: the thread that holds the lease's write window.
+    The host opens the window where a run is written. That is `CommitTicket` from the copy's reset to the end of
+    `beforeSubmit`, `PrepareTicket` while it clears a kept copy, `ExecuteFrame` up to the end of `beforePrepare`, `UseRun`
+    until `EndHeldRun`, and an external run. A client that fills a staging run over a frame opens its own window
+    (`LatchBlock::OpenWrites`, `CloseWrites`). Every write to the lease happens inside the window, on its thread: block writes,
+    run gate opens and closes, and the stable-run walks. A window moves to another thread only at a hand-off that already orders
+    the threads: a ticket passed through the host's mailbox, the start of a task, or a park when render ownership changes
+    (`LatchBlock::TransferWrites`). After the window closes, any thread may read the run's values on the CPU (`RunGate::IsOpen`,
+    `Clears`). Any thread may locate a region (`At`) at any time. `ORG_LATCH_OWNER_CHECK` reports a write from a thread that
+    does not hold the window.
 -   **Dedicated blocks** (`LatchBlock::CreateDedicated`): a buffer of the block's own with one region, for a client's own
     staging buffer that it keeps from reuse itself.
 -   **Size.** The arena holds what the runs in flight wrote. `SealSubmitted` trims chunks that stayed empty for a while,

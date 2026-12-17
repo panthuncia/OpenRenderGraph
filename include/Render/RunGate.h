@@ -24,7 +24,10 @@ namespace org {
 // Beside the latch words, the gate keeps a bit per entry and lease index: whether the run opened the entry with work.
 // A pass recorded at execution reads it (IsOpen) to skip runs that left it closed.
 //
-// Open and Close run on the host's writing thread (inside the run's commit), IsOpen on the recording thread.
+// Open, Close, CopyOpenAll and ClearOpenAll write the run's lease. They run on the thread that holds the lease's write window
+// (see LatchBlock's class comment), usually inside the run's commit. IsOpen reads the bits. The writer may call it inside its
+// window. A recorder on another thread may call it once the window closed, for example a late recording worker that started
+// after the commit.
 class RunGate {
 public:
 	// Three group counts and a pad, or four draw words.
@@ -74,6 +77,14 @@ public:
 	const LatchBlock& Latch() const noexcept { return *m_latch; }
 	uint32_t Offset(uint32_t entry) const noexcept { return entry * kEntryBytes; }
 
+	// A gate in a lease's list of opened gates, by its slot in the registry of live gates. Valid while the slot keeps this
+	// generation.
+	struct Listed {
+		const RunGate* gate = nullptr;
+		uint32_t slot = 0;
+		uint32_t generation = 0;
+	};
+
 private:
 	// Null, with the reason in `error`, when the gate cannot be made.
 	static std::shared_ptr<LatchBlock> CreateLatch(std::string_view name, uint32_t entries, std::string* error);
@@ -87,8 +98,11 @@ private:
 	// Close clears a row at each run's start, and the run is over before the lease index is reused.
 	uint32_t m_words = 0;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_open;
-	// By lease index: the gate is in that lease's list of gates opened since the last ClearOpenAll. Under the gates' mutex.
+	// By lease index: the gate is in that lease's list of gates opened since the last ClearOpenAll. The lease's writer.
 	std::unique_ptr<std::atomic<bool>[]> m_listed;
+	// The gate's slot in the registry of live gates, and the slot's generation while the gate holds it.
+	uint32_t m_slot = 0;
+	uint32_t m_slotGeneration = 0;
 };
 
 // Work that runs until one run with it submits, such as a first fill or clear, through a RunGate entry.

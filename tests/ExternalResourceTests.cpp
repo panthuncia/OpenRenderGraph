@@ -37,6 +37,7 @@ int TestRebindingGpu(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
 int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, std::function<void()> traceBegin,
     std::function<int(rhi::Resource, rhi::Resource, const char*)> traceCheck);
 int TestRunGates();
+int TestLatchBlocks();
 
 namespace {
 struct RecordingStatisticsProbe final : org::runtime::IStatisticsService {
@@ -1419,6 +1420,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestRebindingGpu(device.Get(), orgRuntime)) return failure;
     if (const auto failure = TestRelocation(device.Get(), orgRuntime, {}, {})) return failure;
     if (const auto failure = TestRunGates()) return failure;
+    if (const auto failure = TestLatchBlocks()) return failure;
 	orgRuntime.reset();
 	return 0;
 }

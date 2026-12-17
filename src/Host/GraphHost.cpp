@@ -851,11 +851,22 @@ std::shared_ptr<PersistentAliasArena> GraphHost::AliasArena() const noexcept { r
 RunRef GraphHost::CurrentRun() const noexcept {
 	// The host's runs are the committing thread's. A pass recorded on a worker reads its own (RecordingContext::Run()).
 	if (runtime::OnLateRecordingWorker()) runtime::NoteOnLateRecordingWorker("GraphHost::CurrentRun()");
+	// The calling thread's own run: a source counts only on the thread that set it.
 	const RunRef run = [&] {
-		if (m_impl->m_heldRun && !m_impl->m_submittingTicket) return *m_impl->m_heldRun;
-		if (m_impl->m_externalRun && !m_impl->m_submittingTicket) return *m_impl->m_externalRun;
-		if (!m_impl->m_submittingTicket && !m_impl->m_inBeforePrepare) m_impl->NoteCurrentRunFallback();
-		return m_impl->m_async ? m_impl->m_asyncRun : m_impl->m_syncRun;
+		const uint32_t self = Impl::ThisThread();
+		const auto& host = *m_impl;
+		const bool submitting = host.m_submittingThread.load(std::memory_order_relaxed) == self;
+		if (!submitting) {
+			if (host.m_heldRunThread.load(std::memory_order_relaxed) == self && host.m_heldRun) return *host.m_heldRun;
+			if (host.m_externalRunThread.load(std::memory_order_relaxed) == self && host.m_externalRun) return *host.m_externalRun;
+		}
+		if (!submitting && host.m_preparingThread.load(std::memory_order_relaxed) != self) {
+			// No window on this thread. The fallback is the last run, which may belong to the thread that has a window.
+			const bool elsewhere = host.m_submittingThread.load(std::memory_order_relaxed) || host.m_preparingThread.load(std::memory_order_relaxed)
+				|| host.m_heldRunThread.load(std::memory_order_relaxed) || host.m_externalRunThread.load(std::memory_order_relaxed);
+			host.NoteCurrentRunFallback(elsewhere);
+		}
+		return host.m_async ? host.m_asyncRun : host.m_syncRun;
 	}();
 	// The run is the host's, not the calling thread's: a caller without the run's write window would write another thread's run.
 	if (LatchBlock::OwnerCheckLevel()) LatchBlock::CheckOwner(run.lease, "GraphHost::CurrentRun", nullptr);
@@ -864,6 +875,7 @@ RunRef GraphHost::CurrentRun() const noexcept {
 void GraphHost::EndExternalRun() noexcept {
 	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
 	m_impl->m_externalRun.reset();
+	m_impl->m_externalRunThread.store(0, std::memory_order_relaxed);
 }
 uint64_t GraphHost::LastHostFrame() const noexcept { return m_impl->m_lastHostFrame; }
 uint64_t GraphHost::SubmissionsMade() const noexcept { return m_impl->m_submissions; }
@@ -1076,6 +1088,7 @@ RunRef GraphHost::BeginExternalRun(std::shared_ptr<rhi::TimelinePtr> timeline, u
 	}
 	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
 	m_impl->m_externalRun = lease->Ref();
+	m_impl->m_externalRunThread.store(Impl::ThisThread(), std::memory_order_relaxed);
 	LatchBlock::OpenWrites(lease->index);
 	// The client's own work may use ORG objects too (draws in its stream that read a graph's buffers). No ORG queue sees that
 	// work, so deferred deletions and descriptor releases wait for its value.
@@ -3006,7 +3019,11 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 			BT_ZONE_SCOPE("ORG.Host.CommitInputs");
 			struct Preparing {
 				Impl& host;
-				~Preparing() { host.m_inBeforePrepare = false; }
+				uint32_t thread = host.m_preparingThread.exchange(Impl::ThisThread(), std::memory_order_relaxed);
+				~Preparing() {
+					host.m_inBeforePrepare = false;
+					host.m_preparingThread.store(thread, std::memory_order_relaxed);
+				}
 			} preparing{*m_impl};
 			m_impl->m_inBeforePrepare = true;
 			beforePrepare(graph);
@@ -3756,13 +3773,14 @@ RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
 	throw std::invalid_argument("EpochCopyRun: epoch " + std::to_string(epoch) + " has no published copy " + std::to_string(copy));
 }
 
-void GraphHost::Impl::NoteCurrentRunFallback() const noexcept {
+void GraphHost::Impl::NoteCurrentRunFallback(bool elsewhere) const noexcept {
 	static std::atomic<uint32_t> reports{0};
 	if (reports.fetch_add(1, std::memory_order_relaxed) >= 32) return;
 	try {
 		const RunRef run = m_async ? m_asyncRun : m_syncRun;
-		spdlog::error("GraphHost: CurrentRun() was asked outside every run window (beforeSubmit, beforePrepare, UseRun, an external run). It "
-			"returns the last run submitted, lease {} generation {} copy {}, whose values may already be on the GPU (logged 32 times)",
+		spdlog::error("GraphHost: CurrentRun() was asked on thread {} outside its run windows (beforeSubmit, beforePrepare, UseRun, an external run){}. "
+			"It returns the last run, lease {} generation {} copy {}, whose values may already be on the GPU (logged 32 times)",
+			ThisThread(), elsewhere ? ", while another thread has a run window open: a write would land in that thread's run" : "",
 			run.lease, run.generation, run.copy == RunRef::kNoCopy ? -1 : static_cast<int64_t>(run.copy));
 	} catch (...) {
 	}
@@ -5446,7 +5464,11 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 			BT_ZONE_SCOPE("ORG.Host.CommitInputs");
 			struct Submitting {
 				Impl& host;
-				~Submitting() { host.m_submittingTicket = nullptr; }
+				uint32_t thread = host.m_submittingThread.exchange(Impl::ThisThread(), std::memory_order_relaxed);
+				~Submitting() {
+					host.m_submittingTicket = nullptr;
+					host.m_submittingThread.store(thread, std::memory_order_relaxed);
+				}
 			} submitting{*this};
 			m_submittingTicket = ticket.get();
 			beforeSubmit(graph);
