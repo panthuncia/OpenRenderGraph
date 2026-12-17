@@ -558,7 +558,8 @@ void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
 			// the resources every use of which is skipped, whose barriers no list records.
 			if (!state.admission->ExternalHomeStates() && !diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed)) {
 				const auto* ahead = segment.recording->ahead.get();
-				std::vector<uint8_t> lateBatches(batchCount, 0);
+				thread_local std::vector<uint8_t> lateBatches;
+				lateBatches.assign(batchCount, 0);
 				bool lateSkips = false;
 				for (uint32_t batch = 0; batch < batchCount; ++batch) {
 					const auto* packet = batch < packets.size() ? RhiOf(packets[batch]) : nullptr;
@@ -579,19 +580,30 @@ void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
 					thread_local std::vector<uint8_t> flat;
 					flat.clear();
 					for (const auto& batch : late.skips) flat.insert(flat.end(), batch.begin(), batch.end());
-					if (recording.lateUntouchedPublication != segment.admission.publication || recording.lateUntouchedRebindings != segment.rebindings
-						|| recording.lateUntouchedSkips != flat) {
-						// The backings the admission will have: the publication's, with the ticket's frame rebindings in place.
-						const auto backings = publication.AdmissionBackings().first;
-						std::vector<std::pair<uint32_t, const compiler::PreparedBackingState*>> overrides;
-						for (const auto& rebinding : persistent::RebindingsOf(segment.rebindings))
-							overrides.emplace_back(publication.executable->resourceIndexBySlot.at(rebinding.slot.index), &rebinding.backing);
-						recording.lateUntouched = compiler::FindUntouched(graph, *backings, late.skips, lateBatches, ahead, overrides);
-						recording.lateUntouchedSkips = flat;
+					auto& kept = recording.lateUntouched;
+					// Another publication or frame rebindings name other backings: what was found for the old ones goes.
+					if (recording.lateUntouchedPublication != segment.admission.publication || recording.lateUntouchedRebindings != segment.rebindings) {
+						for (auto& entry : kept) entry.valid = false;
 						recording.lateUntouchedPublication = segment.admission.publication;
 						recording.lateUntouchedRebindings = segment.rebindings;
 					}
-					late.untouched = recording.lateUntouched;
+					auto found = std::ranges::find_if(kept, [&](const auto& entry) { return entry.valid && entry.skips == flat; });
+					if (found == kept.end()) {
+						// The backings the admission will have: the publication's, with the ticket's frame rebindings in place.
+						const auto backings = publication.AdmissionBackings().first;
+						thread_local std::vector<std::pair<uint32_t, const compiler::PreparedBackingState*>> overrides;
+						overrides.clear();
+						for (const auto& rebinding : persistent::RebindingsOf(segment.rebindings))
+							overrides.emplace_back(publication.executable->resourceIndexBySlot.at(rebinding.slot.index), &rebinding.backing);
+						found = std::prev(kept.end());
+						found->valid = false;
+						found->untouched = compiler::FindUntouched(graph, *backings, late.skips, lateBatches, ahead, overrides);
+						found->skips = flat;
+						found->valid = true;
+					}
+					// Most recent first: the least recently used pattern is replaced.
+					std::rotate(kept.begin(), found, std::next(found));
+					late.untouched = kept.front().untouched;
 				}
 				late.untouchedChecked = true;
 			} else {

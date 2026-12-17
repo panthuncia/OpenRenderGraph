@@ -286,12 +286,18 @@ struct PersistentRecording {
 	mutable uint64_t untouchedBackings = 0;
 	mutable compiler::UntouchedResources untouched;
 	// Likewise for RecordPersistentTicketLate, which finds them before the admission: keyed by the publication and the frame
-	// rebindings, which give the backings (held, so a later one at the same address is not taken for them). The committing
-	// thread's: a recording serves one run at a time.
-	mutable std::vector<uint8_t> lateUntouchedSkips;
+	// rebindings, which give the backings (held, so a later one at the same address is not taken for them). A few skip patterns
+	// are kept for them, most recent first, since stages that run on some frames only alternate between patterns. The
+	// committing thread's: a recording serves one run at a time.
+	struct LateUntouched {
+		std::vector<uint8_t> skips;
+		compiler::UntouchedResources untouched;
+		bool valid = false;
+	};
+	static constexpr size_t kLateUntouchedKept = 4;
 	mutable std::shared_ptr<const persistent::SelectedPublication> lateUntouchedPublication;
 	mutable persistent::SharedFrameRebindings lateUntouchedRebindings;
-	mutable compiler::UntouchedResources lateUntouched;
+	mutable std::array<LateUntouched, kLateUntouchedKept> lateUntouched;
 	// Likewise the batches that wait for the frame's values (persistent::FrameWaitReaders), and the backing set they were found for.
 	mutable std::vector<uint8_t> frameReaders;
 	mutable uint64_t frameReadersBackings = 0;
