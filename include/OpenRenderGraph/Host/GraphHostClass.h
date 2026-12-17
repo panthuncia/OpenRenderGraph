@@ -539,8 +539,9 @@ public:
 	 * by slot (EpochCopyRun) and a slot's recording always reads the same place.
 	 *
 	 * - The ticket prepared ahead takes the copy as far past the one submitted last as that one was past the one before (the
-	 *   next copy at first). When the caller names another copy, the ready ticket is given back and one for the named copy is
-	 *   prepared, and SubmitEpoch waits for it (AsyncStats::copyRepins).
+	 *   next copy at first). When the caller names another copy, the ready ticket is given back here and one for the named copy is
+	 *   prepared on the host's thread; SubmitEpoch waits for it if it is not ready yet (AsyncStats::copyRepins). A caller that knows
+	 *   its slot before the submission (at its frame's start) names it then, so the ticket is prepared meanwhile.
 	 * - Taking a copy waits for its last run as for any copy: a run behind a seal is waited for on the host's thread, and a
 	 *   run neither sealed nor done makes SubmitEpoch throw EpochCopiesBusyError.
 	 * Throws std::invalid_argument for an epoch that is not a revision-driven async epoch. Nothing before async epochs start.

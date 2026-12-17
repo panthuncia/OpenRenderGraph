@@ -3684,7 +3684,28 @@ void GraphHost::SetEpochCopy(uint32_t epoch, uint32_t copy) {
 	auto& async = *m_impl->m_async;
 	const auto index = async.IndexOf(epoch);
 	if (!async.revisionDriven[index]) throw std::invalid_argument("SetEpochCopy: epoch " + std::to_string(epoch) + " is not revision-driven");
-	async.pinnedCopy[index].store(copy % async.copyCount, std::memory_order_release);
+	const uint32_t named = copy % async.copyCount;
+	if (async.pinnedCopy[index].exchange(named, std::memory_order_acq_rel) == named) return;
+	// A ready ticket for another copy goes back now, so the host's thread prepares one for the named copy while the caller goes on,
+	// instead of SubmitEpoch waiting for it.
+	std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket;
+	{
+		auto& queue = async.queues[index];
+		std::scoped_lock lock(queue.mutex);
+		if (!queue.ready.empty() && RenderGraph::Impl::PersistentTicketRun(*queue.ready.front()).copy != named) {
+			ticket = std::move(queue.ready.front());
+			queue.ready.pop_front();
+			queue.count.store(static_cast<uint32_t>(queue.ready.size()), std::memory_order_release);
+		}
+	}
+	if (!ticket) return;
+	++m_impl->m_asyncStats.copyRepins;
+	Impl::Async::Message discard;
+	discard.kind = Impl::Async::Message::Kind::Discard;
+	discard.epochIndex = index;
+	discard.ticket = std::move(ticket);
+	// No wake of its own: the host's thread takes it at its next GPU wake-up, well before a frame's commit.
+	if (!async.Post(discard, true)) async.ThrowIfFailed();
 }
 
 RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
@@ -4943,6 +4964,7 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 	auto ticket = async.TakeReady(index);
 	if (!ticket) {
 		++m_impl->m_asyncStats.waited;
+		BT_ZONE_SCOPE("ORG.Host.TicketNotReady");
 		// The ticket may only be prepared once an earlier one is submitted.
 		Impl::SubmitQueue::Waiting waiting(m_impl->m_submitQueue.get());
 		ticket = async.WaitTicket(index);
@@ -4955,6 +4977,7 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 		if (pinned != RunRef::kNoCopy) {
 			if (RenderGraph::Impl::PersistentTicketRun(*ticket).copy != pinned) {
 				++m_impl->m_asyncStats.copyRepins;
+				BT_ZONE_SCOPE("ORG.Host.CopyRepin");
 				Impl::Async::Message discard;
 				discard.kind = Impl::Async::Message::Kind::Discard;
 				discard.epochIndex = index;
