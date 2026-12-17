@@ -41,34 +41,45 @@ std::vector<uint32_t>& FreeSlots() {
 	return *slots;
 }
 
-// A block listed live at a lease, by its slot. Valid while the slot keeps this generation.
-struct LiveRef {
-	const LatchBlock* block = nullptr;
-	uint32_t slot = 0;
-	uint32_t generation = 0;
-};
-
-// What the host knows of each stable lease index. Only the thread that holds the lease's write window uses an entry (the
-// ownership rule in LatchBlock's class comment), so no lock guards it. The array is fixed, so it never moves under a writer
-// of another lease.
-struct alignas(64) LeaseState {
-	// The arena blocks whose region at the lease may be non-zero. The walks visit only these: a stage's commit copies its
-	// staging run every frame, and most blocks are written at neither run. An entry whose block died since is skipped.
-	std::vector<LiveRef> live;
-	// MarkHostOnlyRun. Set once, before any region of the lease is made. MakeStable reads it on any thread.
-	std::atomic<bool> hostOnly{false};
-};
-LeaseState& Lease(uint32_t lease) {
-	static auto* leases = new std::array<LeaseState, LatchBlock::kMaxStableLeases>;
-	return (*leases)[lease];
+// The stable lease indices whose regions are host memory (MarkHostOnlyRun). Set once, before any region of the lease is made.
+// MakeStable reads it on any thread.
+std::array<std::atomic<bool>, LatchBlock::kMaxStableLeases>& HostOnly() {
+	static auto* leases = new std::array<std::atomic<bool>, LatchBlock::kMaxStableLeases>{};
+	return *leases;
 }
 bool IsHostOnly(uint32_t lease) {
-	return lease < LatchBlock::kMaxStableLeases && Lease(lease).hostOnly.load(std::memory_order_relaxed);
+	return lease < LatchBlock::kMaxStableLeases && HostOnly()[lease].load(std::memory_order_relaxed);
 }
-// Under RegistryMutex: whether the listed block is still the one alive in its slot.
-bool Alive(const LiveRef& ref) {
+// The next value of a stamp. 0 is skipped: an entry starts with 0, which means it was never stamped.
+uint32_t NextStamp(uint32_t& stamp) {
+	if (++stamp == 0) stamp = 1;
+	return stamp;
+}
+}
+
+// What the host knows of each stable lease index. Only the thread that holds the lease's write window uses an entry (the
+// ownership rule in the class comment), so no lock guards it. The array is fixed, so it never moves under a writer of another
+// lease.
+struct alignas(64) LatchBlock::LeaseState {
+	// The arena blocks whose region at the lease may be non-zero. The walks visit only these: a stage's commit copies its
+	// staging run every frame, and most blocks are written at neither run. An entry whose block died since is skipped. A block is
+	// on the list once: its entry's `listed` stamp matches listStamp.
+	std::vector<LiveRef> live;
+	uint32_t listStamp = 1;
+	// A host-only lease is cleared by moving this on. An entry whose `cleared` stamp is behind reads as zeros, and is cleared when it
+	// is next written.
+	uint32_t clearStamp = 0;
+	// An entry at the lease may hold owners. While it is false, a host-only lease can be cleared without visiting its entries.
+	bool mayOwn = false;
+};
+
+LatchBlock::LeaseState& LatchBlock::Lease(uint32_t lease) {
+	static auto* leases = new std::array<LeaseState, kMaxStableLeases>;
+	return (*leases)[lease];
+}
+
+bool LatchBlock::Alive(const LiveRef& ref) {
 	return ref.slot < Registry().size() && Registry()[ref.slot].generation == ref.generation;
-}
 }
 
 namespace {
@@ -279,60 +290,90 @@ void LatchBlock::CheckStableWrite(uint32_t lease, const Region& region, uint32_t
 	}
 }
 
-void LatchBlock::MarkWritten(StableEntry& entry, uint32_t lease, uint32_t end) const {
-	end = (std::min)(end, entry.region.size);
+void LatchBlock::MarkWritten(const StableEntry& entry, LeaseState& state, uint32_t end) const {
+	auto& hot = entry.Hot();
+	end = (std::min)(end, hot.size);
 	if (!end) return;
-	if (!entry.high) Lease(lease).live.push_back(LiveRef{this, m_slot, m_slotGeneration});
-	entry.high = (std::max)(entry.high, end);
-}
-
-void LatchBlock::ForgetLive(uint32_t lease) const {
-	std::erase_if(Lease(lease).live, [&](const LiveRef& ref) { return ref.block == this && ref.slot == m_slot; });
-}
-
-void LatchBlock::ClearStable(StableEntry& entry, uint32_t lease, const char* what, Owners& released) const {
-	const uint32_t bytes = (std::min)(entry.high, entry.region.size);
-	if (bytes) {
-		if (g_writeCheckLevel) CheckStableWrite(lease, entry.region, 0, bytes, what);
-		std::memset(entry.region.mapped, 0, bytes);
+	if (hot.listed != state.listStamp) {
+		hot.listed = state.listStamp;
+		state.live.push_back(LiveRef{this, entry.chunk, m_slot, m_slotGeneration});
 	}
-	entry.high = 0;
-	++entry.clears;
-	for (auto& held : entry.owners) released.push_back(std::move(held.second));
-	entry.owners.clear();
+	hot.high = (std::max)(hot.high, end);
+}
+
+void LatchBlock::Refresh(const StableEntry& entry, uint32_t lease, const LeaseState& state, Owners& released) const {
+	auto& hot = entry.Hot();
+	if (hot.cleared == state.clearStamp) return;
+	hot.cleared = state.clearStamp;
+	if (hot.high || hot.owned) ClearStable(entry, lease, "a cleared host-only run's first write", released);
+}
+
+void LatchBlock::ClearStable(const StableEntry& entry, uint32_t lease, const char* what, Owners& released) const {
+	auto& hot = entry.Hot();
+	const uint32_t bytes = (std::min)(hot.high, hot.size);
+	if (bytes) {
+		if (g_writeCheckLevel) CheckStableWrite(lease, entry.Cold().region, 0, bytes, what);
+		std::memset(hot.mapped, 0, bytes);
+	}
+	hot.high = 0;
+	++hot.clears;
+	if (!hot.owned) return;
+	auto& owners = entry.Cold().owners;
+	for (auto& held : owners) released.push_back(std::move(held.second));
+	owners.clear();
+	hot.owned = false;
 }
 
 void LatchBlock::ZeroStableRun(uint32_t lease) {
 	if (lease >= kMaxStableLeases) return;
 	if (g_ownerCheckLevel) CheckWriter(lease, "ZeroStableRun", nullptr);
+	auto& state = Lease(lease);
+	if (IsHostOnly(lease) && !state.mayOwn) {
+		// Host memory that no GPU work reads, and no owners to let go. Moving the stamps on clears every entry at once: each one
+		// reads as zeros until it is written, and its first write clears it (Refresh).
+		NextStamp(state.clearStamp);
+		NextStamp(state.listStamp);
+		state.live.clear();
+		return;
+	}
 	// Owners go after the lock: a deleter may take it.
 	Owners released;
 	std::scoped_lock registry(RegistryMutex());
 	// Only live blocks can hold a non-zero byte or an owner at the lease. The list is this thread's: it holds the lease's window.
-	auto& live = Lease(lease).live;
-	for (const auto& ref : live)
-		if (Alive(ref))
-			if (auto* entry = ref.block->FindStable(lease)) ref.block->ClearStable(*entry, lease, "ZeroStableRun", released);
-	live.clear();
+	const uint32_t index = lease % kStableChunk;
+	for (const auto& ref : state.live) {
+		if (!Alive(ref)) continue;
+		const StableEntry entry{ref.chunk, index};
+		if (entry.Hot().high || entry.Hot().owned) ref.block->ClearStable(entry, lease, "ZeroStableRun", released);
+	}
+	state.live.clear();
+	NextStamp(state.listStamp);
+	state.mayOwn = false;
 }
 
 void LatchBlock::ResetStableRun(uint32_t lease) {
 	if (lease >= kMaxStableLeases) return;
 	if (g_ownerCheckLevel) CheckWriter(lease, "ResetStableRun", nullptr);
+	auto& state = Lease(lease);
 	Owners released;
 	std::scoped_lock registry(RegistryMutex());
-	auto& live = Lease(lease).live;
+	const uint32_t index = lease % kStableChunk;
 	size_t kept = 0;
-	for (const auto& ref : live) {
+	state.mayOwn = false;
+	for (const auto& ref : state.live) {
 		if (!Alive(ref)) continue;
+		const StableEntry entry{ref.chunk, index};
+		auto& hot = entry.Hot();
 		// A Keep block's values stay, and so does its place in the live list.
 		if (ref.block->m_unwritten == Unwritten::Keep) {
-			live[kept++] = ref;
+			state.live[kept++] = ref;
+			state.mayOwn = state.mayOwn || hot.owned;
 			continue;
 		}
-		if (auto* entry = ref.block->FindStable(lease)) ref.block->ClearStable(*entry, lease, "ResetStableRun", released);
+		if (hot.high || hot.owned) ref.block->ClearStable(entry, lease, "ResetStableRun", released);
+		hot.listed = 0;
 	}
-	live.resize(kept);
+	state.live.resize(kept);
 }
 
 void LatchBlock::VisitStableRuns(const RegionVisitor& visit, bool all) {
@@ -344,17 +385,20 @@ void LatchBlock::VisitStableRuns(const RegionVisitor& visit, bool all) {
 		for (uint32_t lease = 0; lease < kMaxStableLeases; lease += kStableChunk) {
 			if (!block->m_stableChunks[lease / kStableChunk].load(std::memory_order_acquire)) continue;
 			for (uint32_t i = lease; i < lease + kStableChunk; ++i) {
-				const auto* entry = block->FindStable(i);
+				const auto entry = block->FindStable(i);
 				if (!entry) continue;
-				const auto bytes = (std::min)(entry->high, entry->region.size);
-				if (bytes && (all || !entry->region.buffer)) visit(*block, i, {entry->region.mapped, bytes});
+				const auto& hot = entry.Hot();
+				// A lazily cleared entry reads as zeros.
+				if (hot.cleared != Lease(i).clearStamp) continue;
+				const auto bytes = (std::min)(hot.high, hot.size);
+				if (bytes && (all || !entry.Cold().region.buffer)) visit(*block, i, {hot.mapped, bytes});
 			}
 		}
 	}
 }
 
 void LatchBlock::MarkHostOnlyRun(uint32_t lease) {
-	if (lease < kMaxStableLeases) Lease(lease).hostOnly.store(true, std::memory_order_relaxed);
+	if (lease < kMaxStableLeases) HostOnly()[lease].store(true, std::memory_order_relaxed);
 }
 
 void LatchBlock::CopyStableRun(uint32_t from, uint32_t to) {
@@ -364,43 +408,61 @@ void LatchBlock::CopyStableRun(uint32_t from, uint32_t to) {
 		CheckWriter(from, "CopyStableRun (from)", nullptr);
 		CheckWriter(to, "CopyStableRun (to)", nullptr);
 	}
+	auto& source = Lease(from);
+	auto& target = Lease(to);
 	Owners released;
 	std::scoped_lock registry(RegistryMutex());
 	// Only the bytes that can differ move: each block's written part at `from`, and the part at `to` a write or an earlier copy
 	// left non-zero. Only blocks live at either run hold such bytes, so a stage's clients that staged nothing this frame cost
 	// nothing.
 	// Per thread: two threads may each walk leases of their own at once.
-	thread_local std::vector<LiveRef> blocks;
-	blocks.clear();
-	auto& toLive = Lease(to).live;
-	blocks.swap(toLive);
-	const auto& fromLive = Lease(from).live;
-	blocks.insert(blocks.end(), fromLive.begin(), fromLive.end());
-	std::erase_if(blocks, [](const LiveRef& ref) { return !Alive(ref); });
-	std::sort(blocks.begin(), blocks.end(), [](const LiveRef& a, const LiveRef& b) { return a.block < b.block; });
-	blocks.erase(std::unique(blocks.begin(), blocks.end(), [](const LiveRef& a, const LiveRef& b) { return a.block == b.block; }), blocks.end());
-	// No block lock: nothing writes either lease now (see the class comment). The blocks left non-zero at `to` become its live
-	// list again.
-	for (const auto& ref : blocks) {
+	thread_local std::vector<LiveRef> old;
+	old.clear();
+	old.swap(target.live);
+	const uint32_t stamp = NextStamp(target.listStamp);
+	const uint32_t fromIndex = from % kStableChunk;
+	bool owned = false;
+	// No block lock: nothing writes either lease now (see the class comment).
+	// First what was written at `from`. Its entries are listed only once written since its last clear, so none is stale.
+	for (const auto& ref : source.live) {
+		if (!Alive(ref)) continue;
+		const StableEntry staged{ref.chunk, fromIndex};
+		auto& written = staged.Hot();
+		// Zeroed since it was written: if `to` holds bytes of the block, the second loop clears them.
+		if (!written.high && !written.owned) continue;
 		const auto* block = ref.block;
-		const StableEntry* source = block->FindStable(from);
-		const uint32_t written = source ? source->high : 0u;
-		StableEntry* existing = block->FindStable(to);
-		const uint32_t left = existing ? existing->high : 0u;
-		if (!written && !left) continue;
-		auto& entry = existing ? *existing : block->Stable(to);
-		const uint32_t copied = (std::min)(written, entry.region.size);
-		const uint32_t dirty = (std::min)(left, entry.region.size);
-		if (g_writeCheckLevel) block->CheckStableWrite(to, entry.region, 0, (std::max)(copied, dirty), "CopyStableRun");
-		if (copied) std::memcpy(entry.region.mapped, source->region.mapped, copied);
-		if (dirty > copied) std::memset(entry.region.mapped + copied, 0, dirty - copied);
-		entry.high = copied;
-		++entry.clears;
-		for (auto& held : entry.owners) released.push_back(std::move(held.second));
-		entry.owners.clear();
-		if (source) entry.owners = source->owners;
-		if (copied) toLive.push_back(ref);
+		const StableEntry into = block->Stable(to);
+		block->Refresh(into, to, target, released);
+		auto& hot = into.Hot();
+		const uint32_t copied = (std::min)(written.high, hot.size);
+		const uint32_t dirty = (std::min)(hot.high, hot.size);
+		if (g_writeCheckLevel) block->CheckStableWrite(to, into.Cold().region, 0, (std::max)(copied, dirty), "CopyStableRun");
+		if (copied) std::memcpy(hot.mapped, written.mapped, copied);
+		if (dirty > copied) std::memset(hot.mapped + copied, 0, dirty - copied);
+		hot.high = copied;
+		++hot.clears;
+		// The owners move. Nothing reads `from` after the copy, until its next clear.
+		auto& owners = into.Cold().owners;
+		for (auto& held : owners) released.push_back(std::move(held.second));
+		owners.clear();
+		owners.swap(staged.Cold().owners);
+		hot.owned = written.owned;
+		written.owned = false;
+		owned = owned || hot.owned;
+		hot.listed = stamp;
+		target.live.push_back(LiveRef{block, into.chunk, ref.slot, ref.generation});
 	}
+	// Then what `to` held that `from` did not write: it is cleared, and leaves the list.
+	const uint32_t toIndex = to % kStableChunk;
+	for (const auto& ref : old) {
+		if (!Alive(ref)) continue;
+		const StableEntry entry{ref.chunk, toIndex};
+		auto& hot = entry.Hot();
+		if (hot.listed == stamp || (!hot.high && !hot.owned)) continue;
+		ref.block->ClearStable(entry, to, "CopyStableRun", released);
+	}
+	source.mayOwn = false;
+	target.mayOwn = owned;
 }
 
 LatchBlock::LatchBlock(std::string name, uint32_t bytesPerRun, Unwritten unwritten)
@@ -465,30 +527,31 @@ LatchBlock::~LatchBlock() {
 	for (auto& slot : m_stableChunks) {
 		std::unique_ptr<StableChunk> chunk(slot.exchange(nullptr));
 		if (!chunk) continue;
-		for (auto& entry : *chunk) {
-			for (auto& held : entry.owners) m_arena->ReleaseAfterGpu(std::move(held.second));
-			if (!entry.made.load(std::memory_order_acquire) || !entry.region) continue;
-			if (entry.region.buffer) m_arena->FreePinned(entry.region);
-			else delete[] entry.region.mapped;
+		for (uint32_t i = 0; i < kStableChunk; ++i) {
+			auto& cold = chunk->cold[i];
+			for (auto& held : cold.owners) m_arena->ReleaseAfterGpu(std::move(held.second));
+			if (!chunk->hot[i].made.load(std::memory_order_acquire) || !cold.region) continue;
+			if (cold.region.buffer) m_arena->FreePinned(cold.region);
+			else delete[] cold.region.mapped;
 		}
 	}
 }
 
-LatchBlock::StableEntry* LatchBlock::FindStable(uint32_t lease) const noexcept {
-	if (lease >= kMaxStableLeases) return nullptr;
+LatchBlock::StableEntry LatchBlock::FindStable(uint32_t lease) const noexcept {
+	if (lease >= kMaxStableLeases) return {};
 	auto* chunk = m_stableChunks[lease / kStableChunk].load(std::memory_order_acquire);
-	if (!chunk) return nullptr;
-	auto& entry = (*chunk)[lease % kStableChunk];
-	return entry.made.load(std::memory_order_acquire) ? &entry : nullptr;
+	if (!chunk) return {};
+	const uint32_t index = lease % kStableChunk;
+	return chunk->hot[index].made.load(std::memory_order_acquire) ? StableEntry{chunk, index} : StableEntry{};
 }
 
-LatchBlock::StableEntry& LatchBlock::Stable(uint32_t lease) const {
-	if (auto* entry = FindStable(lease)) return *entry;
+LatchBlock::StableEntry LatchBlock::Stable(uint32_t lease) const {
+	if (const auto entry = FindStable(lease)) return entry;
 	std::scoped_lock lock(m_mutex);
 	return MakeStable(lease);
 }
 
-LatchBlock::StableEntry& LatchBlock::MakeStable(uint32_t lease) const {
+LatchBlock::StableEntry LatchBlock::MakeStable(uint32_t lease) const {
 	if (lease >= kMaxStableLeases)
 		throw std::out_of_range("Latch block '" + m_name + "': stable run lease " + std::to_string(lease) + " is past the runtime's slots");
 	auto& slot = m_stableChunks[lease / kStableChunk];
@@ -497,16 +560,19 @@ LatchBlock::StableEntry& LatchBlock::MakeStable(uint32_t lease) const {
 		chunk = new StableChunk();
 		slot.store(chunk, std::memory_order_release);
 	}
-	auto& entry = (*chunk)[lease % kStableChunk];
-	if (!entry.made.load(std::memory_order_relaxed)) {
+	const StableEntry entry{chunk, lease % kStableChunk};
+	auto& hot = entry.Hot();
+	if (!hot.made.load(std::memory_order_relaxed)) {
+		auto& cold = entry.Cold();
 		if (IsHostOnly(lease)) {
 			// Plain zeroed host memory, freed with the block (no buffer: the destructor knows it by that).
-			entry.region = Region{nullptr, 0, 0, new std::byte[m_stride]{}, m_stride};
+			cold.region = Region{nullptr, 0, 0, new std::byte[m_stride]{}, m_stride};
 		} else {
-			entry.region = m_arena->AllocatePinned(m_stride);
+			cold.region = m_arena->AllocatePinned(m_stride);
 		}
-		entry.high = 0;
-		entry.made.store(true, std::memory_order_release);
+		hot.mapped = cold.region.mapped;
+		hot.size = cold.region.size;
+		hot.made.store(true, std::memory_order_release);
 	}
 	return entry;
 }
@@ -515,7 +581,7 @@ LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 	// A dedicated block has one region, which every run names.
 	if (m_buffer) return Region{m_buffer.get(), m_srvIndex, 0, m_mapped, m_stride};
 	if (run.Stable()) {
-		const auto region = Stable(run.lease).region;
+		const auto region = Stable(run.lease).Cold().region;
 		// A host-only run's region has no view: a recording that binds it reads view 0 at an offset of host memory.
 		if (!region.buffer) {
 			static std::atomic<uint32_t> reports{0};
@@ -553,10 +619,13 @@ std::span<std::byte> LatchBlock::Bytes(const RunRef& run, uint32_t offset, uint3
 		return {region.mapped + offset, size};
 	}
 	// No lock: the lease's writer is the only thread that changes its entry (see the class comment).
-	auto& entry = Stable(run.lease);
-	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.region, offset, size, "Bytes");
-	MarkWritten(entry, run.lease, offset + size);
-	return {entry.region.mapped + offset, size};
+	Owners released;
+	const auto entry = Stable(run.lease);
+	auto& state = Lease(run.lease);
+	Refresh(entry, run.lease, state, released);
+	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.Cold().region, offset, size, "Bytes");
+	MarkWritten(entry, state, offset + size);
+	return {entry.Hot().mapped + offset, size};
 }
 
 void LatchBlock::Zero(const RunRef& run) const {
@@ -566,11 +635,12 @@ void LatchBlock::Zero(const RunRef& run) const {
 		std::memset(region.mapped, 0, region.size);
 		return;
 	}
+	// The entry stays on the live list with nothing written. The walks skip it.
 	Owners released;
-	auto& entry = Stable(run.lease);
-	const bool live = entry.high != 0;
+	const auto entry = Stable(run.lease);
+	// Clearing whatever the region holds covers a lazy clear too.
+	entry.Hot().cleared = Lease(run.lease).clearStamp;
 	ClearStable(entry, run.lease, "Zero", released);
-	if (live) ForgetLive(run.lease);
 }
 
 void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::byte> bytes, std::shared_ptr<const void> owner) const {
@@ -591,28 +661,40 @@ void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::
 	}
 	// No lock: the lease's writer is the only thread that changes its entry (see the class comment). A recorder on another thread
 	// may make the entry at the same time, and Stable takes the block's lock for that.
-	std::shared_ptr<const void> released;
-	auto& entry = Stable(run.lease);
-	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.region, offset, static_cast<uint32_t>(bytes.size()), "Write");
-	std::memcpy(entry.region.mapped + offset, bytes.data(), bytes.size());
-	MarkWritten(entry, run.lease, offset + static_cast<uint32_t>(bytes.size()));
+	// Owners let go here are dropped on return.
+	Owners released;
+	const auto entry = Stable(run.lease);
+	auto& state = Lease(run.lease);
+	Refresh(entry, run.lease, state, released);
+	auto& hot = entry.Hot();
+	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.Cold().region, offset, static_cast<uint32_t>(bytes.size()), "Write");
+	std::memcpy(hot.mapped + offset, bytes.data(), bytes.size());
+	MarkWritten(entry, state, offset + static_cast<uint32_t>(bytes.size()));
+	if (!owner && !hot.owned) return;
 	// The values at this offset are this write's now: an owner an earlier write named there is no longer read.
-	auto& owners = entry.owners;
+	auto& owners = entry.Cold().owners;
+	const bool named = static_cast<bool>(owner);
 	const auto found = std::find_if(owners.begin(), owners.end(), [&](const auto& held) { return held.first == offset; });
 	if (found != owners.end()) {
-		released = std::move(found->second);
+		released.push_back(std::move(found->second));
 		if (owner) found->second = std::move(owner);
 		else owners.erase(found);
 	} else if (owner) {
 		owners.emplace_back(offset, std::move(owner));
 	}
+	hot.owned = !owners.empty();
+	if (named) state.mayOwn = true;
 }
 
 uint64_t LatchBlock::Clears(const RunRef& run) const {
 	if (m_buffer || !run.Stable()) return 0;
 	// The run's own writer asks, so no walk changes it meanwhile.
-	const auto* entry = FindStable(run.lease);
-	return entry ? entry->clears : 0;
+	const auto entry = FindStable(run.lease);
+	if (!entry) return 0;
+	const auto& hot = entry.Hot();
+	// A lazy clear of a host-only run counts once the entry held bytes. Its next write makes it real.
+	const bool pending = hot.cleared != Lease(run.lease).clearStamp && (hot.high || hot.owned);
+	return hot.clears + (pending ? 1u : 0u);
 }
 
 } // namespace org

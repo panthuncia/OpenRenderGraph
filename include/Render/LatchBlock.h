@@ -140,7 +140,9 @@ public:
 	bool Dedicated() const noexcept { return static_cast<bool>(m_buffer); }
 	// Clears the pinned region of the stable run at lease index `lease` in every arena block, whatever its policy, and lets go of
 	// their owners. For a staging run before a frame's values are gathered, and for a live epoch's kept copy before it is reused.
-	// The GPU must be done with the lease's last run.
+	// The GPU must be done with the lease's last run. A host-only run (MarkHostOnlyRun) whose regions hold no owners is cleared
+	// lazily: the call costs the same however many blocks were written. Each region then reads as zeros, and is cleared when it is
+	// next written.
 	static void ZeroStableRun(uint32_t lease);
 	// Clears the pinned region of the stable run at lease index `lease` in every arena block whose policy is Zero, and lets go of
 	// their owners. Keep blocks are left as they are. A host calls it before each submission of a published copy, before the
@@ -148,9 +150,9 @@ public:
 	static void ResetStableRun(uint32_t lease);
 	// Makes the pinned regions of the stable run at lease index `to` a copy of those at `from`, in every arena block, whatever its
 	// policy. The bytes written at `from` are copied, and the rest of `to` is cleared, so `to` reads exactly what was written for
-	// `from`. `from`'s owners become `to`'s too. For a host that gathers a run's values in a staging run before it takes the run
-	// (GraphHost::EpochStagingRun): it runs inside the copy's beforeSubmit, after the host's ResetStableRun. The GPU must be done
-	// with `to`'s last run.
+	// `from`. `from`'s owners move to `to`: nothing may use `from` again until it is next cleared. For a host that gathers a run's
+	// values in a staging run before it takes the run (GraphHost::EpochStagingRun): it runs inside the copy's beforeSubmit, after
+	// the host's ResetStableRun. The GPU must be done with `to`'s last run.
 	static void CopyStableRun(uint32_t from, uint32_t to);
 	// The stable run at lease index `lease` is only ever written and read by the host (a staging run, GraphHost::EpochStagingRun): its
 	// regions are plain cached host memory, not the arena's GPU-visible memory, so reading them back (CopyStableRun) is cheap. Such a
@@ -212,17 +214,55 @@ private:
 		Region region;
 	};
 	using Owners = std::vector<std::shared_ptr<const void>>;
-	// A stable run's region and what the host knows of it, by lease index.
-	struct StableEntry {
-		// Set once the region is made (under m_mutex). The region never changes after.
-		std::atomic<bool> made{false};
-		Region region;
-		// The rest belongs to the lease's writer.
+	static constexpr uint32_t kStableChunk = 64;
+	// What a write or a walk reads of a stable run's region. 32 bytes, so two share a cache line and a chunk's hot parts are packed
+	// together. Besides `made`, only the lease's writer uses it.
+	struct alignas(32) StableHot {
+		std::byte* mapped = nullptr;  // the region's bytes, set when it is made
+		uint32_t size = 0;
 		// How many bytes from the region's start may be non-zero. Raised by Write, Bytes and CopyStableRun. Reset by the clears.
 		uint32_t high = 0;
-		uint64_t clears = 0;  // Clears
+		// The block is on the lease's live list while this matches the lease's list stamp.
+		uint32_t listed = 0;
+		// The lease's clear stamp when the bytes were last cleared or written. Behind it, the entry reads as zeros.
+		uint32_t cleared = 0;
+		uint32_t clears = 0;  // Clears
+		// Set once the region is made (under m_mutex). The region never changes after.
+		std::atomic<bool> made{false};
+		bool owned = false;  // owners is not empty
+	};
+	static_assert(sizeof(StableHot) == 32);
+	// The rest of a stable run's entry: what only locating, the write check and owners use.
+	struct StableCold {
+		Region region;  // set when it is made, and never changed after
 		std::vector<std::pair<uint32_t, std::shared_ptr<const void>>> owners;  // by the offset of the write that named them
 	};
+	// Stable entries of 64 lease indices. Chunks are made on first use and never move, so an entry is found without a lock.
+	struct StableChunk {
+		std::array<StableHot, kStableChunk> hot;
+		std::array<StableCold, kStableChunk> cold;
+	};
+	// A stable run's entry: its chunk and its place there. Empty when the region was not made.
+	struct StableEntry {
+		StableChunk* chunk = nullptr;
+		uint32_t index = 0;
+		explicit operator bool() const noexcept { return chunk != nullptr; }
+		StableHot& Hot() const noexcept { return chunk->hot[index]; }
+		StableCold& Cold() const noexcept { return chunk->cold[index]; }
+	};
+	// A block on a stable lease's live list: the chunk that holds its entry there, and the block's slot in the registry of live
+	// blocks. Valid while the slot keeps this generation.
+	struct LiveRef {
+		const LatchBlock* block = nullptr;
+		StableChunk* chunk = nullptr;
+		uint32_t slot = 0;
+		uint32_t generation = 0;
+	};
+	// What the host knows of a stable lease index. Defined in LatchBlock.cpp.
+	struct LeaseState;
+	static LeaseState& Lease(uint32_t lease);
+	// Under the registry's lock: whether the listed block is still the one alive in its slot.
+	static bool Alive(const LiveRef& ref);
 
 	std::string m_name;
 	uint32_t m_stride = 0;
@@ -234,23 +274,20 @@ private:
 	// Taken to make a region and its chunk, which a writer and a recorder on another thread may do at once. Writes take no lock.
 	mutable std::mutex m_mutex;
 	mutable std::vector<RunEntry> m_runs;       // by lease index: the leased run that last asked
-	// Stable entries by lease index, pinned for the block's life, in chunks that are made on first use and never move, so an
-	// entry is found without the lock.
-	static constexpr uint32_t kStableChunk = 64;
-	using StableChunk = std::array<StableEntry, kStableChunk>;
+	// Stable entries by lease index, pinned for the block's life.
 	mutable std::array<std::atomic<StableChunk*>, kMaxStableLeases / kStableChunk> m_stableChunks{};
-	// The stable run's entry at lease index `lease` if its region was made, else null. Any thread, no lock.
-	StableEntry* FindStable(uint32_t lease) const noexcept;
+	// The stable run's entry at lease index `lease` if its region was made, else empty. Any thread, no lock.
+	StableEntry FindStable(uint32_t lease) const noexcept;
 	// The stable run's entry at lease index `lease`, its region made (zeroed) if needed. Takes m_mutex only to make it.
-	StableEntry& Stable(uint32_t lease) const;
+	StableEntry Stable(uint32_t lease) const;
 	// Under m_mutex.
-	StableEntry& MakeStable(uint32_t lease) const;
+	StableEntry MakeStable(uint32_t lease) const;
 	// Raises the stable entry's written mark to `end`, listing the block live at the lease. The lease's writer.
-	void MarkWritten(StableEntry& entry, uint32_t lease, uint32_t end) const;
-	// Takes the block off the lease's live list. The lease's writer.
-	void ForgetLive(uint32_t lease) const;
+	void MarkWritten(const StableEntry& entry, LeaseState& state, uint32_t end) const;
+	// Clears an entry of a host-only lease that a lazy ZeroStableRun left behind, before its first write. The lease's writer.
+	void Refresh(const StableEntry& entry, uint32_t lease, const LeaseState& state, Owners& released) const;
 	// Clears the stable entry's written bytes and moves its owners to `released`. The lease's writer.
-	void ClearStable(StableEntry& entry, uint32_t lease, const char* what, Owners& released) const;
+	void ClearStable(const StableEntry& entry, uint32_t lease, const char* what, Owners& released) const;
 	// ORG_LATCH_WRITE_CHECK: asks the probe before a host write into the stable run's region at lease (see SetStableRunProbe).
 	void CheckStableWrite(uint32_t lease, const Region& region, uint32_t offset, uint32_t bytes, const char* what) const;
 	// A dedicated block's buffer.
