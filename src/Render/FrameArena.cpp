@@ -39,6 +39,7 @@ struct FrameArena::Chunk {
 	bool pinned = false;    // pinned regions, or an oversize one
 	bool oversize = false;  // one oversize region, at offset 0
 	OversizeMemory memory = OversizeMemory::Arena;  // an oversize chunk's memory
+	uint64_t lastTaken = 0;  // m_takes when a region last went into the chunk, so Trim keeps the recently used empty ones
 
 	~Chunk() {
 		if (buffer && mapped) buffer->GetAPIResource().Unmap(0, capacity);
@@ -94,6 +95,7 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	if (!mapped) throw std::runtime_error("A frame arena chunk could not be mapped");
 	chunk->mapped = static_cast<std::byte*>(mapped);
 	chunk->srvIndex = chunk->buffer->GetSRVInfo(0).slot.index;
+	chunk->lastTaken = ++m_takes;
 	m_stats.chunks += 1;
 	m_stats.chunkBytes += chunk->capacity;
 	if (chunk->oversize) m_stats.oversizeChunks += 1;
@@ -129,6 +131,7 @@ FrameArena::Region FrameArena::TakeLocked(bool pinned, uint32_t bytes, Chunk** t
 		current = best ? best : MakeChunkLocked(bytes, pinned ? Kind::Pinned : Kind::Run);
 	}
 	Chunk& chunk = *current;
+	chunk.lastTaken = ++m_takes;
 	Region region;
 	region.buffer = chunk.buffer.get();
 	region.srvIndex = chunk.srvIndex;
@@ -268,6 +271,7 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		region.size = size;
 		chunk.used = size;
 		chunk.live = 1;
+		chunk.lastTaken = ++m_takes;
 		m_stats.liveBytes += size;
 		m_stats.liveRegions += 1;
 		m_stats.pinnedBytes += size;
@@ -325,27 +329,39 @@ void FrameArena::Trim() {
 	// Empty chunks are kept by bytes, never by time: per kind (run, pinned, oversize in arena memory, oversize in host memory),
 	// at most as many bytes as the kind has in use, or kKeptFloorBytes when it uses less. The working set can change by that much
 	// without new chunks, and a kind no longer used shrinks to the floor at once. The current chunks always stay, and so does the
-	// first other empty chunk of each kind: the next runs take it at once. What goes is freed through the GPU-done path.
+	// most recently used other empty chunk of each kind: the next runs take it at once. The rest are kept most recently used
+	// first, so a client that takes a large region every frame keeps its chunk, and chunks of sizes no longer asked for go before
+	// it. What goes is freed through the GPU-done path.
 	constexpr uint64_t kKeptFloorBytes[4] = {4ull << 20, 4ull << 20, 64ull << 20, 64ull << 20};
 	const auto kindOf = [](const Chunk& chunk) -> size_t {
 		return chunk.oversize ? (chunk.memory == OversizeMemory::Host ? 3 : 2) : chunk.pinned ? 1 : 0;
 	};
 	uint64_t inUse[4] = {};
-	for (const auto& chunk : m_chunks)
+	std::vector<Chunk*> empty;
+	for (const auto& chunk : m_chunks) {
 		if (chunk->live != 0) inUse[kindOf(*chunk)] += chunk->capacity;
+		else if (chunk.get() != m_current && chunk.get() != m_currentPinned) empty.push_back(chunk.get());
+	}
+	std::sort(empty.begin(), empty.end(), [](const Chunk* a, const Chunk* b) { return a->lastTaken > b->lastTaken; });
 	uint64_t kept[4] = {};
 	bool spareKept[4] = {false, false, false, false};
-	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {
-		if (chunk->live != 0 || chunk.get() == m_current || chunk.get() == m_currentPinned) return false;
+	std::vector<Chunk*> freed;
+	for (Chunk* chunk : empty) {
 		const size_t kind = kindOf(*chunk);
 		if (auto& spare = spareKept[kind]; !spare) {
 			spare = true;
-			return false;
+			continue;
 		}
 		if (kept[kind] + chunk->capacity <= (std::max)(inUse[kind], kKeptFloorBytes[kind])) {
 			kept[kind] += chunk->capacity;
-			return false;
+			continue;
 		}
+		freed.push_back(chunk);
+	}
+	if (freed.empty()) return;
+	std::sort(freed.begin(), freed.end());
+	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {
+		if (!std::binary_search(freed.begin(), freed.end(), chunk.get())) return false;
 		m_stats.chunks -= 1;
 		m_stats.chunkBytes -= chunk->capacity;
 		if (chunk->oversize) m_stats.oversizeChunks -= 1;

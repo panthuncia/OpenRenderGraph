@@ -121,7 +121,7 @@ public:
 	bool Retired(const RunRef& run) const noexcept;
 
 	// Frees empty chunks past what the arena keeps: per kind, one spare and empty bytes up to what the kind has in use (or a small
-	// floor). The host calls it once a frame.
+	// floor), the most recently used first. The host calls it once a frame.
 	void Trim();
 
 	Stats TakeStats();
@@ -166,6 +166,7 @@ private:
 	runtime::PointReached m_reached;
 	runtime::AssignmentGate m_gate;
 	Stats m_stats{};
+	uint64_t m_takes = 0;  // counts regions put into chunks, for Chunk::lastTaken
 };
 
 } // namespace org
