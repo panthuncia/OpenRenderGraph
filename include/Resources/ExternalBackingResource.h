@@ -37,8 +37,8 @@ public:
     void EnsureVirtualDescriptorSlotsAllocated() override;
 
     // Relocation (relocation::Service). Switches to a new backing of the same size, as PixelBuffer::AdoptRelocatedBacking
-    // does. The generation moves, so persistent executables see a new RotationKey. On success `next` holds the old backing
-    // (or stays null when it was null). False when nothing changed.
+    // does. The generation moves, so persistent executables see a new RotationKey. On success `next` holds the old
+    // backing. False when nothing changed.
     bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration);
     // Gives up the backing, for a resource used only to carry a new backing through the relocation batch. The resource has
     // no backing afterwards.

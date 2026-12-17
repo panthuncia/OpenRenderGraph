@@ -1,7 +1,7 @@
 // Persistent execution, frame preparation: installing passes into the program, polling declarations, resolver groups and
 // backings, and preparing the frame's invocations and dynamic segments. See RenderGraphPersistentState.h.
 #include "RenderGraphPersistentState.h"
-#include "Resources/Relocation.h"
+#include <format>
 
 namespace org {
 
@@ -774,7 +774,7 @@ struct PreparationLaps {
 		const auto now = Clock::now();
 		const double ms = std::chrono::duration<double, std::milli>(now - last).count();
 		last = now;
-		if (ms >= 0.1) phases += fmt::format("{}{} {:.2f}", phases.empty() ? "" : ", ", name, ms);
+		if (ms >= 0.1) phases += std::format("{}{} {:.2f}", phases.empty() ? "" : ", ", name, ms);
 		if (UpdateProfileOn()) UpdateProfileAdd("prepare", name, ms * 1000.0);
 	}
 	void Pass(double ms, const std::string& name) {
@@ -790,7 +790,7 @@ void PreparationLap(const char* name) {
 }
 }  // namespace
 
-void RenderGraph::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex, const IHostExecutionData* hostData, float deltaTime,
+void RenderGraph::Impl::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex, const IHostExecutionData* hostData, float deltaTime,
 	const PersistentExecutionOptions& options) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareFrame");
 	PreparationLaps laps;
@@ -821,14 +821,14 @@ void RenderGraph::PreparePersistentFrame(rhi::Device device, uint32_t frameIndex
 	const double total = std::chrono::duration<double, std::milli>(PreparationLaps::Clock::now() - laps.begin).count();
 	if (state.frameNumber <= 2 || total > 3.0) {
 		std::string passes;
-		for (const auto& [ms, name] : laps.passes) passes += fmt::format("{}{} {:.2f}", passes.empty() ? "" : ", ", name, ms);
+		for (const auto& [ms, name] : laps.passes) passes += std::format("{}{} {:.2f}", passes.empty() ? "" : ", ", name, ms);
 		spdlog::info("Persistent preparation timing: epoch {} preparation {} total {:.2f} ms: {}; slowest passes: {}", m_passEpochFilter,
 			state.frameNumber, total, laps.phases, passes.empty() ? "none" : passes);
 	}
 }
 
 void RenderGraph::ReleaseAliasPlacements() {
-	if (m_compilerState && m_compilerState->persistent) m_compilerState->persistent->ReleaseAliasPlacements();
+	if (m_impl->m_compilerState && m_impl->m_compilerState->persistent) m_impl->m_compilerState->persistent->ReleaseAliasPlacements();
 }
 
 bool RenderGraph::DeclaredVersions::Declares(const void* key) const noexcept {
@@ -845,7 +845,7 @@ bool RenderGraph::DeclaredVersions::DeclaresOtherSlices(const void* key, uint32_
 	return false;
 }
 
-void RenderGraph::PublishDeclaredVersions() {
+void RenderGraph::Impl::PublishDeclaredVersions() {
 	auto& state = *m_compilerState->persistent;
 	if (!state.declaredVersionsChanged) return;
 	state.declaredVersionsChanged = false;
@@ -865,10 +865,10 @@ void RenderGraph::PublishDeclaredVersions() {
 }
 
 void RenderGraph::FreezeAliasedBindings() {
-	if (m_compilerState && m_compilerState->persistent) m_compilerState->persistent->freezeAliased.store(true, std::memory_order_release);
+	if (m_impl->m_compilerState && m_impl->m_compilerState->persistent) m_impl->m_compilerState->persistent->freezeAliased.store(true, std::memory_order_release);
 }
 
-void RenderGraph::PrepareFirstPersistentBuild() {
+void RenderGraph::Impl::PrepareFirstPersistentBuild() {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareFirstBuild");
 	if (m_compilerState->frameProductionStopped) throw std::logic_error("Frame production has stopped");
 	if (!m_taskService) throw std::logic_error("Persistent execution requires a task service");
@@ -888,7 +888,7 @@ void RenderGraph::PrepareFirstPersistentBuild() {
 	PublishDeclaredVersions();
 }
 
-void RenderGraph::PlaceDeferredAliasesNow() {
+void RenderGraph::Impl::PlaceDeferredAliasesNow() {
 	if (!m_compilerState || m_compilerState->frameProductionStopped) return;
 	if (!m_compilerState->persistent || !m_compilerState->persistent->aliasPlacementDeferred) return;
 	// The services the first preparation would make current: the placement re-materializes resources and rebinds their views.
@@ -896,7 +896,7 @@ void RenderGraph::PlaceDeferredAliasesNow() {
 	PlaceDeferredPersistentAliases();
 }
 
-bool RenderGraph::PlaceDeferredAliasesAtBuild(std::string* why) {
+bool RenderGraph::Impl::PlaceDeferredAliasesAtBuild(std::string* why) {
 	if (!m_compilerState || m_compilerState->frameProductionStopped) {
 		if (why) *why = "frame production stopped";
 		return false;
@@ -906,7 +906,6 @@ bool RenderGraph::PlaceDeferredAliasesAtBuild(std::string* why) {
 	// As the attach's (PlaceDeferredAliasesNow), on the building thread, which owns the graph alone.
 	org::runtime::ScopedActiveGraphServices activeServices(m_uploadService.get(), m_descriptorService.get());
 	state.placingAtBuild = true;
-	state.atBuildOwnPools = false;
 	state.atBuildRefusal.clear();
 	struct Reset {
 		bool& flag;
@@ -919,92 +918,7 @@ bool RenderGraph::PlaceDeferredAliasesAtBuild(std::string* why) {
 	return false;
 }
 
-bool RenderGraph::PublishPlacementSummaryAtBuild() {
-	if (!m_compilerState || m_compilerState->frameProductionStopped || !m_compilerState->persistent) return false;
-	auto& state = *m_compilerState->persistent;
-	if (!state.aliasPlacementDeferred || state.framePlacementTaken) return false;
-	org::runtime::ScopedActiveGraphServices activeServices(m_uploadService.get(), m_descriptorService.get());
-	const auto live = state.program.Select();
-	if (!live) return false;
-	// The plan's gather only: nothing is placed, and the placement stays deferred (PlaceDeferredAliasesAtBuild places).
-	auto edit = state.program.BeginEdit();
-	state.summaryOnly = true;
-	struct Reset {
-		bool& flag;
-		~Reset() { flag = false; }
-	} reset{state.summaryOnly};
-	(void)PlanPersistentAliasPlacement(edit, *live);
-	return true;
-}
-
-bool RenderGraph::PlaceAgainAtBuild(std::string* why) {
-	if (!m_compilerState || !m_compilerState->persistent) return PlaceDeferredAliasesAtBuild(why);
-	auto& state = *m_compilerState->persistent;
-	// Left for its attach: it tries again, by the same rules.
-	if (state.aliasPlacementDeferred) return PlaceDeferredAliasesAtBuild(why);
-	// Placed: only a version that leaves its placements where they are is taken. A new plan would treat what this graph adopted
-	// from the running graphs as its own and could move it under them (a resize moved the running Visibility graph's 'CLod RT
-	// CLAS build arena' that way). Otherwise it places again at its first preparation, as before.
-	std::string reason;
-	if (TakeFramePlacementInPlace(&reason, true)) return true;
-	if (why) *why = (reason.empty() ? std::string("the version cannot be taken") : reason) + "; it places again at its first preparation";
-	return false;
-}
-
-std::shared_ptr<const FramePlacementVersion> RenderGraph::PersistentFramePlacement() const {
-	if (!m_compilerState || !m_compilerState->persistent || !m_compilerState->persistent->framePlacementTaken) return nullptr;
-	return m_compilerState->persistent->framePlacement;
-}
-
-bool RenderGraph::TakeFramePlacementInPlace(std::string* why, bool atBuild) {
-	if (!m_compilerState || !m_compilerState->persistent || !m_framePlacementSource) return false;
-	auto& state = *m_compilerState->persistent;
-	if (!state.framePlacementTaken || !state.framePlacement) return false;
-	const auto next = m_framePlacementSource();
-	if (!next || next == state.framePlacement || !next->HasEpoch(m_passEpochFilter)) return false;
-	const auto refuse = [&](Resource* concrete, const char* reason) {
-		if (why) *why = std::string(reason) + " ('" + concrete->GetName() + "')";
-		return false;
-	};
-	size_t kept = 0;
-	// At the build (a staged set's graph that has run nothing): a resource the newer version shows shared with another epoch now (or
-	// no longer) changes only who gives its placement back, as a plan would: a shared one is the frame placement's, not this graph's.
-	std::vector<Resource*> nowShared, nowOwn;
-	for (const auto& [concrete, record] : state.aliasPlaced) {
-		const auto* entry = next->FindObject(concrete->GetGlobalResourceID() + 1);
-		if (!FramePlacementVersion::IsBlockPoolID(record.poolID)) {
-			// In this graph's own pools. A version that places it should be taken by a plan, which moves it there.
-			if (entry && entry->placed) return refuse(concrete, "a resource of its own pools is placed by the version");
-			continue;
-		}
-		if (!entry || !entry->placed) return refuse(concrete, "the version does not place a resource it placed");
-		const auto heap = next->PeekBlock(entry->block);
-		if (!heap || heap.get() != record.heap || entry->offset != record.offset || entry->size != record.sizeBytes)
-			return refuse(concrete, heap ? "the version moves a resource it placed" : "the version's block has no heap yet");
-		// Its contents come from an earlier epoch (or across runs) exactly as before, so its bindings enter it the same way.
-		const bool firstInFrame = !entry->uses.empty() && entry->uses.front().epoch == m_passEpochFilter;
-		if ((!firstInFrame || entry->acrossRuns) != record.continues) return refuse(concrete, "its contents flow changed");
-		// This graph's own placement exactly when no other epoch uses it, so its end gives back the same ones.
-		if (entry->MultiEpoch() == state.aliasPlacementOwners.contains(concrete)) {
-			if (!atBuild) return refuse(concrete, "its epochs changed");
-			(entry->MultiEpoch() ? nowShared : nowOwn).push_back(concrete);
-		}
-		++kept;
-	}
-	for (auto* concrete : nowShared) state.aliasPlacementOwners.erase(concrete);
-	for (auto* concrete : nowOwn)
-		if (auto* backed = dynamic_cast<BackedResource*>(concrete))
-			state.aliasPlacementOwners[concrete] = {concrete->weak_from_this(), backed->GetBackingGeneration()};
-	const auto previous = state.framePlacement->Id();
-	state.framePlacement = next;
-	++state.placementSerial;
-	m_framePlacementVersion.store(next->Id(), std::memory_order_release);
-	spdlog::info("Persistent alias placement: epoch {} takes frame placement {} as it is (from {}; its {} frame placements stay): frame={}",
-		m_passEpochFilter, next->Id(), previous, kept, state.frameNumber);
-	return true;
-}
-
-void RenderGraph::PlaceDeferredPersistentAliases() {
+void RenderGraph::Impl::PlaceDeferredPersistentAliases() {
 	auto& compiler = *m_compilerState;
 	if (!compiler.persistent || !compiler.persistent->aliasPlacementDeferred) return;
 	BT_ZONE_SCOPE("ORG.Persistent.DeferredAliasPlacement");
@@ -1032,7 +946,7 @@ void RenderGraph::PlaceDeferredPersistentAliases() {
 }
 
 // The first preparation's: the passes are lowered and the first publication is built inline.
-void RenderGraph::BootstrapPersistentGraph() {
+void RenderGraph::Impl::BootstrapPersistentGraph() {
 	BT_ZONE_SCOPE("ORG.Persistent.Bootstrap");
 	auto& compiler = *m_compilerState;
 	{
@@ -1049,7 +963,6 @@ void RenderGraph::BootstrapPersistentGraph() {
 					basic_telemetry::AddCounter("ORG.Ownership.RetirementRejected");
 			}, m_runtime->Sequencer());
 		state.admission->SetExternalHomeStates(m_persistentExternalHomeStates);
-		state.admission->SetHostHeldRuns(!m_externalPersistentEpochs.empty());
 		state.ensureRepresentations = [this](Resource& resource) { EnsurePersistentRepresentations(resource); };
 		state.deferAliasPlacement = m_deferFirstAliasPlacement;
 		// Tickets record their uploads on the graphics queue, or on the queue that first uses them (RecordTakenUploads).
@@ -1092,6 +1005,8 @@ void RenderGraph::BootstrapPersistentGraph() {
 		const auto primaryBackend = m_backendDevices.empty() ? rhi::Backend::Null : m_backendDevices.front().backend;
 		auto edit = state.program.BeginEdit();
 		edit.SetQueues(RegistryQueues(m_queueRegistry, m_runtime->Backend()));
+		edit.SetShuffleSeed(org::runtime::GetOpenRenderGraphSettings().passShuffleSeed);
+		edit.SetOrderByLevel(org::runtime::GetOpenRenderGraphSettings().passOrder == org::runtime::PassOrder::ByLevel);
 		edit.SetEpochOrder(m_persistentEpochOrder);
 		for (uint32_t mainIndex = 0; mainIndex < state.mainPasses.size(); ++mainIndex) {
 			auto& main = state.mainPasses[mainIndex];
@@ -1104,9 +1019,9 @@ void RenderGraph::BootstrapPersistentGraph() {
 					auto* dynamic = dynamic_cast<IDynamicDeclaredResources*>(value.pass.get());
 					if (dynamic && dynamic->DeclaredResourcesChanged() && !dynamic->DeclarationsProvidedByImmediateCommands())
 						RedeclarePass(value, any.type);
-					auto lowered = lowering::LowerPass(*this, _registry, m_queueRegistry, primaryBackend, value, any.type);
+					auto lowered = lowering::LowerPass(m_graph, _registry, m_queueRegistry, primaryBackend, value, any.type);
 					UseRebindSlots(main, lowered, dynamic);
-					InstallMainPass(*this, state, edit, main, std::move(lowered), mainIndex, false);
+					InstallMainPass(m_graph, state, edit, main, std::move(lowered), mainIndex, false);
 				}
 			}, any.pass);
 		}
@@ -1129,9 +1044,6 @@ void RenderGraph::BootstrapPersistentGraph() {
 		if (!ready || !state.program.Install(edit, ready)) throw std::runtime_error("Persistent graph bootstrap failed to build");
 		++state.structuralBuilds;
 		basic_telemetry::AddCounter("ORG.Persistent.StructuralBuilds");
-		// The transients it binds, for the other epochs' plans: a set's graphs are all built before any of them places (a deferred
-		// placement), so the first to place already knows what the others share with it.
-		SyncEpochUses(state, m_passEpochFilter);
 		size_t unbound = 0; std::string unboundNames;
 		for (const auto& entry : state.entries) {
 			if (!entry.resource || entry.versioned || entry.isBound) continue;
@@ -1192,7 +1104,7 @@ void RenderGraph::BootstrapPersistentGraph() {
 // So once a preparation binds a newer version, each such declaration moves to it here, as a redeclaration would. Its uses lower to
 // the same slot, so the installed executable stays. The pass's use layout names resources by ID only, so it stays too.
 // Frames in flight keep what they run: their bindings own the versions they bind (BindVersion).
-void RenderGraph::ReleaseReplacedVersionDeclarations() {
+void RenderGraph::Impl::ReleaseReplacedVersionDeclarations() {
 	auto& state = *m_compilerState->persistent;
 	// A cheap test first: has any versioned slot's current version changed since the last sweep?
 	bool changed = std::exchange(state.versionSweepRetry, false);
@@ -1256,7 +1168,7 @@ void RenderGraph::ReleaseReplacedVersionDeclarations() {
 				const auto move = [&](ResourceHandleAndRange& use) {
 					if (use.resource.IsEphemeral()) return;
 					if (const auto found = moves.find(use.resource.GetGlobalResourceID()); found != moves.end())
-						use.resource = RequestResourceHandle(found->second);
+						use.resource = m_graph.RequestResourceHandle(found->second);
 				};
 				for (auto& requirement : resources.staticResourceRequirements) move(requirement.resourceHandleAndRange);
 				for (auto& requirement : resources.frameResourceRequirements) move(requirement.resourceHandleAndRange);
@@ -1306,7 +1218,7 @@ void RenderGraph::ReleaseReplacedVersionDeclarations() {
 }
 
 // Steps 1-2 of a preparation: the passes' declarations, group memberships and backings, and the edits they make.
-void RenderGraph::BindPersistentFrame(bool bootstrap) {
+void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
 	const auto primaryBackend = m_backendDevices.empty() ? rhi::Backend::Null : m_backendDevices.front().backend;
@@ -1332,19 +1244,10 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 		PreparationLap("structural build and replaced versions");
 		// Alias re-placement when the packing strategy changed since the latest plan (plans run only on structural builds).
 		const bool packingChanged = m_getAutoAliasPackingStrategy && m_getAutoAliasPackingStrategy() != state.aliasPackingStrategy;
-		// Alias re-placement when the host published a new frame placement since this graph's plan took one.
-		bool framePlacementChanged = m_framePlacementProbe && state.framePlacementTaken
-			&& m_framePlacementProbe() != (state.framePlacement ? state.framePlacement->Id() : 0);
-		// A re-placement prepared on a worker for this version installs here: no plan, no build on this thread.
-		if (framePlacementChanged && !state.pending) {
-			PreparationLap("before the prepared re-placement");
-			if (InstallPreparedReplacement()) framePlacementChanged = false;
-			PreparationLap("prepared re-placement");
-		}
-		// A version that leaves this graph's placements where they are is taken as it is: no plan, no build.
-		if (framePlacementChanged && !state.pending && TakeFramePlacementInPlace()) framePlacementChanged = false;
-		// A resource several epochs share that this graph bound at another graph's placement, moved by that graph since (its
-		// re-placement for a newer version): this graph's executable must admit the new backing, which only a structural edit does.
+		// Alias re-placement when the frame placement was turned off. A new layout builds a new graph instead.
+		const bool framePlacementOff = state.framePlacement && !(m_framePlacementEnabled && m_framePlacementEnabled());
+		// A resource several epochs share that this graph bound at another graph's placement, moved by that graph since:
+		// this graph's executable must admit the new backing, which only a structural edit does.
 		bool adoptedMoved = false;
 		for (const auto& [concrete, adopted] : state.adoptedBackings) {
 			const auto resource = adopted.resource.lock();
@@ -1352,34 +1255,6 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			if (backed && backed->GetBackingGeneration() != adopted.generation) {
 				adoptedMoved = true;
 				break;
-			}
-		}
-		// A graph of another epoch declared one of this graph's transients since its plan (a graph built later binds it too). If
-		// this graph placed it in its own pools, it moves out: those pools see only this graph's uses. Or another graph took one of
-		// this graph's placements (gave it a backing of its own): this graph binds that backing instead, which only a structural
-		// edit admits.
-		bool ownPoolShared = false;
-		if (const auto taken = AliasPlacementTakenSerial(); taken != state.placementTakenSerialAtPlan) {
-			bool ownTaken = false;
-			for (const auto& [concrete, owner] : state.aliasPlacementOwners) {
-				const auto resource = owner.resource.lock();
-				const auto* backed = resource ? dynamic_cast<const BackedResource*>(resource.get()) : nullptr;
-				if (backed && backed->GetBackingGeneration() != owner.generation) {
-					ownTaken = true;
-					break;
-				}
-			}
-			if (ownTaken) adoptedMoved = true;
-			else state.placementTakenSerialAtPlan = taken;
-		}
-		if (!state.pending && state.framePlacementTaken) {
-			if (const auto serial = CrossEpochUsesSerial(); serial != state.crossEpochSerialAtPlan) {
-				for (const auto& [concrete, record] : state.aliasPlaced)
-					if (!FramePlacementVersion::IsBlockPoolID(record.poolID) && DeclaredByOtherEpoch(concrete, m_passEpochFilter)) {
-						ownPoolShared = true;
-						break;
-					}
-				if (!ownPoolShared) state.crossEpochSerialAtPlan = serial;
 			}
 		}
 		// A texture declared for legacy-barrier interop since the plan (persistent_impl::IsLegacyInterop) that this graph placed: the
@@ -1395,8 +1270,28 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				if (!legacyInteropPlaced) state.legacyInteropSerialAtPlan = serial;
 			}
 		}
+		// A transient this graph placed whose backing another graph changed since: placed again elsewhere (a graph of another epoch
+		// that uses it too), or given memory of its own. This graph's executable admits only the placement it planned, so it plans
+		// again, in a structural edit. A frozen graph keeps the backings it bound (FreezeAliasedBindings).
+		Resource* placementMoved = nullptr;
+		if (!state.freezeAliased.load(std::memory_order_acquire))
+			for (const auto& [concrete, record] : state.aliasPlaced) {
+				if (!record.generation) continue;
+				const auto resource = record.resource.lock();
+				const auto* backed = resource ? dynamic_cast<const BackedResource*>(resource.get()) : nullptr;
+				if (backed && (!backed->IsMaterialized() || backed->GetBackingGeneration() != record.generation)) {
+					placementMoved = concrete;
+					break;
+				}
+			}
+		if (placementMoved && !state.pending) {
+			const auto history = AliasPlacementHistory(placementMoved);
+			spdlog::info("Persistent alias plan: epoch {} plans again, since another graph moved '{}', which it placed (frame {}){}{}",
+				m_passEpochFilter, placementMoved->GetName(), state.frameNumber, history.empty() ? "" : "; its history: ", history);
+		}
+		// A slot whose backing moved to another placement while only binding edits were possible (BindEntryOnly).
 		if (state.placementMovedUnderBinding && !state.pending) adoptedMoved = true;
-		if ((packingChanged || framePlacementChanged || adoptedMoved || ownPoolShared || legacyInteropPlaced) && !state.pending) {
+		if ((packingChanged || framePlacementOff || adoptedMoved || placementMoved || legacyInteropPlaced) && !state.pending) {
 			BT_ZONE_SCOPE("ORG.Persistent.ForcedRealias");
 			const auto forcedBegin = std::chrono::steady_clock::now();
 			auto forced = state.program.BeginEdit();
@@ -1405,50 +1300,36 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			// the planner re-derives them for the new placements.
 			forced.ClearPlacementOrderings();
 			state.aliasEdges.clear();
-			// A packing strategy change re-places every pool in new memory. A new frame placement does not: the candidates it
-			// covers move to its heaps, and the rest stay in the graph's pools and frame arena ranges, which grow or shrink as for
-			// any plan. New pool memory here made a new pool generation at each version, so every other graph placed in the pool
-			// went stale and was built again, and the frame arena took new bytes beside the graph's current ranges.
+			// Only a packing strategy change re-places every pool in new memory. For the other reasons the pools grow or shrink as
+			// for any plan, so other graphs placed in them stay current.
 			state.forceNewAliasHeaps = packingChanged;
-			// The plan takes the host's current version again.
-			if (framePlacementChanged) state.framePlacementTaken = false;
-			if (packingChanged) {
-				auto ready = BuildPersistentStructural(forced);
-				state.forceNewAliasHeaps = false;
-				if (!ready || !state.program.Install(forced, ready)) throw std::runtime_error("Persistent forced alias re-placement failed to install");
-				++state.structuralBuilds;
-				++state.placementSerial;
-			} else {
-				// A new frame placement or a moved shared backing changes placements only: planned against the live publication's
-				// ranks (as the deferred placement), so one validated build instead of a schedule build and a placed one. The
-				// orderings the plan derives follow those ranks, so the live order stays valid under them.
-				state.forceNewAliasHeaps = false;
-				const auto live = state.program.Select();
-				if (live && PlanPersistentAliasPlacement(forced, *live)) {
-					std::atomic_bool cancelled{false};
-					auto ready = forced.Build(compiler.synchronousCompileWorkspace, cancelled);
-					if (!ready || !state.program.Install(forced, ready)) throw std::runtime_error("Persistent forced alias re-placement failed to install");
-					++state.structuralBuilds;
-					++state.placementSerial;
-				}
-			}
+			auto ready = BuildPersistentStructural(forced);
+			state.forceNewAliasHeaps = false;
+			if (!ready || !state.program.Install(forced, ready)) throw std::runtime_error("Persistent forced alias re-placement failed to install");
+			++state.structuralBuilds;
+			++state.placementSerial;
 			PreparationLap("re-placement");
 			spdlog::info("Persistent alias re-placement ({}): frame={} in {:.2f} ms",
-				packingChanged ? "packing strategy changed" : framePlacementChanged ? "new frame placement"
+				packingChanged ? "packing strategy changed" : framePlacementOff ? "frame placement turned off"
 				: adoptedMoved ? "a shared resource another epoch placed moved"
-				: ownPoolShared ? "another epoch's graph now uses a resource in its own pools"
-				: legacyInteropPlaced ? "a texture it placed is used through legacy-barrier interop now" : "forced", state.frameNumber,
+				: legacyInteropPlaced ? "a texture it placed is used through legacy-barrier interop now"
+				: placementMoved ? "another graph moved a resource this graph placed" : "forced", state.frameNumber,
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - forcedBegin).count());
-		} else if (!state.pending && state.framePlacementTaken && m_framePlacementEnabled && m_framePlacementEnabled()) {
+		} else if (!state.pending && m_framePlacementPlanned.load(std::memory_order_acquire) && m_framePlacementEnabled && m_framePlacementEnabled()) {
 			// A versioned candidate whose current version changed since the latest plan (a new extent, a new version). The new
 			// version has a key of its own, so the graph plans again to publish it in its usage summary. It keeps the memory its
 			// maker gave it until a frame placement covers it. The graph's own pools do not change, so their heaps stay. As for
 			// the deferred placement, the plan runs against the live publication and builds only when it changed something.
 			bool versionsMoved = false;
-			for (const auto& entry : state.entries) {
+			for (auto& entry : state.entries) {
 				if (!entry.aliasPlannedVersion || entry.retired || !entry.versioned) continue;
-				const auto current = entry.versioned->SelectVersion(nullptr);
+				const auto current = entry.versioned->SelectVersion(m_resolverCaptureContext.get());
 				if (current && current->number != entry.aliasPlannedVersion) {
+					// The plan goes by the slot's place, which another version of the same size leaves as it is.
+					if (current->resource && AliasBytesOf(*current->resource) == entry.aliasPlannedBytes) {
+						entry.aliasPlannedVersion = current->number;
+						continue;
+					}
 					versionsMoved = true;
 					break;
 				}
@@ -1494,7 +1375,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 					// again, from a fresh declaration, before it is prepared.
 					bool directStale = false;
 					for (const auto& [resolver, identity] : main.directResolvers) {
-						const auto captured = CaptureResolverDeclarationState(*resolver);
+						const auto captured = m_graph.CaptureResolverDeclarationState(*resolver);
 						if (captured && !(captured->resourceSetIdentity == identity)) { directStale = true; break; }
 					}
 					if (!declared && !directStale) return;
@@ -1506,7 +1387,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 					BT_ZONE_TEXT(any.name.data(), any.name.size());
 					++refreshed;
 					RedeclarePass(value, any.type);
-					auto lowered = lowering::LowerPass(*this, _registry, m_queueRegistry, primaryBackend, value, any.type);
+					auto lowered = lowering::LowerPass(m_graph, _registry, m_queueRegistry, primaryBackend, value, any.type);
 					// A rebindable pass's places now hold what it just declared; the backing poll below rebinds them.
 					UseRebindSlots(main, lowered, dynamic);
 					// Membership-only change: the same structure under a layout with the same content. The installed executable's
@@ -1569,7 +1450,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 			std::shared_ptr<const ResolverDeclarationState> captured;
 			{
 				BT_ZONE_SCOPE("ORG.Persistent.PollGroups.Capture");
-				captured = CaptureResolverDeclarationState(*group.resolver);
+				captured = m_graph.CaptureResolverDeclarationState(*group.resolver);
 			}
 			if (!captured) continue;
 			group.versionHint = hint;
@@ -1640,6 +1521,15 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				if (entry.isBound && key == entry.bound) continue;
 				// Frozen (FreezeAliasedBindings): a transient this graph placed keeps the backing it bound.
 				if (entry.isBound && state.freezeAliased.load(std::memory_order_acquire) && state.aliasPlaced.contains(UnwrapDynamic(entry.resource))) continue;
+				// Moved by another graph while a structural build is in flight: the binding stays until that build installs, whose
+				// plan binds the new backing in its structural edit.
+				if (entry.isBound && state.pending && placementMoved) {
+					const auto placed = state.aliasPlaced.find(UnwrapDynamic(entry.resource));
+					if (placed != state.aliasPlaced.end() && placed->second.generation) {
+						const auto* backed = dynamic_cast<const BackedResource*>(placed->first);
+						if (backed && (!backed->IsMaterialized() || backed->GetBackingGeneration() != placed->second.generation)) continue;
+					}
+				}
 				if (!entry.isBound && !key.concreteID) continue;
 				// A backing of another shape (a texture swapped for one with more mips, say) is a new declaration, not a
 				// binding edit: the slot was admitted with its shape. Its subscribers re-lower, which gives the resource a
@@ -1666,7 +1556,24 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 				const bool concreteChanged = key.concreteID != entry.bound.concreteID;
 				const bool wasBound = entry.isBound;
 				const auto previousConcreteID = entry.bound.concreteID;
-				if (BindEntry(state, transaction, index)) {
+				bool bound = false;
+				try {
+					bound = BindEntry(state, transaction, index);
+				} catch (const std::invalid_argument& error) {
+					// A refused alias change names its resource, what this graph placed, and the resource's recent placements.
+					std::string context = std::format(" (epoch {}, frame {}, '{}'", m_passEpochFilter, state.frameNumber,
+						entry.resource->GetName());
+					auto* concrete = UnwrapDynamic(entry.resource);
+					if (const auto placed = state.aliasPlaced.find(concrete); placed != state.aliasPlaced.end())
+						context += std::format(", which this graph placed at pool {:#x} offset {} with backing generation {}", placed->second.poolID,
+							placed->second.offset, placed->second.generation);
+					else context += ", which this graph did not place";
+					if (const auto* backed = dynamic_cast<const BackedResource*>(concrete))
+						context += std::format("; its backing is now generation {}", backed->GetBackingGeneration());
+					if (const auto history = AliasPlacementHistory(concrete); !history.empty()) context += "; its history: " + history;
+					throw std::invalid_argument(std::string(error.what()) + context + ")");
+				}
+				if (bound) {
 					++rotated;
 					if (concreteChanged || !wasBound) {
 						if (wasBound) QueueSlotPatch(state, entry, previousConcreteID, false);
@@ -1751,7 +1658,7 @@ void RenderGraph::BindPersistentFrame(bool bootstrap) {
 		{ BT_ZONE_SCOPE("ORG.Persistent.CheckDirectResolvers");
 		for (const auto& main : state.mainPasses) {
 			for (const auto& [resolver, identity] : main.directResolvers) {
-				const auto captured = CaptureResolverDeclarationState(*resolver);
+				const auto captured = m_graph.CaptureResolverDeclarationState(*resolver);
 				if (captured && !(captured->resourceSetIdentity == identity))
 					throw std::logic_error("Persistent pass '" + main.name
 						+ "' binds a resolver's resources directly, as they were when it was lowered, but this preparation resolves "
@@ -1780,106 +1687,7 @@ bool ChangedPublicationSlots(const persistent::SelectedPublication& base, const 
 }
 }  // namespace
 
-// The currency probe (SetCurrencyProbe): what of a kept recording's key this preparation changed against the previous one.
-void RenderGraph::ProbePersistentCurrency(const std::shared_ptr<const persistent::SelectedPublication>& selected,
-	const persistent::SelectedPublication& executing, std::shared_ptr<const void> bindings,
-	const std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>>& boundVersions, bool perFrame) {
-	auto& state = *m_compilerState->persistent;
-	auto& probe = state.currencyProbe;
-	auto& stats = probe.stats;
-	const auto& compiled = executing.executable->resourceIndexBySlot;
-	const auto boundHere = [&](uint32_t slot) { return slot < compiled.size() && compiled[slot] != UINT32_MAX; };
-	const auto nameOf = [&](uint32_t slot) -> std::string {
-		for (const auto& entry : state.entries)
-			if (entry.slot.index == slot && entry.resource) return entry.resource->GetName();
-		return "slot " + std::to_string(slot);
-	};
-	const auto note = [&](std::string name) {
-		if (stats.names.size() < 256 || stats.names.contains(name)) ++stats.names[std::move(name)];
-	};
-	std::vector<std::pair<const void*, uint64_t>> versions;
-	versions.reserve(boundVersions.size());
-	for (const auto& [versioned, number] : boundVersions) versions.emplace_back(versioned.get(), number);
-	uint64_t head = 0;
-	try { head = relocation::Service::Get().Journal().Head(); } catch (...) {}
-	const uint64_t placementId = state.framePlacement ? state.framePlacement->Id() : 0;
-	if (!probe.primed) {
-		++stats.firstRuns;
-	} else {
-		++stats.runs;
-		bool any = false;
-		if (probe.publication != selected) {
-			++stats.publication;
-			std::vector<uint32_t> changed;
-			bool bound = false;
-			if (!probe.publication || !ChangedPublicationSlots(*probe.publication, *selected, changed)) {
-				bound = true;
-				note("slot:<table size changed>");
-			}
-			for (const auto slot : changed) {
-				if (!boundHere(slot)) continue;
-				bound = true;
-				note("slot:" + nameOf(slot));
-			}
-			if (bound) ++stats.publicationBound;
-			any = any || bound;
-		}
-		// By identity, as a kept recording is checked today. Per slot (O-M6-2), a new publication counts only when it changed a
-		// slot this epoch binds; an overlay of other versions on the same publication still counts.
-		const bool identity = probe.publication != selected || probe.bindings != bindings;
-		if (probe.bindings != bindings) {
-			++stats.bindings;
-			if (probe.publication == selected) any = true;
-		}
-		if (perFrame) ++stats.perFrame;
-		if (versions != probe.versions) {
-			++stats.versions;
-			any = true;
-			for (const auto& [versioned, number] : boundVersions) {
-				const auto found = std::find_if(probe.versions.begin(), probe.versions.end(), [&](const auto& v) { return v.first == versioned.get(); });
-				if (found != probe.versions.end() && found->second == number) continue;
-				const auto current = versioned->SelectVersion(nullptr);
-				note("version:" + (current && current->resource ? current->resource->GetName() : std::string("?")));
-			}
-		}
-		if (head != probe.journalHead && probe.publication) {
-			const auto& service = relocation::Service::Get();
-			bool moved = false;
-			const auto& table = probe.publication->bindings;
-			for (uint32_t index = 0; index < table.Size(); ++index) {
-				const auto* binding = table.TryAt(index);
-				if (!binding || !binding->bound || !binding->recording || !boundHere(index)) continue;
-				if (!service.MovedFrom(binding->recording->resourceID, binding->recording->backingGeneration)) continue;
-				moved = true;
-				note("moved:" + nameOf(index));
-			}
-			if (moved) {
-				++stats.backings;
-				any = true;
-			}
-		}
-		if (placementId != probe.placementId || state.aliasPlans != probe.aliasPlans) {
-			++stats.placement;
-			any = true;
-		}
-		if (any) ++stats.any;
-		if (any || identity) ++stats.anyByIdentity;
-	}
-	probe.primed = true;
-	probe.publication = selected;
-	probe.bindings = std::move(bindings);
-	probe.versions = std::move(versions);
-	probe.journalHead = head;
-	probe.placementId = placementId;
-	probe.aliasPlans = state.aliasPlans;
-}
-
-RenderGraph::CurrencyProbeStats RenderGraph::TakeCurrencyProbeStats() {
-	if (!m_compilerState || !m_compilerState->persistent) return {};
-	return std::exchange(m_compilerState->persistent->currencyProbe.stats, {});
-}
-
-void RenderGraph::DropKeptRecordings() {
+void RenderGraph::Impl::DropKeptRecordings() {
 	m_lastKeptRun = {};
 	if (!m_compilerState || !m_compilerState->persistent) return;
 	// A run still in flight holds its own reference to the packets it submitted.
@@ -1887,7 +1695,7 @@ void RenderGraph::DropKeptRecordings() {
 }
 
 // Steps 3-4 of a preparation: the main segment's invocations against the selected publication, and the uploads.
-RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::Device device, uint32_t frameIndex,
+RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecution(rhi::Device device, uint32_t frameIndex,
 	const IHostExecutionData* hostData, float deltaTime, const PersistentExecutionOptions& options) {
 	auto& compiler = *m_compilerState;
 	auto& state = *compiler.persistent;
@@ -1953,7 +1761,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 	// the one its host data's revision names (IResourceVersions), or else the current one. Admission takes that version as a
 	// frame rebinding. Preparation and recording take it through an overlay of the bindings.
 	std::vector<persistent::FrameRebinding> rebindings;
-	std::vector<std::pair<std::shared_ptr<const IVersionedResource>, uint64_t>> versionStamps;
+	std::shared_ptr<persistent::BoundVersions> versions;
 	bool perFrame = false;
 	if (executing) {
 		PreparationLap("binding table and setup");
@@ -1970,7 +1778,10 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 			if (version && version->resource && ShapeOf(*version->resource) != entry.shape)
 				if (auto reshaped = entry.versioned->Reshaped(); reshaped && reshaped->resource && ShapeOf(*reshaped->resource) == entry.shape)
 					version = std::move(reshaped);
-			if (version) versionStamps.emplace_back(entry.versioned, version->number);
+			if (version && !entry.versioned->PerFrame()) {
+				if (!versions) versions = std::make_shared<persistent::BoundVersions>();
+				versions->numbers.emplace_back(entry.versioned, version->number);
+			}
 			if (!version || !version->resource)
 				throw std::runtime_error("Persistent slot of '" + (entry.resource ? entry.resource->GetName() : std::string("?"))
 					+ "' has no version to bind");
@@ -1986,7 +1797,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 			// images) belong to the host and get none, as before.
 			if (entry.multiDevice && !entry.versioned->PerFrame() && state.ensureRepresentations)
 				state.ensureRepresentations(*version->resource);
-			const bool continues = state.aliasContinues.contains(UnwrapDynamic(version->resource.get()));
+			const bool continues = entry.aliasContinues || state.aliasContinues.contains(UnwrapDynamic(version->resource.get()));
 			auto binding = BindVersion(entry, std::move(version), continues);
 			rebindings.push_back(std::move(binding.rebinding));
 			overlay.emplace_back(index, std::move(binding.binding));
@@ -2012,8 +1823,8 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 	PersistentExecution::PreparedSegment main;
 	main.label = "Main";
 	main.publication = executing;
-	main.rebindings = std::move(rebindings);
-	main.versions = std::move(versionStamps);
+	if (!rebindings.empty()) main.rebindings = std::make_shared<const std::vector<persistent::FrameRebinding>>(std::move(rebindings));
+	main.versions = std::move(versions);
 	main.perFrame = perFrame;
 	main.bindings = preparation.bindings;
 	main.invocations.resize(selected->logical->passSlots.size());
@@ -2035,7 +1846,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 			if (!kept->recording) return kept->unkeptReason.empty() ? std::string("first run") : "not kept: " + kept->unkeptReason;
 			if (options.run && kept->lease != options.run->lease) return "copy lease";
 			const auto& recording = *kept->recording;
-			// O-M6-3: a frame placement version taken in place, a prepared re-placement installed, or an alias plan installed.
+			// An alias plan installed since.
 			if (kept->placementSerial != state.placementSerial) return "frame placement";
 			if (recording.publication != executing) {
 				if (!recording.publication || recording.publication->executable != executing->executable) return "new executable";
@@ -2047,10 +1858,13 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 				return "publication (a slot this epoch does not bind)";
 			}
 			// O-M6-2: the versions of the versioned slots this epoch binds, each by its own number.
-			if (recording.versions != main.versions) {
-				for (const auto& [versioned, number] : main.versions) {
-					const auto found = std::ranges::find_if(recording.versions, [&](const auto& stamp) { return stamp.first == versioned; });
-					if (found != recording.versions.end() && found->second == number) continue;
+			static const decltype(persistent::BoundVersions::numbers) none;
+			const auto& boundNow = main.versions ? main.versions->numbers : none;
+			const auto& boundThen = recording.versions ? recording.versions->numbers : none;
+			if (boundThen != boundNow) {
+				for (const auto& [versioned, number] : boundNow) {
+					const auto found = std::ranges::find_if(boundThen, [&](const auto& stamp) { return stamp.first == versioned; });
+					if (found != boundThen.end() && found->second == number) continue;
 					const auto current = versioned ? versioned->SelectVersion(nullptr) : nullptr;
 					return "version: " + (current && current->resource ? current->resource->GetName() : std::string("?"));
 				}
@@ -2081,7 +1895,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 						for (size_t row = 0; row < (std::max)(rows.size(), staged.size()) && shown < 8; ++row) {
 							const uint64_t a = row < staged.size() ? staged[row] : ~0ull, b = row < rows.size() ? rows[row] : ~0ull;
 							if (a == b) continue;
-							changed += fmt::format(" [{}] {:#x} -> {:#x}", row, a, b);
+							changed += std::format(" [{}] {:#x} -> {:#x}", row, a, b);
 							++shown;
 						}
 						spdlog::info("Staged revision diagnostics: copy {} pass '{}': {} rows staged, {} now;{}", options.keptCopy, name,
@@ -2514,7 +2328,6 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 			kept->recording.reset();
 		}
 	}
-	if (executing && !options.ticket && m_currencyProbe.load(std::memory_order_relaxed)) ProbePersistentCurrency(selected, *executing, main.bindings, main.versions, main.perFrame);
 	if (executing) execution.main = std::move(main);
 	PreparationLap("prepare invocations");
 	// 4. Uploads.
@@ -2540,7 +2353,7 @@ RenderGraph::PersistentExecution RenderGraph::PreparePersistentExecution(rhi::De
 						? dynamic_cast<IHasImmediateModeCommands*>(value.pass.get()) : nullptr;
 					if (!immediate) throw std::logic_error("Pre pass '" + any.name + "' does not record immediate commands");
 					ImmediateExecutionContext context{device, {org::imm::ImmediatePassKind::Render, m_immediateDispatch,
-						&PersistentResolveByIdThunk, &PersistentResolveByPtrThunk, this}, frameIndex, hostData};
+						&PersistentResolveByIdThunk, &PersistentResolveByPtrThunk, &m_graph}, frameIndex, hostData};
 					// Names the commands resolve are a module pass's logical names.
 					const auto bindingScope = ApplyBindingScope(value.resources.moduleBindings.get());
 					immediate->RecordImmediateCommands(context);

@@ -24,6 +24,7 @@ class Resource;
 namespace org::runtime {
 
 class StagedUploadBatch;
+class StagedOwner;
 
 // The any-thread half of an upload service: what code that creates resources off the owner thread (asset jobs, graph
 // workers) is handed, so it cannot reach the owner-only queue operations of IUploadService.
@@ -76,6 +77,14 @@ public:
             subresources->data(), static_cast<uint32_t>(subresources->size()), file, line);
     }
 
+    // Any thread. Stages `size` bytes, and zeros up to `paddedSize`, into a part of a pointer target that `owner` stands for
+    // (StagedUploadBatch::StageOwned). The service keeps the owner until the copy is done, and tells it so.
+    virtual void UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+        std::shared_ptr<const StagedOwner> owner) {
+        (void)data; (void)size; (void)paddedSize; (void)target; (void)dstOffset; (void)owner;
+        throw std::logic_error("This upload service does not take uploads with an owner");
+    }
+
     // Upload several regions of one target as a single queue entry: one telemetry
     // capture, one upload-heap allocation, one map/unmap. Regions must be sorted
     // by dstOffset and must not overlap. The default forwards region by region.
@@ -93,11 +102,11 @@ public:
         throw std::logic_error("This upload service does not take staged uploads");
     }
     // Owner thread. Direct: staged batches wait for TakeStagedUploads instead of joining the upload pass's
-    // queue - for a host that records the frame's uploads itself (RenderGraph::TakePendingUploads), where
+    // queue - for a host that records the frame's uploads itself (RenderGraph::Impl::TakePendingUploads), where
     // every entry is then one copy with no further bookkeeping. Switching it off queues what is waiting.
     virtual void SetStagedUploadsRecordedDirectly(bool direct) { (void)direct; }
     // Owner thread, direct mode: hands the waiting staged batches over to `out` instead of recording them, for a host that records
-    // them on another thread (RenderGraph::TakePendingUploads). They live until frame slot frameIndex retires.
+    // them on another thread (RenderGraph::Impl::TakePendingUploads). They live until frame slot frameIndex retires.
     // Batches staged after this call wait for the next one. False when the service cannot hand them over (the default, unless
     // none are waiting).
     virtual bool TakeStagedUploads(uint32_t frameIndex, std::vector<std::shared_ptr<StagedUploadBatch>>& out) {

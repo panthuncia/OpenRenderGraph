@@ -73,6 +73,11 @@ public:
         Manager().QueueResourceCopy(destination, source, size);
     }
 
+    void UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+        std::shared_ptr<const StagedOwner> owner) override {
+        Manager().UploadOwned(data, size, paddedSize, std::move(target), dstOffset, std::move(owner));
+    }
+
     void SubmitStagedUploads(std::shared_ptr<StagedUploadBatch> batch) override {
         Manager().SubmitStagedUploads(std::move(batch));
     }

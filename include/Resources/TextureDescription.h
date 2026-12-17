@@ -5,6 +5,8 @@
 
 #include <rhi.h>
 
+#include "Resources/MemoryGroup.h"
+
 
 namespace org {
 
@@ -16,6 +18,8 @@ struct ImageDimensions {
 };
 
 struct TextureDescription {
+	// Required: how long the texture's contents live. Creation refuses Unspecified (rhi::ResourceDesc::contentLifetime).
+	rhi::ContentLifetime contentLifetime = rhi::ContentLifetime::Unspecified;
 	rhi::ResourceType type = rhi::ResourceType::Texture2D;
     // If you only have base level dimensions/pitches, you may provide a single entry
     // If you provide per-subresource dimensions/pitches, order is [slice0 mip0..mipN-1, slice1 ...]
@@ -46,6 +50,9 @@ struct TextureDescription {
 	// Unset: high for a texture the GPU writes (render targets, depth, UAVs), which over the OS budget are the costliest to
 	// leave in system memory, and normal otherwise. Placed in an alias pool, it has the pool's priority.
 	std::optional<rhi::ResidencyPriority> residencyPriority;
+
+	// StaticTextures or Default. The other groups are for buffers. A texture its pool refuses takes the allocator's own blocks.
+	MemoryGroup memoryGroup = MemoryGroup::Default;
 
 	bool generateMipMaps = false;
 	bool allowAlias = false;

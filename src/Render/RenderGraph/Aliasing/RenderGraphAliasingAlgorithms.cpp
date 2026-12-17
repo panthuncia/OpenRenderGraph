@@ -29,9 +29,9 @@ namespace org {
 RenderGraph::AutoAliasDebugSnapshot RenderGraph::GetAutoAliasDebugSnapshot() const {
 	// Reports the latest persistent alias plan, made by PlanPersistentAliasPlacement.
 	AutoAliasDebugSnapshot out{};
-	out.mode = autoAliasModeLastFrame;
-	out.packingStrategy = autoAliasPackingStrategyLastFrame;
-	const auto& stats = autoAliasPlannerStats;
+	out.mode = m_impl->autoAliasModeLastFrame;
+	out.packingStrategy = m_impl->autoAliasPackingStrategyLastFrame;
+	const auto& stats = m_impl->autoAliasPlannerStats;
 	out.candidatesSeen = stats.candidatesSeen;
 	out.manuallyAssigned = stats.manuallyAssigned;
 	out.autoAssigned = stats.autoAssigned;
@@ -44,9 +44,9 @@ RenderGraph::AutoAliasDebugSnapshot RenderGraph::GetAutoAliasDebugSnapshot() con
 	out.planCacheHits = stats.planCacheHits;
 	out.planCacheMisses = stats.planCacheMisses;
 	out.primaryPlanCacheMissReason = stats.primaryPlanCacheMissReason ? stats.primaryPlanCacheMissReason : std::string{};
-	out.exclusionReasons = autoAliasExclusionReasonSummary;
-	out.excludedResources = autoAliasExcludedResources;
-	out.poolDebug = autoAliasPoolDebug;
+	out.exclusionReasons = m_impl->autoAliasExclusionReasonSummary;
+	out.excludedResources = m_impl->autoAliasExcludedResources;
+	out.poolDebug = m_impl->autoAliasPoolDebug;
 	return out;
 }
 
@@ -169,17 +169,17 @@ void RenderGraph::BuildMemoryIntrospectionFrameGraphSnapshot(
 	ui::FrameGraphSnapshot& out,
 	const std::vector<org::memory::ResourceMemoryRecord>& memoryRecords) const {
 	out.batches.clear();
-	if (!m_compilerState || !m_compilerState->persistent) return;
+	if (!m_impl->m_compilerState || !m_impl->m_compilerState->persistent) return;
 	const auto memIndex = BuildFrameGraphMemoryIndex(memoryRecords);
 	std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> memory;
 	memory.reserve(memIndex.size());
 	for (const auto& [id, info] : memIndex) memory.emplace(id, std::pair{info.bytes, info.category});
-	BuildPersistentFrameGraphSnapshot(out, memory);
+	m_impl->BuildPersistentFrameGraphSnapshot(out, memory);
 }
 
 namespace {
 	rhi::ResourceDesc BuildAliasBufferResourceDesc(uint64_t sizeBytes, bool unorderedAccess, rhi::HeapType heapType) {
-		auto desc = rhi::helpers::ResourceDesc::Buffer(sizeBytes);
+		auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, sizeBytes);
 		desc.heapType = heapType;
 		if (unorderedAccess) {
 			desc.resourceFlags |= rhi::ResourceFlags::RF_AllowUnorderedAccess;

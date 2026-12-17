@@ -4,6 +4,7 @@
 
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
+#include "Resources/GoneBackings.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -354,6 +355,11 @@ public:
     void ClearPlacementOrderings();
     void ReplaceResourceContract(ResourceSlotId slot, compiler::CompileResourceShape shape, BindingVersion binding);
     void SetQueues(std::vector<compiler::CompileQueue> queues);
+    // GraphCompileStructure::shuffleSeed.
+    void SetShuffleSeed(uint64_t seed);
+    // GraphCompileStructure::orderByLevel and transients (one per slot; the slots past the end have none).
+    void SetOrderByLevel(bool enabled);
+    void SetTransients(std::vector<compiler::CompileTransient> transients);
     void ReplaceBinding(ResourceSlotId slot, BindingVersion binding);
     ResourceSlotId AddSnapshot(std::shared_ptr<const ResourceBindingSnapshot> snapshot,
         const compiler::PreparedBackingState& initial, uint64_t descriptorRevision = 0, uint64_t contentRevision = 0);
@@ -455,7 +461,7 @@ struct FrameAdmission {
     // Per batch, (compiler resource index, wait): every earlier access (writer and readers, any queue) the ledger holds of each
     // resource the batch uses first and that some batch off the upload queue uses (SynchronousAdmission::SetUploadQueue; empty
     // without one). What an upload into the resource recorded on another queue than the upload queue, ahead of the execution,
-    // must wait for (RenderGraph::RecordTakenUploads' queue-scoped uploads); incomingWaits gives a read only the writer. A resource
+    // must wait for (RenderGraph::Impl::RecordTakenUploads' queue-scoped uploads); incomingWaits gives a read only the writer. A resource
     // may name a timeline more than once: its waits are the latest value per timeline.
     compiler::BackingAccessAdmissionLedger::ResourceWaits boundaryAccessWaits;
     std::vector<uint64_t> queueTimelines;
@@ -473,7 +479,7 @@ struct FrameAdmission {
     // Compiler resource indices whose backing was supplied by the frame
     // (swapchain images and similar late-bound imports), not the publication.
     std::vector<uint32_t> rebound;
-    // The aliased backings the alias ledger made enter from Undefined (AliasAccessAdmissionLedger::ApplyInitialStates) when it
+    // The aliased backings the alias ledger made enter from Undefined (AliasAccessAdmissionLedger::Resolve) when it
     // was admitted.
     std::vector<rhi::ResourceHandle> aliasActivations;
     // Admitted for a body recorded already (SynchronousAdmission::PrepareAtSubmission): the plan has the entry barriers, releases
@@ -497,6 +503,12 @@ struct FrameRebinding {
     // instead of sharing plans and predictions with earlier frames that rebound the same backings.
     bool perFrame = false;
 };
+
+// A frame's rebindings, shared by its segment, the segment's recording and each ticket that binds the recording. Null: none.
+using SharedFrameRebindings = std::shared_ptr<const std::vector<FrameRebinding>>;
+inline std::span<const FrameRebinding> RebindingsOf(const SharedFrameRebindings& rebindings) {
+    return rebindings ? std::span<const FrameRebinding>(*rebindings) : std::span<const FrameRebinding>{};
+}
 
 // Producer completion requirements are invocation data, not graph structure or
 // binding compatibility. Stable consumers resolve through the selected layout.
@@ -529,6 +541,10 @@ public:
     compiler::BackingAccessAdmissionLedger accesses;
     compiler::AliasAccessAdmissionLedger aliases;
     std::map<uint64_t, IncomingRevision> incomingRevisions;
+    // Names the backings that went. Null: their entries stay until a ticket retires them (RetireBackingMetadata).
+    GoneBackings* gone = nullptr;
+    // Takes the entries of backings that went out of every table, a bounded number a call. Caller holds the mutex.
+    void RetireGone();
     // Observed completion per timeline identity. A retired timeline's is UINT64_MAX.
     std::map<uint64_t, uint64_t> completed;
     // The timeline's work has completed and it is never signalled again (its owner is destroying it): its points are reached,
@@ -568,10 +584,6 @@ public:
     // External home states, an interop option (BackingStateAdmissionLedger::Prepare externalHome): every host-owned texture an
     // execution touches leaves it in its home state on the graphics queue. Set before the first Prepare.
     void SetExternalHomeStates(bool externalHome);
-    // Whether the host holds this graph's runs (external epochs). A host may hold many runs before it executes any of them,
-    // and the leases it holds bound them. Then PrepareFrame doubles the frame capacity when it is reached. Without held runs,
-    // running out of capacity means retirement fell behind, which is an error.
-    void SetHostHeldRuns(bool held) noexcept { m_hostHeldRuns = held; }
     bool ExternalHomeStates() const noexcept { return m_externalHome; }
     // The queue slot a host records its uploads on ahead of an execution (the graphics queue). Set, every admission fills
     // FrameAdmission::boundaryAccessWaits for the resources batches on other queues use, so a host can record their uploads
@@ -598,11 +610,12 @@ public:
         std::span<const FrameProducerWait> producerWaits = {},
         std::span<const FrameRebinding> rebindings = {});
     // Prepare for an execution whose body was recorded from a plan (PreparePlan) of the same publication and rebindings: the
-    // ledgers' part alone (FrameAdmission::entryOnly), which is all a submission records and commits.
+    // ledgers' part alone (FrameAdmission::entryOnly), which is all a submission records and commits. The rebindings are the
+    // recording's shared list: a ticket that binds the same recording again finds them checked already.
     FrameAdmission PrepareAtSubmission(std::shared_ptr<const SelectedPublication> publication,
         std::span<const compiler::ExecutionTimelinePoint> queues,
         std::span<const FrameProducerWait> producerWaits = {},
-        std::span<const FrameRebinding> rebindings = {});
+        const SharedFrameRebindings& rebindings = {});
     // An open admission, again, at submission: the ledger's part (the batches' entry barriers and seeds, the states it commits, the
     // waits on earlier executions) recomputed against the ledgers as they are now. The rest of the plan depends on the compiled graph
     // alone, so what was recorded from it stands (docs/job-graphs.md, "Phase 2 investigation"). Hold the sequencer (HoldSequencer)
@@ -627,6 +640,12 @@ public:
     uint64_t Submitted(uint64_t timeline) const noexcept;
     size_t RetireCompleted(std::span<const compiler::ExecutionTimelinePoint> completed);
     size_t RetainedFrames() const noexcept { return m_retained.size(); }
+    // The publications it keeps for work that the GPU has not finished, or that nothing has retired since.
+    template <typename Visit>
+    void ForEachRetained(Visit visit) const {
+        std::lock_guard lock(m_sequencer->mutex);
+        for (const auto& frame : m_retained) visit(frame.publication);
+    }
     // Lowers lowest[i] to the lowest completion any retained frame waits for on timelines[i]. RetireCompleted releases no frame
     // while each timeline's completed value is below its entry. False when a frame has no completion, or waits for a timeline
     // that is not in `timelines`: then nothing can be ruled out.
@@ -635,7 +654,7 @@ private:
     FrameAdmission PrepareFrame(std::shared_ptr<const SelectedPublication> publication,
         std::span<const compiler::ExecutionTimelinePoint> queues, std::span<const FrameProducerWait> producerWaits,
         std::span<const FrameIncomingState> incomingStates, std::span<const FrameRebinding> rebindings, bool pending,
-        bool entryOnly = false);
+        bool entryOnly = false, const SharedFrameRebindings* shared = nullptr);
     // The ledgers' part of an admission (caller holds the sequencer). cacheEligible: nothing frame-specific feeds the plan.
     // plan: a PreparePlan admission, whose body barriers alone are used.
     void AdmitLedger(FrameAdmission& frame, bool cacheEligible, bool plan = false);
@@ -676,6 +695,17 @@ private:
         uint64_t id = 0;
     };
     std::vector<ReboundSet> m_reboundSets;
+    // Shared rebinding lists (PrepareAtSubmission) checked before, with what they gave: the compiled resources rebound and the
+    // rebound set. A list never changes, and a publication's bindings never do, so the same pair gives the same answer.
+    // Per-frame rebindings make no entry. The oldest goes first.
+    struct CheckedRebindings {
+        std::weak_ptr<const SelectedPublication> publication;
+        std::weak_ptr<const std::vector<FrameRebinding>> rebindings;
+        std::vector<uint32_t> rebound;
+        std::shared_ptr<const std::vector<compiler::PreparedBackingState>> backings;
+        uint64_t id = 0;
+    };
+    std::vector<CheckedRebindings> m_checkedRebindings;
     // Per executable: the prediction of its entry-only plan (AdmitLedger), for the backings and execution kind it was made for, and
     // of its access waits; its access stream (the publication's own backings only); the resources batches off the upload queue use.
     struct PredictionSlot {
@@ -685,6 +715,7 @@ private:
         // Earlier plans, most recent first: tried when the last one does not hold.
         static constexpr size_t kEarlier = 3;
         std::vector<std::shared_ptr<compiler::StatePrediction>> earlier;
+        // The access waits' capture (BackingAccessAdmissionLedger::PredictedWaits).
         compiler::AccessPrediction access;
         uint64_t stream = 0;  // BackingAccessAdmissionLedger::OpenStream
         uint32_t uploadQueue = UINT32_MAX;  // the upload queue `offUploadQueue` was found for
@@ -695,13 +726,14 @@ private:
     uint64_t m_predicted = 0, m_planned = 0;
     uint64_t m_domain = 0;
     std::map<uint64_t,uint64_t> m_submitted;
+    // Commit's check that a receipt's signals rise: each timeline's last value so far (kept, under the sequencer's mutex).
+    std::vector<std::pair<uint64_t,uint64_t>> m_commitRising;
     struct RetainedFrame {
         std::shared_ptr<const SelectedPublication> publication;
         std::vector<compiler::ExecutionTimelinePoint> completions;
     };
     std::vector<RetainedFrame> m_retained;
     size_t m_capacity;
-    bool m_hostHeldRuns = false;
     std::function<void(std::shared_ptr<const void>)> m_retireOwnership;
 };
 

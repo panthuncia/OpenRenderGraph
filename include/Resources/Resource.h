@@ -1,19 +1,24 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <memory>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include <resource_states.h>
 #include <rhi.h>
 #include <flecs.h>
 
+#include "Resources/GoneBackings.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Render/QueueKind.h"
+#include "Resources/RelocationHold.h"
 
 class ResourceManager;
 
@@ -205,6 +210,7 @@ public:
     virtual void SetName(const std::string& newName) { this->name = newName; OnSetName(); }
 	virtual rhi::Resource GetAPIResource() = 0;
 	struct APIRepresentation {
+		~APIRepresentation() { if (resource) GoneBackings::Process().Note(resource.Get()); }
 		// The memory a placed representation lives in. Declared first, so it outlives `resource`.
 		std::shared_ptr<const void> memoryOwner;
 		rhi::ResourcePtr resource;
@@ -377,7 +383,7 @@ public:
 	// access and sync.
 	virtual bool CommonLayoutOnly() const noexcept { return false; }
 	// The host owns it: it allocated it and uses it between the graph's executions. With external home states
-	// (RenderGraph::SetPersistentExternalHomeStates), every execution gives it back in its home state, on the graphics queue.
+	// (RenderGraph::Impl::SetPersistentExternalHomeStates), every execution gives it back in its home state, on the graphics queue.
 	virtual bool HostOwned() const noexcept { return false; }
 	// A graph-owned resource the host still touches between the graph's executions (an interop bridge, until the host's own
 	// uses become passes). With external home states it goes home as a host-owned texture does: every execution gives it back
@@ -398,6 +404,13 @@ public:
 	void SetContentAcrossRuns(bool keep) noexcept { m_contentAcrossRuns = keep; }
 	/** @brief Whether the resource keeps its contents between the runs of a repeated epoch (SetContentAcrossRuns). */
 	bool ContentAcrossRuns() const noexcept { return m_contentAcrossRuns; }
+	/**
+	 * @brief How long the resource's contents live (rhi::ContentLifetime). Every created resource states one: a texture in its
+	 * TextureDescription, a buffer in its factory. Relocation reads it: what a move copies, and when the switch may happen.
+	 * Sealing a resource (BackedResource::SetRelocationClass(ReadOnly)) sets Static.
+	 */
+	rhi::ContentLifetime GetContentLifetime() const noexcept { return m_contentLifetime.load(std::memory_order_acquire); }
+	void SetContentLifetime(rhi::ContentLifetime lifetime) noexcept { m_contentLifetime.store(lifetime, std::memory_order_release); }
 	void AddAliasedResource(Resource* resource) {
 		m_aliasedResources.push_back(resource);
 	}
@@ -435,6 +448,41 @@ public:
 		return m_ecsEntity.ToEntity();
 	}
 
+	// The relocation lock-out. Whoever works on a resource outside the ledgers holds it (relocation::Hold), so it does not move
+	// meanwhile, and must not take its native resource while a commit switches its backing. One atomic decides who came first: a count
+	// of holds per reason in the low bits, and on top whether a commit queued a move of it or is switching it. Any thread.
+	// A hold calls a queued move off for good, though it ends before the switch: its holder may have written the old backing after the copy.
+	void AddHold(relocation::HoldReason reason) noexcept {
+		if (m_relocationLockout.fetch_add(HoldUnit(reason), std::memory_order_acq_rel) & kMoveQueuedBit) CallOffMove();
+	}
+	void DropHold(relocation::HoldReason reason) noexcept { m_relocationLockout.fetch_sub(HoldUnit(reason), std::memory_order_acq_rel); }
+	bool Held() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & ~(kRelocatingBit | kMoveQueuedBit)) != 0; }
+	uint32_t Holds(relocation::HoldReason reason) const noexcept {
+		return static_cast<uint32_t>(m_relocationLockout.load(std::memory_order_acquire) / HoldUnit(reason) & kHoldMask);
+	}
+	bool Relocating() const noexcept { return (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) != 0; }
+	// relocation::Service::Commit, owner thread, before it queues a move's copy. False when something holds the resource.
+	bool QueueMove() noexcept {
+		uint64_t expected = 0;
+		return m_relocationLockout.compare_exchange_strong(expected, kMoveQueuedBit, std::memory_order_acq_rel, std::memory_order_acquire);
+	}
+	// Whether the move still stands, before its copy is submitted. A read-modify-write, so a hold that comes after it sees what this
+	// thread stored before it.
+	bool MoveQueued() noexcept { return m_relocationLockout.fetch_or(0, std::memory_order_acq_rel) == kMoveQueuedBit; }
+	void CallOffMove() noexcept { m_relocationLockout.fetch_and(~kMoveQueuedBit, std::memory_order_acq_rel); }
+	// Owner thread, for the switch: marks the resource relocating when nothing held it since QueueMove. False when something did.
+	bool TryBeginRelocation() noexcept {
+		uint64_t expected = kMoveQueuedBit;
+		return m_relocationLockout.compare_exchange_strong(expected, kRelocatingBit, std::memory_order_acq_rel, std::memory_order_acquire);
+	}
+	// After the switch.
+	void EndRelocation() noexcept { m_relocationLockout.fetch_and(~kRelocatingBit, std::memory_order_acq_rel); }
+	// A holder, before it takes the native resource: waits out a commit's switch, which is short. Only for a thread that the commits'
+	// thread never waits for, such as the copy-queue uploader's worker: the commit then never waits for it either.
+	void WaitWhileRelocating() const noexcept {
+		while (m_relocationLockout.load(std::memory_order_acquire) & kRelocatingBit) std::this_thread::yield();
+	}
+
 protected:
     virtual void OnSetName() {}
 
@@ -455,12 +503,19 @@ private:
 	std::atomic<uint64_t> m_nextRepresentationGeneration{ 1 };
 	std::atomic<uint64_t> m_publishedRepresentationGeneration{ 0 };
     bool m_uploadInProgress = false;
+	static constexpr uint64_t kRelocatingBit = uint64_t{1} << 63, kMoveQueuedBit = uint64_t{1} << 62;
+	static constexpr uint32_t kHoldBits = 20, kHoldMask = (1u << kHoldBits) - 1;
+	// More holds than a count has room for carry into the next reason's: they are then told apart wrongly, and still keep the resource.
+	static constexpr uint64_t HoldUnit(relocation::HoldReason reason) noexcept { return uint64_t{1} << (kHoldBits * static_cast<uint32_t>(reason)); }
+	static_assert(kHoldBits * static_cast<uint32_t>(relocation::HoldReason::Count) < 62);
+	std::atomic<uint64_t> m_relocationLockout{0};
     inline static std::atomic<uint64_t> globalResourceCount;
 	inline static ECSEntityHooks s_ecsEntityHooks{};
     uint64_t m_globalResourceID;
 	GraphOwnership m_graphOwnership = GraphOwnership::GraphManaged;
 	bool m_hostHome = false;
 	bool m_contentAcrossRuns = false;
+	std::atomic<rhi::ContentLifetime> m_contentLifetime{rhi::ContentLifetime::Unspecified};
 	ECSEntityHandle m_ecsEntity; // For access through ECS queries without dereferencing Flecs during teardown
 
     //friend class RenderGraph;

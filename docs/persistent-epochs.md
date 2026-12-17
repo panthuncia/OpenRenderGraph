@@ -35,7 +35,7 @@ submission point is an **epoch**.
     -   `BuildEpochGraph(epoch, reason)`, any thread, returns a detached `EpochGraph`. It does what the host's own build
         does (the extensions made for the epoch, the shared timelines, the epoch filter, external epochs, the alias arena,
         the settings, `CompileStructural`, `Setup`). It also does what the first preparation would do inline
-        (`RenderGraph::PrepareFirstPersistentBuild`): it lowers every pass, waits for their pipelines, and builds and
+        (`RenderGraph::Impl::PrepareFirstPersistentBuild`): it lowers every pass, waits for their pipelines, and builds and
         installs the first schedule. It touches no instance, ticket or host-thread state, so the old graph keeps preparing
         and submitting meanwhile. A failure is returned in the handle (`Built()`, `Error()`).
     -   The alias placement waits for the graph's first preparation, after the attach (`PlaceDeferredPersistentAliases`: a
@@ -56,8 +56,9 @@ submission point is an **epoch**.
         (`RebuildRequested(epoch)`).
     -   The attach is rejected, with a reason, when the build failed, when the host's configuration changed since the build
         started, or when the epoch runs a graph whose build started later. Configuration means: an extension of the epoch
-        added or removed, the epoch made external or not, the frame-wait timeline, the queue boundary, recording timestamps,
-        `DestroyGraph`. The caller drops the graph and builds again.
+        added or removed, the epoch made external or not, the frame-wait timeline, the queue boundary, `DestroyGraph`. The
+        caller drops the graph and builds again. Recording timestamps are a build input instead: a graph keeps the mode it was
+        built with, and a change only requests a rebuild.
     -   Builds of different epochs may run in parallel, and so may two builds of one epoch. Each makes a graph of its own;
         only one that started after the attached graph's build can be attached.
     -   A dropped `EpochGraph` never takes anything from the attached graphs, also after its transients were placed at its build
@@ -91,6 +92,16 @@ submission point is an **epoch**.
         its own plan and binds that placement in the same structural edit. Before, such a transient kept the other graph's placement, and
         a build that bootstrapped while that graph placed it found its binding moved at its first preparation ("Binding replacement
         requires a structural alias edit").
+    -   A transient the graphs of several epochs use (one object registered in each, like Community Shaders' declared
+        transients) is not placed by any of them while no frame placement plans it. Each graph packs only its own uses, so two
+        graphs put it at different offsets as soon as their other transients differ, and the later placement moved it under the
+        other graph ("Binding replacement requires a structural alias edit", seen when one epoch was rebuilt alone). A plan that
+        finds such a resource placed by another epoch's graph marks it (`IsMultiEpochTransient`) and gives it memory of its own.
+    -   A graph whose placed transient got another backing since (another graph placed it, or made it standalone) plans again in
+        a structural edit at its next preparation, instead of meeting the new backing as a plain binding change. A frozen graph
+        keeps its bindings, and one with a structural build in flight keeps them until that build installs.
+    -   The fatal names the resource, what the failing graph placed, and the resource's last placements across graphs
+        (`AliasPlacementHistory`). Test: `PersistentVulkanHostTests several`.
     -   A second staging replaces the first (its graph is retired by the work submitted so far). `AttachEpochGraph` on the epoch drops a
         staged graph too, and so does `StopAsync`, which then asks for a rebuild. An epoch with a staged graph is never reported stale
         (`StaleAliasPlacementEpochs`): the staged graph's placement is what grew the pool.
@@ -190,6 +201,31 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
 
     Either one still enters from Undefined when another transient used its bytes since its last use, for example when the
     earlier epoch did not run.
+-   A new frame placement takes effect in every graph at once, when the application says so. The host proposes one
+    (`ProposedFramePlacement`) and changes nothing. The application has the graphs it changes built for it (`BuildForPlacement`),
+    makes new versions of the versioned resources it moves (`ChangedVersions`, `MaterializeAtPlacement`), stages the graphs, records
+    on them if it keeps recordings, and attaches them together, which adopts it. Until then the running graphs keep the layout they
+    were built for. `AttachStagedEpochGraphs` refuses a set that would mix two layouts (`PlacementMixed`, `PlacementIncomplete`,
+    `PlacementStale`). Old and new resources may share bytes, and the alias ledger orders them. Test:
+    `PersistentVulkanHostTests staged`, and `staged versions`.
+-   Only versioned resources are placed for several epochs. A plain transient that several graphs use gets memory of its own, since a
+    graph that placed it would move it under the others. Nothing a graph placed for itself is shared either, so each graph's own
+    transients move with its build.
+-   When an epoch starts to use a versioned resource that the layout places for other epochs only, the resource leaves its place
+    at once for memory of its own: its bytes may belong to another resource around that use. The move does not keep its contents, and
+    the next layout knows the use. Test: `PersistentVulkanHostTests declined` and `declined versioned`.
+-   A new frame placement leaves every resource where it was if it can: one that comes, goes or changes size moves no other. Its
+    blocks keep their memory, and what does not fit goes in a new block. A version of a versioned resource counts as its slot, so
+    adopting one of the same size changes no placement. `PlacementHash` tells whether anything has to move.
+-   Gaps this leaves are closed by a proposal like any other, which empties one block (`FramePlacementVersion::Compact`). It comes
+    once the layouts have been quiet for a while and the gaps are large (`compactMilliseconds`, `Fragmented`), or at once while the
+    application reports that memory is short (`SetFramePlacementMemoryShort`). Test: `PersistentVulkanHostTests placement`.
+-   A move in place is a relocation like any other: the old backing version becomes a replica, the journal names the resource,
+    and kept recordings that bound the old place are no longer current. Give a resource another backing only through `LeaveBacking`
+    and `TakeBacking` (`BackingVersionOwner`). `FramePlacementSettings::checkUses` logs and counts each submission that still uses an
+    old place.
+-   Resources that trade places without keeping their contents switch together with `relocation::Service::AdoptSet`: every member or
+    none, and nothing recorded for an old place runs afterwards.
 -   A pass instance belongs to one epoch. Work that runs in two epochs is registered twice, with its epoch fixed per
     instance.
 
@@ -199,7 +235,7 @@ An execution is **open** by default: it leaves every resource as its last use le
 from there through the ledgers.
 
 -   **Admission at submission.** An execution's body is recorded ahead, from a plan of its publication. At submission,
-    under the sequencer (`RenderGraph::HoldPersistentSequencer`), it is admitted against the ledgers as they stand then.
+    under the sequencer (`RenderGraph::Impl::HoldPersistentSequencer`), it is admitted against the ledgers as they stand then.
     That gives the entry barriers each batch needs, any releases on another queue, and the waits on earlier executions.
     It is then submitted and committed with nothing admitted in between.
 -   **The body is ledger-independent.** An open plan keeps the entry barriers out of the body (`PreparedBatchBarriers`
@@ -214,17 +250,45 @@ from there through the ledgers.
 -   **Predicted admission.** The ledger's view of an executable's entry resources repeats from frame to frame. Each
     executable keeps the last entry-only plan it was admitted with and the ledger's fingerprint of each entry resource
     (`StatePrediction`). While the fingerprints hold, the admission takes that plan as it is (`FrameAdmission::
-    sharedBarriers`). The access ledger predicts the waits the same way (`AccessPrediction`). The handoff lists a ticket
-    recorded from a predicted plan are kept per run lease index and submitted again by the index's next ticket that takes
-    the same plan.
+    sharedBarriers`). The access ledger's cells keep every producer that wrote or read them, so they stop changing once a
+    frame repeats: the waits' capture (`AccessPrediction`) then holds without a check, and a stream's commit only moves its
+    producers' signals. The handoff lists a ticket recorded from a predicted plan are kept per run lease index and
+    submitted again by the index's next ticket that takes the same plan.
 -   **Cost.** In steady state, admission plus commit is a few microseconds per epoch on the submitting thread.
+
+## Order and barriers
+
+Passes that conflict on a resource always keep their authored order. `OpenRenderGraphSettings::passOrder` says what happens to
+the others:
+
+-   **`PassOrder::Authored`** (default). They run as the host adds them.
+-   **`PassOrder::ByLevel`.** They run level by level. A pass's level is the longest chain of passes it has to wait for. The
+    passes of a level wait together, once, and then overlap on the GPU. It helps any graph with several chains of passes, also
+    one of compute passes only. A graph that is one chain stays as it was.
+    -   Passes of one queue and one way of recording follow each other in a level, so it makes no more submissions.
+    -   The order is made first, and transient memory is placed for it after. A pass that starts early makes its outputs live
+        longer, so a pass whose transients do not fit waits for a later level. The limit is a twentieth more than the authored
+        order needs. If the order still needs more, the graph keeps its authored order. The alias plan's log line gives both
+        (`orderPeakMB`).
+    -   Run the shuffle check below before you turn it on. A use that no pass declares may move.
+
+Both are a function of the graph's structure alone, so recorded command lists stay valid.
+
+-   **Read groups.** Reads of a resource in one layout on one queue share a state step. Its barrier names the stages of all
+    of them (`SymbolicStateStep::lastPass`).
+-   **Wait groups.** A run of passes in one batch with no dependency between them waits once. All their barriers go before
+    the first of them (`Schedule::barrierPositionByPass`).
+-   **`KeepOrder()`.** A pass can do something its declarations do not show. The marked passes of one queue keep their
+    authored order. Passes with external waits, swap chain uses or no declared write are marked by themselves.
+-   **Shuffle check.** `OpenRenderGraphSettings::passShuffleSeed` shuffles the passes that nothing orders. An image that
+    changes with the seed shows a missing declaration.
 
 ## Async epochs: tickets
 
 `GraphHost::SetAsyncEpochs(epochs)` moves everything except submission onto a host thread of ORG's own. The render
 thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `ExecuteFrame`.
 
--   **Tickets.** For each epoch, the host thread prepares a ticket (`RenderGraph::PreparePersistentTicket`) about one frame
+-   **Tickets.** For each epoch, the host thread prepares a ticket (`RenderGraph::Impl::PreparePersistentTicket`) about one frame
     ahead:
     -   it opens a run lease for it (below), which waits for nothing;
     -   it runs update and invocations;
@@ -259,6 +323,9 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
     (`relativeWaits` are only between queues), so nothing that synchronized before is lost.
     -   Each batch's passes are committed as submitted once the queue accepted the group
         (`PreparedRhiExecutionBatch::Gather`, `CommitGathered`).
+    -   `Desc::mergeTicketSubmissions` also groups the tickets queued at the submission thread.
+        `Desc::holdTicketSubmissions` lets the thread wait for more of them while the GPU still has work queued. The group
+        ends when a queue runs out of work, when a present or a seal is queued, or when a thread waits for a ticket.
 -   **Uploads.** The uploads go to the graphics queue, ahead of the ticket. They ride in the ticket's first queue submission
     when the ticket is not external, has one segment and every batch is on the graphics queue. A batch on another queue waits
     for them only when it uses what they write.
@@ -269,7 +336,7 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
 -   **Completion.** The host thread receives the submission through a single-producer mailbox. It retires each run's lease
     once the run's points are reached: it reads the run's statistics and frees what the lease held.
 -   **Retirement per graph.** Each loop pass reads every shared queue timeline's completed value once for all the graphs
-    (`RenderGraph::CompletedTimelineValues`). A graph returns at once while its timelines' submitted values are unchanged and
+    (`RenderGraph::Impl::CompletedTimelineValues`). A graph returns at once while its timelines' submitted values are unchanged and
     every queue's completed value is below the lowest value anything it holds waits for (`RetireWatch`).
 -   **Constraints on a ticket.** Its recording may not depend on anything the render thread produces at the epoch.
     Per-frame values come from latches.
@@ -328,6 +395,17 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
 -   **Stable runs.** A published copy's run (`RunRef::Copy`) and an index outside a lease (`RunRef::Unleased`, a graph
     executed on its own) get a pinned region per index, kept for the block's life, in pinned chunks of their own. A
     pinned region a dying block frees is reused only once the GPU reached the runtime's frontier at the free.
+-   **Unwritten bytes.** Each block has a policy for what a stable run reads where nothing was written for it
+    (`LatchBlock::Unwritten`). `Zero`, the default: before each submission of a published copy, ahead of its
+    `beforeSubmit`, the host clears the copy's regions in Zero blocks and its run gates' open bits
+    (`LatchBlock::ResetStableRun`, `RunGate::ClearOpenAll`). `Keep`: the region holds the last values written, so a writer
+    may skip bytes that only change with its own key (`LatchRegionsHeld`), rewriting them when `LatchBlock::Clears` moves.
+    The host tracks how far each stable region was written (`Write`, `Bytes`), so the clears and copies touch only those
+    bytes. `At` only locates a region; nothing writes through its pointer.
+-   **Owners.** `LatchBlock::Write` may name an owner, such as the staging buffer the values point at. A leased run keeps it
+    until its lease retires (`FrameArena::HoldForRun`). A stable run keeps it until the region is next cleared, copied over
+    or written at the same offset, all of which happen only once the run's last submission is done. A dying block's owners
+    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`).
 -   **Dedicated blocks** (`LatchBlock::CreateDedicated`): a buffer of the block's own with one region, for a client's own
     staging buffer that it keeps from reuse itself.
 -   **Size.** The arena holds what the runs in flight wrote. `SealSubmitted` trims chunks that stayed empty for a while,
@@ -360,10 +438,10 @@ submission thread instead of submitting it itself (O-M7-1). The calling thread k
 -   **Deferred deletions.** An `AssignmentScope` opens before `beforePrepare` and closes once the thread has published the
     execution's queue values. Deletions and descriptor releases made meanwhile (by the caller's commit, the passes' updates,
     the preparation) wait for a frontier that covers the execution.
--   **Graphs replaced while an execution is queued.** The replaced graph's frame production stops behind its queued execution,
-    on the thread, and the graph is retired by the point taken after that (`SubmittedPoint`, with its pending part). It is
-    released once that point is passed and reached. `DestroyGraph` drains the thread first. `SetKeptEpochs` waits for an epoch
-    that stops keeping.
+-   **Graphs replaced while an execution is queued.** The replaced graph's frame production is cancelled behind its queued
+    execution, on the thread (`RenderGraph::CancelFrameProduction`, which waits for nothing). The graph is retired by the point
+    taken after that (`SubmittedPoint`, with its pending part). It is released once that point is passed and reached and its tasks
+    have drained. `DestroyGraph` drains the thread first. `SetKeptEpochs` waits for an epoch that stops keeping.
 -   **Failures.** An execution that throws on the thread fails its epoch. The thread logs it and goes on with the other
     epochs. The epoch's next `ExecuteFrame` throws `EpochFailedError` (and reports it, `PollEpochFailures`), a frame later than
     without the thread. A rebuild recovers, as for any failed epoch.
@@ -384,27 +462,17 @@ submission thread instead of submitting it itself (O-M7-1). The calling thread k
     retirement (`RetirePersistentExecutions`) skips the admission's part while the sequencer is held, and with the thread busy
     it would fall behind until the admission runs out of frames ("Synchronous frame capacity exhausted"). So each execution also
     retires its graph's completed admissions when it takes the sequencer (`SubmitPersistentSegment`).
--   **Admission capacity with host-held runs.** A graph's synchronous admission keeps `framesInFlight * 3 + 3` frames and its
-    timeline admission `framesInFlight * 3 + 6` executions in flight, reserved up front so `Commit` never allocates after
-    submission. A graph with external epochs (`SetExternalPersistentEpochs`) has runs its host holds and executes later, and
-    a host may hold more than that before executing any of them: 24 between seals in the `leases` test, 260 a frame in
-    `leases-wide`. The leases the host holds bound them. Both admissions are then told the runs are host-held
-    (`SetHostHeldRuns`), and they double their capacity and reserve it in `Prepare`/`PrepareFrame`, before submission, when
-    it is reached. Without external epochs, running out still throws: retirement fell behind.
-    **Executions that are dropped or held past teardown** (fixed 2026-12-08; before then, they hung `StopAsync`, which waits on
-    their timelines). `GraphHost` keeps a record of each external execution it issues: a weak reference, the execution's shared
-    `Progress`, and each segment's waits and signals.
-    - **Dropped executions.** At the next external submission, the host settles every execution its caller has dropped. It signals
-      the unsettled segments as unexecuted, with a warning, through the same path as `SignalExternalExecutionUnexecuted`: an
-      empty graphics-queue submission per segment that waits for the segment's waits and signals its signals.
-    - **Held executions.** `StopAsync` settles every execution that is still unsettled, including one the caller still holds.
-    - **Executing after settling.** `Execute` and the host claim each segment by compare-and-swap on `Progress::settled`, so a
-      segment is settled exactly once. Executing a segment the host has already settled throws.
-    The `external` mode of `OpenRenderGraphPersistentVulkanHostTests` covers both cases. It drops an execution it has taken, and
-    the next submission proceeds. At teardown it holds one execution and has never taken another; `SetAsyncEpochs({})` then
-    completes, and the held execution reports settled.
--   **Graphs replaced at an attach.** The replaced graph's `StopFrameProduction` runs on the thread (it waits for the graph's
-    build scope); its time is logged ("stopped its frame production on the submission thread in").
+-   **Dropped external executions.** The graphs' timelines wait for the signals of every external execution, and `StopAsync` waits
+    for the timelines. So the host settles what its caller gave up. It keeps a weak reference to each execution it issues, and
+    the execution's shared `Progress`, which holds each segment's waits and signals.
+    -   An execution its caller dropped unsettled is settled when the next one is made, and at `StopAsync`. So is one nobody took,
+        at `StopAsync`. Its unsettled segments are signalled unexecuted, with a warning: an empty graphics-queue submission per
+        segment, as `SignalExternalExecutionUnexecuted` makes.
+    -   An execution still held is never settled by the host: its caller may execute it on another thread at any time. The caller
+        executes it or signals it unexecuted before it stops the async epochs.
+    -   `Execute` and the host claim each segment by compare-and-swap on `Progress::settled`, so each is settled once. Executing a
+        segment already settled throws.
+    -   Test: `PersistentVulkanHostTests external`.
 -   **Statistics.** `SubmitThreadStats` counts the executions, the failed ones, the calling thread's waits for queued
     executions by reason (`epochWaits`, `epochWaitsByReason`), and the external client submissions queued behind the thread
     (`externalQueued`). The statistics manager's query state is shared by the thread
@@ -442,11 +510,8 @@ queued, is made at once, as without a router: everything the thread was given is
     timeline would not work: a submission made on the thread meanwhile would take the next value and reach the queue first.
 -   **Failures.** A queued submission that fails on the thread cannot throw to its caller, who has returned. It is logged, and
     its reserved value and the caller's `signals` are signalled on the queue without the work, so no wait on them hangs. Before
-    that, the failure is reported in two ways:
-    -   the returned `Signal`'s `failed` flag is set (`Signal::Failed()`). A caller that keeps the signal checks it once the value
-        is reached, and drops or retries the work instead of reading its results;
-    -   `Submit`'s `onQueuedFailure` callback is called, on the submission thread. A caller that retries a submission that throws
-        does the same there (under its own lock).
+    that, the returned `Signal`'s `failed` flag is set (`Signal::Failed()`). A caller that keeps the signal checks it once the value
+    is reached, and drops or retries the work instead of reading its results.
 
     `FailedQueuedSubmissions()` counts them. `Record`'s own errors (a resource without a backing) still throw from `Submit`.
 -   **Order with the body.** The body is recorded before the work it follows is admitted. That was always the contract
@@ -474,7 +539,7 @@ the same pool, and recording timestamps read back).
 
 ## Live and published recordings
 
-With `Desc::reuseRecordings` (`RenderGraph::SetPersistentRecordingReuse`), tickets record replayable recordings: a segment
+With `Desc::reuseRecordings` (`RenderGraph::Impl::SetPersistentRecordingReuse`), tickets record replayable recordings: a segment
 with nothing late-bound (no rebound slot, no incoming effect), every pass reporting its revision (`void
 Revision(std::vector<uint64_t>&) const`: what its recording depends on beyond its bindings), and every pass replayable
 (`PreparedPass::IsReplayable`: no submission, completion or abandonment callback, no external signal, no dependency lifecycle
@@ -488,11 +553,12 @@ effect). Pipelines and other objects a recording binds are retained by the recor
         copies as its runs need them, up to `Desc::liveCopiesMost`. A run that finds none free takes a lease of its own and
         records (`AsyncStats::liveSpilled`).
     -   Each copy keeps the last replayable recording made for it. The next ticket of the copy binds that recording when it
-        is still current: the same build of the graph, no version published since (`NoteNewVersions`), and every pass's
+        is still current: the same build of the graph, the same version in every versioned slot it bound, and every pass's
         revision unchanged. Nothing is prepared or recorded for it. The submission checks the revisions again after the
         commit, and a stale one is prepared again for the same copy, as for any live ticket.
-    -   Before a copy is reused, its regions are cleared in every arena block (`LatchBlock::ZeroStableRun`). A block that the
-        run's commit does not write then reads zeros, as a new lease's would.
+    -   Before a copy is reused, its regions are cleared in every arena block, whatever its policy
+        (`LatchBlock::ZeroStableRun`), with its run gates' open bits. A block that the run's commit does not write then reads
+        zeros, as a new lease's would.
     -   Passes recorded at execution are still recorded at each submission (`PreparedPass::RecordAgain`).
     -   Statistics: `AsyncStats::liveReused`, `liveKept`, `liveUnkeepable` and `liveSpilled`.
 -   **Kept recordings of synchronous epochs** (`GraphHost::SetKeptEpochs`, without async epochs; `Desc::reuseRecordings` is
@@ -637,7 +703,10 @@ recording per frame slot. These options serve it; each is independent of the oth
     never opened for a run, so no recording reads it. A host that gathers a copy's values at several points before it takes
     the copy writes them there (`UseRun(run)` makes it `CurrentRun()` until `EndHeldRun`). Inside the copy's `beforeSubmit`,
     `LatchBlock::CopyStableRun(staging, copy)` makes the copy's regions an exact copy of the staging ones (a block with nothing
-    staged reads zero). No ticket is held while the values are gathered. A staging run's regions are plain host memory
+    staged reads zero), whatever the blocks' policy. It runs after the host's own clear of the copy's Zero blocks, so that
+    clear only shortens it. `RunGate::CopyOpenAll` and `RunSlotsRegistry::MoveAll` move the gates' open bits and the run
+    slots the same way: a slot that stored nothing at the staging run is dropped at the copy. No ticket is held while the
+    values are gathered. A staging run's regions are plain host memory
     (`LatchBlock::MarkHostOnlyRun`): the arena's GPU-visible memory is write-combined, and reading it back for the copy cost about
     0.8 ms a stage.
 -   **One copy at a time.** `RequestEpochRecording(epoch, hostData, done, copy)` records that copy alone. The other copies of
@@ -648,7 +717,7 @@ recording per frame slot. These options serve it; each is independent of the oth
     admission found alias activations and planned against the ledgers instead of taking its predicted plan.
 -   **Current versions.** A revision's recording binds the versions it was recorded with. `EpochRecordingVersionsCurrent(recording,
     copy)` says whether every versioned slot that copy bound still has that version as its current one, so a host whose revision
-    names no versions records again only when a slot its epoch uses moved, not at every `NoteNewVersions`.
+    names no versions records again only when a slot its epoch uses moved.
 -   **Passes the host data turns off.** `RenderGraphPass::SetSkipWhen(predicate)` is asked at each preparation with the
     preparation's host data. True marks the prepared pass skipped ahead (`PreparedPass::SkippedAhead`): its recorder records
     only the barriers around it, whether it is recorded ahead or at execution. The answer must depend on the host data alone.
@@ -669,8 +738,11 @@ declared resource gets another backing". Passes declare the versioned resource i
 
 -   **Making versions.** `Make(next, owner)` makes a pending version on any thread. `Adopt` makes it current on the owner
     thread, and `Publish` does both. `owner` is kept alive with the version, such as the lease of a pooled backing.
-    `VersionedBuffer::GrowStructured` and `GrowBytes` make, materialize and adopt a buffer at another size. After a growth,
-    `GraphHost::NoteNewVersions` makes the tickets prepared before it stale.
+    `VersionedBuffer::GrowStructured` and `GrowBytes` make, materialize and adopt a buffer at another size.
+-   **Tickets follow by themselves.** A live ticket and a live epoch's kept recordings know the versions their slots bound.
+    Once a slot they use has another current version, the ticket is prepared again at its submission, and the host lets go of
+    the kept recordings. Versions of other resources cost them nothing. A pass that reads the current version of a resource it
+    does not declare must name it in its revision (`RevisionHash`), like any other state it reads.
 -   **Image versions.** `VersionedTexture::CreateImage`, `PublishImage` and `MakeImage` take any texture resource, such as an
     imported or exported image (`ExternalTextureResource`), under the same rules. Such a version's `texture` is null.
 -   **Shape class.** Every version must have the first one's shape class. For a texture that is its format and mip count. A
@@ -751,12 +823,12 @@ What is left of the older mechanisms:
 
 ## In-stream execution
 
-`GraphHost::SetExternalEpochs(epochs)` (`RenderGraph::SetExternalPersistentEpochs`) marks async epochs whose graphics
+`GraphHost::SetExternalEpochs(epochs)` (`RenderGraph::Impl::SetExternalPersistentEpochs`) marks async epochs whose graphics
 work the host executes itself, in its own command stream. CS runs them inside DXVK's command list through DXVK's
 external-commands callbacks, so ORG's work does not end DXVK's list.
 
 -   **The stream.** A batch is in the host's stream when its queue is the host's graphics queue or another slot on the same
-    native queue (`RenderGraph::InHostStream`: a device that aliases an unset queue kind to the graphics queue). Its batches
+    native queue (`RenderGraph::Impl::InHostStream`: a device that aliases an unset queue kind to the graphics queue). Its batches
     are recorded as secondaries (a pool per stream slot). Batches on other queues are recorded as primaries and submitted by
     ORG on their queues, at the ticket's submission.
 -   **Segments.** `TakeExternalExecution` returns an `ExternalEpochExecution`: an ordered list of segments. Each holds the
@@ -820,7 +892,7 @@ external-commands callbacks, so ORG's work does not end DXVK's list.
 
 ## Inline execution
 
-`GraphHost::SetInlineAtExecution(true)` (`RenderGraph::SetInlineAtExecution`) is for a host that owns its queues and has no
+`GraphHost::SetInlineAtExecution(true)` (`RenderGraph::Impl::SetInlineAtExecution`) is for a host that owns its queues and has no
 stream to run external epochs in. A pass declared with `RecordAtExecution()` in an epoch that is not external is then
 recorded inline: at its place in the graph's order, in a primary list of the graph's, with the graph's barriers.
 
@@ -852,7 +924,7 @@ the graphs.
 -   **Queue boundary** (`Desc::queueBoundary`, `RenderGraph::SetExternalQueueBoundary`). A full barrier at the entry and/or
     exit of each execution on the queues it shares with the host. It orders the host's own work around the graph's on that
     queue, which the graph's ledgers do not see.
--   **External home states** (`Desc::externalHomeStates`, `RenderGraph::SetPersistentExternalHomeStates`). Every texture the
+-   **External home states** (`Desc::externalHomeStates`, `RenderGraph::Impl::SetPersistentExternalHomeStates`). Every texture the
     host owns (`Resource::HostOwned`: `ExternalTextureResource`) leaves every execution in its home state on the graphics
     queue: its declared incoming state, or the state its first use expects. The host then finds its own resources where
     it left them.
@@ -866,7 +938,7 @@ the graphs.
 
 ## Shared alias arena
 
-A host's graphs place their transients into one `PersistentAliasArena` (`RenderGraph::SetPersistentAliasArena`;
+A host's graphs place their transients into one `PersistentAliasArena` (`RenderGraph::Impl::SetPersistentAliasArena`;
 `GraphHost::AliasArena`).
 
 -   **Packing.** Each graph packs its own transients from offset 0 of a pool (`PlanPersistentAliasPlacement`, unchanged).
@@ -877,66 +949,26 @@ A host's graphs place their transients into one `PersistentAliasArena` (`RenderG
     for the last use of any overlapping placement by another graph's earlier execution, and enters from Undefined.
 -   **Growth.** A graph that needs more grows the pool into a new generation, with headroom (the settings' pool growth
     headroom, 1.5 times by default), so growth stays rare. The other graphs' placements keep the earlier generation alive
-    and share nothing with the new one. `RenderGraph::PersistentAliasPlacementsCurrent` reports that, and `GraphHost`
+    and share nothing with the new one. `RenderGraph::Impl::PersistentAliasPlacementsCurrent` reports that, and `GraphHost`
     rebuilds those graphs at the next build point, which places them in the current generation and frees the old one.
 -   **Reported instead of rebuilt.** With `Desc::reportStaleAliasPlacements`, the build point leaves those graphs alone.
     `StaleAliasPlacementEpochs()` lists their epochs, and the application rebuilds them through `BuildEpochGraph`. A detached
     build places its transients at its first preparation after the attach, where it may grow a pool.
 -   **Test.** `PersistentVulkanHostTests arena`: two epochs whose scratch buffers share one pool at offset 0 (the second's
     write on the compute queue). Each epoch's copy reads what it wrote, synchronous and async.
--   **A transient several epochs' graphs bind never goes to a graph's own pools.** Those pools see only their graph's uses,
-    and every graph packs from offset 0, so another epoch's transient would reuse its bytes, and two graphs binding one
-    placement put two unordered placements into one heap. Each graph declares the aliasable resources its slots bind, with its
-    epoch, when it bootstraps and at each plan (`persistent_impl::DeclareEpochUses`, by graph state). A plan places a resource
-    another epoch's graph also declares only from a frame placement; otherwise it keeps the backing the resource has (a frame
-    placement or a backing of its own that another graph gave it) or gives it one of its own. A graph that finds another
-    graph's own-pool placement takes it off (a backing of its own); the other graph, finding its placement taken, binds that
-    backing at its next preparation, in a structural edit (its re-placement). A graph whose own-pool transient another epoch's
-    graph declares later (a graph built after it) moves it out at its next preparation. A placement a graph leaves where it is
-    but whose bindings name an older backing is bound again in the plan's structural edit, so a later preparation never meets
-    a placement change as a plain binding edit ("Binding replacement requires a structural alias edit"). A graph built alone,
-    before the graphs that share its transients exist, places its first frame without knowing: that frame may read wrong
-    contents in the later epoch. Staged sets built together (`BuildEpochGraph` per epoch, then `PlaceEpochGraphs`) know at once.
+-   **A plain transient that several epochs' graphs bind is never placed.** Each graph packs its own pools from offset 0 and sees
+    only its own uses, so another epoch's transient would lose its bytes. No layout moves one either: the graphs that bind it do
+    not change together. It gets memory of its own (`IsMultiEpochTransient`). Make it a versioned resource
+    (`VersionedBuffer`, `VersionedTexture`) to have the frame placement place it. A graph learns that another epoch uses its
+    transient when that epoch's graph first plans. So a graph built alone may read wrong contents in its first frame. Graphs
+    that go through `PlaceEpochGraphs` together learn it before they place.
     Test: `PersistentVulkanHostTests shared-rebuild` (`on`/`off`: with the frame placement on or off only).
--   **A staged set places every graph at its build, from one version.** `PlaceEpochGraphs` places the set's graphs in epoch order
-    from the set's staging (`FramePlacement::BeginStaging`). A later graph whose new transients are not covered makes a newer
-    version, which keeps where they are both the resources the set's graphs share with the running graphs (what the set's
-    published graphs use) and the placements of the set's graphs that placed already, also for a set that rebuilds every epoch
-    (a resize). Packed from scratch, it moved those, and the set's graph left its placement to the attach. Then a second pass
-    lets each earlier graph take the newest version in place (`RenderGraph::PlaceAgainAtBuild`, `TakeFramePlacementInPlace`
-    with `atBuild`, where a resource now shared with another epoch only stops being the graph's own placement to give back),
-    and a graph left for its attach tries again. A graph whose placements the newest version moves keeps its own and places
-    again at its first preparation; it is never planned again at the build, since a plan would treat what it adopted from the
-    running graphs as its own and could move it under them.
--   **The set's summaries come first.** Before the first graph of a set places, every graph of it publishes its usage summary to
-    the staging (`RenderGraph::PublishPlacementSummaryAtBuild`: the plan's gather only, nothing placed), and the staging keeps
-    them without computing (`FramePlacement::CollectStaged`). So the version the first graph's new transients need is computed
-    from all of the set's summaries: it places the later graphs' transients too, and their resources newly shared with the
-    first graph are live over both epochs in it already. Without it, a later graph's summary made a newer version in which a
-    resource the first graph had placed was now live together with another in its bytes (`Keeping`'s KeptMoved, logged with
-    the resource it met), and the first graph placed again at its first preparation, on the owner thread (Visibility at a
-    resize: 4-5 ms). `FramePlacementSettings::summariesFirst` (on by default) turns it off; the second pass above stays for
-    whatever a summary did not foresee. Test: `PersistentVulkanHostTests staged-placement` (a set of both epochs with every
-    transient new, both ways: the set's graphs place from one version and the first frame runs it).
--   **A new version the worker makes once quiet is prepared before it is published.** The settled layout and the trim of the
-    heaps re-place every running graph. With `FramePlacementSettings::prepareReplacements` (on by default) the worker offers the
-    version instead of publishing it (`FramePlacement::Offered`, its heaps allocated first). At the next frame boundary
-    (`SealSubmitted`, `CommitRelocations`) the host asks each graph to prepare its re-placement
-    (`RenderGraph::PrepareFramePlacementReplacement`): on a task-service worker, from what the graph captured at the start (its
-    placements, its slots, the running publication), each frame placed resource takes its place in the version, the placement
-    orderings are derived as the plan derives them, each resource that moves gets a backing made ahead at its new place with
-    descriptor slots written for it (`BackedResource::PreparePlacedBacking`; one per resource for every graph that binds it),
-    and the publication that binds those is built and validated. Once every graph's preparation finished (or after 500 ms), the
-    host publishes the version at a frame boundary (`FramePlacement::PublishOffered`), and each graph's next preparation installs
-    what it prepared (`InstallPreparedReplacement`): the resources switch to their prepared backings (`AdoptPreparedBacking`: the
-    old descriptor slots retire as a dematerialization's do), binding edits made meanwhile are replayed, and the publication
-    installs. No plan and no structural build run on the owner thread. A resource that keeps its heap and offset (only a newer
-    version's block id) keeps its backing, as a plan leaves a resource already at its frame placement. A graph whose
-    executable, plan or placements changed since, or whose resource another graph placed again meanwhile, re-places as before;
-    so does a graph that binds a resource another epoch's graph placed on its own path. A staged set drops an offer; an offer no
-    frame boundary takes is published by the worker after `offerTimeout`. Test: `PersistentVulkanHostTests staged-placement`
-    (the trim after a kept version, prepared on and off; the outputs are right in every frame) and `FramePlacementTests`
-    (offers: published at a frame boundary, dropped by a staged set, published after the timeout).
+-   **Placed at the build.** Without async epochs, a graph places its transients at its attach, on the owner thread, and a new
+    heap there costs milliseconds. `PlaceEpochGraphs` does it on the thread that built the graphs instead, from the layout each
+    was built for (`BuildForPlacement`, or the host's). Call it after the builds and before they are staged. It changes nothing
+    the running graphs bind. A graph that would move one of their resources, or grow a pool they are placed in, leaves its
+    placement to the attach. It also makes the external client's queue slots ready that the epoch's graphs used so far.
+    Test: `PersistentVulkanHostTests staged-placement`.
 
 ## Latches
 
@@ -951,7 +983,7 @@ mapped upload pages: `Stage(target, dstOffset, size[, data])`. `IUploadService::
 the owner thread.
 
 -   **Async epochs.** The host takes the waiting batches at the commit (`TakeStagedUploads`) and records them into the
-    ticket's upload list (`RenderGraph::RecordTakenUploads`), one copy per entry. A copy that overlaps an earlier one in the
+    ticket's upload list (`RenderGraph::Impl::RecordTakenUploads`), one copy per entry. A copy that overlaps an earlier one in the
     same list waits for it through a barrier.
 -   **Lifetime.** A batch is held until the run whose submission recorded it has retired.
 
@@ -1004,9 +1036,9 @@ keeps a shard of its own, and Begin resets the whole allocator.
         an older build rejected after a newer one; and stale alias placements reported, not rebuilt, then built again;
     -   `stream` and `stream open home`;
     -   `arena`;
-    -   `staged-placement` (staged sets placed at their build, kept versions, a dropped set, a set of every epoch with the
-        summaries first or not, the trim prepared on a worker or not) and `shared-rebuild` (sets of two
-        epochs for new objects of new sizes, a transient shared by both, with the frame placement off and on);
+    -   `staged-placement` (staged sets built for a proposed placement: adopted, dropped, partly rebuilt, placed at their build)
+        and `shared-rebuild` (sets of two epochs for new objects of new sizes, a transient shared by both, with the frame
+        placement off and on);
     -   `sync-submit`, `sync-submit inline`, `placement sync-submit` and `shared-rebuild sync-submit`: synchronous executions on the
         submission thread (above);
     -   `leases` and `leases open` (an epoch that runs many times a frame, each run with a lease of its own, and the frame

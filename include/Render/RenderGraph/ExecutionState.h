@@ -76,14 +76,28 @@ struct PreparedBatchBarriers {
     std::vector<PreparedStateRegion> committedStates;
     std::vector<rhi::ResourceHandle> committedResources;
     // The compiler resource index of each committed backing (parallel to committedResources): where an indexed commit finds its
-    // ledger entry (BackingStateAdmissionLedger::CommitBatch with backings).
+    // ledger entry (BackingStateAdmissionLedger::CommitBatches).
     std::vector<uint32_t> committedIndices;
     // Queue slot that performed each committed state update. Kept parallel to
     // committedStates/resources so the admission ledger can distinguish a
     // same-queue memory dependency from a timeline-ordered queue handoff.
     std::vector<uint32_t> committedQueues;
+    // Per commit (parallel to committedStates): the batch from which on later batches of the execution commit all its cells again,
+    // or UINT32_MAX. When that batch commits too (CommitBatches), the ledger's cells end in the later states, so this commit is
+    // left out: a resource used in two batches is not taken through its earlier state every frame.
+    std::vector<uint32_t> committedSupersededAt;
     std::vector<PreparedBackingState> seeds;
     std::vector<rhi::ResourceHandle> authoritativeSeeds;
+    // The state ledger's last commit of this batch (BackingStateAdmissionLedger::CommitBatches): the ledger, its change count
+    // after the commit, and what the commit was made with. A grid that has not changed since is as that commit left it, so the
+    // same commit again writes nothing there and skips it. Touched only under the ledger's lock.
+    struct LastCommit {
+        const void* ledger = nullptr;
+        uint64_t changes = 0;
+        uint64_t backingSet = 0;
+        uint64_t key = 0;  // of the batches committed with it and the unmoved resources
+    };
+    mutable LastCommit lastCommit;
 };
 
 struct PreparedExecutionBarrierPlan {
@@ -106,13 +120,27 @@ struct PreparedExecutionBarrierPlan {
     } homeAcquires;
 };
 
+// The handoff of whole backings to one submission that is no compiled graph (BackingStateAdmissionLedger::AppendWholeHandoff), in
+// the order its barriers run: the releases on other queues (each submitted there ahead, with a signal the submission waits for),
+// then the acquires, then the transitions.
+struct WholeHandoff {
+    struct Release {
+        uint32_t queue = 0;
+        std::vector<rhi::TextureBarrier> textures;
+    };
+    std::vector<Release> releases;
+    std::vector<rhi::TextureBarrier> acquires;
+    std::vector<rhi::TextureBarrier> textures;
+    std::vector<rhi::BufferBarrier> buffers;
+};
+
 // An entry-only plan (BackingStateAdmissionLedger::Prepare's entryOnly) and what the ledger held of each resource its entry steps
 // name when it was made: per resource, whether it had an entry and its fingerprint (its cells and queues). While the ledger holds
 // the same (BackingStateAdmissionLedger::Predicts), Prepare would make this plan again: a frame repeats, so an execution mostly
 // finds what the same executable found the frame before.
 struct StatePrediction {
     std::shared_ptr<const PreparedExecutionBarrierPlan> plan;
-    // The aliased backings the plan was made with entering from Undefined (AliasAccessAdmissionLedger::ApplyInitialStates). A graph
+    // The aliased backings the plan was made with entering from Undefined (AliasAccessAdmissionLedger::Resolve). A graph
     // whose transients share memory activates the same ones at every execution: the plan stands for an admission that activates
     // the same backings.
     std::vector<rhi::ResourceHandle> activations;
@@ -132,13 +160,25 @@ struct AccessRef {
     bool operator==(const AccessRef& other) const { return producer == other.producer && (producer || point == other.point); }
 };
 
-// The same for the access ledger (BackingAccessAdmissionLedger::AppendIncomingWaits): what it held of each resource the batches use
-// first (its writers and readers, as references), and the earlier accesses each batch's waits came from. While the ledger holds the
-// same references, the waits are those accesses' points now.
+// The same for the access ledger (BackingAccessAdmissionLedger::AppendIncomingWaits): which resources the batches use first, and
+// the earlier accesses each batch's waits came from. While none of those resources' grids changed since, the waits are those
+// accesses' points now. The ledger's grids only grow (BackingAccessAdmissionLedger), so a capture that no longer holds never holds
+// again: an admission keeps one.
 struct AccessPrediction {
+    struct Entry {
+        uint32_t resource = 0;
+        bool present = false;
+        // A batch writes the resource, so its readers are waited for too: any change to the grid counts. Otherwise only its
+        // writers can give waits, and only a change to them counts.
+        bool readers = false;
+    };
     bool valid = false;
-    std::vector<StatePrediction::Entry> entries;
-    std::vector<std::vector<AccessRef>> waits;  // per batch, each once
+    uint64_t generation = 0;  // the ledger's change count the capture was taken or last checked at
+    std::vector<Entry> entries;
+    // Per batch: its queue's timeline, and the accesses its waits come from, each once, without those on that timeline (queue
+    // order covers them; a reference's timeline is fixed once it is in a cell).
+    std::vector<uint64_t> consumers;
+    std::vector<std::vector<AccessRef>> waits;
 };
 
 namespace detail {
@@ -184,14 +224,28 @@ public:
         ++m_generation;
         return true;
     }
+    // Erase for a backing that went. No set that names it is used again, so what other sets resolved stands and the generation
+    // stays. Its slot is given out again only once no set keeps an address of it.
+    bool Retire(uint64_t key) {
+        const auto found = m_index.find(key);
+        if (found == m_index.end()) return false;
+        m_entries[found->second] = T{};
+        m_retired.push_back(found->second);
+        m_index.erase(found);
+        if (m_retired.size() >= 16384) DropResolved();
+        return true;
+    }
     void Clear() {
         m_index.clear();
         m_entries.clear();
         m_free.clear();
+        m_retired.clear();
         m_resolved.clear();
         ++m_generation;
     }
     size_t Size() const noexcept { return m_index.size(); }
+    // Moves when an entry goes (Erase, Clear).
+    uint64_t Generation() const noexcept { return m_generation; }
     template<class Fn> void ForEach(Fn&& fn) { for (auto& [key, slot] : m_index) fn(key, m_entries[slot]); }
     // Per resource of the backing set, its entry (null: none when resolved; the caller finds it by key then, and keeps what it
     // finds here). backingSet 0: no set to remember, resolved for this call.
@@ -199,7 +253,7 @@ public:
         auto& resolved = backingSet ? m_resolved[backingSet] : m_scratch;
         if (!backingSet || resolved.generation != m_generation || resolved.entries.size() != backings.size()) {
             if (m_resolved.size() > 512) {
-                m_resolved.clear();
+                DropResolved();
                 return Resolve(backings, backingSet);
             }
             resolved.generation = m_generation;
@@ -211,9 +265,15 @@ public:
         return resolved.entries;
     }
 private:
+    void DropResolved() const {
+        m_resolved.clear();
+        m_free.insert(m_free.end(), m_retired.begin(), m_retired.end());
+        m_retired.clear();
+    }
     std::unordered_map<uint64_t, uint32_t> m_index;
     mutable std::deque<T> m_entries;  // stable addresses
-    std::vector<uint32_t> m_free;
+    mutable std::vector<uint32_t> m_free;
+    mutable std::vector<uint32_t> m_retired;  // empty slots a resolved set may still point at (Retire)
     uint64_t m_generation = 1;  // moves when an entry goes (Erase, Clear): an address resolved before may be another's now
     struct Resolved {
         uint64_t generation = 0;
@@ -229,7 +289,7 @@ void ValidatePreparedBackingOrder(const GraphCompileStructure& structure, std::s
 
 // The resources no running pass of an execution touches: every pass that uses one skips this execution (skipped ahead, or
 // skipped at execution). Such a resource stays as the execution found it. Its barriers (entry, body, releases) are left out,
-// and the ledger keeps the state it had (BackingStateAdmissionLedger::CommitBatch's unmoved).
+// and the ledger keeps the state it had (BackingStateAdmissionLedger::CommitBatches' unmoved).
 struct UntouchedResources {
     std::vector<uint32_t> indices;  // compiler resource indices, ascending
     std::vector<uint64_t> keys;     // their backings' handles on every device, (generation << 32) | index, ascending
@@ -247,8 +307,10 @@ struct UntouchedResources {
 // skips this execution. late[batch]: the batch is recorded at execution; empty: every batch is. A pass of a batch recorded
 // ahead counts as running for every resource but those in `ahead`: the resources whose every use was skipped ahead, which
 // the lists recorded ahead left out. Reserved and exempt backings are never in the result.
+// overrides: backings that replace backings[index] (a ticket's frame rebindings, before its admission), as (index, backing).
 UntouchedResources FindUntouched(const Schedule& graph, std::span<const PreparedBackingState> backings,
-    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late = {}, const UntouchedResources* ahead = nullptr);
+    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late = {}, const UntouchedResources* ahead = nullptr,
+    std::span<const std::pair<uint32_t, const PreparedBackingState*>> overrides = {});
 
 // Ordered admission state. Compile workers never access this object. Prepare is
 // transactional; CommitBatch is called only for work known to have submitted.
@@ -269,11 +331,12 @@ public:
         std::span<const rhi::ResourceHandle> invalidated = {}, bool entryOnly = false,
         bool validated = false, uint64_t backingSet = 0, bool externalHome = false) const;
     void CommitBatch(const PreparedBatchBarriers&);
-    // The same, each commit's entry found by its compiler resource index (PreparedBatchBarriers::committedIndices) in the backings'
-    // set (backingSet as for Prepare). unmoved: compiler resource indices (ascending) no running pass touched
-    // (UntouchedResources). Their commits are left out, so the ledger keeps the state the execution found them in.
-    void CommitBatch(const PreparedBatchBarriers& batch, std::span<const PreparedBackingState> backings, uint64_t backingSet,
-        std::span<const uint32_t> unmoved = {});
+    // The same for an execution's submitted batches, in order, each commit's entry found by its compiler resource index
+    // (PreparedBatchBarriers::committedIndices) in the backings' set (backingSet as for Prepare). unmoved: compiler resource indices
+    // (ascending) no running pass touched (UntouchedResources). Their commits are left out, so the ledger keeps the state the
+    // execution found them in.
+    void CommitBatches(std::span<const PreparedBatchBarriers> batches, std::span<const PreparedBackingState> backings,
+        uint64_t backingSet, std::span<const uint32_t> unmoved = {});
     // A batch's seeds: the grids of backings the ledger does not hold yet, and of those whose state the batch makes again.
     void SeedBatch(const PreparedBatchBarriers& batch);
     // Whether the ledger holds a state for the backing.
@@ -281,34 +344,57 @@ public:
     // Seeds a backing the ledger does not hold yet: every cell in `state`, last committed on `queue`. For a texture's first
     // contents, written outside the graphs before its first execution.
     void SeedUniform(rhi::ResourceHandle resource, const CompileResourceShape& shape, const CompileResourceState& state, uint32_t queue);
+    // Adds the barriers that take a whole backing to `after` on queue slot `queue` (of queueCount), read straight from its cells.
+    // For a submission that takes whole backings and is no compiled graph (ExternalClient::SubmitExclusive). seed: the backing's
+    // states while the ledger holds none. Each barrier waits for every stage, not only the last use the ledger knows: a texture may
+    // have readers that do not declare it. Not for aliased, externally immutable or multi-device backings.
+    void AppendWholeHandoff(rhi::ResourceHandle resource, const CompileResourceShape& shape, std::span<const PreparedStateRegion> seed,
+        const CompileResourceState& after, uint32_t queue, uint32_t queueCount, WholeHandoff& out) const;
+    // Every cell of the backing is in `state`, left there by `queue`. Makes its grid when the ledger holds none.
+    void CommitWhole(rhi::ResourceHandle resource, const CompileResourceShape& shape, const CompileResourceState& state, uint32_t queue);
     // The prediction's entries taken anew: what the ledger holds now of each resource the graph's entry steps name.
     void Capture(StatePrediction& prediction, const Schedule& graph, std::span<const PreparedBackingState> initial,
         uint64_t backingSet = 0) const;
     // Whether the ledger still holds what the prediction's entries took (its plan stands).
     bool Predicts(const StatePrediction& prediction, std::span<const PreparedBackingState> initial, uint64_t backingSet = 0) const;
     void Invalidate(std::span<const rhi::ResourceHandle> resources);
+    // The backing went (GoneBackings): its state goes, without a change for any other backing.
+    void Retire(rhi::ResourceHandle resource);
     size_t BackingCount() const noexcept { return m_states.Size(); }
-    void Reset() { m_states.Clear(); }
 private:
     struct StateGrid {
         CompileResourceShape shape{};
         std::vector<CompileResourceState> cells;
         std::vector<uint32_t> queues;
         uint64_t fingerprint = 0;  // of cells and queues, kept by every change (StatePrediction)
+        uint64_t changedIn = 0;    // m_changes at its last change (made, or a cell written)
     };
+    // Commits one region's state: writes the cells it changes and updates the fingerprint for them. True when it changed one.
+    static bool CommitCells(StateGrid& grid, const PreparedStateRegion& update, uint32_t queue);
     detail::BackingTable<StateGrid> m_states;
+    uint64_t m_changes = 1;  // changes to the grids so far: a commit that wrote cells, a grid made or gone
 };
 
 // Ordered, submission-backed cross-frame hazard state. Unlike symbolic graph
 // dependencies, these points refer only to work that was actually submitted.
 // The ledger is keyed by concrete backing identity and subresource cell so
 // unrelated resources/ranges and queues remain independent.
+//
+// A cell keeps every earlier access that wrote it and every one that read it: each producer once (a stream's batch, at its
+// latest signal), and fixed points as the latest per timeline. Nothing is taken out again, so once every producer that touches
+// a cell has touched it, the cell no longer changes: a frame that repeats changes nothing, and its commits only move their
+// producers' signals. A read waits for the cell's writers, a write for its writers and readers. Compared with keeping only the
+// latest writer and the reads since, the extra waits are on accesses the latest writer already waited for (an older write or
+// read: write-after-write, write-after-read), or on the same timeline (dropped), so they are redundant, never wrong, and order
+// nothing more on the GPU. A producer's latest signal is always one where it touched the cell: a stream touches the same cells
+// every time.
 class BackingAccessAdmissionLedger {
 public:
     // A stream: the executions of one executable with one backing set (the same accesses to the same backings each time). Each of
     // its batches is a producer: the cells it touches name the producer instead of a point, and its commit sets the producer's
-    // latest signal once, so a cell changes only when who touched it last changes. A closed stream's producers keep their last
-    // signals (fixed points from then on). Returns the stream's id (never 0).
+    // latest signal once. A stream commit that repeats the stream's last walk (same graph, backings and batches, no grid gone since)
+    // only moves the signals. A closed stream's producers keep their last signals (fixed points from then on). Returns the
+    // stream's id (never 0).
     uint64_t OpenStream(uint32_t batches);
     void CloseStream(uint64_t stream);
     // backingSet: as for BackingStateAdmissionLedger::Prepare. capture: filled with what the waits came from, for PredictedWaits.
@@ -317,18 +403,19 @@ public:
         std::span<const ExecutionTimelinePoint> queues,
         std::vector<std::vector<ExecutionTimelinePoint>>& incoming, uint64_t backingSet = 0,
         AccessPrediction* capture = nullptr) const;
-    // AppendIncomingWaits from a capture, when the ledger still holds what it was captured from: the same waits, at the points
-    // their producers have reached since. False (incoming untouched) when it does not.
-    bool PredictedWaits(const AccessPrediction& prediction, const Schedule& graph,
+    // AppendIncomingWaits from a capture, when none of the grids it depends on changed since it was taken: the same waits, at the
+    // points their producers have reached since. False (incoming untouched) when one did. A capture that holds is marked as
+    // checked at the ledger's current change count, so the next check while nothing changes is one comparison.
+    bool PredictedWaits(AccessPrediction& prediction, const Schedule& graph,
         std::span<const PreparedBackingState> resources,
         std::span<const ExecutionTimelinePoint> queues,
         std::vector<std::vector<ExecutionTimelinePoint>>& incoming, uint64_t backingSet) const;
     // Per batch, (compiler resource index, wait).
     using ResourceWaits = std::vector<std::vector<std::pair<uint32_t, ExecutionTimelinePoint>>>;
     // For each boundary access (incomingBoundaryAccessesByBatch) to a selected resource (selected: one flag per compiler
-    // resource), every earlier access the ledger holds - its writer and all its readers, on every queue, the consumer's own
+    // resource), every earlier access the ledger holds - its writers and readers, on every queue, the consumer's own
     // included: what a write into the resource on any queue ahead of the execution must wait for (RenderGraph's queue-scoped
-    // ticket uploads), where AppendIncomingWaits gives a read only the writer, and nothing on its own queue. out: one list per batch.
+    // ticket uploads), where AppendIncomingWaits gives a read only the writers, and nothing on its own queue. out: one list per batch.
     void AppendBoundaryAccessWaits(const Schedule& graph,
         std::span<const PreparedBackingState> resources,
         std::span<const uint8_t> selected,
@@ -337,20 +424,29 @@ public:
     void Commit(const Schedule& graph,
         std::span<const PreparedBackingState> resources,
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX, uint64_t backingSet = 0, uint64_t stream = 0);
-    void Reset() { m_accesses.Clear(); }
-    void ResolvePlannedPoints(const std::unordered_map<uint64_t, ExecutionTimelinePoint>& points);
     bool RetireCompleted(rhi::ResourceHandle resource, const std::map<uint64_t, uint64_t>& completed);
+    // The backing went (GoneBackings), so its accesses completed: they go, without a change for any other backing.
+    void Retire(rhi::ResourceHandle resource);
+    // Every access the ledger holds of the backing, its writers and readers in every cell, at their points now. Appended to out,
+    // each timeline once at its latest value. What an exclusive access waits for (ExternalClient::SubmitExclusive and the overlap check).
+    void CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const;
+    // The submission at `point` wrote every cell of the backing: every later access on any queue waits for it. With the waits
+    // CollectAccesses gives, the two sides of an exclusive access to a whole backing by a submission that is no compiled graph.
+    void CommitWholeWrite(rhi::ResourceHandle resource, const CompileResourceShape& shape, ExecutionTimelinePoint point);
     size_t BackingCount() const noexcept { return m_accesses.Size(); }
+    // Changes to the grids so far (a grid made, grown or gone, closed producers fixed). Steady frames leave it alone.
+    uint64_t Changes() const noexcept { return m_changes; }
 private:
     struct Cell {
-        AccessRef writer{};
-        std::vector<AccessRef> readers;  // at most one per timeline
+        std::vector<AccessRef> writers;
+        std::vector<AccessRef> readers;
     };
     struct AccessGrid {
         CompileResourceShape shape{};
         std::vector<Cell> cells;
-        uint64_t fingerprint = 0;  // of the cells' references, kept by every change (AccessPrediction)
-        uint64_t changedIn = 0;    // the last Commit that changed it (m_commits), whose end hashes it once
+        // m_changes at the last change to any of its cells, and to any of their writers (AccessPrediction).
+        uint64_t changedIn = 0;
+        uint64_t writersChangedIn = 0;
     };
     struct Producer {
         ExecutionTimelinePoint signal{};  // the latest; its timeline is set by the first commit
@@ -359,17 +455,31 @@ private:
     ExecutionTimelinePoint PointOf(const AccessRef& ref) const noexcept {
         return ref.producer ? m_producers[ref.producer].signal : ref.point;
     }
-    uint64_t TimelineOf(const AccessRef& ref) const noexcept { return PointOf(ref).timeline; }
-    static uint64_t Fingerprint(const AccessGrid& grid);
     // Closed producers' references become their points, and the producers are reused (after enough have closed).
     void FixClosedProducers();
+    // In one cell's writers or readers: closed producers' references become their points, and fixed points keep the latest per
+    // timeline. True when it changed them.
+    bool FoldClosed(std::vector<AccessRef>& refs) const;
     detail::BackingTable<AccessGrid> m_accesses;
     std::vector<Producer> m_producers{1};  // [0] unused: AccessRef::producer 0 is a point
     std::vector<uint32_t> m_freeProducers;
     size_t m_closedProducers = 0;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> m_streams;  // id -> its batches' producers
+    // An open stream, and what its last walk put in the grids: every cell its first `batchCount` batches touch on `graph` with
+    // `backingSet` names its producers. That holds until a grid goes (the table's generation moves): nothing else takes an open
+    // producer out of a cell.
+    struct Stream {
+        std::vector<uint32_t> producers;  // per batch
+        const Schedule* graph = nullptr;
+        uint64_t backingSet = 0;
+        uint32_t batchCount = 0;
+        uint64_t tableGeneration = 0;
+    };
+    std::unordered_map<uint64_t, Stream> m_streams;
     uint64_t m_nextStream = 1;
-    uint64_t m_commits = 0;  // Commit calls so far
+    uint64_t m_changes = 1;
+    // AppendIncomingWaits lists each producer once per batch: the batch's mark per producer.
+    mutable std::vector<uint64_t> m_producerMarks;
+    mutable uint64_t m_mark = 0;
 };
 
 // Tracks submitted use of physical placed-resource ranges. Different graph
@@ -385,25 +495,26 @@ private:
 // no interval fragmentation, so steady-state placements cost O(occupants).
 class AliasAccessAdmissionLedger {
 public:
-    std::vector<rhi::ResourceHandle> ApplyInitialStates(
-        const Schedule& graph,
-        std::span<const PreparedBackingState> resources) const;
-    void AppendIncomingWaits(const Schedule& graph,
+    // Appends each batch's waits for the other occupants of the bytes its first uses take over, and returns the
+    // aliased backings that replace an occupant (they enter from Undefined).
+    std::vector<rhi::ResourceHandle> Resolve(const Schedule& graph,
         std::span<const PreparedBackingState> resources,
         std::span<const ExecutionTimelinePoint> queues,
         std::vector<std::vector<ExecutionTimelinePoint>>& incoming) const;
     void Commit(const Schedule& graph,
         std::span<const PreparedBackingState> resources,
         const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX);
-    void Reset() { m_heaps.clear(); m_heapOwners.clear(); }
-    void ResolvePlannedPoints(const std::unordered_map<uint64_t, ExecutionTimelinePoint>& points);
     bool RetireCompleted(const AliasHeapGeneration* heap, const std::weak_ptr<const AliasHeapGeneration>& owner,
         const std::map<uint64_t, uint64_t>& completed);
+    // The backing went (GoneBackings), so its accesses completed. An occupant whose bytes it took over stays overwritten. A heap
+    // goes with its last occupant, which a placed resource's heap outlives: a new heap at the same address starts anew.
+    void Retire(rhi::ResourceHandle resource);
     size_t HeapCount() const noexcept { return m_heaps.size(); }
 private:
     struct OccupantRange {
         uint64_t begin = 0, end = 0;
         uint64_t sequence = 0; // Commit order of the latest submission using this placement.
+        bool overwritten = false; // An occupant that went (Retire) took bytes of it over since.
     };
     struct Occupant {
         rhi::ResourceHandle handle{};
@@ -414,14 +525,16 @@ private:
         std::vector<Occupant> occupants;
         std::unordered_map<uint64_t, uint32_t> occupantByHandle;
     };
-    // Sequence of the query occupant's own commit at exactly this placement,
-    // zero when it never committed there. Ranges committed later conflict.
-    static uint64_t OwnSequence(const Heap& heap, const PreparedBackingState& resource);
+    // The query occupant's own commit at exactly this placement, null when it
+    // never committed there. Ranges committed later conflict.
+    static const OccupantRange* OwnRange(const Heap& heap, const PreparedBackingState& resource);
     // Visits every other occupant with a range overlapping the query placement
-    // that was committed after the query occupant's own commit there.
-    template<class Fn> void ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const;
+    // that was committed after the query occupant's own commit there. True when
+    // one was, or one that went.
+    template<class Fn> bool ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const;
     std::unordered_map<const AliasHeapGeneration*, Heap> m_heaps;
     std::unordered_map<const AliasHeapGeneration*, std::weak_ptr<const AliasHeapGeneration>> m_heapOwners;
+    std::unordered_map<uint64_t, const AliasHeapGeneration*> m_heapOf;  // by occupant handle: a placed resource is in one heap for life
     uint64_t m_sequence = 0;
 };
 

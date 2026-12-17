@@ -276,6 +276,7 @@ std::shared_ptr<const ScheduleTrace> BuildScheduleTrace(const persistent::Execut
             traced.objectId = facts.objectId;
             traced.aliasCandidate = facts.aliasCandidate;
             traced.bytes = facts.bytes;
+            traced.acrossFrames = facts.acrossFrames;
         }
         if (traced.name.empty()) traced.name = "<resource " + std::to_string(resource) + ">";
     }

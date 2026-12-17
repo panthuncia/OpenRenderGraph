@@ -93,10 +93,6 @@ std::shared_ptr<const GraphExecutionTimeline> ExecutionTimelineAdmission::Prepar
     std::vector<std::shared_ptr<const IPreparedExecutionBatch>> preparedBatches,
     std::span<const ExecutionTimelinePoint> reservedSignals) {
     BT_ZONE_SCOPE("ORG.Execution.PrepareTimelines");
-    if (m_hostHeldRuns && !m_failed && !m_pending && InFlight() >= m_maximumInFlight) {
-        m_maximumInFlight *= 2;
-        m_retained.reserve(m_maximumInFlight);
-    }
     if (m_failed || m_pending || InFlight() >= m_maximumInFlight)
         throw std::logic_error("Admission unavailable");
     if (!bundle || !bundle->graph || !bundle->input || !bundle->graph->structure
@@ -227,6 +223,12 @@ std::shared_ptr<const GraphExecutionTimeline> ExecutionTimelineAdmission::Record
     if (!bundle || !bundle->graph || packets.size() != bundle->graph->batches.size())
         throw std::invalid_argument("Recorded packet count mismatch");
     std::vector<std::shared_ptr<const void>> leases(packets.begin(), packets.end());
+    // Already on the GPU, so recorded however many executions are in flight: a host may hold many runs' executions until its
+    // frame's end (GraphHost's run leases). The capacity grows with them.
+    if (InFlight() >= m_maximumInFlight) {
+        m_maximumInFlight *= 2;
+        m_retained.reserve(m_maximumInFlight);
+    }
     auto execution = Prepare(std::move(bundle), incomingWaits, std::move(leases), packets, signals);
     for (uint32_t i = 0; i < packets.size(); ++i) CommitBatch(execution->submission, i);
     return execution;
@@ -355,51 +357,74 @@ ExecutionTimelineAdmission::TakeRetiredGarbage() {
 }
 
 namespace {
-// A pass's uses of each resource it schedules, once per resource: whether any of them writes it.
-template<class Fn>
-void ForEachScheduledUse(const CompilePass& pass, Fn&& fn) {
-    std::vector<std::pair<uint32_t, bool>> uses;
-    const auto add = [&](uint32_t resource, bool write) {
-        for (auto& use : uses) if (use.first == resource) { use.second = use.second || write; return; }
-        uses.emplace_back(resource, write);
-    };
-    for (auto access : pass.accesses) add(access.resourceIndex, access.write);
-    for (const auto& use : pass.entryStates) add(use.resource, use.state.write);
-    for (const auto& use : pass.exitStates) add(use.resource, use.state.write);
-    for (const auto& [resource, write] : uses) fn(resource, write);
-}
-// One resource's uses in schedule order. A write is ordered after every use since the last write. A read of a buffer is ordered
-// after the last write alone: two reads of a buffer have nothing to see of each other and no state between them but their
-// access (graph buffers are QueueSharing::Concurrent, so even a change of queue needs no ownership transfer), so readers on
-// different queues need not wait for each other. A texture's uses stay serialized: its layout is state the plan transitions.
-struct ResourceUseOrder {
-    uint32_t lastWrite = UINT32_MAX;
-    std::vector<uint32_t> reads;
-};
-template<class Edge>
-void OrderUse(ResourceUseOrder& order, uint32_t pass, bool write, bool overlappingReads, Edge&& edge) {
-    if (order.lastWrite != UINT32_MAX && order.lastWrite != pass) edge(order.lastWrite, pass);
-    if (!write && overlappingReads) {
-        order.reads.push_back(pass);
-        return;
-    }
-    for (auto read : order.reads) if (read != pass) edge(read, pass);
-    order.reads.clear();
-    order.lastWrite = pass;
-}
-bool OverlappingReads(const GraphCompileStructure& s, uint32_t resource) {
-    return resource < s.resourceShapes.size() && !s.resourceShapes[resource].hasLayout;
-}
-bool ValidRange(CompileRange r, CompileResourceShape shape) {
-    return r.mips && r.slices && r.mip < shape.mips && r.slice < shape.slices
-        && r.mips <= shape.mips - r.mip && r.slices <= shape.slices - r.slice;
-}
 CompileResourceState StateForShape(CompileResourceState state, CompileResourceShape shape) {
     // Buffer barriers have no layout field. Preserve all access/sync bits.
     if (!shape.hasLayout) state.layout = 0;
     // Simultaneous-access textures never leave COMMON (Vulkan: GENERAL); only access and sync change.
     else if (shape.commonLayoutOnly) state.layout = static_cast<uint64_t>(rhi::ResourceLayout::Common);
     return state;
+}
+// How a pass uses a resource it schedules.
+struct ScheduledUse {
+    uint32_t resource = 0;
+    bool write = false;
+    // A texture: its one layout, when the pass only reads it, in states that can share a step (SharesReadStep).
+    bool sharesLayout = false;
+    uint64_t layout = 0;
+};
+// A pass's uses of each resource it schedules, once per resource.
+template<class Fn>
+void ForEachScheduledUse(const GraphCompileStructure& s, const CompilePass& pass, Fn&& fn) {
+    struct Use { ScheduledUse use; bool stated = false, mixed = false; };
+    std::vector<Use> uses;
+    const auto add = [&](uint32_t resource, bool write) -> Use& {
+        for (auto& use : uses) if (use.use.resource == resource) { use.use.write = use.use.write || write; return use; }
+        return uses.emplace_back(Use{{resource, write}});
+    };
+    for (auto access : pass.accesses) add(access.resourceIndex, access.write);
+    for (const auto& entry : pass.entryStates) {
+        auto& use = add(entry.resource, entry.state.write);
+        if (entry.resource >= s.resourceShapes.size()) { use.mixed = true; continue; }
+        const auto state = StateForShape(entry.state, s.resourceShapes[entry.resource]);
+        if (!SharesReadStep(state) || (use.stated && use.use.layout != state.layout)) use.mixed = true;
+        use.stated = true;
+        use.use.layout = state.layout;
+    }
+    for (const auto& exit : pass.exitStates) add(exit.resource, exit.state.write).mixed = true;
+    for (auto& use : uses) {
+        use.use.sharesLayout = use.stated && !use.mixed && !use.use.write;
+        fn(use.use);
+    }
+}
+// One resource's uses in schedule order. Uses that can overlap form a group: every use is ordered after the whole group before its
+// own, and a write is a group alone. Reads of a buffer overlap: two of them have nothing to see of each other and no state between
+// them but their access (graph buffers are QueueSharing::Concurrent, so even a change of queue needs no ownership transfer), so
+// readers on different queues need not wait for each other. Reads of a texture overlap on one queue and in one layout. The plan
+// transitions its layout and hands it from queue to queue, so other reads of it stay in order.
+struct ResourceUseOrder {
+    std::vector<uint32_t> before, open;
+    bool openReads = false;
+    uint32_t queue = 0;
+    uint64_t layout = 0;
+};
+template<class Edge>
+void OrderUse(ResourceUseOrder& order, uint32_t pass, const ScheduledUse& use, bool buffer, uint32_t queue, Edge&& edge) {
+    const bool reads = !use.write && (buffer || use.sharesLayout);
+    if (!reads || !order.openReads || (!buffer && (order.queue != queue || order.layout != use.layout))) {
+        order.before = std::exchange(order.open, {});
+        order.openReads = reads;
+        order.queue = queue;
+        order.layout = use.layout;
+    }
+    for (auto from : order.before) if (from != pass) edge(from, pass);
+    order.open.push_back(pass);
+}
+bool IsBuffer(const GraphCompileStructure& s, uint32_t resource) {
+    return resource < s.resourceShapes.size() && !s.resourceShapes[resource].hasLayout;
+}
+bool ValidRange(CompileRange r, CompileResourceShape shape) {
+    return r.mips && r.slices && r.mip < shape.mips && r.slice < shape.slices
+        && r.mips <= shape.mips - r.mip && r.slices <= shape.slices - r.slice;
 }
 CompileRange Intersection(CompileRange a, CompileRange b) {
     const auto m = (std::max)(a.mip, b.mip), s = (std::max)(a.slice, b.slice);
@@ -412,6 +437,8 @@ struct StateRegion {
     CompileResourceState state;
     uint32_t batch = UINT32_MAX;
     uint32_t pass = UINT32_MAX;
+    // The step that brought the range here, while it still says what the range is in. None after a pass's own exit state.
+    uint32_t step = UINT32_MAX;
 };
 
 SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
@@ -452,6 +479,12 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     for (size_t r = 0; r < regions.size(); ++r) if (s.resourceShapes[r].mips)
         regions[r].push_back({{0, s.resourceShapes[r].mips, 0, s.resourceShapes[r].slices}, {}});
     std::vector<StateRegion> next;
+    // Per buffer, with more than one queue: each queue's last use since the last write, which is in it. (SymbolicStateStep::queueBefore)
+    struct QueueUses {
+        bool written = false;
+        std::vector<std::pair<uint32_t, StateRegion>> last;
+    };
+    std::vector<QueueUses> queueUses(s.queues.size() > 1 ? s.resourceShapes.size() : 0);
     std::vector<uint32_t> accessEpoch(s.resourceIDs.size());
     std::vector<uint8_t> accessFlags(s.resourceIDs.size());
     for (uint32_t b = 0; b < batches.size(); ++b) {
@@ -485,6 +518,11 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
                     || state.layout == static_cast<uint64_t>(rhi::ResourceLayout::CopyDest)))
                 state.layout = static_cast<uint64_t>(rhi::ResourceLayout::Common);
             next.clear();
+            // The step of what is left of a previous range: reads through it may have widened it.
+            const auto left = [&](const StateRegion& region) {
+                return region.step == UINT32_MAX ? region.state : plan.steps[region.step].after;
+            };
+            uint32_t step = UINT32_MAX;
             for (const auto& previous : regions[use.resource]) {
                 const auto overlap = Intersection(previous.range, use.range);
                 if (!overlap.mips || !overlap.slices) { next.push_back(previous); continue; }
@@ -492,21 +530,54 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
                     return "Internal transition lacks matching entry declaration";
                 if (!exit && previous.batch == b && previous.pass == passIndex && previous.state != state)
                     return "Conflicting overlapping entry states";
-                if (!exit && (previous.batch != b || previous.pass != passIndex))
-                    plan.steps.push_back({use.resource, b, previous.batch, overlap, previous.state, state,
-                        passIndex, previous.pass});
+                if (exit) step = UINT32_MAX;
+                else if (previous.batch == b && previous.pass == passIndex) step = previous.step;
+                else if (previous.step != UINT32_MAX && batches[previous.batch].queue == batches[b].queue
+                    && previous.state.layout == state.layout && SharesReadStep(previous.state) && SharesReadStep(state)) {
+                    step = previous.step;
+                    auto& shared = plan.steps[step];
+                    shared.after.access |= state.access;
+                    shared.after.sync |= state.sync;
+                    shared.lastPass = passIndex;
+                    shared.lastBatch = b;
+                } else {
+                    step = static_cast<uint32_t>(plan.steps.size());
+                    plan.steps.push_back({use.resource, b, previous.batch, overlap, left(previous), state,
+                        passIndex, previous.pass, passIndex, b});
+                    if (!queueUses.empty() && !s.resourceShapes[use.resource].hasLayout && previous.batch != UINT32_MAX
+                        && batches[previous.batch].queue != batches[b].queue) {
+                        const auto& uses = queueUses[use.resource];
+                        const auto own = std::ranges::find(uses.last, batches[b].queue, &std::pair<uint32_t, StateRegion>::first);
+                        if (own != uses.last.end()) {
+                            plan.steps.back().queuePass = own->second.pass;
+                            plan.steps.back().queueBefore = left(own->second);
+                        } else if (!uses.written) {
+                            plan.steps.back().queueBefore = {static_cast<uint64_t>(rhi::ResourceAccessType::Common), 0,
+                                static_cast<uint64_t>(rhi::ResourceSyncState::All), false};
+                        }
+                    }
+                }
                 const auto old = previous.range;
                 auto keep = [&](CompileRange range) {
                     if (range.mips && range.slices)
-                        next.push_back({range, previous.state, previous.batch, previous.pass});
+                        next.push_back({range, previous.state, previous.batch, previous.pass, previous.step});
                 };
                 keep({old.mip, overlap.mip - old.mip, old.slice, old.slices});
                 keep({overlap.mip + overlap.mips, old.mip + old.mips - overlap.mip - overlap.mips, old.slice, old.slices});
                 keep({overlap.mip, overlap.mips, old.slice, overlap.slice - old.slice});
                 keep({overlap.mip, overlap.mips, overlap.slice + overlap.slices, old.slice + old.slices - overlap.slice - overlap.slices});
-                next.push_back({overlap, state, b, passIndex});
+                next.push_back({overlap, state, b, passIndex, step});
             }
             regions[use.resource].swap(next);
+            if (!queueUses.empty() && !s.resourceShapes[use.resource].hasLayout) {
+                auto& uses = queueUses[use.resource];
+                if (state.write) {
+                    uses.written = true;
+                    uses.last.clear();
+                }
+                const auto own = std::ranges::find(uses.last, batches[b].queue, &std::pair<uint32_t, StateRegion>::first);
+                (own == uses.last.end() ? uses.last.emplace_back(batches[b].queue, StateRegion{}).second : own->second) = regions[use.resource].back();
+            }
             return nullptr;
         };
         for (const auto& use : pass.entryStates) if (auto error = apply(use, false)) return fallback(error);
@@ -514,7 +585,8 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
         }
     }
     for (uint32_t r = 0; r < regions.size(); ++r) for (const auto& region : regions[r])
-        if (region.batch != UINT32_MAX) plan.finalStates.push_back({r, region.batch, region.range, region.state});
+        if (region.batch != UINT32_MAX) plan.finalStates.push_back({r, region.batch, region.range,
+            region.step == UINT32_MAX ? region.state : plan.steps[region.step].after});
     // The entry steps, and the exit steps: walking back, a step is the last of every cell of its range not yet seen.
     std::vector<std::vector<uint8_t>> seen(s.resourceShapes.size());
     for (uint32_t index = static_cast<uint32_t>(plan.steps.size()); index-- > 0;) {
@@ -537,7 +609,179 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     plan.complete = true;
     return plan;
 }
+// The place of a pass in a shuffled order: the seed and the pass's index, mixed.
+uint64_t Shuffled(uint64_t seed, uint32_t pass) {
+    uint64_t value = seed * 0x9E3779B97F4A7C15ull + pass;
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+    return value ^ (value >> 31);
+}
+// The transient memory in use while passes run in some order (GraphCompileStructure::transients).
+class TransientMemory {
+public:
+    TransientMemory(const GraphCompileStructure& s, const std::vector<uint32_t>& authored)
+        : m_transients(s.transients), m_byPass(s.passes.size()), m_uses(m_transients.size()) {
+        std::vector<uint32_t> heaps;
+        for (const auto& transient : m_transients) if (transient.bytes) heaps.push_back(transient.heap);
+        std::sort(heaps.begin(), heaps.end());
+        heaps.erase(std::unique(heaps.begin(), heaps.end()), heaps.end());
+        for (const auto& transient : m_transients) m_heap.push_back(static_cast<uint32_t>(std::ranges::lower_bound(heaps, transient.heap) - heaps.begin()));
+        m_heaps.resize(heaps.size());
+        // A resource that is read before anything writes it holds something from an earlier execution, so nothing else may use its
+        // memory. The first use is the same one in every order the dependencies allow.
+        std::vector<uint8_t> seen(m_transients.size()), kept(m_transients.size());
+        for (const auto pass : authored) {
+            auto& resources = m_byPass[pass];
+            const auto use = [&](uint32_t resource, bool write) {
+                if (resource >= m_transients.size() || !m_transients[resource].bytes) return;
+                resources.push_back(resource);
+                if (!seen[resource]) seen[resource] = write ? 2 : 1;
+                else if (seen[resource] == 1 && write && !kept[resource]) seen[resource] = 2;
+            };
+            for (const auto& access : s.passes[pass].accesses) use(access.resourceIndex, access.write);
+            for (const auto& state : s.passes[pass].entryStates) use(state.resource, state.state.write);
+            for (const auto& state : s.passes[pass].exitStates) use(state.resource, true);
+            std::sort(resources.begin(), resources.end());
+            resources.erase(std::unique(resources.begin(), resources.end()), resources.end());
+            for (const auto resource : resources) kept[resource] = 1;
+            std::erase_if(resources, [&](uint32_t resource) { return seen[resource] == 1; });
+            for (const auto resource : resources) ++m_uses[resource];
+        }
+        m_left = m_uses;
+    }
+    // Whether the pass's new resources keep the sum of the heaps' peaks within `bytes`.
+    bool Fits(uint32_t pass, uint64_t bytes) {
+        for (auto& heap : m_heaps) heap.growth = 0;
+        uint64_t growth = 0;
+        for (const auto resource : m_byPass[pass]) if (m_left[resource] == m_uses[resource]) {
+            m_heaps[m_heap[resource]].growth += m_transients[resource].bytes;
+            growth += m_transients[resource].bytes;
+        }
+        uint64_t peak = 0;
+        for (const auto& heap : m_heaps) peak += (std::max)(heap.peak, heap.live + heap.growth);
+        return !growth || peak <= bytes;
+    }
+    // Starts the lifetimes of what the pass is the first to use.
+    void Begin(uint32_t pass) {
+        for (const auto resource : m_byPass[pass]) if (m_left[resource] == m_uses[resource]) m_heaps[m_heap[resource]].live += m_transients[resource].bytes;
+        for (auto& heap : m_heaps) heap.peak = (std::max)(heap.peak, heap.live);
+    }
+    // Ends the lifetimes of what no later pass uses.
+    void End(uint32_t pass) {
+        for (const auto resource : m_byPass[pass]) if (!--m_left[resource]) m_heaps[m_heap[resource]].live -= m_transients[resource].bytes;
+    }
+    // Runs the passes in an order, from nothing. The heaps keep its peaks.
+    uint64_t Peak(const std::vector<uint32_t>& order) {
+        for (auto& heap : m_heaps) heap = {};
+        m_left = m_uses;
+        for (const auto pass : order) {
+            Begin(pass);
+            End(pass);
+        }
+        m_left = m_uses;
+        uint64_t peak = 0;
+        for (const auto& heap : m_heaps) peak += heap.peak;
+        return peak;
+    }
+
+private:
+    struct Heap {
+        uint64_t live = 0, peak = 0, growth = 0;
+    };
+    const std::vector<CompileTransient>& m_transients;
+    std::vector<std::vector<uint32_t>> m_byPass;
+    std::vector<uint32_t> m_heap, m_uses, m_left;
+    std::vector<Heap> m_heaps;
+};
+// GraphCompileStructure::orderByLevel. `authored` is the order to start from, `successors` what waits for each pass. Returns the order,
+// or `authored` when it would take too much memory all the same.
+std::vector<uint32_t> OrderByLevel(const GraphCompileStructure& s, const std::vector<uint32_t>& authored,
+    const std::vector<std::vector<uint32_t>>& successors, Schedule& result) {
+    std::vector<uint32_t> rank(authored.size()), waits(authored.size()), chain(authored.size());
+    for (uint32_t i = 0; i < authored.size(); ++i) rank[authored[i]] = i;
+    for (const auto& after : successors) for (const auto pass : after) ++waits[pass];
+    compiler::ComputeCriticality(authored, [&](uint32_t i) -> const auto& { return successors[i]; },
+        [&](uint32_t i) { return chain[i]; }, [&](uint32_t i, uint32_t value) { chain[i] = value; });
+    TransientMemory memory(s, authored);
+    // The heaps start with the authored peaks: what another order adds counts, not where it adds it.
+    result.authoredTransientPeak = memory.Peak(authored);
+    const auto budget = result.authoredTransientPeak + result.authoredTransientPeak / 20;
+    std::vector<uint32_t> order, ready, level, later;
+    order.reserve(authored.size());
+    for (const auto pass : authored) if (!waits[pass]) ready.push_back(pass);
+    const auto kind = [&](uint32_t pass) { return std::pair{s.passes[pass].preferredQueueSlot, s.passes[pass].recordAtExecution}; };
+    while (!ready.empty()) {
+        // The passes with the longest chain behind them get the memory first: the others can wait for a later level.
+        std::sort(ready.begin(), ready.end(), [&](uint32_t l, uint32_t r) { return chain[l] != chain[r] ? chain[l] > chain[r] : rank[l] < rank[r]; });
+        level.clear();
+        later.clear();
+        for (const auto pass : ready) {
+            if (!memory.Fits(pass, budget)) {
+                later.push_back(pass);
+                continue;
+            }
+            memory.Begin(pass);
+            level.push_back(pass);
+        }
+        if (level.empty()) {
+            // Nothing fits. The authored order is the one known to free memory again.
+            const auto first = std::ranges::min_element(later, {}, [&](uint32_t pass) { return rank[pass]; });
+            memory.Begin(*first);
+            level.push_back(*first);
+            later.erase(first);
+        }
+        // Passes of one queue and one way of recording follow each other, starting with those the last level ended with: a change
+        // starts a submission of its own.
+        const auto last = order.empty() ? kind(level.front()) : kind(order.back());
+        std::sort(level.begin(), level.end(), [&](uint32_t l, uint32_t r) {
+            return std::tuple(kind(l) != last, kind(l), rank[l]) < std::tuple(kind(r) != last, kind(r), rank[r]);
+        });
+        ready.swap(later);
+        for (const auto pass : level) {
+            memory.End(pass);
+            order.push_back(pass);
+            for (const auto next : successors[pass]) if (!--waits[next]) ready.push_back(next);
+        }
+    }
+    result.transientPeak = memory.Peak(order);
+    if (result.transientPeak <= budget) return order;
+    result.transientPeak = result.authoredTransientPeak;
+    return authored;
+}
+// Schedule::barrierPositionByPass: a pass starts a wait group when it has to wait for one of the open group.
+std::vector<uint32_t> BarrierPositions(const Schedule& graph) {
+    std::vector<uint32_t> waitsFor(graph.batchByPass.size(), UINT32_MAX);  // the latest position in its own batch
+    const auto wait = [&](uint32_t from, uint32_t to) {
+        if (graph.batchByPass[from] != graph.batchByPass[to]) return;
+        auto& latest = waitsFor[to];
+        if (latest == UINT32_MAX || graph.positionByPass[from] > latest) latest = graph.positionByPass[from];
+    };
+    for (const auto [from, to] : graph.schedulingEdges) wait(from, to);
+    // Two reads of a buffer have no edge, but a step when they cannot share one.
+    for (const auto& step : graph.states.steps) {
+        if (step.previousPass != UINT32_MAX) wait(step.previousPass, step.pass);
+        if (step.queuePass != UINT32_MAX) wait(step.queuePass, step.pass);
+    }
+    std::vector<uint32_t> positions(graph.batchByPass.size(), UINT32_MAX);
+    for (const auto& batch : graph.batches) {
+        uint32_t start = 0;
+        for (uint32_t position = 0; position < batch.passes.size(); ++position) {
+            const auto pass = batch.passes[position];
+            if (waitsFor[pass] != UINT32_MAX && waitsFor[pass] >= start) start = position;
+            positions[pass] = start;
+        }
+    }
+    return positions;
+}
 } // namespace
+
+bool SharesReadStep(const CompileResourceState& state) noexcept {
+    using A = rhi::ResourceAccessType;
+    constexpr uint64_t reads = uint64_t{A::VertexBuffer} | A::ConstantBuffer | A::IndexBuffer | A::DepthRead | A::ShaderResource
+        | A::IndirectArgument | A::CopySource | A::RaytracingAccelerationStructureRead;
+    return !state.write && state.access && !(state.access & ~reads)
+        && state.sync && !(state.sync & static_cast<uint64_t>(rhi::ResourceSyncState::All));
+}
 
 void NormalizeCompileInput(GraphCompileInput& input) {
     auto& s = input.structure;
@@ -557,9 +801,12 @@ void NormalizeCompileInput(GraphCompileInput& input) {
     std::vector<std::string> keys;
     std::vector<std::string> diagnosticNames;
     std::vector<CompileResourceShape> shapes;
+    std::vector<CompileTransient> transients;
     std::vector<uint64_t> backingGenerations;
     if (!s.resourceShapes.empty() && s.resourceShapes.size() != order.size())
         throw std::invalid_argument("Captured resource shape count mismatch");
+    if (!s.transients.empty() && s.transients.size() != order.size())
+        throw std::invalid_argument("Transient sizes do not match the resources");
     if (!s.diagnosticResourceNames.empty() && s.diagnosticResourceNames.size() != order.size())
         throw std::invalid_argument("Captured diagnostic resource name count mismatch");
     if (!input.backingGenerations.empty() && input.backingGenerations.size() != order.size())
@@ -575,12 +822,14 @@ void NormalizeCompileInput(GraphCompileInput& input) {
         ids.push_back(id); remap[order[i]] = i;
         if (!s.resourceKeys.empty()) keys.emplace_back(key);
         if (!s.resourceShapes.empty()) shapes.push_back(s.resourceShapes[order[i]]);
+        if (!s.transients.empty()) transients.push_back(s.transients[order[i]]);
         if (!s.diagnosticResourceNames.empty()) diagnosticNames.push_back(s.diagnosticResourceNames[order[i]]);
         if (!input.backingGenerations.empty()) backingGenerations.push_back(input.backingGenerations[order[i]]);
     }
     s.resourceIDs = std::move(ids);
     s.resourceKeys = std::move(keys);
     s.resourceShapes = std::move(shapes);
+    s.transients = std::move(transients);
     s.diagnosticResourceNames = std::move(diagnosticNames);
     input.backingGenerations = std::move(backingGenerations);
     for (auto& pass : s.passes) {
@@ -664,15 +913,14 @@ std::string ValidateSymbolicSchedule(const GraphCompileInput& input, const Sched
     if (!checkEdges(graph.edges) || !checkEdges(s.explicitEdges) || !checkEdges(s.placementEdges)
         || (input.expectedSchedulingEdges && !checkEdges(*input.expectedSchedulingEdges)))
         return "Schedule does not enforce a dependency or alias-placement edge";
-    // Every use of a resource is ordered after the last write, and a write after every use since (OrderUse): only a buffer's
-    // reads may overlap.
+    // Every use of a resource is ordered after those it may not overlap (OrderUse).
     std::vector<ResourceUseOrder> useOrder(s.resourceIDs.size());
     for (const auto& batch : graph.batches) {
         for (const auto pass : batch.passes) {
             bool invalid = false;
-            ForEachScheduledUse(s.passes[pass], [&](uint32_t resource, bool write) {
-                if (resource >= useOrder.size()) { invalid = true; return; }
-                OrderUse(useOrder[resource], pass, write, OverlappingReads(s, resource),
+            ForEachScheduledUse(s, s.passes[pass], [&](const ScheduledUse& use) {
+                if (use.resource >= useOrder.size()) { invalid = true; return; }
+                OrderUse(useOrder[use.resource], pass, use, IsBuffer(s, use.resource), batch.queue,
                     [&](uint32_t from, uint32_t to) { if (!ordered(from, to)) invalid = true; });
             });
             if (invalid) return "Invalid or unordered resource accesses across queues";
@@ -680,6 +928,17 @@ std::string ValidateSymbolicSchedule(const GraphCompileInput& input, const Sched
     }
     if (std::find(batchByPass.begin(), batchByPass.end(), UINT32_MAX) != batchByPass.end())
         return "Missing scheduled pass";
+    // A pass's barriers go before its wait group, so no pass of the group up to it may be one it waits for.
+    if (graph.barrierPositionByPass.size() != count) return "Missing barrier positions";
+    for (uint32_t pass = 0; pass < count; ++pass)
+        if (graph.barrierPositionByPass[pass] > positionByPass[pass]) return "Barriers placed after their pass";
+    const auto inGroup = [&](uint32_t from, uint32_t to) {
+        return from < count && batchByPass[from] == batchByPass[to] && positionByPass[from] >= graph.barrierPositionByPass[to];
+    };
+    for (const auto* edges : {&graph.schedulingEdges, &graph.edges, &s.explicitEdges, &s.placementEdges})
+        for (const auto [from, to] : *edges) if (from != to && inGroup(from, to)) return "Barriers placed before a pass they wait for";
+    for (const auto& step : graph.states.steps)
+        if (step.pass >= count || inGroup(step.previousPass, step.pass) || inGroup(step.queuePass, step.pass)) return "Barriers placed before a pass they wait for";
     return {};
 }
 
@@ -689,7 +948,7 @@ std::string ValidateSymbolicStates(const GraphCompileInput& input, const Schedul
     // splitting algorithm. Only the worker invokes this on captured host inputs.
     const auto& s = input.structure;
     if (!graph.states.complete || s.resourceShapes.size() != s.resourceIDs.size()) return "Missing state plan";
-    struct Cell { CompileResourceState state; uint32_t batch = UINT32_MAX, pass = UINT32_MAX; };
+    struct Cell { CompileResourceState state; uint32_t batch = UINT32_MAX, pass = UINT32_MAX, step = UINT32_MAX; };
     std::vector<std::vector<Cell>> cells(s.resourceShapes.size());
     uint64_t total = 0;
     for (size_t r = 0; r < cells.size(); ++r) {
@@ -708,19 +967,70 @@ std::string ValidateSymbolicStates(const GraphCompileInput& input, const Schedul
                 fn(CompileRange{mip, 1, slice, 1}, cells[r][size_t{slice} * s.resourceShapes[r].mips + mip]);
         return true;
     };
+    // A step's range covers more cells than a read that shares it may use, so a cell's state can hold accesses and stages of
+    // reads of other cells: at most those of every read of the resource that can share a step.
+    std::vector<CompileResourceState> reads(s.resourceShapes.size());
+    const auto within = [&](const SymbolicStateStep& step, CompileResourceState wanted, CompileResourceState planned) {
+        if (wanted.layout != planned.layout || wanted.write != planned.write) return false;
+        if (wanted == planned) return true;
+        if (!SharesReadStep(wanted)) return false;
+        const auto& all = reads[step.resource];
+        return !(wanted.access & ~planned.access) && !(wanted.sync & ~planned.sync)
+            && !(planned.access & ~(wanted.access | all.access)) && !(planned.sync & ~(wanted.sync | all.sync));
+    };
+    // The uses of each buffer so far, with their batches: what a step has to wait for on its own queue is found by walking back.
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> bufferUses(s.resourceShapes.size());
+    const auto ownQueue = [&](SymbolicStateStep& step, uint32_t batch) {
+        const auto& uses = bufferUses[step.resource];
+        for (size_t i = uses.size(); i-- > 0;) {
+            if (uses[i].first == step.pass) continue;
+            const auto& entries = s.passes[uses[i].first].entryStates;
+            CompileResourceState state;
+            for (const auto& entry : entries) if (entry.resource == step.resource) state = StateForShape(entry.state, s.resourceShapes[step.resource]);
+            if (graph.batches[uses[i].second].queue == graph.batches[batch].queue) {
+                step.queuePass = uses[i].first;
+                step.queueBefore = state;
+                return;
+            }
+            if (state.write) return;
+        }
+        step.queueBefore.access = static_cast<uint64_t>(rhi::ResourceAccessType::Common);
+        step.queueBefore.sync = static_cast<uint64_t>(rhi::ResourceSyncState::All);
+    };
+    const auto leaves = [&](const Cell& cell) { return cell.step == UINT32_MAX ? cell.state : expected[cell.step].after; };
+    std::vector<uint32_t> order(s.passes.size());
+    uint32_t ran = 0;
     std::vector<bool> seen(s.passes.size());
     for (uint32_t b = 0; b < graph.batches.size(); ++b) {
         for (const auto p : graph.batches[b].passes) {
         if (p >= seen.size() || seen[p]) return "Invalid state-plan pass layout";
         seen[p] = true;
+        order[p] = ran++;
         const auto& pass = s.passes[p];
+        for (const auto& use : pass.entryStates)
+            if (use.resource < bufferUses.size() && !s.resourceShapes[use.resource].hasLayout) bufferUses[use.resource].emplace_back(p, b);
         bool conflict = false;
         for (const auto& use : pass.entryStates) {
             if (!visit(use.resource, use.range, [&](CompileRange unit, Cell& cell) {
                 const auto state = StateForShape(use.state, s.resourceShapes[use.resource]);
                 if (cell.batch == b && cell.pass == p) { conflict |= cell.state != state; return; }
-                expected.push_back({use.resource, b, cell.batch, unit, cell.state, state, p, cell.pass});
-                cell = {state, b, p};
+                if (SharesReadStep(state)) {
+                    reads[use.resource].access |= state.access;
+                    reads[use.resource].sync |= state.sync;
+                }
+                if (cell.step != UINT32_MAX && SharesReadStep(cell.state) && SharesReadStep(state) && cell.state.layout == state.layout
+                    && graph.batches[cell.batch].queue == graph.batches[b].queue) {
+                    auto& shared = expected[cell.step];
+                    shared.after.access |= state.access;
+                    shared.after.sync |= state.sync;
+                    shared.lastPass = p;
+                    cell = {state, b, p, cell.step};
+                    return;
+                }
+                expected.push_back({use.resource, b, cell.batch, unit, leaves(cell), state, p, cell.pass, p, b});
+                if (!s.resourceShapes[use.resource].hasLayout && cell.batch != UINT32_MAX && graph.batches[cell.batch].queue != graph.batches[b].queue)
+                    ownQueue(expected.back(), b);
+                cell = {state, b, p, static_cast<uint32_t>(expected.size() - 1)};
             })) return "Invalid oracle entry range";
         }
         for (const auto& use : pass.exitStates) {
@@ -738,22 +1048,26 @@ std::string ValidateSymbolicStates(const GraphCompileInput& input, const Schedul
             auto copy = step; copy.range = unit; actual.push_back(copy);
         })) return "Invalid symbolic step range";
     }
-    auto stateKey = [](CompileResourceState state) { return std::tuple{state.access, state.layout, state.sync, state.write}; };
-    auto key = [&](const SymbolicStateStep& step) {
-        return std::tuple{step.resource, step.batch, step.pass, step.range.slice, step.range.mip,
-            step.previousBatch, step.previousPass, stateKey(step.before), stateKey(step.after)};
-    };
-    auto order = [&](const auto& a, const auto& b) { return key(a) < key(b); };
-    std::sort(expected.begin(), expected.end(), order);
-    std::sort(actual.begin(), actual.end(), order);
-    if (expected != actual) return "Symbolic entry/transition state mismatch";
     for (const auto& final : graph.states.finalStates) {
         bool mismatch = false;
         if (!visit(final.resource, final.range, [&](CompileRange, Cell& cell) {
-            mismatch |= cell.batch == UINT32_MAX || cell.batch != final.batch || cell.state != final.state;
+            mismatch |= cell.batch == UINT32_MAX || cell.batch != final.batch
+                || !within({.resource = final.resource}, leaves(cell), final.state);
             cell.batch = UINT32_MAX; // Detect duplicate final-state coverage.
         }) || mismatch) return "Symbolic final-state mismatch";
     }
+    auto key = [&](const SymbolicStateStep& step) {
+        return std::tuple{step.resource, step.batch, step.pass, step.range.slice, step.range.mip, step.previousBatch, step.previousPass};
+    };
+    auto earlier = [&](const auto& a, const auto& b) { return key(a) < key(b); };
+    std::sort(expected.begin(), expected.end(), earlier);
+    std::sort(actual.begin(), actual.end(), earlier);
+    if (!std::ranges::equal(expected, actual, [&](const auto& wanted, const auto& planned) {
+            return key(wanted) == key(planned) && wanted.queuePass == planned.queuePass && within(planned, wanted.queueBefore, planned.queueBefore)
+                && within(planned, wanted.before, planned.before) && within(planned, wanted.after, planned.after)
+                && planned.lastPass < order.size() && order[planned.lastPass] >= order[wanted.lastPass]
+                && graph.batchByPass.at(planned.lastPass) == planned.lastBatch;
+        })) return "Symbolic entry/transition state mismatch";
     for (const auto& resource : cells) for (const auto& cell : resource)
         if (cell.batch != UINT32_MAX) return "Missing symbolic final-state coverage";
     return {};
@@ -847,33 +1161,59 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
     if (cancelled.load(std::memory_order_relaxed)) return {};
     result->schedulingEdges = result->edges;
     {
-    BT_ZONE_SCOPE("ORG.FreshCompile.PlacementEdges");
-    for (auto edge : structure.placementEdges) {
-        if (edge.first >= passCount || edge.second >= passCount) throw std::invalid_argument("Invalid alias placement edge");
-        if (edge.first != edge.second) result->schedulingEdges.push_back(edge);
-    }
-    std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
-    result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
-    }
-    {
         BT_ZONE_SCOPE("ORG.FreshCompile.Topology");
-        m_successors.clear(); m_successors.resize(passCount);
-        m_indegrees.assign(passCount, 0);
-        for (auto [from, to] : result->schedulingEdges) {
-            m_successors[from].push_back(to);
-            ++m_indegrees[to];
+        const auto uniqueEdges = [&] {
+            std::sort(result->schedulingEdges.begin(), result->schedulingEdges.end());
+            result->schedulingEdges.erase(std::unique(result->schedulingEdges.begin(), result->schedulingEdges.end()), result->schedulingEdges.end());
+        };
+        const auto sort = [&](auto&& orderOf) {
+            m_successors.clear(); m_successors.resize(passCount);
+            m_indegrees.assign(passCount, 0);
+            for (auto [from, to] : result->schedulingEdges) {
+                m_successors[from].push_back(to);
+                ++m_indegrees[to];
+            }
+            // The kernel snapshots each indegree before mutating scratch, so this
+            // accessor may read the same vector supplied as remaining-indegree storage.
+            const auto topology = compiler::BuildTopologicalOrder<uint32_t>(passCount, orderOf,
+                [&](uint32_t i) -> const auto& { return m_successors[i]; },
+                [&](uint32_t i) { return m_indegrees[i]; },
+                [&] { return cancelled.load(std::memory_order_relaxed); },
+                m_indegrees, m_ready, result->topologicalOrder);
+            if (topology == compiler::TopologyResult::Cycle)
+                throw std::runtime_error("Captured dependency graph contains a cycle");
+            return topology == compiler::TopologyResult::Complete;
+        };
+        // The order is made without the placement edges. Memory is placed for an order, so it must not decide the next one.
+        if (!sort([&](uint32_t i) { return structure.passes[i].originalOrder; })) return {};
+        // The passes that keep their order follow each other as this order has them. An edge between two of them is one the order
+        // above already agrees with, so it adds no cycle, also where an authored edge turns the authored positions around. Passes
+        // of different queues have no order to keep: without a dependency neither waits for the other.
+        std::vector<uint32_t> latest(structure.queues.size(), UINT32_MAX);
+        for (const auto pass : result->topologicalOrder) {
+            if (!structure.passes[pass].keepOrder || structure.passes[pass].preferredQueueSlot >= latest.size()) continue;
+            auto& previous = latest[structure.passes[pass].preferredQueueSlot];
+            if (previous != UINT32_MAX) result->schedulingEdges.emplace_back(previous, pass);
+            previous = pass;
         }
-        // The kernel snapshots each indegree before mutating scratch, so this
-        // accessor may read the same vector supplied as remaining-indegree storage.
-        const auto topology = compiler::BuildTopologicalOrder<uint32_t>(passCount,
-            [&](uint32_t i) { return structure.passes[i].originalOrder; },
-            [&](uint32_t i) -> const auto& { return m_successors[i]; },
-            [&](uint32_t i) { return m_indegrees[i]; },
-            [&] { return cancelled.load(std::memory_order_relaxed); },
-            m_indegrees, m_ready, result->topologicalOrder);
-        if (topology == compiler::TopologyResult::Cancelled) return {};
-        if (topology == compiler::TopologyResult::Cycle)
-            throw std::runtime_error("Captured dependency graph contains a cycle");
+        uniqueEdges();
+        std::vector<uint32_t> place(passCount);
+        for (uint32_t i = 0; i < passCount; ++i)
+            place[i] = structure.shuffleSeed ? static_cast<uint32_t>(Shuffled(structure.shuffleSeed, i) >> 32) : structure.passes[i].originalOrder;
+        if (structure.orderByLevel && !structure.shuffleSeed) {
+            BT_ZONE_SCOPE("ORG.FreshCompile.OrderByLevel");
+            if (!structure.transients.empty() && structure.transients.size() != structure.resourceIDs.size())
+                throw std::invalid_argument("Transient sizes do not match the resources");
+            if (!sort([&](uint32_t i) { return structure.passes[i].originalOrder; })) return {};
+            const auto order = OrderByLevel(structure, result->topologicalOrder, m_successors, *result);
+            for (uint32_t i = 0; i < passCount; ++i) place[order[i]] = i;
+        }
+        for (const auto edge : structure.placementEdges) {
+            if (edge.first >= passCount || edge.second >= passCount) throw std::invalid_argument("Invalid alias placement edge");
+            if (edge.first != edge.second) result->schedulingEdges.push_back(edge);
+        }
+        uniqueEdges();
+        if (!sort([&](uint32_t i) { return place[i]; })) return {};
         result->criticality.assign(passCount, 0);
         compiler::ComputeCriticality(result->topologicalOrder,
             [&](uint32_t i) -> const auto& { return m_successors[i]; },
@@ -913,9 +1253,9 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
             if (!selected) throw std::runtime_error("Pass has no active compatible compile queue");
             const auto queue = selected->second;
             orderedFrom.clear();
-            ForEachScheduledUse(pass, [&](uint32_t resource, bool write) {
-                if (resource >= useOrder.size()) throw std::invalid_argument("Invalid scheduled state resource");
-                OrderUse(useOrder[resource], passIndex, write, OverlappingReads(structure, resource),
+            ForEachScheduledUse(structure, pass, [&](const ScheduledUse& use) {
+                if (use.resource >= useOrder.size()) throw std::invalid_argument("Invalid scheduled state resource");
+                OrderUse(useOrder[use.resource], passIndex, use, IsBuffer(structure, use.resource), queue,
                     [&](uint32_t from, uint32_t to) {
                         result->schedulingEdges.emplace_back(from, to);
                         orderedFrom.push_back(from);
@@ -972,9 +1312,13 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
             if (producer != UINT32_MAX) result->relativeWaits.push_back({b, producer});
         result->stage = ScheduleStage::SymbolicSchedule;
     }
-    if (!structure.resourceShapes.empty() || structure.resourceIDs.empty()) {
+    if (!structure.resourceShapes.empty() || structure.resourceIDs.empty())
         result->states = BuildStatePlan(structure, result->batches, cancelled);
-        if (cancelled.load(std::memory_order_relaxed)) return {};
+    if (cancelled.load(std::memory_order_relaxed)) return {};
+    result->barrierPositionByPass = BarrierPositions(*result);
+    result->reusesMemoryByPass.assign(passCount, 0);
+    for (const auto [from, to] : structure.placementEdges) if (from != to) result->reusesMemoryByPass[to] = 1;
+    if (!structure.resourceShapes.empty() || structure.resourceIDs.empty()) {
         if (!result->states.complete) return result;
         result->barrierCapacityByPass.resize(passCount);
         // Diagnostic provenance only. The compiled boundary representation and
@@ -1016,9 +1360,10 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                 * structure.resourceShapes[resource].slices;
             cellOffsets[resource + 1] = cellOffsets[resource] + cells;
         }
-        // Bit zero is any access; bit one is a write. One contiguous allocation
+        // Bit zero is any access; bit one is a write; the rest are a buffer's accesses by queue. One contiguous allocation
         // replaces two heap allocations for every resource on each compilation.
-        std::vector<uint8_t> seenCells(cellOffsets.back());
+        std::vector<uint32_t> seenCells(cellOffsets.back());
+        if (structure.queues.size() > 30) throw std::invalid_argument("Too many queues for the boundary access scan");
         {
         BT_ZONE_SCOPE("ORG.FreshCompile.IncomingBoundaryCells");
         for (uint32_t batch = 0; batch < result->boundaryAccessesByBatch.size(); ++batch) {
@@ -1042,13 +1387,16 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                     for (uint32_t mip = access.range.mip;
                         mip < access.range.mip + access.range.mips; ++mip) {
                         auto& seen = seenCells[cellOffsets[access.resource] + size_t{slice} * shape.mips + mip];
-                        const bool first = !(seen & 1u);
+                        // The reads of a buffer on different queues do not wait for each other, so each queue's first one has to
+                        // see what earlier executions wrote.
+                        const auto onQueue = (shape.hasLayout ? 1u : 4u << result->batches[batch].queue);
+                        const bool first = !(seen & onQueue) && !(seen & 2u);
                         const bool firstWrite = access.state.write
                             && !(seen & 2u);
                         if (first || firstWrite)
                             result->incomingBoundaryAccessesByBatch[batch].push_back({
                                 access.resource, {mip, 1, slice, 1}, access.state});
-                        seen |= access.state.write ? 3u : 1u;
+                        seen |= onQueue | (access.state.write ? 3u : 1u);
                     }
             }
         }
@@ -1082,13 +1430,14 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
         std::vector<uint8_t> seeded(structure.resourceIDs.size());
         for (const auto& step : result->states.steps) {
             const auto cells = step.range.mips * step.range.slices;
-            auto& capacity = result->barrierCapacityByPass.at(step.pass);
+            auto& capacity = result->barrierCapacityByPass.at(
+                result->batches[step.batch].passes.at(result->barrierPositionByPass.at(step.pass)));
             if (structure.resourceShapes.at(step.resource).hasLayout) {
                 capacity.beforeTextures += cells;
                 if (step.previousBatch != UINT32_MAX
                     && result->batches[step.previousBatch].queue != result->batches[step.batch].queue)
                     result->barrierCapacityByPass.at(step.previousPass).afterTextures += cells;
-            } else capacity.beforeBuffers += cells;
+            } else capacity.beforeBuffers += step.queueBefore.sync ? 2 * cells : cells;
             ++result->stateDeltaCapacityByBatch.at(step.batch);
             if (step.previousBatch == UINT32_MAX && !seeded[step.resource]) {
                 seeded[step.resource] = 1;
@@ -1144,7 +1493,7 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     mix(s.passes.size());
     for (const auto& pass : s.passes) {
         mix(pass.originalOrder); mix(pass.backend); mix(pass.preferredQueueSlot); mix(pass.preparedPassIndex);
-        mix(pass.forceBatchIsolation); mix(pass.recordAtExecution); mix(pass.mayNotWrite);
+        mix(pass.forceBatchIsolation); mix(pass.recordAtExecution); mix(pass.mayNotWrite); mix(pass.keepOrder);
         mix(pass.accesses.size());
         for (const auto& access : pass.accesses) { mix(access.resourceIndex); mix(access.write); }
         mix(pass.compatibleQueueSlots.size());
@@ -1154,6 +1503,10 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     }
     mixEdges(s.explicitEdges);
     mixEdges(s.placementEdges);
+    mix(s.shuffleSeed);
+    mix(s.orderByLevel);
+    mix(s.transients.size());
+    for (const auto& transient : s.transients) { mix(transient.bytes); mix(transient.heap); }
     mix(s.queues.size());
     for (const auto& queue : s.queues) { mix(queue.backendInstance); mix(queue.active); mix(queue.copyLayoutsCommon); }
     return h;
@@ -1162,7 +1515,8 @@ bool SameCacheStructure(const GraphCompileStructure& a, const GraphCompileStruct
     return a.registryGeneration == b.registryGeneration && a.resourceIDs == b.resourceIDs && a.resourceKeys == b.resourceKeys
         && a.passes == b.passes && a.diagnosticPassNames == b.diagnosticPassNames
         && a.diagnosticResourceNames == b.diagnosticResourceNames && a.explicitEdges == b.explicitEdges
-        && a.placementEdges == b.placementEdges && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
+        && a.placementEdges == b.placementEdges && a.shuffleSeed == b.shuffleSeed && a.orderByLevel == b.orderByLevel
+        && a.transients == b.transients && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
 }
 bool SameAnalyzedDependencies(const std::shared_ptr<const DependencyEdges>& a, const std::shared_ptr<const DependencyEdges>& b) {
     return a == b || (a && b && *a == *b);

@@ -65,7 +65,7 @@ uint32_t PreparedTablePublisher::Publish(const FramePreparationContext& preparat
             }
         }
         const auto rows = static_cast<uint32_t>(bytes.size() / stride);
-        auto table = Buffer::CreateUnmaterializedStructuredBuffer(rows, stride, false, false, false, rhi::HeapType::Upload);
+        auto table = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, rows, stride, false, false, false, rhi::HeapType::Upload);
         table->SetName(m_name);
         table->Materialize();
         void* mapped = nullptr;

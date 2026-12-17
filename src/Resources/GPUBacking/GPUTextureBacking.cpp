@@ -9,6 +9,7 @@
 #include "Managers/Singletons/UploadManager.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/RelocationRecord.h"
 #include <rhi_interop.h>
 
 
@@ -54,6 +55,7 @@ rhi::ResourceDesc TextureResourceDesc(const TextureDescription& desc)
 	rhi::ResourceDesc textureDesc{
 		.type = desc.type,
 		.queueSharing = desc.queueSharing,
+		.contentLifetime = desc.contentLifetime,
 		.texture = {
 			.format = desc.format,
 			.width = static_cast<uint32_t>(width),
@@ -115,20 +117,6 @@ GpuTextureBacking::GpuTextureBacking(CreateTag)
 
 }
 
-rhi::Result GpuTextureBacking::CreateResourceAt(rhi::ma::Allocation& destination, const char* name, rhi::ResourcePtr& out) const
-{
-	rhi::ResourceDesc textureDesc = TextureResourceDesc(m_desc);
-	rhi::ClearValue clearValue{};
-	textureDesc.texture.optimizedClear = ClearValueOf(m_desc, clearValue) ? &clearValue : nullptr;
-	// Both APIs: a placed texture made over memory another resource used starts Undefined.
-	textureDesc.texture.initialLayout = rhi::ResourceLayout::Undefined;
-	const auto castableCount = static_cast<UINT32>(m_desc.castableFormats.size());
-	const rhi::Format* castable = castableCount ? m_desc.castableFormats.data() : nullptr;
-	const auto result = DeviceManager::GetInstance().CreateResourceAt(destination, textureDesc, castableCount, castable, out);
-	if (rhi::IsOk(result) && out && name) out->SetName(name);
-	return result;
-}
-
 GpuTextureBacking::~GpuTextureBacking()
 {
 	auto name = UnregisterLiveAlloc();
@@ -138,10 +126,11 @@ GpuTextureBacking::~GpuTextureBacking()
 std::unique_ptr<GpuTextureBacking>
 GpuTextureBacking::CreateUnique(const TextureDescription& desc,
 	uint64_t owningResourceID,
-	const char* name)
+	const char* name,
+	bool compaction)
 {
 	auto pb = std::make_unique<GpuTextureBacking>(CreateTag{});
-	pb->initialize(desc, owningResourceID, nullptr, name);
+	pb->initialize(desc, owningResourceID, nullptr, name, compaction);
 	return std::move(pb);
 }
 
@@ -166,7 +155,8 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 void GpuTextureBacking::initialize(const TextureDescription& desc,
 	uint64_t owningResourceID,
 	const TextureAliasPlacement* placement,
-	const char* name)
+	const char* name,
+	bool compaction)
 {
 	m_desc = desc;
     if (placement && !placement->heap) throw std::invalid_argument("Missing alias heap owner");
@@ -253,16 +243,40 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 
 		rhi::ma::AllocationDesc allocationDesc;
 		allocationDesc.heapType = rhi::HeapType::DeviceLocal;
+		// On D3D12 a placed render target or depth texture must be initialized by a clear, a discard or a copy before any
+		// other use, and the upload service's copy-queue fills (banded copies after a copy-queue discard) do not count. A
+		// committed texture in zeroed memory needs no initialization, so these textures are committed on D3D12.
+		if (!vulkanInitialUndefined && (desc.hasRTV || desc.hasDSV)) {
+			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+		}
 
+		if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
-		const auto result = DeviceManager::GetInstance().CreateResourceTracked(
+		// The pool takes plain sampled textures only (DeviceManager::MemoryGroupPool's heap flags).
+		const bool plain = !desc.hasRTV && !desc.hasDSV && !desc.hasUAV && !desc.hasNonShaderVisibleUAV && desc.sampleCount <= 1;
+		if (desc.memoryGroup == MemoryGroup::StaticTextures && plain)
+			allocationDesc.customPool = DeviceManager::GetInstance().MemoryGroupPool(desc.memoryGroup, allocationDesc.heapType);
+		if (allocationDesc.customPool) {
+			allocationBundle.Set<MemoryStatisticsComponents::AllocationGroup>({ desc.memoryGroup });
+			trackDesc.attach = allocationBundle;
+		}
+		auto result = DeviceManager::GetInstance().CreateResourceTracked(
 			allocationDesc,
 			textureDesc,
 			castableCount,
 			castable,
 			m_textureHandle,
 			trackDesc);
+		if (!rhi::IsOk(result) && allocationDesc.customPool && !compaction) {
+			spdlog::warn("GpuTextureBacking: the {} pool refused a texture ({}); it goes to the shared blocks", MemoryGroupName(desc.memoryGroup),
+				rhi::ResultName(result));
+			allocationDesc.customPool = nullptr;
+			allocationBundle.Set<MemoryStatisticsComponents::AllocationGroup>({ MemoryGroup::Default });
+			trackDesc.attach = allocationBundle;
+			result = DeviceManager::GetInstance().CreateResourceTracked(allocationDesc, textureDesc, castableCount, castable, m_textureHandle, trackDesc);
+		}
 		if (!rhi::IsOk(result)) {
+			if (compaction) throw relocation::NoRoom("no hole for the texture");
 			throw std::runtime_error("Failed to create committed texture resource backing");
 		}
 		const rhi::ResidencyPriority priority = desc.residencyPriority.value_or(

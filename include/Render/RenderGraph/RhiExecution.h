@@ -7,6 +7,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/BufferBarrierHelpers.h"
 #include "Render/CommandListPool.h"
+#include "Render/PassNotes.h"
 #include "Render/Runtime/IStatisticsService.h"
 #include <algorithm>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <BasicTelemetry/Tracy.h>
+#include <spdlog/spdlog.h>
 
 namespace org::compiler {
 
@@ -388,18 +390,13 @@ inline std::shared_ptr<const RenderFrameSnapshot> BuildRenderFrameSnapshot(
         payload->resources, payload->preparationSlot, payload->frameData);
 }
 
-// Numeric IDs are admission identities, never casts of backend handles.
-struct PreparedTimelineBinding {
-    uint64_t identity;
-    rhi::TimelineHandle handle;
-};
-
 // Preparation records barriers and pass commands before closing these lists.
 // The lease must own their allocators, concrete backing/descriptor versions,
 // queue/device and timelines until retirement. A shared Resource alone is NOT
 // such a lease: mutable backing may be replaced while that object remains alive.
 // This adapter is not yet used by legacy passes or the benchmark renderer.
 struct OwnedRecordingList;
+struct FrameCommandAllocation;
 
 class PreparedRhiExecutionBatch final : public IPreparedExecutionBatch {
 public:
@@ -427,8 +424,9 @@ public:
     // Makes a late batch, whose passes are recorded at execution (CompilePass::recordAtExecution). It has no lists yet.
     // - Of an external epoch: its recording is kept for RecordDeferred, which the host's execution calls once, into the
     //   host's list. The graph never submits it.
-    // - Inline (OwnedRecordingList::inlineAtExecution, RenderGraph::SetInlineAtExecution): Submit records it into a
-    //   primary list of the recording's pool, then submits that list as it submits any other batch's.
+    // - Inline (OwnedRecordingList::inlineAtExecution, RenderGraph::Impl::SetInlineAtExecution): the thread that commits its run records
+    //   it into a primary list of the recording's pool (RecordAhead, RenderGraph::Impl::RecordPersistentTicketLate), and Submit submits
+    //   that list as it submits any other batch's.
     PreparedRhiExecutionBatch(uint32_t queueSlot, rhi::Queue queue, OwnedRecordingList deferred,
         std::vector<PreparedTimelineBinding> timelines, std::shared_ptr<const void> lease);
     ~PreparedRhiExecutionBatch() override { Abandon(); }
@@ -436,8 +434,17 @@ public:
     std::span<rhi::CommandList> Lists() const noexcept { return {m_lists.data(), m_lists.size()}; }
     // A late batch: an external epoch's (its host records it) or an inline one (Submit records it).
     bool Deferred() const noexcept { return static_cast<bool>(m_deferred); }
-    // A late batch that Submit records itself, into a primary list of its own (RenderGraph::SetInlineAtExecution).
+    // A late batch recorded after its run's commit into a primary list of its own (RenderGraph::Impl::SetInlineAtExecution).
     bool Inline() const noexcept { return m_inline; }
+    // An inline late batch, on the thread that committed its run, before its ticket goes to the submitting thread: takes the kept
+    // list these answers and untouched resources match, or records one. Gather submits it. A_skips are the passes' answers for this
+    // run (AskSkips), a_untouched the execution's untouched resources (null: none). False when the recording failed; Gather then
+    // abandons the batch.
+    bool RecordAhead(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept {
+        m_ahead = RecordInline(a_skips, a_untouched);
+        m_aheadState = m_ahead ? AheadState::Recorded : AheadState::Failed;
+        return static_cast<bool>(m_ahead);
+    }
     // An inline late batch: its passes' answers to SkipsAtExecution for this run (SkipsAgain once recorded; 1 for a pass skipped
     // ahead), asked before its list is begun. Its submission asks them once and passes them on (ExecutionBatchTimeline::skips).
     void AskSkips(std::vector<uint8_t>& a_out) const;
@@ -472,6 +479,7 @@ public:
     void RecordDeferred(rhi::CommandList a_list) const;
     uint32_t QueueSlot() const noexcept override { return m_queueSlot; }
     bool Replayable() const noexcept override { return m_replayable; }
+    const PreparedRhiExecutionBatch* AsRhi() const noexcept override { return this; }
     // Whether a timeline identity resolves through this packet's bindings. Only such an identity can be a wait for
     // SubmitLeading.
     bool BindsTimeline(uint64_t identity) const noexcept {
@@ -533,7 +541,7 @@ public:
         }
         // One queue submission holds the waits, the lists, the passes' external signals and the batch's
         // own signal. The external signals are fixed at preparation, so they can travel with the lists.
-        // A host that orders submissions in its own stream (DXVK) then takes one entry per batch, instead
+        // A host that orders submissions in its own stream then takes one entry per batch, instead
         // of one per wait and one per signal.
         std::vector<rhi::TimelinePoint> signals;
         for (const auto& pass : m_submissionEffects)
@@ -545,11 +553,18 @@ public:
                 signals.push_back({external.timeline.GetHandle(), external.value});
             }
         signals.push_back({signal->handle, batch.signal.value});
-        // An inline late batch is recorded now, after its run's commit, into a primary list of its own. Its barriers are the
-        // admission's, as any batch's, and it is submitted where a batch recorded ahead would be.
+        // An inline late batch's list was recorded after its run's commit (RecordAhead). Its barriers are the admission's, as any
+        // batch's, and it is submitted where a batch recorded ahead would be. A ticket that reaches here without one (a host that
+        // does not record ahead) records it now; ORG.Execution.InlineRecordedAtSubmission counts those.
         rhi::CommandList recorded{};
         if (m_inline) {
-            recorded = RecordInline(batch.skips, batch.untouched);
+            if (m_aheadState != AheadState::None) {
+                recorded = std::exchange(m_ahead, rhi::CommandList{});
+                m_aheadState = AheadState::None;
+            } else {
+                basic_telemetry::AddCounter("ORG.Execution.InlineRecordedAtSubmission");
+                recorded = RecordInline(batch.skips, batch.untouched);
+            }
             if (!recorded) {
                 AbandonEffects();
                 return {SubmissionState::NotSubmitted, SubmissionFailureStage::Lifecycle};
@@ -560,6 +575,10 @@ public:
         if (m_inline) a_into.lists.push_back(recorded);
         else a_into.lists.insert(a_into.lists.end(), m_lists.begin(), m_lists.end());
         a_into.signals.insert(a_into.signals.end(), signals.begin(), signals.end());
+        if (m_inline) {
+            m_lastSignalTimeline = signal->handle;
+            m_lastSignalValue = batch.signal.value;
+        }
         return {SubmissionState::Signaled};
     }
     // The queue this packet submits on.
@@ -619,7 +638,8 @@ public:
 private:
     // Records the late batch's barriers and passes into a_list (again, for a replayable packet). Commits nothing. Returns the
     // passes recorded (not skipped).
-    size_t RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr) const;
+    size_t RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr,
+        bool a_keptList = false) const;
     // An inline late batch: begins its own list (again, for a replayable packet), records it and closes it. A null list
     // when that failed.
     rhi::CommandList RecordInline(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept;
@@ -654,17 +674,45 @@ private:
     bool m_replayable = false;
     std::shared_ptr<OwnedRecordingList> m_deferred;
     bool m_inline = false;  // m_deferred->inlineAtExecution
-    // An inline replayable batch on a stable run, keyed by its passes' skip answers. Its list is recorded again only when the
-    // answers differ from those it was recorded with (m_keptSkips). Each pass must be keyed by its skip answer
-    // (PreparedPass::KeyedBySkip) or skipped: a skipped pass records nothing, and its answer is in the key. Submitting thread only.
+    // An inline replayable batch on a stable run, keyed by its passes' skip answers. It keeps up to kKeptLists lists, each with the
+    // key it was recorded for: the skip answers, the passes' record keys (PreparedPass::RecordKey) and the untouched resources'
+    // signature. A run whose key one of them has submits that list again; otherwise the least recently used one is recorded
+    // again (a cubemap face, a ping-pong step, each has its own). Each pass must be keyed by its skip answer
+    // (PreparedPass::KeyedBySkip) or skipped: a skipped pass records nothing, and its answer is in the key. Every list belongs to
+    // the run's copy, whose runs follow each other's completion, so each is idle when the copy's next run records or submits it.
+    // The thread that records the batch only (RecordAhead), one run at a time.
+    static constexpr size_t kKeptLists = 6;
+    struct KeptList {
+        std::shared_ptr<FrameCommandAllocation> allocation;
+        std::shared_ptr<RecordingRetention> retention;  // what its recording retained, released when it is recorded again
+        std::vector<uint8_t> skips;
+        std::vector<uint64_t> keys;
+        uint64_t untouched = 0;
+        uint64_t lastUse = 0;
+        bool kept = false;      // holds a recording for its key
+        bool recorded = false;  // recorded at least once
+    };
     bool m_keyedBySkips = false;
     std::vector<uint32_t> m_unkeyedPasses;  // the passes that are not keyed by their skip answer
-    mutable bool m_keptList = false;
-    mutable std::vector<uint8_t> m_keptSkips;
-    mutable std::vector<uint64_t> m_keptKeys;  // the passes' record keys the kept list was recorded with (PreparedPass::RecordKey)
-    mutable uint64_t m_keptUntouched = 0;  // the untouched resources' signature the kept list was recorded with
+    mutable std::vector<KeptList> m_kept;   // [0] is the recording's own allocation and retention
+    mutable uint64_t m_keptClock = 0;
+    // RecordAhead's list for the next Gather.
+    enum class AheadState : uint8_t { None, Recorded, Failed };
+    mutable AheadState m_aheadState = AheadState::None;
+    mutable rhi::CommandList m_ahead{};
     mutable std::atomic_bool m_deferredRecorded{false};
     mutable uint64_t m_deferredSignal = 0;  // set by CommitExternal. RecordDeferred commits its passes with it.
+    // An inline late batch: the signal of the submission that last held its list (Gather). BASICRHI_LIST_LIFETIME checks it
+    // is reached before the list is submitted again or begun (CheckInlineListIdle).
+    mutable rhi::TimelineHandle m_lastSignalTimeline{};
+    mutable uint64_t m_lastSignalValue = 0;
+    // Logs (and with BASICRHI_LIST_LIFETIME=2 ends the process) when the inline list's last submission is not reached.
+    void CheckInlineListIdle(const char* a_use) const noexcept;
+    // For RecordInline's zone: "<reason> <first pass> +<other passes> [<pass the reason names>]". The reason is one of
+    // kept, first, was-unkeyed, not-replayable, unstable-run, unkeyed-pass-runs, skips-changed,
+    // untouched-changed, key-changed.
+    // The text is kept per thread until the next call.
+    const std::string& InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed, const std::vector<uint64_t>& a_keys) const;
 };
 
 // One owned recording packet. The binding table transitively owns descriptor
@@ -750,6 +798,23 @@ inline const char* OwnedRecordingBarrierRangeName(std::string_view where, std::s
     return names.insert(name).first->c_str();
 }
 
+// A recording's barriers with those of its skipped passes folded (FoldBarriersOfSkipped), for one set of skip answers and
+// untouched backings. Immutable once made: a recording keeps the last one and hands it out shared.
+struct FoldedPassBarriers {
+    std::vector<uint8_t> skips;
+    std::vector<uint64_t> untouched;  // UntouchedResources::keys
+    std::vector<PreparedBatchBarriers::BeforePass> before, after;
+    size_t removed = 0;
+    bool asPlanned = false;  // nothing changed: the recording's own barriers apply
+};
+
+// The last fold of a recording's barriers (FoldedBarriersOf). Late batches skip the same passes run after run, so the fold
+// is made again only when the skip answers or the untouched backings change.
+struct FoldedPassBarriersCache {
+    std::mutex mutex;
+    std::shared_ptr<const FoldedPassBarriers> last;
+};
+
 struct OwnedRecordingList {
     OwnedRecordingList() = default;
     OwnedRecordingList(OwnedRecordingList&&) = default;
@@ -780,6 +845,8 @@ struct OwnedRecordingList {
     // What the passes' commands name at record time (RecordingContext::Retain): released with the list's lease, after
     // its last submission retires.
     std::shared_ptr<RecordingRetention> retention = std::make_shared<RecordingRetention>();
+    // The last fold of barriersBeforePass and barriersAfterPass for skipped passes (FoldedBarriersOf).
+    std::shared_ptr<FoldedPassBarriersCache> foldedBarriers = std::make_shared<FoldedPassBarriersCache>();
     // RecordingContext::Run for the passes of this list.
     RunRef run{};
     // RecordingContext::Tag for the passes of this list: the graph's tags (RenderGraph::RecordingTagSet). Held as long as
@@ -789,16 +856,19 @@ struct OwnedRecordingList {
     // pass / after the last pass of this command list.
     bool externalEntryBarrier = false;
     bool externalExitBarrier = false;
-    // Set for an external epoch (RenderGraph::SetExternalPersistentEpochs). The list is recorded into a secondary list
+    // Set for an external epoch (RenderGraph::Impl::SetExternalPersistentEpochs). The list is recorded into a secondary list
     // from its pool, or at execution into the host's list (a late batch). The graph never submits it. It has no Tracy
     // GPU zones, because their state is queue-scoped.
     bool external = false;
-    // A late batch of an epoch that is not external, under RenderGraph::SetInlineAtExecution. Its packet records it at
+    // A late batch of an epoch that is not external, under RenderGraph::Impl::SetInlineAtExecution. Its packet records it at
     // submission, on the submitting thread, into a primary list from allocation->pool, and submits that list in the
     // batch's place. It has no Tracy GPU zones: the submitting thread records it while the recording workers may record
     // other lists for the same queue. A replayable packet whose passes are all keyed by their skip answers
     // (PreparedPass::KeyedBySkip) submits its list again, without recording, while the answers are unchanged.
     bool inlineAtExecution = false;
+    // The group (CommandListPair::group) of the lists an inline batch keeps for its keys: they live with the recording, so
+    // they record apart from the per-frame lists, with the epoch's other kept inline lists (CommandListLifetime::Kept).
+    uint64_t keptGroup = 0;
     // Record for resubmission, when every pass of the packet is replayable (PreparedRhiExecutionBatch's replayable
     // packets). The list then has no profiler GPU zones or ranges, because a resubmission would write their queries
     // again. Nothing a list records may name a resource its recording does not own. Its statistics queries, if any, are
@@ -1055,6 +1125,40 @@ inline size_t FoldSkippedPassBarriers(OwnedRecordingList& recording, const Untou
     return removed;
 }
 
+// The recording's barriers with those of the passes skips marks folded into the next pass that runs, and those on untouched
+// resources left out (FoldBarriersOfSkipped; where that cannot fold, DropUntouchedBarriers alone). The recording's barriers
+// are fixed once it is built, so the result is kept and made again only when skips or the untouched backings change.
+inline std::shared_ptr<const FoldedPassBarriers> FoldedBarriersOf(const OwnedRecordingList& recording, const std::vector<uint8_t>& skips,
+    const UntouchedResources* untouched) {
+    if (untouched && untouched->Empty()) untouched = nullptr;
+    const std::span<const uint64_t> keys = untouched ? std::span<const uint64_t>(untouched->keys) : std::span<const uint64_t>{};
+    auto& cache = *recording.foldedBarriers;
+    {
+        std::scoped_lock lock(cache.mutex);
+        if (cache.last && cache.last->skips == skips && std::ranges::equal(cache.last->untouched, keys)) return cache.last;
+    }
+    auto folded = std::make_shared<FoldedPassBarriers>();
+    folded->skips = skips;
+    folded->untouched.assign(keys.begin(), keys.end());
+    if (!FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skips, folded->before, folded->after,
+            folded->removed, untouched)) {
+        if (untouched) {
+            // Not folded: the barriers stay where the plan put them, but those on the untouched resources go all the same.
+            folded->before = recording.barriersBeforePass;
+            folded->after = recording.barriersAfterPass;
+            folded->removed = DropUntouchedBarriers(folded->before, *untouched) + DropUntouchedBarriers(folded->after, *untouched);
+        } else {
+            folded->before.clear();
+            folded->after.clear();
+            folded->removed = 0;
+            folded->asPlanned = true;
+        }
+    }
+    std::scoped_lock lock(cache.mutex);
+    cache.last = folded;
+    return folded;
+}
+
 // ahead: the resources every use of which in the execution is skipped ahead (FindUntouched over the passes' SkippedAhead). The
 // list leaves out their barriers, and every execution of it must leave them unmoved (FrameAdmission::unmoved).
 inline OwnedRecordingList BuildPersistentRecordingList(std::shared_ptr<const RenderFrameSnapshot> sealed, uint32_t batch,
@@ -1115,7 +1219,8 @@ inline RecordingContext MakeOwnedRecordingContext(rhi::CommandList list, const O
 // a_skips: with a_atExecution, the passes' answers, asked by the submission already (empty: asked here). a_untouched: with
 // a_atExecution, the resources no running pass of the execution touches; their barriers are left out (UntouchedResources).
 inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const OwnedRecordingList& recording, rhi::Queue queue, bool replayable,
-    bool a_again = false, bool a_atExecution = false, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr) {
+    bool a_again = false, bool a_atExecution = false, std::span<const uint8_t> a_skips = {}, const UntouchedResources* a_untouched = nullptr,
+    bool a_keptList = true) {
     struct TracyGpuZoneScope {
         rhi::CommandList& commands;
         bool open = false;
@@ -1200,11 +1305,11 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
     // A late batch asks each pass first whether it skips this run. The barriers of the passes that skip fold into the next
     // pass that runs, as a list built with passes skipped ahead does (FoldSkippedPassBarriers): a pass with nothing to do
     // costs no barrier batch of its own. Every backing still ends in the state the plan gives it.
-    // Kept per thread, so a late batch allocates nothing here once they have grown. A recording recorded inside another one's pass
-    // on the same thread (none does today) takes its own.
+    // The skip answers are kept per thread, so a late batch allocates nothing for them once they have grown. A recording
+    // recorded inside another one's pass on the same thread (none does today) takes its own. The fold is kept by the
+    // recording (FoldedBarriersOf).
     struct FoldScratch {
         std::vector<uint8_t> skips;
-        std::vector<PreparedBatchBarriers::BeforePass> before, after;
         bool busy = false;
     };
     thread_local FoldScratch kept;
@@ -1216,8 +1321,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         ~Release() { scratch.busy = false; }
     } release{scratch};
     auto& skips = scratch.skips;
-    auto& foldedBefore = scratch.before;
-    auto& foldedAfter = scratch.after;
+    std::shared_ptr<const FoldedPassBarriers> folded;
     skips.clear();
     const auto* beforeBatches = &recording.barriersBeforePass;
     const auto* afterBatches = &recording.barriersAfterPass;
@@ -1237,21 +1341,13 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         }
         const bool keep = diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed);
         const bool untouched = a_untouched && !a_untouched->Empty();
-        size_t removed = 0;
         if ((late || untouched) && !keep) {
-            if (FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skips, foldedBefore, foldedAfter, removed,
-                    a_untouched)) {
-                beforeBatches = &foldedBefore;
-                afterBatches = &foldedAfter;
-            } else if (untouched) {
-                // Not folded: the barriers stay where the plan put them, but those on the untouched resources go all the same.
-                foldedBefore = recording.barriersBeforePass;
-                foldedAfter = recording.barriersAfterPass;
-                removed = DropUntouchedBarriers(foldedBefore, *a_untouched) + DropUntouchedBarriers(foldedAfter, *a_untouched);
-                beforeBatches = &foldedBefore;
-                afterBatches = &foldedAfter;
+            folded = FoldedBarriersOf(recording, skips, a_untouched);
+            if (!folded->asPlanned) {
+                beforeBatches = &folded->before;
+                afterBatches = &folded->after;
             }
-            if (removed) diagnostics::FoldedAtExecutionBarriers().fetch_add(removed, std::memory_order_relaxed);
+            if (folded->removed) diagnostics::FoldedAtExecutionBarriers().fetch_add(folded->removed, std::memory_order_relaxed);
         }
     }
     const auto recordPassBarriers = [&](const std::vector<PreparedBatchBarriers::BeforePass>& all, size_t passIndex, const char* where,
@@ -1338,6 +1434,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
             runtime::RecordingRangeScope subRangeScope(ownedQueries || ranges ? &subRanges : nullptr);
             const bool timed = recording.inlineAtExecution && diagnostics::InlineRecordTimingEnabled();
             const auto timedStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const PassNotes::Scope notes(passLabel, a_atExecution, a_keptList);
             if (a_again) recording.passes[passIndex].RecordAgain(context);
             else recording.passes[passIndex].Record(context);
             if (timed) {
@@ -1409,7 +1506,7 @@ inline void PreparedRhiExecutionBatch::AskSkips(std::vector<uint8_t>& a_out) con
 }
 
 inline size_t PreparedRhiExecutionBatch::RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips,
-    const UntouchedResources* a_untouched) const {
+    const UntouchedResources* a_untouched, bool a_keptList) const {
     const bool again = m_deferredRecorded.exchange(true);
     if (again && !m_replayable) throw std::logic_error("A deferred packet is recorded once, unless it is replayable");
     // A kept recording's own queries start over in each list that records it. The last execution's queries were read
@@ -1422,7 +1519,7 @@ inline size_t PreparedRhiExecutionBatch::RecordDeferredCommands(rhi::CommandList
         owned.overflow = 0;
     }
     auto context = MakeOwnedRecordingContext(a_list, *m_deferred);
-    const size_t recorded = RecordOwnedRecordingCommands(context, *m_deferred, m_queue, false, again, true, a_skips, a_untouched);
+    const size_t recorded = RecordOwnedRecordingCommands(context, *m_deferred, m_queue, false, again, true, a_skips, a_untouched, a_keptList);
     // Its queries are in a_list now. Its frame slot's completion publishes them (OwnedRecordingStatistics::atCompletion).
     if (m_deferred->statistics) m_deferred->statistics->recorded.store(true, std::memory_order_release);
     return recorded;
@@ -1460,15 +1557,17 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         }
     } timedReport{timed, timedStart, *m_deferred};
     try {
-        auto& allocation = *m_deferred->allocation;
-        // A batch keyed by its passes' skip answers: the list recorded for the same answers is submitted again as it is. Its
-        // last submission is done (see below), and nothing else in it depends on the run.
+        // A batch keyed by its passes' skip answers: a list recorded for the same key is submitted again as it is. Its last
+        // submission is done (see m_kept), and nothing else in it depends on the run.
         // The answers are asked before the passes are recorded: SkipsAtExecution only before a pass's first recording,
         // SkipsAgain after it.
-        // The answers the submission asked, or asked here once. A kept list also depends on the untouched resources, whose
+        // The answers the caller asked, or asked here once. A kept list also depends on the untouched resources, whose
         // barriers it leaves out.
         std::vector<uint8_t> skips(a_skips.begin(), a_skips.end());
         if (skips.size() != m_deferred->passes.size()) AskSkips(skips);
+        if (auto* observer = PassNotes::Observer().load(std::memory_order_acquire); observer && observer->WantsRuns())
+            for (size_t i = 0; i < skips.size(); ++i)
+                if (!skips[i]) observer->Ran(m_deferred->passes[i].DebugName());
         const uint64_t untouched = a_untouched ? a_untouched->signature : 0;
         // Keyed this run: every pass not keyed by its answer is skipped.
         const bool keyed = m_keyedBySkips && std::ranges::all_of(m_unkeyedPasses, [&](uint32_t pass) { return skips[pass] != 0; });
@@ -1479,22 +1578,64 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
             keys.reserve(m_deferred->passes.size());
             for (const auto& pass : m_deferred->passes) keys.push_back(pass.RecordKey(context));
         }
-        if (keyed && m_keptList && allocation.closed && allocation.pool && allocation.pair.list) {
-            if (skips == m_keptSkips && untouched == m_keptUntouched && keys == m_keptKeys) {
-                return allocation.pair.list.Get();
+        if (m_kept.empty()) m_kept.push_back({m_deferred->allocation, m_deferred->retention});
+        // For the profiler: the zone's text names the batch and why its list is kept or recorded.
+        if (BT_TRACY_CONNECTED()) {
+            const auto& why = InlineReason(skips, untouched, keyed, keys);
+            BT_ZONE_TEXT(why.data(), why.size());
+        }
+        const auto usable = [](const KeptList& a_kept) {
+            const auto& allocation = *a_kept.allocation;
+            return a_kept.kept && allocation.closed && allocation.pool && allocation.pair.list;
+        };
+        if (keyed) {
+            for (auto& kept : m_kept) {
+                if (!usable(kept) || kept.skips != skips || kept.untouched != untouched || kept.keys != keys) continue;
+                CheckInlineListIdle("kept list submitted again");
+                kept.lastUse = ++m_keptClock;
+                // The list resolves its own queries again at this submission, so its frame slot's completion publishes them
+                // (OwnedRecordingStatistics::atCompletion), as after a recording. A keyed batch is replayable, so its queries
+                // are its own or there are none.
+                if (auto* statistics = m_deferred->statistics.get(); statistics && statistics->queries.owned)
+                    statistics->recorded.store(true, std::memory_order_release);
+                return kept.allocation->pair.list.Get();
             }
         }
-        m_keptList = false;
-        // A new list at the first submission. A replayable packet records again at each one, into the same list: its last
-        // submission is done by then (a list is never pending twice; GraphHost submits a kept recording's copy only once
-        // that copy's last run completed), so Begin resets it.
+        // The list to record: an unkeyed run records into the recording's own list. A keyed one takes a list no key holds, then a
+        // new one while there are fewer than kKeptLists (each with its own allocation and retention), then the least recently used.
+        // A recording that keeps its own statistics queries keeps one list: a list kept for another key would resolve into the
+        // query layout of the last recording.
+        const bool ownQueries = m_deferred->statistics && m_deferred->statistics->queries.owned;
+        KeptList* target = &m_kept.front();
+        if (keyed && !ownQueries) {
+            target = nullptr;
+            for (auto& kept : m_kept) if (!kept.kept) { target = &kept; break; }
+            if (!target && m_kept.size() < kKeptLists) {
+                auto allocation = std::make_shared<FrameCommandAllocation>();
+                allocation->pool = m_kept.front().allocation->pool;
+                target = &m_kept.emplace_back(KeptList{std::move(allocation), std::make_shared<RecordingRetention>()});
+            }
+            if (!target) target = &*std::ranges::min_element(m_kept, {}, &KeptList::lastUse);
+        }
+        CheckInlineListIdle(target->kept ? "kept list recorded again" : "list recorded again");
+        target->kept = false;
+        auto& allocation = *target->allocation;
+        // A new list at the first submission. A replayable packet records again at each one, into one of its lists: that list's last
+        // submission is done by then (a list is never pending twice; GraphHost submits a kept recording's copy only once that copy's
+        // last run completed), so Begin resets it.
+        // A list kept for its key is submitted again for many frames: a kept list (CommandListLifetime). A list recorded at
+        // each submission is a per-frame one.
+        allocation.pair.lifetime = keyed && m_deferred->keptGroup ? CommandListLifetime::Kept : CommandListLifetime::Frame;
+        allocation.pair.group = allocation.pair.lifetime == CommandListLifetime::Kept ? m_deferred->keptGroup : 0;
         allocation.pool->Begin(allocation.pair);
         allocation.closed = false;
         // Recorded before: the list's last submission is done (above), so what that recording retained is no longer named
-        // by pending work. It goes now; the new recording retains its own.
-        if (m_deferredRecorded.load(std::memory_order_relaxed) && m_deferred->retention) m_deferred->retention->Release();
+        // by pending work. It goes now; the new recording retains its own, through the recording's retention.
+        if (target->recorded && target->retention) target->retention->Release();
+        m_deferred->retention = target->retention;
         auto list = allocation.pair.list.Get();
-        (void)RecordDeferredCommands(list, skips, a_untouched);
+        (void)RecordDeferredCommands(list, skips, a_untouched, keyed);
+        target->recorded = true;
         const auto closed = [&] {
             BT_ZONE_SCOPE("ORG.Execution.RecordInline.End");
             return list.EndChecked();
@@ -1504,16 +1645,104 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
             return {};
         }
         allocation.Close();
+        target->lastUse = ++m_keptClock;
         if (keyed) {
-            m_keptSkips = std::move(skips);
-            m_keptKeys = keys;
-            m_keptUntouched = untouched;
-            m_keptList = true;
+            target->skips = std::move(skips);
+            target->keys = keys;
+            target->untouched = untouched;
+            target->kept = true;
         }
         return list;
     } catch (...) {
         basic_telemetry::AddCounter("ORG.Execution.InlineRecordingFailures");
         return {};
+    }
+}
+
+inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed,
+    const std::vector<uint64_t>& a_keys) const {
+    const auto& passes = m_deferred->passes;
+    const char* reason = "kept";
+    size_t named = SIZE_MAX;  // the pass the reason is about
+    const auto firstDifferent = [](const auto& a, const auto& b) {
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) if (a[i] != b[i]) return i;
+        return SIZE_MAX;
+    };
+    // A keyed run that no kept list matches is named against the most recently used kept list.
+    const KeptList* recent = nullptr;
+    bool matched = false;
+    for (const auto& kept : m_kept) {
+        if (!kept.kept || !kept.allocation->closed || !kept.allocation->pair.list) continue;
+        matched = matched || (kept.skips == a_skips && kept.untouched == a_untouched && kept.keys == a_keys);
+        if (!recent || kept.lastUse > recent->lastUse) recent = &kept;
+    }
+    if (!m_replayable) reason = "not-replayable";
+    else if (!m_deferred->run.Stable()) reason = "unstable-run";
+    else if (!a_keyed) {
+        reason = "unkeyed-pass-runs";
+        for (const auto pass : m_unkeyedPasses) if (!a_skips[pass]) { named = pass; break; }
+    } else if (matched) reason = "kept";
+    else if (!recent) reason = m_deferredRecorded.load(std::memory_order_relaxed) ? "was-unkeyed" : "first";
+    else if (a_skips != recent->skips) {
+        reason = "skips-changed";
+        named = firstDifferent(a_skips, recent->skips);
+    } else if (a_untouched != recent->untouched) reason = "untouched-changed";
+    else if (a_keys != recent->keys) {
+        reason = "key-changed";
+        named = firstDifferent(a_keys, recent->keys);
+    }
+    thread_local std::string text;
+    text.assign(reason).push_back(' ');
+    text.append(passes.front().DebugName());
+    if (passes.size() > 1) text.append(" +").append(std::to_string(passes.size() - 1));
+    if (named < passes.size()) text.append(" [").append(passes[named].DebugName()).push_back(']');
+    return text;
+}
+
+inline int OrgListLifetimeMode() noexcept {
+    static const int mode = [] {
+        char value[16]{};
+        const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
+        return n && n < sizeof(value) ? std::atoi(value) : 0;
+    }();
+    return mode;
+}
+
+inline void PreparedRhiExecutionBatch::CheckInlineListIdle(const char* a_use) const noexcept {
+    if (OrgListLifetimeMode() <= 0 || !m_lastSignalValue || !m_lastSignalTimeline.valid()) return;
+    try {
+        // Shows the check ran: the first kept list submitted again, then every 2^k-th.
+        if (std::string_view(a_use) == "kept list submitted again") {
+            static std::atomic<uint64_t> resubmits{0};
+            const uint64_t r = resubmits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((r & (r - 1)) == 0 && (r == 1 || r >= 1024))
+                spdlog::info("ORG list lifetime: kept inline lists submitted again {} times (checked)", r);
+        }
+        // The queue's progress timeline names the device; the batch's signal timeline is read through it.
+        auto timeline = m_queue.Progress().timeline;
+        if (!timeline) return;
+        rhi::Timeline signal{m_lastSignalTimeline};
+        signal.impl = timeline.impl;
+        signal.vt = timeline.vt;
+        const uint64_t completed = signal.GetCompletedValue();
+        if (completed >= m_lastSignalValue) return;
+        static std::atomic<uint64_t> count{0};
+        const uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 256 || (n & (n - 1)) == 0) {
+            std::string passes;
+            for (size_t i = 0; i < m_deferred->passes.size() && i < 8; ++i)
+                passes += (i ? ", '" : "'") + std::string(m_deferred->passes[i].DebugName()) + "'";
+            spdlog::critical("ORG list lifetime #{}: inline late batch {} before its last submission's signal was reached: "
+                             "timeline {} signal {} completed {}; run stable {}; passes: {}",
+                n, a_use, m_lastSignalTimeline.index, m_lastSignalValue, completed, m_deferred->run.Stable(), passes);
+            spdlog::default_logger()->flush();
+        }
+        if (OrgListLifetimeMode() >= 2) {
+            spdlog::critical("ORG list lifetime: BASICRHI_LIST_LIFETIME=2 ends the process");
+            spdlog::default_logger()->flush();
+            std::abort();
+        }
+    } catch (...) {
     }
 }
 

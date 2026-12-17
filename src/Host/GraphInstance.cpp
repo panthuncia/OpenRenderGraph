@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "HostUploadExtension.h"
+#include "../Render/RenderGraph/RenderGraphImpl.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/MemoryIntrospectionBackend.h"
 #include "Render/PassExecutionContext.h"
@@ -83,8 +84,8 @@ std::unique_ptr<GraphInstance> GraphInstance::Create(std::shared_ptr<Runtime> ru
 	runtime::ScopedActiveGraphServices services(graph->GetUploadService(), graph->GetDescriptorService());
 	graph->PrepareExtensionsForBuild();
 	graph->GetMemorySnapshotProvider().SetProvider(memory::CreateECSMemorySnapshotProvider());
-	graph->CompileStructural();
-	graph->Setup();
+	graph->Internals().CompileStructural();
+	graph->Internals().Setup();
 	graph->FinishExtensionsBuild();
 	instance->m_graph = std::move(graph);
 	return instance;
@@ -104,16 +105,16 @@ void GraphInstance::Rebuild(const std::function<void(RenderGraph&)>& declare) {
 	BT_ZONE_SCOPE("ORG.GraphInstance.Rebuild");
 	if (!m_adopted) throw std::logic_error("GraphInstance::Rebuild: only an adopted graph is rebuilt by its app");
 	m_pending = false;
-	m_graph->ResetForRebuild();
+	m_graph->Internals().ResetForRebuild();
 	if (declare) declare(*m_graph);
-	m_graph->CompileStructural();
-	m_graph->Setup();
+	m_graph->Internals().CompileStructural();
+	m_graph->Internals().Setup();
 }
 
 Execution GraphInstance::Prepare(const UpdateExecutionContext& context) {
 	BT_ZONE_SCOPE("ORG.GraphInstance.Prepare");
 	if (!m_adopted) throw std::logic_error("GraphInstance::Prepare(context): only an adopted graph takes the app's context");
-	m_graph->Update(context, m_runtime->Device());
+	m_graph->Internals().Update(context, m_runtime->Device());
 	m_pending = true;
 	Execution execution(*this, ++m_prepared, context.preparationSlot);
 	execution.m_hostData = context.hostData;
@@ -135,7 +136,7 @@ GraphInstance::~GraphInstance() {
 				if (slot.busy)
 					for (const auto& [timeline, value] : slot.points) (void)timeline->HostWait(value);
 		}
-		m_graph->RetirePersistentExecutions();
+		m_graph->Internals().RetirePersistentExecutions();
 		m_graph->ShutdownExtensions();
 		m_graph->ShutdownTaskWorkers();
 		m_graph.reset();
@@ -205,7 +206,7 @@ Execution GraphInstance::Prepare(const IHostExecutionData* hostData) {
 	update.preparationSlot = slot;
 	update.frameFenceValue = index;
 	update.hostData = hostData;
-	m_graph->Update(update, m_runtime->Device());
+	m_graph->Internals().Update(update, m_runtime->Device());
 	m_pending = true;
 	Execution execution(*this, index, slot);
 	execution.m_hostData = hostData;
@@ -226,12 +227,12 @@ ExecutionHandle GraphInstance::SubmitPrepared(Execution& execution, PassExecutio
 	auto& context = appContext ? *appContext : fallback;
 	if (m_adopted) {
 		// The app's frame slots, services and completion: nothing of the instance's to track.
-		m_graph->Execute(context);
+		m_graph->Internals().Execute(context);
 		m_last = m_graph->LastExecution();
 		return m_last;
 	}
 	runtime::ScopedActiveGraphServices services(m_graph->GetUploadService(), m_graph->GetDescriptorService());
-	m_graph->Execute(context);
+	m_graph->Internals().Execute(context);
 	// Every batch signalled its queue's timeline: the value each queue has reached is the execution's completion there.
 	auto& slot = m_slots[execution.m_slot];
 	slot.points.clear();
@@ -248,11 +249,11 @@ ExecutionHandle GraphInstance::SubmitPrepared(Execution& execution, PassExecutio
 }
 
 void GraphInstance::Retire() {
-	if (m_graph) m_graph->RetirePersistentExecutions();
+	if (m_graph) m_graph->Internals().RetirePersistentExecutions();
 }
 
 std::shared_ptr<const CompiledGraph> GraphInstance::Compiled() const {
-	auto executable = m_graph ? m_graph->SelectedExecutable() : nullptr;
+	auto executable = m_graph ? m_graph->Internals().SelectedExecutable() : nullptr;
 	if (!executable) return nullptr;
 	return std::shared_ptr<const CompiledGraph>(new CompiledGraph(std::move(executable)));
 }

@@ -12,12 +12,23 @@
 #include <rhi_helpers.h>
 
 #include "Render/Runtime/UploadTypes.h"
+#include "Resources/RelocationHold.h"
 
 namespace org {
 class Buffer;
 }
 
 namespace org::runtime {
+
+// What a staged upload writes into, when that is more than the buffer: a range that others in the buffer have neighbours of. The
+// batch keeps it from Stage on, so the bytes can't be given to somebody else while the copy is still to come.
+class StagedOwner {
+public:
+    virtual ~StagedOwner() = default;
+    // The copy was submitted, and the GPU is past everything that was submitted with it. Not called for a batch that was dropped.
+    virtual void Copied() const noexcept = 0;
+};
+using StagedOwners = std::vector<std::shared_ptr<const StagedOwner>>;
 
 // Buffer uploads staged away from the upload service's owner thread. A producer that builds an upload payload on a
 // worker writes it straight into upload memory here. Later, the owner queues the whole batch with
@@ -35,6 +46,7 @@ public:
         size_t size = 0;
         std::shared_ptr<Buffer> page;
         size_t pageOffset = 0;
+        bool owned = false;  // an owner was given: the target is forgotten once the copies are recorded
     };
 
     // A texture's contents, for a texture no queue has used yet. Its copies leave it in the Common layout. The host that
@@ -61,12 +73,27 @@ public:
     // write-combined upload memory. Write it, but never read it back.
     std::byte* Stage(UploadTarget target, size_t dstOffset, size_t size);
     std::byte* Stage(UploadTarget target, size_t dstOffset, const void* data, size_t size);
+    // Stages `size` bytes and zeros up to `paddedSize`, so that neighbours in the target are neighbours here too and become one copy.
+    // Every call keeps its owner, also when its bytes join the entry before.
+    void StageOwned(UploadTarget target, size_t dstOffset, const void* data, size_t size, size_t paddedSize,
+        std::shared_ptr<const StagedOwner> owner);
     // Stages every given subresource of a fresh texture (see TextureEntry). The arguments are those of
     // rhi::helpers::PlanTextureUploadSubresources. False when the format has no copy layout or nothing was given.
     bool StageTexture(UploadTarget target, rhi::Format format, uint32_t width, uint32_t height, uint32_t depthOrLayers, uint32_t mips,
         uint32_t arraySize, std::span<const rhi::helpers::SubresourceData> subresources);
     // Forgets the entries and keeps the pages, for the next payload.
     void Reset();
+    // Lets the targets move again (relocation::Hold). A staged target may not be replaced before its bytes are copied: they would go to
+    // the resource its users have left. Called once the copies are recorded: from then on the list they are in orders the move
+    // behind them. RecordCopies does it for batches it records whole.
+    // The owners that are still here are retired (RetireOwners), and their entries' targets forgotten: a batch that waits to be used
+    // again must not keep a buffer alive that its owners have left.
+    void ReleaseTargets() noexcept;
+    // Takes the batches' owners, for a recorder that knows later than at the recording whether the copies were submitted. It gives
+    // them to RetireOwners then, or drops them.
+    static StagedOwners TakeOwners(std::span<const std::shared_ptr<StagedUploadBatch>> batches);
+    // The copies are on their way to the GPU: once it is past them, each owner's Copied is called and the owner let go.
+    static void RetireOwners(StagedOwners&& owners);
 
     const std::vector<Entry>& Entries() const noexcept { return m_entries; }
     const std::vector<TextureEntry>& Textures() const noexcept { return m_textures; }
@@ -79,7 +106,8 @@ public:
     // Texture entries follow the buffer copies: every texture goes from Undefined to CopyDest, takes its copies, and goes on to
     // Common.
     // a_include is optional. When given, only the entries whose destination backing it accepts are recorded, in their
-    // original order. Use it to split the batches' copies between lists by destination. Batches with textures cannot be split.
+    // original order. Use it to split the batches' copies between lists by destination, and call ReleaseTargets after the last one.
+    // Batches with textures cannot be split.
     static size_t RecordCopies(rhi::CommandList& a_list, std::span<const std::shared_ptr<StagedUploadBatch>> a_batches, std::string_view a_owner,
         const std::function<bool(rhi::ResourceHandle)>& a_include = {});
     // Appends each entry's destination backing, one per entry in recording order. The backing is the target's buffer as
@@ -101,6 +129,11 @@ private:
     size_t m_current = 0;
     std::vector<Entry> m_entries;
     std::vector<TextureEntry> m_textures;
+    std::vector<relocation::Hold> m_holds;  // one per run of entries with one target
+    void HoldTarget(const UploadTarget& target);
+    std::byte* Add(UploadTarget target, size_t dstOffset, size_t size, bool owned);
+    StagedOwners m_owners;
+    bool m_owned = false;  // an entry has an owner, here or taken
     size_t m_bytes = 0;
     size_t m_pageSize;
 };

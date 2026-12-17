@@ -1,7 +1,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/PreparedPass.h"
 #include <stdexcept>
-#include <spdlog/fmt/fmt.h>
+#include <format>
 #include <exception>
 #include <algorithm>
 #include <iterator>
@@ -416,6 +416,7 @@ ResourceSlotId GraphEditTransaction::AddResource(compiler::CompileResourceShape 
         (*page)[i % BindingTable::PageSize] = std::move(empty);
         m_bindings.m_pages[i / BindingTable::PageSize] = page;
         structure.resourceShapes[i] = shape;
+        if (!structure.transients.empty()) structure.transients[i] = {};
         EditLogical().resourceActive[i] = 1;
         EditLogical().nativeContracts[i].reset();
         if (i < EditLogical().groupBySlot.size()) EditLogical().groupBySlot[i] = LogicalGraph::NoGroup;
@@ -427,6 +428,7 @@ ResourceSlotId GraphEditTransaction::AddResource(compiler::CompileResourceShape 
     ResourceSlotId slot{m_bindings.m_size++, 1};
     structure.resourceIDs.push_back(uint64_t{slot.index} + 1);
     structure.resourceShapes.push_back(shape);
+    if (!structure.transients.empty()) structure.transients.emplace_back();
     EditLogical().resourceActive.push_back(1);
     EditLogical().nativeContracts.emplace_back();
     EditLogical().groupBySlot.resize(EditLogical().resourceActive.size(), LogicalGraph::NoGroup);
@@ -770,6 +772,21 @@ void GraphEditTransaction::SetQueues(std::vector<compiler::CompileQueue> queues)
     Require(!queues.empty(), "Graph has no queues");
     EditStructure().queues = std::move(queues);
 }
+void GraphEditTransaction::SetShuffleSeed(uint64_t seed) {
+    MutationGuard mutation{m_failed};
+    if (m_logical->declarations.shuffleSeed != seed) EditStructure().shuffleSeed = seed;
+}
+void GraphEditTransaction::SetOrderByLevel(bool enabled) {
+    MutationGuard mutation{m_failed};
+    if (m_logical->declarations.orderByLevel != enabled) EditStructure().orderByLevel = enabled;
+}
+void GraphEditTransaction::SetTransients(std::vector<compiler::CompileTransient> transients) {
+    MutationGuard mutation{m_failed};
+    const auto& structure = m_logical ? m_logical->declarations : m_base->logical->declarations;
+    Require(transients.size() <= structure.resourceIDs.size(), "More transient sizes than resources");
+    if (!transients.empty()) transients.resize(structure.resourceIDs.size());
+    if (structure.transients != transients) EditStructure().transients = std::move(transients);
+}
 void GraphEditTransaction::AddPlacementOrdering(PassId before, PassId after) {
     MutationGuard mutation{m_failed};
     auto& structure = EditStructure();
@@ -931,7 +948,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         // Introducing placement metadata is not a compatible backing update:
         // the selected executable has never checked these physical overlaps.
         if (HasPlacement(*binding.admission))
-            throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} was not placed "
+            throw std::invalid_argument(std::format("Binding replacement requires a structural alias edit: resource {} was not placed "
                 "and is now at pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), binding.admission->aliasPoolID,
                 binding.admission->aliasOffset, binding.admission->aliasSize));
     }
@@ -940,7 +957,7 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         const auto& next = *binding.admission;
         // Whether an aliased backing continues decides where its entry barrier goes (body or entry), so a change is structural too.
         if (!PlacementEquals(*previous, next))
-            throw std::invalid_argument(fmt::format("Binding replacement requires a structural alias edit: resource {} moved from pool {:#x} "
+            throw std::invalid_argument(std::format("Binding replacement requires a structural alias edit: resource {} moved from pool {:#x} "
                 "offset {} size {} to pool {:#x} offset {} size {}", structure.resourceIDs.at(slot.index), previous->aliasPoolID,
                 previous->aliasOffset, previous->aliasSize, next.aliasPoolID, next.aliasOffset, next.aliasSize));
     }
@@ -1276,7 +1293,8 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                 Require(from < count && to < count && from != to, "Invalid group phase ordering");
                 successors[from].push_back(to); ++incoming[to];
             };
-            // Kinds, for the diagnostics of a cycle: direct access, explicit (authored, epochs, group phases), placement.
+            // Which of two passes comes first in a hazard is authored, so where memory was placed has no say in it.
+            // Kinds, for the diagnostics of a cycle: direct access, explicit (authored, epochs, group phases).
             std::vector<std::vector<std::pair<uint32_t,char>>> predecessors(count);
             for (auto [from,to] : *direct) { append(from,to); predecessors[to].emplace_back(from,'d'); }
             for (size_t e = 0; e < input.structure.explicitEdges.size(); ++e) {
@@ -1284,7 +1302,6 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                 append(from,to);
                 predecessors[to].emplace_back(from, e >= groupEdgesFrom ? 'g' : 'x');
             }
-            for (auto [from,to] : input.structure.placementEdges) { append(from,to); predecessors[to].emplace_back(from,'p'); }
             std::vector<uint32_t> order;
             order.reserve(count);
             std::vector<uint8_t> selected(count);
@@ -1300,7 +1317,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
                         return (slot.debugName.empty() ? "#" + std::to_string(pass) : slot.debugName)
                             + "(e" + (slot.epoch == AllEpochs ? std::string("*") : std::to_string(slot.epoch)) + ")";
                     };
-                    std::string message = "Cyclic group phase ordering (edges d: access, x: authored or epoch, g: group phase, p: placement):";
+                    std::string message = "Cyclic group phase ordering (edges d: access, x: authored or epoch, g: group phase):";
                     size_t listed = 0;
                     for (uint32_t i = 0; i < count && listed < 24; ++i) {
                         if (selected[i]) continue;
@@ -1357,11 +1374,13 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
             std::vector<uint32_t> dense(input.structure.resourceIDs.size(),UINT32_MAX);
             std::vector<uint64_t> identities;
             std::vector<compiler::CompileResourceShape> shapes;
+            std::vector<compiler::CompileTransient> transients;
             for (uint32_t i = 0; i < dense.size(); ++i) {
                 if (!m_logical->resourceActive.at(i) || canonical[i] != i) continue;
                 dense[i] = static_cast<uint32_t>(identities.size());
                 identities.push_back(input.structure.resourceIDs[i]);
                 shapes.push_back(input.structure.resourceShapes[i]);
+                if (!input.structure.transients.empty()) transients.push_back(input.structure.transients[i]);
             }
             auto lower = [&](uint32_t& resource) {
                 Require(resource < dense.size() && dense[resource] != UINT32_MAX, "Declaration references retired resource");
@@ -1373,6 +1392,7 @@ std::shared_ptr<const SelectedPublication> GraphEditTransaction::Build(
             }
             input.structure.resourceIDs = std::move(identities);
             input.structure.resourceShapes = std::move(shapes);
+            input.structure.transients = std::move(transients);
             input.structure.resourceKeys.clear();
             input.structure.diagnosticResourceNames.clear();
         }
@@ -1576,6 +1596,17 @@ void ResourceSequencer::RetireTimeline(uint64_t identity) {
     std::lock_guard lock(mutex);
     completed[identity] = UINT64_MAX;
 }
+void ResourceSequencer::RetireGone() {
+    if (!gone) return;
+    BT_ZONE_SCOPE("ORG.Persistent.RetireGone");
+    gone->Take(256, [&](rhi::ResourceHandle resource) {
+        states.Retire(resource);
+        accesses.Retire(resource);
+        aliases.Retire(resource);
+        incomingRevisions.erase((uint64_t{resource.generation} << 32) | resource.index);
+    });
+    BT_PLOT("ORG.Persistent.LedgerBackings", static_cast<int64_t>(states.BackingCount()));
+}
 bool ResourceSequencer::Reached(compiler::ExecutionTimelinePoint point) const {
     const auto found = completed.find(point.timeline);
     return found != completed.end() && found->second >= point.value;
@@ -1650,8 +1681,8 @@ FrameAdmission SynchronousAdmission::PreparePlan(std::shared_ptr<const SelectedP
 }
 FrameAdmission SynchronousAdmission::PrepareAtSubmission(std::shared_ptr<const SelectedPublication> publication,
     std::span<const compiler::ExecutionTimelinePoint> queues, std::span<const FrameProducerWait> producerWaits,
-    std::span<const FrameRebinding> rebindings) {
-    return PrepareFrame(std::move(publication), queues, producerWaits, {}, rebindings, true, true);
+    const SharedFrameRebindings& rebindings) {
+    return PrepareFrame(std::move(publication), queues, producerWaits, {}, RebindingsOf(rebindings), true, true, &rebindings);
 }
 std::pair<std::shared_ptr<const std::vector<compiler::PreparedBackingState>>, uint64_t> SelectedPublication::AdmissionBackings() const {
     std::lock_guard lock(m_epochMutex);
@@ -1671,7 +1702,8 @@ std::pair<std::shared_ptr<const std::vector<compiler::PreparedBackingState>>, ui
 }
 FrameAdmission SynchronousAdmission::PrepareFrame(std::shared_ptr<const SelectedPublication> publication,
     std::span<const compiler::ExecutionTimelinePoint> queues, std::span<const FrameProducerWait> producerWaits,
-    std::span<const FrameIncomingState> incomingStates, std::span<const FrameRebinding> rebindings, bool pending, bool entryOnly) {
+    std::span<const FrameIncomingState> incomingStates, std::span<const FrameRebinding> rebindings, bool pending, bool entryOnly,
+    const SharedFrameRebindings* shared) {
     BT_ZONE_SCOPE("ORG.Persistent.PrepareAdmission");
     std::lock_guard lock(m_sequencer->mutex);
     Require(publication && publication->executable && publication->executable->graph, "No executable publication");
@@ -1679,11 +1711,12 @@ FrameAdmission SynchronousAdmission::PrepareFrame(std::shared_ptr<const Selected
         throw std::logic_error("Previous synchronous admission has not terminated (" + PendingOwners() + "; this one on thread "
             + std::to_string(CurrentThreadNumber()) + (entryOnly ? ", at submission" : "") + ")");
     Require(m_nextSequence != UINT64_MAX, "Admission sequence exhausted");
-    if (m_hostHeldRuns && m_retained.size() >= m_capacity) {
+    // Runs in flight are not bounded by frames: each takes a run lease of its own (GraphHost), and a host may hold many runs'
+    // executions until its frame's end. So the retention grows with them. It is reserved here, before a commit changes the ledgers.
+    if (m_retained.size() >= m_capacity) {
         m_capacity *= 2;
         m_retained.reserve(m_capacity);
     }
-    Require(m_retained.size() < m_capacity, "Synchronous frame capacity exhausted");
     if (SharingValidationEnabled()) ValidateSharedBackings(*publication->executable, publication->bindings);
     FrameAdmission frame;
     frame.publication = std::move(publication);
@@ -1703,16 +1736,30 @@ FrameAdmission SynchronousAdmission::PrepareFrame(std::shared_ptr<const Selected
     }
     frame.entryOnly = entryOnly;
     bool perFrame = false;
-    if (!rebindings.empty()) {
+    const auto sameOwner = [](const auto& weak, const auto& strong) {
+        return !weak.owner_before(strong) && !strong.owner_before(weak) && !weak.expired();
+    };
+    const auto checked = shared && *shared ? std::ranges::find_if(m_checkedRebindings, [&](const CheckedRebindings& entry) {
+        return sameOwner(entry.rebindings, *shared) && sameOwner(entry.publication, frame.publication);
+    }) : m_checkedRebindings.end();
+    if (checked != m_checkedRebindings.end()) {
+        // The same list for the same publication was checked and rebound into this set before.
+        frame.rebound = checked->rebound;
+        frame.backings = AdmissionBackingSet(checked->backings, false, checked->id);
+    } else if (!rebindings.empty()) {
         BT_ZONE_SCOPE("ORG.Persistent.ApplyFrameRebindings");
         std::vector<std::pair<uint32_t, rhi::ResourceHandle>> rebound;
         rebound.reserve(rebindings.size());
+        frame.rebound.reserve(rebindings.size());
+        // Which compiled resources are rebound so far: a duplicate check without a search per rebinding.
+        thread_local std::vector<uint8_t> seen;
+        seen.assign(frame.backings.size(), 0);
         for (const auto& rebinding : rebindings) {
             const auto& binding = frame.publication->bindings.At(rebinding.slot);
             Require(!binding.bound, "Frame rebinding targets a publication-owned slot");
             const auto index = frame.publication->executable->resourceIndexBySlot.at(rebinding.slot.index);
             Require(index < frame.backings.size(), "Frame rebinding has no compiled resource");
-            Require(std::ranges::find(frame.rebound,index) == frame.rebound.end(), "Duplicate frame rebinding");
+            Require(!std::exchange(seen[index], uint8_t{1}), "Duplicate frame rebinding");
             Require(rebinding.backing.resource.valid() && rebinding.backing.regions
                 && rebinding.backing.shape == binding.shape
                 && rebinding.backing.graphResourceID == uint64_t{rebinding.slot.index} + 1, "Invalid frame rebinding");
@@ -1767,6 +1814,10 @@ FrameAdmission SynchronousAdmission::PrepareFrame(std::shared_ptr<const Selected
                 if (m_reboundSets.size() >= 16) m_reboundSets.erase(m_reboundSets.begin());
                 m_reboundSets.push_back({base, std::move(rebound), frame.backings.Shared(), frame.backings.Id()});
             }
+        }
+        if (!perFrame && shared && *shared) {
+            if (m_checkedRebindings.size() >= 16) m_checkedRebindings.erase(m_checkedRebindings.begin());
+            m_checkedRebindings.push_back({frame.publication, *shared, frame.rebound, frame.backings.Shared(), frame.backings.Id()});
         }
     }
     frame.incomingWaits.resize(graph.batches.size());
@@ -1870,7 +1921,7 @@ void SynchronousAdmission::AdmitLedger(FrameAdmission& frame, bool cacheEligible
     const auto& graph = *frame.publication->executable->graph;
     frame.incomingWaits = frame.ownWaits;
     frame.boundaryAccessWaits.clear();
-    const auto invalidated = m_sequencer->aliases.ApplyInitialStates(graph, frame.backings);
+    const auto invalidated = m_sequencer->aliases.Resolve(graph, frame.backings, frame.queuePoints, frame.incomingWaits);
     frame.aliasActivations = invalidated;
     frame.sharedBarriers.reset();
     frame.prediction.reset();
@@ -1968,12 +2019,13 @@ void SynchronousAdmission::AdmitLedger(FrameAdmission& frame, bool cacheEligible
         frame.barriers = m_sequencer->states.Prepare(graph, frame.backings, invalidated, frame.entryOnly, frame.backings.Validated(),
             frame.backings.Id(), m_externalHome);
     }
-    // The access waits: an access stream's, from its last capture while the ledger holds what that one found (a frame repeats).
-    if (!frame.stream || !m_sequencer->accesses.PredictedWaits(predictionSlot->access, graph, frame.backings, frame.queuePoints,
-            frame.incomingWaits, frame.backings.Id()))
+    // The access waits: an access stream's, from its capture while none of the grids it depends on changed (a frame repeats).
+    // Otherwise they are resolved in full and captured again.
+    const bool predictedWaits = frame.stream && m_sequencer->accesses.PredictedWaits(predictionSlot->access, graph, frame.backings,
+        frame.queuePoints, frame.incomingWaits, frame.backings.Id());
+    if (!predictedWaits)
         m_sequencer->accesses.AppendIncomingWaits(graph, frame.backings, frame.queuePoints, frame.incomingWaits, frame.backings.Id(),
             frame.stream ? &predictionSlot->access : nullptr);
-    m_sequencer->aliases.AppendIncomingWaits(graph, frame.backings, frame.queuePoints, frame.incomingWaits);
     // Points already reached (a retired timeline's among them: another graph's, destroyed since) need no wait.
     for (auto& waits : frame.incomingWaits)
         std::erase_if(waits, [&](compiler::ExecutionTimelinePoint point) { return m_sequencer->Reached(point); });
@@ -2050,14 +2102,20 @@ void SynchronousAdmission::Commit(const FrameAdmission& frame, const compiler::G
     Require(receipt.batches.size() == graph.batches.size(), "Invalid admission receipt");
     const auto count = signaledBatches == UINT32_MAX ? static_cast<uint32_t>(graph.batches.size()) : signaledBatches;
     Require(count <= graph.batches.size(), "Invalid partial admission receipt");
-    auto submitted = m_submitted;
+    // Checked against the submitted values without copying them; m_submitted changes only once the ledgers have committed.
+    auto& rising = m_commitRising;
+    rising.clear();
     for (uint32_t i = 0; i < count; ++i) {
         const auto& batch = receipt.batches[i];
         Require(batch.signal.timeline && batch.signal.value, "Admission receipt has no signal");
         Require(batch.signal.timeline == frame.queueTimelines.at(graph.batches[i].queue), "Receipt uses the wrong queue timeline");
-        auto& previous = submitted[batch.signal.timeline];
-        Require(batch.signal.value > previous, "Admission signal is not monotonic");
-        previous = batch.signal.value;
+        auto found = std::ranges::find(rising, batch.signal.timeline, &std::pair<uint64_t, uint64_t>::first);
+        if (found == rising.end()) {
+            const auto submitted = m_submitted.find(batch.signal.timeline);
+            found = rising.insert(rising.end(), {batch.signal.timeline, submitted == m_submitted.end() ? 0 : submitted->second});
+        }
+        Require(batch.signal.value > found->second, "Admission signal is not monotonic");
+        found->second = batch.signal.value;
     }
     RetainedFrame retained{frame.publication,{}};
     auto appendCompletion = [&](compiler::ExecutionTimelinePoint point) {
@@ -2068,20 +2126,27 @@ void SynchronousAdmission::Commit(const FrameAdmission& frame, const compiler::G
     };
     for (uint32_t i = 0; i < count; ++i) appendCompletion(receipt.batches[i].signal);
     for (const auto point : receipt.tailCompletions) appendCompletion(point);
-    for (const auto point : retained.completions)
-        submitted[point.timeline] = (std::max)(submitted[point.timeline],point.value);
+    for (const auto point : retained.completions) {
+        const auto found = std::ranges::find(rising, point.timeline, &std::pair<uint64_t, uint64_t>::first);
+        if (found == rising.end()) rising.push_back({point.timeline, point.value});
+        else found->second = (std::max)(found->second, point.value);
+    }
     // Allocate retention before mutating submission-backed ledgers.
     if (!retained.completions.empty()) m_retained.push_back(std::move(retained));
     const auto& barriers = frame.Barriers();
-    for (uint32_t i = 0; i < count; ++i) m_sequencer->states.CommitBatch(barriers.batches[i], frame.backings, frame.backings.Id(), frame.unmoved);
+    m_sequencer->states.CommitBatches(std::span(barriers.batches).first(count), frame.backings, frame.backings.Id(), frame.unmoved);
     for (const auto& effect : frame.incomingEffects) if (effect.firstBatch < count)
         m_sequencer->incomingRevisions.insert_or_assign((uint64_t{effect.resource.generation} << 32) | effect.resource.index,
             ResourceSequencer::IncomingRevision{effect.revision,effect.completion});
     m_sequencer->accesses.Commit(graph, frame.backings, receipt, count, frame.backings.Id(), frame.stream);
     m_sequencer->aliases.Commit(graph, frame.backings, receipt, count);
-    m_submitted = std::move(submitted);
+    for (const auto& [timeline, value] : rising) {
+        auto& submitted = m_submitted[timeline];
+        submitted = (std::max)(submitted, value);
+    }
     ErasePendingOwner(frame.sequence);
     m_pending.erase(pending);
+    m_sequencer->RetireGone();
 }
 void SynchronousAdmission::Abandon(const FrameAdmission& frame) {
     if (!frame.sequence) return;  // a plan (PreparePlan), or never prepared
@@ -2123,6 +2188,7 @@ size_t SynchronousAdmission::RetireCompleted(std::span<const compiler::Execution
         auto& observed = m_sequencer->completed[point.timeline];
         observed = (std::max)(observed, point.value);
     }
+    m_sequencer->RetireGone();
     if (m_retained.empty()) return 0;
     std::vector<std::shared_ptr<const SelectedPublication>> retired;
     std::erase_if(m_retained,[&](RetainedFrame& frame) {

@@ -78,6 +78,8 @@ public:
 	void QueueResourceCopy(const std::shared_ptr<Resource>& destination, const std::shared_ptr<Resource>& source, size_t size);
 	void ExecuteResourceCopies(uint32_t frameIndex, org::imm::ImmediateCommandList& commandList);
 	void ProcessDeferredReleases(uint32_t frameIndex);
+	void UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+		std::shared_ptr<const org::runtime::StagedOwner> owner);
 	void SubmitStagedUploads(std::shared_ptr<org::runtime::StagedUploadBatch> batch);
 	void SetStagedUploadsRecordedDirectly(bool direct);
 	bool TakeStagedUploads(uint32_t frameIndex, std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>>& out);

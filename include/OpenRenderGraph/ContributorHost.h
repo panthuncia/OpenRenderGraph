@@ -36,7 +36,7 @@ public:
 	/// A point in the host's frame that contributors order passes against. `pass` is the graph pass it stands for.
 	/// It can also be the start or the end of the frame: "__rg_begin__" or "__rg_end__".
 	struct Anchor { std::string id, displayName, pass; };
-	/// One of the host's persistent epochs (RenderGraph::SetPersistentEpochOrder).
+	/// One of the host's persistent epochs (RenderGraph::Impl::SetPersistentEpochOrder).
 	struct Epoch { std::string id, displayName; uint32_t epoch = 0; };
 	/// A host resource contributors may access. `resource` is called on the owner thread at each structural build.
 	struct Export {

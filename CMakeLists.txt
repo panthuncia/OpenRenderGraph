@@ -93,22 +93,27 @@ add_library(OpenRenderGraph STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/DeviceTable.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/EpochRecordings.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphHost.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/HostAccess.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/FramePlacement.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/JobGraph.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphInstance.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/DeviceMemory.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/ThreadIdentity.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Telemetry/NvPerfCapture.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/EpochRecordings.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/GraphHost.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/DeviceMemory.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Runtime.h"
+	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/ThreadIdentity.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/DescriptorHeap.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/OwnedDescriptorBinding.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/BindingTable.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/ResourceCleanupQueue.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/Deleter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/OwnedDescriptorBinding.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/BindingTable.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Runtime/ResourceCleanupQueue.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Runtime/Deleter.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PublicationBindingBundle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PreparedTablePublisher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RecordingContext.cpp"
@@ -163,6 +168,8 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/AliasPacking.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FrameAliasArena.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FramePlacement.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PlacementUseCheck.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PlacementUseCheck.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/ScheduleTrace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/ScheduleTraceBuild.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/RenderGraph/ScheduleTrace.h"
@@ -196,9 +203,19 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationRecord.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Relocation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Relocation.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Defragmenter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Defragmenter.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/BlockReport.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/BlockReport.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Mover.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/RangePool.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/RangeCompactor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RangePool.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/DrainPlan.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/Resources/DrainPlan.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Mover.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/RelocationHold.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/AllocationRelease.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/GoneBackings.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/GoneBackings.h"
 )
 
 add_library(OpenRenderGraph::OpenRenderGraph ALIAS OpenRenderGraph)
@@ -337,6 +354,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphRunSlotsTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphRunSlotsTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphRunSlotsTests COMMAND OpenRenderGraphRunSlotsTests)
+    # When the submission thread may keep tickets back (no device).
+    add_executable(OpenRenderGraphSubmitHoldTests tests/SubmitHoldTests.cpp)
+    target_compile_features(OpenRenderGraphSubmitHoldTests PRIVATE cxx_std_23)
+    add_test(NAME OpenRenderGraphSubmitHoldTests COMMAND OpenRenderGraphSubmitHoldTests)
     # Epoch recording outcome rules and the recording cache (no device).
     add_executable(OpenRenderGraphEpochRecordingsTests tests/EpochRecordingsTests.cpp)
     target_compile_features(OpenRenderGraphEpochRecordingsTests PRIVATE cxx_std_23)
@@ -356,6 +377,52 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 "$<TARGET_FILE_DIR:OpenRenderGraphEpochRecordingsTests>")
     endif()
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
+    # What a block report says would be released (no device).
+    add_executable(OpenRenderGraphBlockReportTests tests/BlockReportTests.cpp)
+    target_compile_features(OpenRenderGraphBlockReportTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
+    # How a range pool's pages are filled and used again (no device).
+    add_executable(OpenRenderGraphRangeAppendTests tests/RangeAppendTests.cpp)
+    target_compile_features(OpenRenderGraphRangeAppendTests PRIVATE cxx_std_23)
+    target_compile_definitions(OpenRenderGraphRangeAppendTests PRIVATE NOMINMAX)
+    add_test(NAME OpenRenderGraphRangeAppendTests COMMAND OpenRenderGraphRangeAppendTests)
+    # Which blocks the mover empties (no device).
+    add_executable(OpenRenderGraphDrainPlanTests tests/DrainPlanTests.cpp)
+    target_compile_features(OpenRenderGraphDrainPlanTests PRIVATE cxx_std_23)
+    target_include_directories(OpenRenderGraphDrainPlanTests PRIVATE src/include)
+    target_link_libraries(OpenRenderGraphDrainPlanTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphDrainPlanTests COMMAND OpenRenderGraphDrainPlanTests)
+    # The headers an application includes on their own compile on their own, each in a file of its own.
+    file(GLOB _org_narrow_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Host/*.h")
+    list(APPEND _org_narrow_headers
+        OpenRenderGraph/EpochRecordings.h
+        OpenRenderGraph/GraphHost.h
+        OpenRenderGraph/Runtime.h
+        Render/FrameArena.h
+        Render/LatchBlock.h
+        Render/PassNotes.h
+        Render/RenderGraph/RenderGraph.h
+        Render/RenderGraph/RenderGraphExtension.h
+        Render/RenderGraph/RenderGraphTypes.h
+        RenderPasses/Base/TypedRenderGraphPass.h
+        Resources/Buffers/Buffer.h
+        Resources/ExternalTextureResource.h)
+    set(_org_narrow_sources)
+    foreach(_header IN LISTS _org_narrow_headers)
+        string(MAKE_C_IDENTIFIER "${_header}" _name)
+        set(_source "${CMAKE_CURRENT_BINARY_DIR}/narrow-headers/${_name}.cpp")
+        file(CONFIGURE OUTPUT "${_source}" CONTENT "#include \"${_header}\"\n" @ONLY)
+        list(APPEND _org_narrow_sources "${_source}")
+    endforeach()
+    add_library(OpenRenderGraphNarrowHeaders OBJECT ${_org_narrow_sources})
+    target_compile_features(OpenRenderGraphNarrowHeaders PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphNarrowHeaders PRIVATE OpenRenderGraph)
+    # The headers most files include do not reach the graph's or the host's class (no device).
+    add_executable(OpenRenderGraphHeaderReachTests tests/HeaderReachTests.cpp)
+    target_compile_features(OpenRenderGraphHeaderReachTests PRIVATE cxx_std_23)
+    add_test(NAME OpenRenderGraphHeaderReachTests COMMAND OpenRenderGraphHeaderReachTests "${CMAKE_CURRENT_SOURCE_DIR}/include")
     # Recording tags keyed per extension (no device).
     add_executable(OpenRenderGraphRecordingTagTests tests/RecordingTagTests.cpp)
     target_compile_features(OpenRenderGraphRecordingTagTests PRIVATE cxx_std_23)
@@ -375,6 +442,19 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphAliasPackingTests tests/AliasPackingTests.cpp src/Render/RenderGraph/AliasPacking.cpp)
     target_compile_features(OpenRenderGraphAliasPackingTests PRIVATE cxx_std_23)
     add_test(NAME OpenRenderGraphAliasPackingTests COMMAND OpenRenderGraphAliasPackingTests)
+    # The compiler's read groups and wait groups (no device).
+    add_executable(OpenRenderGraphEventQueueTests tests/EventQueueTests.cpp)
+    target_compile_features(OpenRenderGraphEventQueueTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphEventQueueTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphEventQueueTests COMMAND OpenRenderGraphEventQueueTests)
+    add_executable(OpenRenderGraphPostedUploadTests tests/PostedUploadTests.cpp)
+    target_compile_features(OpenRenderGraphPostedUploadTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphPostedUploadTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphPostedUploadTests COMMAND OpenRenderGraphPostedUploadTests)
+    add_executable(OpenRenderGraphWaitGroupTests tests/WaitGroupTests.cpp tests/ScheduleChecks.h)
+    target_compile_features(OpenRenderGraphWaitGroupTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphWaitGroupTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphWaitGroupTests COMMAND OpenRenderGraphWaitGroupTests)
     add_executable(OpenRenderGraphGoldenScheduleTests tests/GoldenScheduleTests.cpp)
     target_compile_features(OpenRenderGraphGoldenScheduleTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphGoldenScheduleTests PRIVATE
@@ -384,10 +464,14 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphHeadlessBenchmark tests/HeadlessGraphBenchmark.cpp tests/GraphReplayRunner.h)
     target_compile_features(OpenRenderGraphHeadlessBenchmark PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphHeadlessBenchmark PRIVATE OpenRenderGraph)
-    add_test(NAME OpenRenderGraphHeadlessBenchmark COMMAND OpenRenderGraphHeadlessBenchmark)
+    # A short run: the full benchmark (5 runs of 10000 frames) takes about five minutes in a Debug build.
+    add_test(NAME OpenRenderGraphHeadlessBenchmark COMMAND OpenRenderGraphHeadlessBenchmark --runs 1 --frames 1000)
     add_test(NAME OpenRenderGraphHeadlessBenchmark.Sequence COMMAND OpenRenderGraphHeadlessBenchmark
         --sequence "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/binding_rotation_tail.orgsequence")
-    set_tests_properties(OpenRenderGraphHeadlessBenchmark OpenRenderGraphHeadlessBenchmark.Sequence PROPERTIES TIMEOUT 120)
+    # 640000 backings that each live three uploads, beside a steady graph.
+    add_test(NAME OpenRenderGraphHeadlessBenchmark.ShortLived COMMAND OpenRenderGraphHeadlessBenchmark --short-lived 64)
+    set_tests_properties(OpenRenderGraphHeadlessBenchmark OpenRenderGraphHeadlessBenchmark.Sequence
+        OpenRenderGraphHeadlessBenchmark.ShortLived PROPERTIES TIMEOUT 120)
     add_executable(OpenRenderGraphRecordingTests tests/RecordingTests.cpp)
     target_compile_features(OpenRenderGraphRecordingTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphRecordingTests PRIVATE NOMINMAX)
@@ -428,7 +512,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_definitions(OpenRenderGraphAsyncCompileTests PRIVATE NOMINMAX)
     add_test(NAME OpenRenderGraphAsyncCompileTests COMMAND OpenRenderGraphAsyncCompileTests)
     if(_org_d3d12_tests)
-    add_executable(OpenRenderGraphExternalResourceTests tests/ExternalResourceTests.cpp tests/RuntimeTests.cpp tests/ExternalClientTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp tests/ProgramVersionTests.cpp tests/RebindingGpuTests.cpp tests/RunGateTests.cpp)
+    add_executable(OpenRenderGraphExternalResourceTests tests/ExternalResourceTests.cpp tests/RuntimeTests.cpp tests/ExternalClientTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp tests/ProgramVersionTests.cpp tests/RebindingGpuTests.cpp tests/RelocationTests.cpp tests/RunGateTests.cpp)
     target_include_directories(OpenRenderGraphExternalResourceTests PRIVATE src/include)
     target_compile_definitions(OpenRenderGraphExternalResourceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(WIN32 AND BASICRHI_ENABLE_STREAMLINE)
@@ -522,6 +606,43 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             endif()
         endforeach()
     endif()
+    # The range pool on a device: sizes, uploads, when ranges and pages go, moves, and their end at every moment.
+    add_executable(OpenRenderGraphRangePoolTests tests/RangePoolTests.cpp)
+    target_compile_definitions(OpenRenderGraphRangePoolTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(OpenRenderGraphRangePoolTests PRIVATE src/include)
+    if(MSVC)
+        target_compile_options(OpenRenderGraphRangePoolTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE OpenRenderGraph BasicRHI::BasicRHI)
+    if(BASICRHI_ENABLE_STREAMLINE)
+        target_sources(OpenRenderGraphRangePoolTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+        if(TARGET Streamline::headers)
+            target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE Streamline::headers)
+        endif()
+    endif()
+    if(TARGET Pix::headers)
+        target_link_libraries(OpenRenderGraphRangePoolTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+    endif()
+    add_test(NAME OpenRenderGraphRangePoolTests COMMAND OpenRenderGraphRangePoolTests)
+    add_test(NAME OpenRenderGraphRangePoolTestsD3D12 COMMAND OpenRenderGraphRangePoolTests --backend d3d12)
+    set_tests_properties(OpenRenderGraphRangePoolTests OpenRenderGraphRangePoolTestsD3D12 PROPERTIES SKIP_RETURN_CODE 77)
+    # What moving buffers costs a frame, on a real device with a window. Run by hand.
+    add_executable(OpenRenderGraphMoverBenchmark tests/MoverBenchmark.cpp)
+    target_compile_definitions(OpenRenderGraphMoverBenchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(OpenRenderGraphMoverBenchmark PRIVATE src/include)
+    if(MSVC)
+        target_compile_options(OpenRenderGraphMoverBenchmark PRIVATE /utf-8)
+    endif()
+    target_link_libraries(OpenRenderGraphMoverBenchmark PRIVATE OpenRenderGraph BasicRHI::BasicRHI)
+    if(BASICRHI_ENABLE_STREAMLINE)
+        target_sources(OpenRenderGraphMoverBenchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+        if(TARGET Streamline::headers)
+            target_link_libraries(OpenRenderGraphMoverBenchmark PRIVATE Streamline::headers)
+        endif()
+    endif()
+    if(TARGET Pix::headers)
+        target_link_libraries(OpenRenderGraphMoverBenchmark PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+    endif()
     endif() # _org_d3d12_tests
     add_executable(OpenRenderGraphContributorHeaderC tests/ContributorHeaderCompile.c)
     set_target_properties(OpenRenderGraphContributorHeaderC PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -552,7 +673,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/PersistentHostWrite.hlsl"
                 ENTRY main PROFILE cs_6_6)
             add_executable(OpenRenderGraphPersistentVulkanHostTests tests/PersistentVulkanHostTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp
-                tests/ContributorHostTests.cpp tests/RebindingGpuTests.cpp tests/FramePlacementTests.cpp "${_org_persistent_write_spv}")
+                tests/ContributorHostTests.cpp tests/RebindingGpuTests.cpp tests/RelocationTests.cpp tests/FramePlacementTests.cpp "${_org_persistent_write_spv}")
             target_compile_features(OpenRenderGraphPersistentVulkanHostTests PRIVATE cxx_std_23)
             target_include_directories(OpenRenderGraphPersistentVulkanHostTests PRIVATE src/include)
             target_compile_definitions(OpenRenderGraphPersistentVulkanHostTests PRIVATE NOMINMAX
@@ -566,6 +687,11 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 target_sources(OpenRenderGraphPersistentVulkanHostTests PRIVATE
                     "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
                 target_link_libraries(OpenRenderGraphPersistentVulkanHostTests PRIVATE Streamline::headers)
+            elseif(WIN32 AND BASICRHI_STREAMLINE_HEADERS_DIR AND EXISTS "${BASICRHI_STREAMLINE_HEADERS_DIR}/sl.h")
+                # Headers by path (an embedding host's submodule): the same stubs.
+                target_sources(OpenRenderGraphPersistentVulkanHostTests PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+                target_include_directories(OpenRenderGraphPersistentVulkanHostTests PRIVATE "${BASICRHI_STREAMLINE_HEADERS_DIR}")
             endif()
             if(WIN32 AND TARGET Pix::headers)
                 find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
@@ -599,9 +725,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Built COMMAND OpenRenderGraphPersistentVulkanHostTests built)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.BuiltOpen COMMAND OpenRenderGraphPersistentVulkanHostTests built open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Arena COMMAND OpenRenderGraphPersistentVulkanHostTests arena)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Hold COMMAND OpenRenderGraphPersistentVulkanHostTests hold)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Several COMMAND OpenRenderGraphPersistentVulkanHostTests several)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Placement COMMAND OpenRenderGraphPersistentVulkanHostTests placement)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedPlacement COMMAND OpenRenderGraphPersistentVulkanHostTests staged-placement)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedPlacementKept COMMAND OpenRenderGraphPersistentVulkanHostTests staged-placement kept)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedPlacementSyncSubmit COMMAND OpenRenderGraphPersistentVulkanHostTests staged-placement kept sync-submit)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SyncReuse COMMAND OpenRenderGraphPersistentVulkanHostTests sync-reuse)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SyncReuseInline COMMAND OpenRenderGraphPersistentVulkanHostTests sync-reuse inline)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SyncSubmit COMMAND OpenRenderGraphPersistentVulkanHostTests sync-submit)
@@ -612,6 +741,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SegmentSyncSubmit COMMAND OpenRenderGraphPersistentVulkanHostTests segment sync-submit)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.RetiredSyncSubmit COMMAND OpenRenderGraphPersistentVulkanHostTests retired sync-submit)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SharedRebuild COMMAND OpenRenderGraphPersistentVulkanHostTests shared-rebuild)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Staged COMMAND OpenRenderGraphPersistentVulkanHostTests staged)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedVersions COMMAND OpenRenderGraphPersistentVulkanHostTests staged versions)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Declined COMMAND OpenRenderGraphPersistentVulkanHostTests declined)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.DeclinedVersioned COMMAND OpenRenderGraphPersistentVulkanHostTests declined versioned)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Leases COMMAND OpenRenderGraphPersistentVulkanHostTests leases)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesOpen COMMAND OpenRenderGraphPersistentVulkanHostTests leases open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesWide COMMAND OpenRenderGraphPersistentVulkanHostTests leases-wide)
@@ -620,12 +753,14 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.ExternalOpen COMMAND OpenRenderGraphPersistentVulkanHostTests external open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Contributor COMMAND OpenRenderGraphPersistentVulkanHostTests contributor)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Rebinding COMMAND OpenRenderGraphPersistentVulkanHostTests rebinding)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Relocation COMMAND OpenRenderGraphPersistentVulkanHostTests relocation)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Pipelines COMMAND OpenRenderGraphPersistentVulkanHostTests pipelines)
             set_tests_properties(OpenRenderGraphPersistentVulkanHostTests OpenRenderGraphPersistentVulkanHostTests.Async
                 OpenRenderGraphPersistentVulkanHostTests.Reuse OpenRenderGraphPersistentVulkanHostTests.Revision
                 OpenRenderGraphPersistentVulkanHostTests.AsyncOpen OpenRenderGraphPersistentVulkanHostTests.ReuseOpen
                 OpenRenderGraphPersistentVulkanHostTests.RevisionOpen OpenRenderGraphPersistentVulkanHostTests.ExternalOpen
                 OpenRenderGraphPersistentVulkanHostTests.Contributor OpenRenderGraphPersistentVulkanHostTests.Rebinding
+                OpenRenderGraphPersistentVulkanHostTests.Relocation
                 OpenRenderGraphPersistentVulkanHostTests.Pipelines OpenRenderGraphPersistentVulkanHostTests.Inline
                 OpenRenderGraphPersistentVulkanHostTests.AsyncInline OpenRenderGraphPersistentVulkanHostTests.AsyncOpenInline
                 OpenRenderGraphPersistentVulkanHostTests.ReuseInline OpenRenderGraphPersistentVulkanHostTests.RevisionInline
@@ -633,7 +768,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             set_tests_properties(OpenRenderGraphPersistentVulkanHostTests.SyncSubmit OpenRenderGraphPersistentVulkanHostTests.SyncSubmitInline
                 OpenRenderGraphPersistentVulkanHostTests.PlacementSyncSubmit OpenRenderGraphPersistentVulkanHostTests.SharedRebuildSyncSubmit
                 OpenRenderGraphPersistentVulkanHostTests.BuiltSyncSubmit OpenRenderGraphPersistentVulkanHostTests.SegmentSyncSubmit
-                OpenRenderGraphPersistentVulkanHostTests.RetiredSyncSubmit
+                OpenRenderGraphPersistentVulkanHostTests.RetiredSyncSubmit OpenRenderGraphPersistentVulkanHostTests.StagedPlacementSyncSubmit
                 PROPERTIES TIMEOUT 120)
 
         endif()

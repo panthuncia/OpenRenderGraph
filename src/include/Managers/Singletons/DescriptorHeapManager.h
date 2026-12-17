@@ -56,12 +56,9 @@ public:
 
 	void RetireDescriptorSlots(std::vector<std::pair<std::shared_ptr<DescriptorHeap>, UINT>> slots);
 	void RetireResource(std::shared_ptr<Resource> resource);
-	// Retain a replaced imported backing until every queue represented by the
-	// latest graph fence snapshot has finished using it.
-	void RetireNativeResource(rhi::ResourcePtr resource);
 	void RetireBufferBacking(std::unique_ptr<GpuBufferBacking> backing);
-	// Relocation (relocation::Service): keeps the old backing of a moved resource until every queue reaches the frontier taken
-	// now, behind the assignment gate. Call it after the relocation batch was submitted, so the frontier covers its copy.
+	// Relocation (relocation::Service) and refreshed imports: keeps the old backing of a moved resource until every queue reaches the
+	// frontier taken now, behind the assignment gate. Call it after the relocation batch was submitted, so the frontier covers its copy.
 	void RetireRelocated(std::shared_ptr<const void> retired);
     void RetireExecutionLease(std::shared_ptr<const void> lease);
 	struct QueueFenceSnapshotPoint {
@@ -171,7 +168,6 @@ private:
 		std::shared_ptr<const void> descriptorOwner;
 		std::vector<std::unique_ptr<GpuBufferBacking>> bufferBackings;
 		std::vector<std::shared_ptr<Resource>> resources;
-		std::vector<rhi::ResourcePtr> nativeResources;
         std::vector<std::shared_ptr<const void>> executionLeases;
 		std::vector<std::shared_ptr<const void>> relocatedBackings;
 		std::vector<QueueFenceSnapshotPoint> requiredFences;

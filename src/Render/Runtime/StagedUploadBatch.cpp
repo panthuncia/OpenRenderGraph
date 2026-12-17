@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <map>
+#include <vector>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 #include <BasicTelemetry/Tracy.h>
 
+#include "Managers/Singletons/DeletionManager.h"
 #include "Resources/Buffers/Buffer.h"
 
 namespace org::runtime {
@@ -30,7 +31,7 @@ std::byte* StagedUploadBatch::Allocate(size_t size, size_t alignment, std::share
     if (m_current == m_pages.size()) {
         Page page;
         page.capacity = (std::max)(m_pageSize, size);
-        page.buffer = Buffer::CreateShared(rhi::HeapType::Upload, page.capacity, false);
+        page.buffer = Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Upload, page.capacity, false);
         page.buffer->SetName("org.staged-uploads");
         void* mapped = nullptr;
         page.buffer->GetAPIResource().Map(&mapped, 0, page.capacity);
@@ -45,8 +46,17 @@ std::byte* StagedUploadBatch::Allocate(size_t size, size_t alignment, std::share
     return page.mapped + outOffset;
 }
 
+void StagedUploadBatch::HoldTarget(const UploadTarget& target) {
+    if (target.kind == UploadTarget::Kind::PinnedShared) m_holds.emplace_back(target.pinned, relocation::HoldReason::Upload);
+}
+
 std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, size_t size) {
+    return Add(std::move(target), dstOffset, size, false);
+}
+
+std::byte* StagedUploadBatch::Add(UploadTarget target, size_t dstOffset, size_t size, bool owned) {
     if (!size) return nullptr;
+    if (m_entries.empty() || m_entries.back().target != target) HoldTarget(target);
     // Copies want 16-byte aligned sources for every backend's fast path.
     const auto aligned = (size + 15) & ~size_t{15};
     std::shared_ptr<Buffer> pageBuffer;
@@ -58,14 +68,14 @@ std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, size_
     // not change ordering, and it never merges across the alignment padding between non-aligned writes.
     if (!m_entries.empty()) {
         auto& previous = m_entries.back();
-        if (previous.target == target && previous.page == page.buffer &&
+        if (previous.target == target && previous.page == page.buffer && previous.owned == owned &&
             previous.dstOffset + previous.size == dstOffset && previous.pageOffset + previous.size == offset) {
             previous.size += size;
         } else {
-            m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset});
+            m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset, owned});
         }
     } else {
-        m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset});
+        m_entries.push_back({std::move(target), dstOffset, size, page.buffer, offset, owned});
     }
     m_bytes += size;
     return staging;
@@ -82,6 +92,7 @@ bool StagedUploadBatch::StageTexture(UploadTarget target, rhi::Format format, ui
     size_t offset = 0;
     std::byte* const staging = Allocate(static_cast<size_t>(plan.totalSize), 512, entry.page, offset);
     rhi::helpers::WriteTextureUploadSubresources(plan, sources, staging, 0);
+    HoldTarget(target);
     entry.target = std::move(target);
     entry.mips = (std::max)(mips, 1u);
     entry.layers = (std::max)(arraySize, 1u);
@@ -100,11 +111,57 @@ std::byte* StagedUploadBatch::Stage(UploadTarget target, size_t dstOffset, const
     return staging;
 }
 
+void StagedUploadBatch::StageOwned(UploadTarget target, size_t dstOffset, const void* data, size_t size, size_t paddedSize,
+    std::shared_ptr<const StagedOwner> owner) {
+    if (!size || paddedSize < size || !owner) throw std::invalid_argument("An owned upload needs bytes, an owner and a padded size not below its size");
+    auto* staging = Add(std::move(target), dstOffset, paddedSize, true);
+    std::memcpy(staging, data, size);
+    std::memset(staging + size, 0, paddedSize - size);
+    m_owners.push_back(std::move(owner));
+    m_owned = true;
+}
+
+void StagedUploadBatch::ReleaseTargets() noexcept {
+    m_holds.clear();
+    if (!m_owned) return;
+    RetireOwners(std::exchange(m_owners, {}));
+    for (auto& entry : m_entries)
+        if (entry.owned) entry.target = {};
+    m_owned = false;
+}
+
+StagedOwners StagedUploadBatch::TakeOwners(std::span<const std::shared_ptr<StagedUploadBatch>> batches) {
+    StagedOwners owners;
+    for (const auto& batch : batches) {
+        if (!batch || batch->m_owners.empty()) continue;
+        if (owners.empty()) owners = std::exchange(batch->m_owners, {});
+        else owners.insert(owners.end(), std::make_move_iterator(batch->m_owners.begin()), std::make_move_iterator(batch->m_owners.end()));
+        batch->m_owners.clear();
+    }
+    return owners;
+}
+
+void StagedUploadBatch::RetireOwners(StagedOwners&& owners) {
+    if (owners.empty()) return;
+    struct Copies {
+        StagedOwners owners;
+        ~Copies() {
+            for (const auto& owner : owners) owner->Copied();
+        }
+    };
+    auto copies = std::make_shared<Copies>();
+    copies->owners = std::move(owners);
+    DeletionManager::GetInstance().MarkForRelease(std::move(copies));
+}
+
 void StagedUploadBatch::Reset() {
     for (auto& page : m_pages) page.used = 0;
     m_current = 0;
     m_entries.clear();
     m_textures.clear();
+    m_holds.clear();
+    m_owners.clear();
+    m_owned = false;
     m_bytes = 0;
 }
 
@@ -130,19 +187,48 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
     const std::function<bool(rhi::ResourceHandle)>& a_include) {
     BT_ZONE_SCOPE("ORG.Upload.RecordCopies");
     size_t copies = 0;
+    const auto release = [&] {
+        if (a_include) return;
+        for (const auto& batch : a_batches)
+            if (batch) batch->ReleaseTargets();
+    };
     // Copies in one list are unordered without a barrier. Batches can also overlap. For example, a producer's batch
     // that was never submitted can be followed by its replacement. The later write has to win. So for each backing,
-    // track the ranges written since the last barrier, kept disjoint as begin -> end. An overlap records a barrier and
-    // starts tracking again.
-    std::unordered_map<uint64_t, std::map<uint64_t, uint64_t>> written;
-    written.reserve(32);
-    auto ordered = [&] {
+    // track the ranges written since the last barrier, sorted and disjoint. An overlap records a barrier and starts
+    // tracking again. The tracking is kept between calls (render thread), so a steady frame allocates nothing.
+    struct Written {
+        uint64_t key = 0;
+        uint64_t size = UINT64_MAX;  // the target buffer's size, for the producer check below
+        std::string_view name;
+        uint64_t maxEnd = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;  // begin, end
+    };
+    thread_local std::vector<Written> written;
+    thread_local std::unordered_map<uint64_t, uint32_t> writtenIndex;
+    uint32_t writtenUsed = 0;
+    const auto clearWritten = [&] {
+        for (uint32_t i = 0; i < writtenUsed; ++i) written[i].ranges.clear(), written[i].maxEnd = 0;
+    };
+    // Back-to-back copies into one target from one page, both contiguous, are recorded as one.
+    struct Pending {
+        rhi::ResourceHandle target, page;
+        uint64_t dstOffset = 0, srcOffset = 0, size = 0;
+    } pending;
+    const auto flushPending = [&] {
+        if (!pending.size) return;
+        a_list.CopyBufferRegion(pending.target, pending.dstOffset, pending.page, pending.srcOffset, pending.size);
+        pending.size = 0;
+    };
+    const auto ordered = [&] {
+        flushPending();
         const auto full = rhi::FullMemoryBarrier();
         rhi::BarrierBatch barriers{};
         barriers.globals = {&full, 1u};
         a_list.Barriers(barriers);
-        written.clear();
+        clearWritten();
     };
+    writtenIndex.clear();
+    uint32_t last = UINT32_MAX;  // the slot of the last copy's target
     for (const auto& batch : a_batches) {
         if (!batch) continue;
         for (const auto& entry : batch->Entries()) {
@@ -152,23 +238,56 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
             if (a_include && !a_include(target)) continue;
             const uint64_t begin = entry.dstOffset, end = entry.dstOffset + entry.size;
             const uint64_t key = (uint64_t{target.generation} << 32) | target.index;
-            auto* ranges = &written[key];
-            auto after = ranges->upper_bound(begin);
-            const bool overlaps = (after != ranges->end() && after->first < end) || (after != ranges->begin() && std::prev(after)->second > begin);
-            if (overlaps) {
-                ordered();
-                ranges = &written[key];
+            if (last == UINT32_MAX || written[last].key != key) {
+                const auto [found, added] = writtenIndex.try_emplace(key, writtenUsed);
+                if (added) {
+                    if (written.size() == writtenUsed) written.emplace_back();
+                    auto& slot = written[writtenUsed++];
+                    slot.key = key;
+                    slot.maxEnd = 0;
+                    slot.ranges.clear();
+                    slot.size = UINT64_MAX;
+                    slot.name = {};
+                    if (const auto* buffer = dynamic_cast<const Buffer*>(entry.target.pinned.get())) {
+                        slot.size = buffer->GetSize();
+                        slot.name = buffer->GetName();
+                    }
+                }
+                last = found->second;
             }
-            ranges->emplace(begin, end);
+            auto& slot = written[last];
+            if (begin >= slot.maxEnd) {
+                // Past everything written: the common case, appended in order.
+                slot.ranges.emplace_back(begin, end);
+            } else {
+                auto after = std::upper_bound(slot.ranges.begin(), slot.ranges.end(), begin,
+                    [](uint64_t value, const std::pair<uint64_t, uint64_t>& range) { return value < range.first; });
+                const bool overlaps = (after != slot.ranges.end() && after->first < end) || (after != slot.ranges.begin() && std::prev(after)->second > begin);
+                if (overlaps) {
+                    ordered();
+                    slot.ranges.emplace_back(begin, end);
+                } else {
+                    slot.ranges.insert(after, {begin, end});
+                }
+            }
+            slot.maxEnd = (std::max)(slot.maxEnd, end);
             // A copy past the end of the target's current backing is a bug in the producer, which staged it against another
             // size. The RHI rejects it and the submission fails. So report it here, where the target's name is known.
-            if (const auto* buffer = dynamic_cast<const Buffer*>(entry.target.pinned.get()); buffer && end > buffer->GetSize())
-                spdlog::error("{}: staged upload of {} bytes at {} into '{}' is past its {} bytes", a_owner, entry.size, entry.dstOffset,
-                    buffer->GetName(), buffer->GetSize());
-            a_list.CopyBufferRegion(target, entry.dstOffset, entry.page->GetAPIResource().GetHandle(), entry.pageOffset, entry.size);
+            if (end > slot.size)
+                spdlog::error("{}: staged upload of {} bytes at {} into '{}' is past its {} bytes", a_owner, entry.size, entry.dstOffset, slot.name, slot.size);
+            const auto page = entry.page->GetAPIResource().GetHandle();
+            if (pending.size && pending.target.index == target.index && pending.target.generation == target.generation
+                && pending.page.index == page.index && pending.page.generation == page.generation && pending.dstOffset + pending.size == begin
+                && pending.srcOffset + pending.size == entry.pageOffset) {
+                pending.size += entry.size;
+            } else {
+                flushPending();
+                pending = {target, page, begin, entry.pageOffset, entry.size};
+            }
             ++copies;
         }
     }
+    flushPending();
     // Fresh textures: Undefined to CopyDest once each, every copy in order, then Common. A subresource written again is
     // ordered behind its earlier write.
     std::vector<rhi::TextureBarrier> toCopy, toCommon;
@@ -204,7 +323,10 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
             toCommon.push_back(barrier);
         }
     }
-    if (toCopy.empty()) return copies;
+    if (toCopy.empty()) {
+        release();
+        return copies;
+    }
     a_list.Barriers({.textures = {toCopy.data(), static_cast<uint32_t>(toCopy.size())}});
     std::unordered_set<uint64_t> textureCells;
     for (const auto& batch : a_batches) {
@@ -233,6 +355,7 @@ size_t StagedUploadBatch::RecordCopies(rhi::CommandList& a_list, std::span<const
         }
     }
     a_list.Barriers({.textures = {toCommon.data(), static_cast<uint32_t>(toCommon.size())}});
+    release();
     return copies;
 }
 

@@ -22,6 +22,7 @@
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/RenderGraph/ModuleBindings.h"
 #include "Render/RenderGraph/RenderGraph.h"
+#include "../src/Render/RenderGraph/RenderGraphImpl.h"
 #include "Render/PassBuilders.h"
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
@@ -209,7 +210,7 @@ private:
 };
 
 std::shared_ptr<org::Buffer> MakeBuffer(rhi::HeapType heap, const char* name) {
-	auto buffer = org::Buffer::CreateShared(heap, kBytes);
+	auto buffer = org::Buffer::CreateShared(rhi::ContentLifetime::Persistent, heap, kBytes);
 	buffer->SetName(name);
 	return buffer;
 }
@@ -217,8 +218,8 @@ std::shared_ptr<org::Buffer> MakeBuffer(rhi::HeapType heap, const char* name) {
 }
 namespace org {
 struct RenderGraphTestAccess {
-	static void CompileStructural(RenderGraph& graph) { graph.CompileStructural(); }
-	static void AddShaderSlotAliases(RenderGraph& graph, const ModuleBindings& bindings) { graph.AddShaderSlotAliases(bindings); }
+	static void CompileStructural(RenderGraph& graph) { graph.Internals().CompileStructural(); }
+	static void AddShaderSlotAliases(RenderGraph& graph, const ModuleBindings& bindings) { graph.Internals().AddShaderSlotAliases(bindings); }
 };
 }
 namespace {

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <rhi_feature_info.h>
 #include <rhi_helpers.h>
 #include <spdlog/spdlog.h>
 #include <BasicTelemetry/Tracy.h>
@@ -190,6 +191,9 @@ void StatisticsManager::Initialize() {
     m_numFramesInFlight = org::runtime::GetOpenRenderGraphSettings().numFramesInFlight;
 	auto device = DeviceManager::GetInstance().GetDevice();
 	m_gpuTimestampFreq = device.GetTimestampCalibration(rhi::QueueKind::Graphics).ticksPerSecond;
+	AdapterFeatureInfo adapter{};
+	constexpr uint32_t kAmd = 0x1002;
+	m_waitAtRangeEnd = device.QueryFeatureInfo(&adapter.header) != rhi::Result::Ok || adapter.vendorId != kAmd;
     m_getCollectPassStatistics = []() {
         return org::runtime::GetOpenRenderGraphSettings().collectPassStatistics;
     };
@@ -388,12 +392,12 @@ void StatisticsManager::EnsureQueueBuffers(rhi::QueueKind queueKind) {
 
     auto device = DeviceManager::GetInstance().GetDevice();
 
-    rhi::ResourceDesc tsRb = rhi::helpers::ResourceDesc::Buffer(
+    rhi::ResourceDesc tsRb = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient,
         static_cast<uint64_t>(m_timestampQueryInfo.elementSize) * m_timestampQueryInfo.count,
         rhi::HeapType::Readback);
     auto result = device.CreateCommittedResource(tsRb, m_timestampBuffers[queueKind]);
     if (m_pipelineStatsPool) {
-        rhi::ResourceDesc psRb = rhi::helpers::ResourceDesc::Buffer(
+        rhi::ResourceDesc psRb = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient,
             static_cast<uint64_t>(m_pipelineStatsQueryInfo.elementSize) * m_pipelineStatsQueryInfo.count,
             rhi::HeapType::Readback);
         result = device.CreateCommittedResource(psRb, m_meshStatsBuffers[queueKind]);
@@ -1020,7 +1024,7 @@ std::shared_ptr<OwnedTimestampQueries> StatisticsManager::CreateOwnedTimestamps(
                 return nullptr;
             }
             block->stride = block->pool->GetQueryResultInfo().elementSize;
-            const auto readback = rhi::helpers::ResourceDesc::Buffer(block->stride * block->queries, rhi::HeapType::Readback);
+            const auto readback = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, block->stride * block->queries, rhi::HeapType::Readback);
             if (block->stride == 0 || device.CreateCommittedResource(readback, block->readback) != rhi::Result::Ok || !block->readback)
                 return nullptr;
             block->readback->SetName("ORG.Statistics.KeptTimestamps");
@@ -1083,9 +1087,10 @@ void StatisticsManager::EndOwnedRange(OwnedTimestampQueries& owned, rhi::Command
     // - A barrier whose second scope reads indirect arguments does wait for it.
     // Without this barrier, the time of that work lands in a later range.
     // The wait costs about 4 us per range, and the epoch loses its overlap between passes. So only the own queries of
-    // kept recordings use it. Those are a trace's recording timestamps.
+    // kept recordings use it, and not on AMD, where a bottom-of-pipe timestamp is written after generated commands too. The
+    // waits would drain the GPU after every pass and show time between passes that an untimed frame does not have.
     // Sub-ranges get no barrier. A sub-range may be inside a render pass, and a barrier would end that render pass.
-    if (owned.entries[static_cast<size_t>(owned.open.back())].kind != org::runtime::TimestampRangeKind::Sub) {
+    if (m_waitAtRangeEnd && owned.entries[static_cast<size_t>(owned.open.back())].kind != org::runtime::TimestampRangeKind::Sub) {
         const rhi::GlobalBarrier wait{ rhi::ResourceSyncState::All, rhi::ResourceSyncState::All, rhi::FullMemoryBarrier().beforeAccess,
             rhi::ResourceAccessType::IndirectArgument };
         cmd.Barriers(rhi::BarrierBatch{ {}, {}, { &wait, 1u } });

@@ -31,6 +31,7 @@ Registry& Get() {
 }
 
 struct Binding {
+    relocation::Hold hold;
     uint64_t backing = 0;
     uint64_t serial = 0;
     ~Binding() {
@@ -45,11 +46,14 @@ struct Binding {
 
 } // namespace
 
-std::shared_ptr<void> BindLateBacking(rhi::ResourceHandle backing, rhi::ResourceHandle standIn) {
-    if (!backing.valid() || !standIn.valid()) return nullptr;
-    auto& registry = Get();
+std::shared_ptr<void> BindLateBacking(const std::shared_ptr<Buffer>& backing, rhi::ResourceHandle standIn) {
     auto binding = std::make_shared<Binding>();
-    binding->backing = Key(backing);
+    binding->hold = relocation::Hold(backing, relocation::HoldReason::NativeHandle);
+    if (!binding->hold.Ready()) return nullptr;
+    const auto handle = backing->GetAPIResource().GetHandle();
+    if (!handle.valid() || !standIn.valid()) return nullptr;
+    auto& registry = Get();
+    binding->backing = Key(handle);
     std::lock_guard lock(registry.mutex);
     binding->serial = ++registry.nextSerial;
     registry.byBacking[binding->backing] = {standIn, binding->serial};

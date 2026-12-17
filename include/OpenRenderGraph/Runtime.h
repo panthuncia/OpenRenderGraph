@@ -24,6 +24,7 @@ class IDescriptorService;
 class IStatisticsService;
 class IRenderGraphSettingsService;
 class StagedUploadBatch;
+class Deleter;
 }
 
 namespace org::persistent { class ResourceSequencer; }
@@ -92,7 +93,7 @@ public:
 	// The queue is about to be destroyed: its submissions have completed, or are covered by whoever destroys it.
 	void UnregisterQueue(rhi::Queue queue);
 	// A timeline whose values are given out before the work that signals them reaches a queue ORG submits to: a graph host's
-	// shared queue timeline, which a host's own command stream signals for in-stream epochs (DXVK, at its submission). The
+	// shared queue timeline, which a host's own command stream signals for in-stream epochs (when it submits them). The
 	// frontier covers every value given out so far (nextValue - 1), so a deferred deletion or descriptor release waits for
 	// that work too. Registering twice is harmless.
 	void RegisterAssignedTimeline(std::shared_ptr<rhi::TimelinePtr> fence, std::shared_ptr<const std::atomic<uint64_t>> nextValue);
@@ -160,6 +161,9 @@ public:
 	// on a thread that must not block on a driver free. Null is ignored. Any thread.
 	// what names them in the deleter's log of a slow batch.
 	void DestroyDetached(std::shared_ptr<void> objects, const char* what = "objects");
+	// Starts the deleter's pass for what DestroyDetached, RetireDetached and the cleanup queues posted since the last: the host
+	// calls it once a frame, so the thread wakes once a frame. Any thread.
+	void WakeDeleter() noexcept;
 
 	// The process-unique identity of a timeline, what admission and the ledgers name its points by (never 0; below
 	// RenderGraph::kFrameWaitTimelineIdentity). Stable for the timeline's life; a timeline created later in its place (the same
@@ -210,8 +214,7 @@ private:
 	uint64_t m_nextAssignment = 1;
 
 	// The thread DestroyDetached and RetireDetached hand objects to.
-	class Deleter;
-	std::unique_ptr<Deleter> m_deleter;
+	std::shared_ptr<runtime::Deleter> m_deleter;
 
 	struct DeviceRelay;
 	std::mutex m_relaysMutex;

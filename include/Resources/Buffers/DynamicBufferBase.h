@@ -28,6 +28,7 @@ class BufferView;
 
 struct AsyncBufferBackingResizeRequest {
     uint64_t resourceID = 0;
+    rhi::ContentLifetime contentLifetime = rhi::ContentLifetime::Unspecified;
     rhi::HeapType heapType = rhi::HeapType::DeviceLocal;
     uint64_t byteSize = 0;
     bool unorderedAccess = false;
@@ -119,7 +120,9 @@ public:
 
     BufferBase();
 
+    // lifetime: how long the buffer's contents live (Resource::GetContentLifetime). Required: a backing refuses Unspecified.
     BufferBase(
+        rhi::ContentLifetime lifetime,
         rhi::HeapType accessType,
         uint64_t bufferSize,
         bool unorderedAccess = false,
@@ -158,6 +161,7 @@ public:
 
     uint64_t GetBackingGeneration() const override;
     BackingAllocationSnapshot CaptureBackingAllocation(bool retain = true) override;
+    BackingViews CaptureBackingViews() override { return {CaptureBindlessViews(), CaptureDescriptorOwnership()}; }
     std::recursive_mutex* BackingMutex() noexcept override { return &m_materializationMutex; }
 
     void Materialize(const MaterializeOptions* options = nullptr);
@@ -165,36 +169,35 @@ public:
     void Dematerialize();
 
     // Relocation (relocation::Service). A standalone backing like the current one, for the current backing to move into.
-    // Null without a backing of its own.
-    std::unique_ptr<GpuBufferBacking> MakeRelocationBacking();
+    // Null without a backing of its own. compaction: in a hole of a block that stays, or relocation::NoRoom is thrown.
+    std::unique_ptr<GpuBufferBacking> MakeRelocationBacking(bool compaction = false);
+    // The buffer's content lifetime, for a new backing. Throws, naming the buffer, when it has none.
+    rhi::ContentLifetime RequiredContentLifetime() const;
     // Relocation. Switches to a new backing of the same size while the buffer keeps its identity, as
-    // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing (or stays null when it
-    // was null: the allocation already names the new resource). False when nothing changed.
-    //
-    // `previous` is the native buffer the move leaves: the current one when `next` is set, else the one the allocation named
-    // before the defragmenter's EndPass (it need not be given when `next` is set). When it has a buffer view ref pair
-    // (rhi::Device::HasBufferViewRef), the pair goes to the new native buffer (RetargetBufferViewRef), so refs already handed out
-    // keep their slot. That rewrites the pair in place, so it is done only with rewriteInPlace (the GPU idle); without it a buffer
-    // with a pair does not move and this returns false.
-    bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration, bool rewriteInPlace,
-        rhi::ResourceHandle previous = {});
-    // Defragmentation. Creates the current backing's buffer again at the start of destination, when the current backing's
-    // allocation is source. Fails when the backing changed, is placed, or for an attached representation. The caller owns the result.
-    rhi::Result MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out);
-    // A placed backing made ahead, and the switch to it at a frame boundary (BackedResource). A buffer with a buffer view ref pair
-    // is refused: its pair is rewritten in place, which only an idle GPU allows.
-    std::shared_ptr<PreparedPlacedBacking> PreparePlacedBacking(std::shared_ptr<const AliasHeapGeneration> heap, uint64_t offset,
-        uint64_t poolID, std::string* why = nullptr) override;
-    bool AdoptPreparedBacking(PreparedPlacedBacking& prepared) override;
+    // PixelBuffer::AdoptRelocatedBacking does for textures. On success `next` holds the old backing. False when nothing changed.
+    // A buffer with a buffer view ref pair (rhi::Device::HasBufferViewRef) gets one for the new backing, and stays where it is when
+    // the heap has no room for it. Refs already handed out go on naming the old backing, whose version keeps them readable.
+    bool AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration);
 
     /**
      * @brief Chooses the block pool for this buffer's backings (MemoryGroup). Call it before Materialize: a backing made earlier
      * keeps its memory, and later backings (a resize, a relocation) use the new group. A PerFrame buffer never shares a block with
-     * Default allocations and never moves in a defragmentation. Alias placements and shared buffers ignore it.
+     * Default allocations and never moves. Alias placements and shared buffers ignore it.
      */
     void SetMemoryGroup(MemoryGroup group) noexcept { m_memoryGroup = group; }
-    /** @brief The group SetMemoryGroup chose. Default unless set. */
-    MemoryGroup GetMemoryGroup() const noexcept { return m_memoryGroup; }
+    // The buffer's backings are memory allocations of their own, in no block. Call it before Materialize. For a few large buffers
+    // whose memory should go back as soon as they go.
+    void SetOwnMemory(bool own) noexcept { m_ownMemory = own; }
+    /**
+     * @brief The group SetMemoryGroup chose. Unset, it is Mapped for a buffer on a host-visible heap (Upload, Readback, GPUUpload),
+     * which the CPU maps and which therefore never moves, and Default otherwise.
+     */
+    MemoryGroup GetMemoryGroup() const noexcept {
+        if (m_memoryGroup != MemoryGroup::Default) return m_memoryGroup;
+        const bool hostVisible = m_accessType == rhi::HeapType::Upload || m_accessType == rhi::HeapType::Readback
+            || m_accessType == rhi::HeapType::GPUUpload;
+        return hostVisible ? MemoryGroup::Mapped : MemoryGroup::Default;
+    }
 
     void SetDescriptorRequirements(const DescriptorRequirements& requirements);
 
@@ -290,9 +293,10 @@ protected:
     rhi::ResourceFlags m_extraResourceFlags = rhi::RF_None;
     std::optional<rhi::ResidencyPriority> m_residencyPriority;
     MemoryGroup m_memoryGroup = MemoryGroup::Default;
+    bool m_ownMemory = false;
 
 private:
-    // Two graphs that share a buffer may materialize it at the same time (RenderGraph::MaterializeUnmaterializedResources).
+    // Two graphs that share a buffer may materialize it at the same time (RenderGraph::Impl::MaterializeUnmaterializedResources).
     // This mutex makes sure the buffer gets only one backing.
     std::recursive_mutex m_materializationMutex;
     uint64_t m_backingGeneration = 0;

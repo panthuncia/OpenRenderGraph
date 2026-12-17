@@ -19,7 +19,7 @@ namespace org {
 
 namespace {
 
-// The class a resource allocation starts with, when the caller names none (org-relocation.md, "Movability"):
+// The class a resource allocation starts with, when the caller names none:
 // - memory the CPU maps (upload, readback, ReBAR) never moves,
 // - shared resources never move: another API or process holds them,
 // - any other device-local resource is Written until its owner says it is sealed (BackedResource::SetRelocationClass).
@@ -31,10 +31,10 @@ relocation::Class DefaultResourceClass(const rhi::ma::AllocationDesc& allocDesc,
     return relocation::Class::Written;
 }
 
-void AttachRecord(TrackedHandle& handle, relocation::Class cls, uint64_t resourceID) {
+void AttachRecord(TrackedHandle& handle, relocation::Class cls, uint64_t resourceID, bool buffer = false) {
     auto* allocation = handle.GetAllocation();
     if (!allocation) return;
-    handle.AttachRelocationRecord(std::make_unique<relocation::RelocationRecord>(cls, resourceID, allocation->GetSize()));
+    handle.AttachRelocationRecord(std::make_unique<relocation::RelocationRecord>(cls, resourceID, allocation->GetSize(), buffer));
 }
 
 } // namespace
@@ -56,6 +56,12 @@ rhi::Result DeviceManager::CreateResourceTracked(
         numCastableFormats,
         pCastableFormats,
         alloc);
+
+    // Nothing to track. A move that finds no hole ends here often, off the owner thread.
+    if (!rhi::IsOk(result)) {
+        outAllocation = {};
+        return result;
+    }
 
     // Create or reuse entity
     AllocationTrackDesc track(-1);
@@ -80,11 +86,10 @@ rhi::Result DeviceManager::CreateResourceTracked(
     tok.ApplyAttachBundle(track.attach);
 
     outAllocation = TrackedHandle::FromAllocation(std::move(alloc), std::move(tok));
-    if (rhi::IsOk(result)) {
-        // A resource ID of -1 (no owner) is stored as 0.
-        const uint64_t owner = track.globalResourceID == static_cast<uint64_t>(-1) ? 0 : track.globalResourceID;
-        AttachRecord(outAllocation, track.relocationClass.value_or(DefaultResourceClass(allocDesc, resourceDesc)), owner);
-    }
+    // A resource ID of -1 (no owner) is stored as 0.
+    const uint64_t owner = track.globalResourceID == static_cast<uint64_t>(-1) ? 0 : track.globalResourceID;
+    AttachRecord(outAllocation, track.relocationClass.value_or(DefaultResourceClass(allocDesc, resourceDesc)), owner,
+        resourceDesc.type == rhi::ResourceType::Buffer);
     return result;
 }
 
@@ -149,55 +154,96 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 
 namespace {
 
-// The heap types a memory group gets a pool for: the allocator's standard heaps. Others keep the allocator's own blocks.
-const char* PerFramePoolName(rhi::HeapType heapType) noexcept {
-    switch (heapType) {
-    case rhi::HeapType::DeviceLocal: return "ORG PerFrame (DeviceLocal)";
-    case rhi::HeapType::Upload: return "ORG PerFrame (Upload)";
-    case rhi::HeapType::Readback: return "ORG PerFrame (Readback)";
-    case rhi::HeapType::GPUUpload: return "ORG PerFrame (GPUUpload)";
-    default: return nullptr;
+// The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
+// StaticTextures is video memory only. Others keep the allocator's own blocks.
+const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
+    if (group == MemoryGroup::PerFrame) {
+        switch (heapType) {
+        case rhi::HeapType::DeviceLocal: return "ORG PerFrame (DeviceLocal)";
+        case rhi::HeapType::Upload: return "ORG PerFrame (Upload)";
+        case rhi::HeapType::Readback: return "ORG PerFrame (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG PerFrame (GPUUpload)";
+        default: return nullptr;
+        }
+    }
+    if (group == MemoryGroup::Mapped) {
+        switch (heapType) {
+        case rhi::HeapType::Upload: return "ORG Mapped (Upload)";
+        case rhi::HeapType::Readback: return "ORG Mapped (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG Mapped (GPUUpload)";
+        default: return nullptr;
+        }
+    }
+    if (group == MemoryGroup::MappedLarge) {
+        switch (heapType) {
+        case rhi::HeapType::Upload: return "ORG MappedLarge (Upload)";
+        case rhi::HeapType::Readback: return "ORG MappedLarge (Readback)";
+        case rhi::HeapType::GPUUpload: return "ORG MappedLarge (GPUUpload)";
+        default: return nullptr;
+        }
+    }
+    if (group == MemoryGroup::StaticTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG StaticTextures (DeviceLocal)" : nullptr;
+    return nullptr;
+}
+
+// The group's row in the pool arrays, or -1 for a group without pools.
+int PoolRow(MemoryGroup group) noexcept {
+    switch (group) {
+    case MemoryGroup::PerFrame: return 0;
+    case MemoryGroup::Mapped: return 1;
+    case MemoryGroup::MappedLarge: return 2;
+    case MemoryGroup::StaticTextures: return 3;
+    default: return -1;
     }
 }
 
 } // namespace
 
 rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept {
-    if (group != MemoryGroup::PerFrame) return nullptr;
-    const char* name = PerFramePoolName(heapType);
+    const int row = PoolRow(group);
+    const char* name = GroupPoolName(group, heapType);
     const auto index = static_cast<size_t>(heapType);
-    if (!name || index >= kPoolHeapTypes) return nullptr;
+    if (row < 0 || !name || index >= kPoolHeapTypes) return nullptr;
     std::scoped_lock lock(m_poolMutex);
     if (!m_allocator) return nullptr;
-    if (auto* pool = m_perFramePools[index]) return pool;
-    if (m_perFramePoolFailed[index]) return nullptr;
+    if (auto* pool = m_groupPools[row][index]) return pool;
+    if (m_groupPoolFailed[row][index]) return nullptr;
     rhi::ma::PoolDesc desc{};
     desc.heapType = heapType;
-    desc.blockSize = kPerFrameBlockBytes;
-    // Buffers only, which D3D12 resource heap tier 1 needs and tier 2 allows.
-    desc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+    desc.blockSize = MemoryGroupBlockBytes(group);
+    if (group == MemoryGroup::MappedLarge) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
+    // One kind of resource only, which D3D12 resource heap tier 1 needs and tier 2 allows.
+    desc.heapFlags = group == MemoryGroup::StaticTextures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures :
+                                                           rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
     desc.debugName = name;
     rhi::ma::Pool* pool = nullptr;
     const auto result = m_allocator->CreatePool(&desc, &pool);
     if (!rhi::IsOk(result) || !pool) {
-        // Tried once. Its buffers go to the allocator's own blocks.
-        m_perFramePoolFailed[index] = true;
-        spdlog::warn("ORG memory: the pool '{}' could not be made ({}); its buffers share the allocator's blocks", name, rhi::ResultName(result));
+        // Tried once. Its resources go to the allocator's own blocks.
+        m_groupPoolFailed[row][index] = true;
+        spdlog::warn("ORG memory: the pool '{}' could not be made ({}); its resources share the allocator's blocks", name, rhi::ResultName(result));
         return nullptr;
     }
     pool->SetName(name);
-    m_perFramePools[index] = pool;
-    spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, kPerFrameBlockBytes >> 20);
+    m_groupPools[row][index] = pool;
+    if (desc.blockSize) spdlog::info("ORG memory: pool '{}' made, {} MB blocks", name, desc.blockSize >> 20);
+    else if (group == MemoryGroup::MappedLarge) spdlog::info("ORG memory: pool '{}' made, one allocation per buffer", name);
+    else spdlog::info("ORG memory: pool '{}' made", name);
     return pool;
+}
+
+const rhi::ma::Pool* DeviceManager::CompactedPool() noexcept {
+    std::scoped_lock lock(m_poolMutex);
+    return m_groupPools[PoolRow(MemoryGroup::StaticTextures)][static_cast<size_t>(rhi::HeapType::DeviceLocal)];
 }
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept {
     out = {};
-    if (group != MemoryGroup::PerFrame) return false;
+    const int row = PoolRow(group);
     const auto index = static_cast<size_t>(heapType);
-    if (index >= kPoolHeapTypes) return false;
+    if (row < 0 || index >= kPoolHeapTypes) return false;
     std::scoped_lock lock(m_poolMutex);
-    auto* pool = m_perFramePools[index];
+    auto* pool = m_groupPools[row][index];
     if (!pool) return false;
     pool->GetStatistics(&out);
     return true;
@@ -205,10 +251,11 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapT
 
 bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept {
     out = {};
-    if (group != MemoryGroup::PerFrame) return false;
+    const int row = PoolRow(group);
+    if (row < 0) return false;
     std::scoped_lock lock(m_poolMutex);
     bool any = false;
-    for (auto* pool : m_perFramePools) {
+    for (auto* pool : m_groupPools[row]) {
         if (!pool) continue;
         rhi::ma::Statistics stats{};
         pool->GetStatistics(&stats);
@@ -223,11 +270,13 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics
 
 void DeviceManager::ReleasePools() noexcept {
     std::scoped_lock lock(m_poolMutex);
-    for (auto*& pool : m_perFramePools) {
-        if (pool) pool->ReleaseThis();
-        pool = nullptr;
+    for (auto& row : m_groupPools) {
+        for (auto*& pool : row) {
+            if (pool) pool->ReleaseThis();
+            pool = nullptr;
+        }
     }
-    m_perFramePoolFailed = {};
+    m_groupPoolFailed = {};
 }
 
 rhi::Result DeviceManager::CreateResourceUntracked(
@@ -240,20 +289,6 @@ rhi::Result DeviceManager::CreateResourceUntracked(
         return rhi::Result::InvalidCall;
     }
     return m_allocator->CreateResource(&allocDesc, &resourceDesc, 0, nullptr, outAllocation);
-}
-
-rhi::Result DeviceManager::CreateResourceAt(
-    rhi::ma::Allocation& allocation,
-    const rhi::ResourceDesc& resourceDesc,
-    UINT32 numCastableFormats,
-    const rhi::Format* pCastableFormats,
-    rhi::ResourcePtr& out) const noexcept
-{
-    std::scoped_lock lock(m_resourceCreationMutex);
-    if (!m_allocator) {
-        return rhi::Result::InvalidCall;
-    }
-    return m_allocator->CreateAliasingResource(&allocation, 0, &resourceDesc, numCastableFormats, pCastableFormats, out);
 }
 
 rhi::Result DeviceManager::AllocateMemoryTracked(

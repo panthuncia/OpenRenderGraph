@@ -52,7 +52,7 @@ namespace MemoryStatisticsComponents
 		rhi::HeapType type = rhi::HeapType::DeviceLocal;
 	};
 
-	// The memory group of a buffer allocated from a group pool of its own (MemoryGroup::PerFrame). Absent: Default.
+	// The memory group of a buffer or texture allocated from a group pool of its own (MemoryGroup::PerFrame). Absent: Default.
 	struct AllocationGroup {
 		::org::MemoryGroup group = ::org::MemoryGroup::Default;
 	};

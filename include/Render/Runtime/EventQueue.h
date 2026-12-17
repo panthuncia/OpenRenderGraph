@@ -57,17 +57,23 @@ public:
     template <class F>
     std::size_t Drain(F&& visit) {
         std::size_t count = 0;
+        // The stack is taken before the ring's end is read: what a producer put into the ring before it spilled is then in front
+        // of that end. Until the spilled events are visited, its later ones spill too.
+        TakeSpill();
         const std::uint64_t bound = m_head.load(std::memory_order_acquire);
         while (m_tail != bound) {
             auto& cell = m_cells[m_tail & (Capacity - 1)];
-            if (cell.sequence.load(std::memory_order_acquire) != m_tail + 1) break;
+            if (cell.sequence.load(std::memory_order_acquire) != m_tail + 1) {
+                // Still being written. The spilled events wait too, since older ones may be behind this one.
+                m_count.fetch_sub(count, std::memory_order_acq_rel);
+                return count;
+            }
             visit(std::move(cell.value));
             cell.value = T{};
             cell.sequence.store(m_tail + Capacity, std::memory_order_release);
             ++m_tail;
             ++count;
         }
-        TakeSpill();
         std::uint64_t spilled = 0;
         for (auto* node = m_popped; node;) {
             visit(std::move(node->value));
@@ -84,17 +90,11 @@ public:
     }
     // The one consumer. Takes the oldest event into `out`. False when there is none (or the next one is still being written).
     bool Pop(T& out) {
-        auto& cell = m_cells[m_tail & (Capacity - 1)];
-        if (cell.sequence.load(std::memory_order_acquire) == m_tail + 1) {
-            out = std::move(cell.value);
-            cell.value = T{};
-            cell.sequence.store(m_tail + Capacity, std::memory_order_release);
-            ++m_tail;
-            m_count.fetch_sub(1, std::memory_order_acq_rel);
-            return true;
-        }
+        if (PopRing(out)) return true;
         if (!m_popped) TakeSpill();
         if (!m_popped) return false;
+        // As in Drain: the ring's events come before the spilled ones, also one that is still being written.
+        if (m_tail != m_head.load(std::memory_order_acquire)) return PopRing(out);
         auto* node = m_popped;
         m_popped = node->next;
         out = std::move(node->value);
@@ -114,6 +114,16 @@ public:
     std::uint64_t Spilled() const noexcept { return m_spilled.load(std::memory_order_relaxed); }
 
 private:
+    bool PopRing(T& out) {
+        auto& cell = m_cells[m_tail & (Capacity - 1)];
+        if (cell.sequence.load(std::memory_order_acquire) != m_tail + 1) return false;
+        out = std::move(cell.value);
+        cell.value = T{};
+        cell.sequence.store(m_tail + Capacity, std::memory_order_release);
+        ++m_tail;
+        m_count.fetch_sub(1, std::memory_order_acq_rel);
+        return true;
+    }
     void PushOnly(T value) {
         // Spilled events not yet taken: this push follows them onto the stack, or the consumer would take it from the ring first.
         if (m_spillWaiting.load(std::memory_order_acquire) != 0) {
@@ -164,9 +174,9 @@ private:
             m_popped = reversed;
             return;
         }
-        auto* last = m_popped;
-        while (last->next) last = last->next;
-        last->next = reversed;
+        auto* tail = m_popped;
+        while (tail->next) tail = tail->next;
+        tail->next = reversed;
     }
 
     struct Cell {

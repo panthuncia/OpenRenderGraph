@@ -1,7 +1,10 @@
 #include "Render/Runtime/CopyQueueUploadService.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <format>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -12,8 +15,10 @@
 
 #include "OpenRenderGraph/Runtime.h"
 #include "Resources/PixelBuffer.h"
+#include "Resources/Relocation.h"
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 
 namespace org::runtime {
 
@@ -57,11 +62,10 @@ namespace {
 
 	// The copies that zero one subresource from the zero source, in bands that each fit in it. A band's rows are a multiple of
 	// four, so a block-compressed texture is copied in whole blocks.
-	bool AppendZeroCopies(std::vector<rhi::BufferTextureCopyFootprint>& out, rhi::ResourceHandle texture, rhi::ResourceHandle zero,
+	bool AppendZeroCopies(std::vector<rhi::BufferTextureCopyFootprint>& out, rhi::ResourceHandle zero,
 		uint32_t mip, uint32_t slice, const rhi::CopyableFootprint& footprint, uint64_t zeroBytes) {
 		if (!footprint.rowPitch || !footprint.width || !footprint.height || !footprint.depth) return false;
 		rhi::BufferTextureCopyFootprint copy{};
-		copy.texture = texture;
 		copy.buffer = zero;
 		copy.mip = mip;
 		copy.arraySlice = slice;
@@ -95,6 +99,15 @@ CopyQueueUploadService::CopyQueueUploadService() = default;
 
 CopyQueueUploadService::~CopyQueueUploadService() {
 	Cleanup();
+	std::lock_guard lock(m_wakeHandle->mutex);
+	m_wakeHandle->service = nullptr;
+}
+
+bool CopyQueueUploadService::AnyWatched() const {
+	for (const auto& batch : m_inFlight)
+		for (const auto& copy : batch.copies)
+			if (copy.ticket && copy.ticket->Watched()) return true;
+	return false;
 }
 
 CopyQueueUploadService::ThreadSlot& CopyQueueUploadService::Slot() {
@@ -138,6 +151,17 @@ void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue
 		m_stats = {};
 	}
 
+	// Made once and kept until the service goes: a producer that passed Initialized() may still wake it after a Cleanup.
+	if (!m_wake && rhi::Failed(m_device.CreateCompletionWait(m_wake))) {
+		m_timeline.reset();
+		spdlog::error("CopyQueueUploadService '{}': completion wait creation failed", m_config.debugName);
+		return;
+	}
+	{
+		std::lock_guard lock(m_wakeHandle->mutex);
+		m_wakeHandle->service = this;
+	}
+
 	m_epoch.fetch_add(1, std::memory_order_acq_rel);
 	m_initialized.store(true, std::memory_order_release);
 	m_submitter = std::jthread([this](std::stop_token stopToken) { SubmitterMain(stopToken); });
@@ -151,7 +175,7 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Cre
 	page->capacity = capacity;
 	page->dedicated = dedicated;
 	page->index = m_nextPageIndex.fetch_add(1, std::memory_order_relaxed);
-	auto desc = rhi::helpers::ResourceDesc::Buffer(capacity, rhi::HeapType::Upload, {}, m_config.debugName.c_str());
+	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, capacity, rhi::HeapType::Upload, {}, m_config.debugName.c_str());
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
 	if (rhi::Failed(m_device.CreateCommittedResource(desc, page->buffer)) || !page->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': upload page creation failed bytes={}", m_config.debugName, capacity);
@@ -171,6 +195,7 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Cre
 }
 
 std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::AcquirePage() {
+	bool held = false;
 	{
 		std::lock_guard lock(m_pageMutex);
 		if (!m_freePages.empty()) {
@@ -178,7 +203,10 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Acq
 			m_freePages.pop_back();
 			return page;
 		}
+		held = !m_closedPages.empty();
 	}
+	// Pages a batch in flight holds come back only when the submitter completes it: it waits on the GPU for them from now on.
+	if (held && !m_pageWanted.exchange(true, std::memory_order_acq_rel)) Wake();
 	return CreatePage(m_config.pageBytes, false);
 }
 
@@ -189,7 +217,7 @@ void CopyQueueUploadService::ClosePage(std::shared_ptr<StagingPage> page) {
 	m_closedPages.push_back(std::move(page));
 }
 
-void CopyQueueUploadService::RetirePages() {
+bool CopyQueueUploadService::RetirePages() {
 	std::vector<std::shared_ptr<StagingPage>> closed;
 	{
 		std::lock_guard lock(m_pageMutex);
@@ -226,6 +254,7 @@ void CopyQueueUploadService::RetirePages() {
 		m_stats.pagesDropped += dropped;
 	}
 	if (recycled != 0) basic_telemetry::AddCounter("ORG.Upload.Worker.PagesRecycled", static_cast<std::int64_t>(recycled));
+	return !stillPending.empty();
 }
 
 // Stages up to chunkBytes from the segment cursor into one page region.
@@ -280,6 +309,13 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 // ---------------------------------------------------------------------------
 // Producer API
 
+void CopyQueueUploadService::Enqueue(PendingCopy&& copy) {
+	// Held from here until FinishBatch drops the entry, so a relocation commit leaves both resources where they are meanwhile.
+	if (copy.destination && !copy.destinationHold) copy.destinationHold = relocation::Hold(copy.destination, relocation::HoldReason::Upload);
+	if (copy.source && !copy.sourceHold) copy.sourceHold = relocation::Hold(copy.source, relocation::HoldReason::Upload);
+	m_intake.Push(std::move(copy));
+}
+
 std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUpload(
 	std::span<const StreamingUploadSegment> segments, size_t totalSize,
 	org::WorkerOwnedDestination destination, size_t dstOffset) {
@@ -316,9 +352,9 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUpload(
 		remaining -= chunk;
 		cursor += chunk;
 		if (remaining == 0) copy.ticket = ticket;
-		m_intake.Push(std::move(copy));
+		Enqueue(std::move(copy));
 	}
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -375,7 +411,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 	const auto closeEntry = [&](bool last) {
 		entry.page->buffer->Unmap(mappedFrom, writtenEnd - mappedFrom);
 		if (last) entry.ticket = ticket;
-		m_intake.Push(std::move(entry));
+		Enqueue(std::move(entry));
 		entry = PendingCopy{};
 		pushed = true;
 	};
@@ -387,7 +423,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 			const size_t chunk = (std::min)(range.size - done, m_config.pageBytes);
 			if (entry.page && entry.page->tail + chunk > entry.page->capacity) closeEntry(false);
 			if (!entry.page && !openEntry(chunk, ranges.size() - i)) {
-				if (pushed) m_wake.notify_one();
+				if (pushed) Wake();
 				ticket->Cancel();
 				return ticket;
 			}
@@ -402,7 +438,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 		}
 	}
 	closeEntry(true);
-	m_wake.notify_one();
+	Wake();
 	return ticket;
 }
 
@@ -431,8 +467,8 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferCopyRang
 	}
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Enqueue(std::move(entry));
+	Wake();
 	return ticket;
 }
 
@@ -441,7 +477,7 @@ std::shared_ptr<const CopyQueueUploadService::ZeroSource> CopyQueueUploadService
 	if (m_zeroSource) return m_zeroSource;
 	auto source = std::make_shared<ZeroSource>();
 	source->bytes = kZeroSourceBytes;
-	auto desc = rhi::helpers::ResourceDesc::Buffer(source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads zero source");
+	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads zero source");
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
 	if (rhi::Failed(m_device.CreateCommittedResource(desc, source->buffer)) || !source->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': zero source creation failed bytes={}", m_config.debugName, source->bytes);
@@ -467,12 +503,17 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
+	// Held before the texture is looked at. A commit may be moving it already, and the commits' thread may be waiting for this one, so
+	// nothing waits here: the copies name their texture when the worker records them.
+	relocation::Hold hold(destination.resource, relocation::HoldReason::Upload);
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
 	const uint32_t mips = texture.GetMipLevels();
 	const uint32_t slices = texture.GetArraySize();
-	const auto handle = texture.GetAPIResource().GetHandle();
+	// The footprints are the same in whichever memory the texture ends up.
+	const auto version = CaptureBackingVersion(texture);
+	const auto handle = version ? version->allocation.resource.GetHandle() : rhi::ResourceHandle{};
 	if (!mips || !slices || !handle.valid()) return {};
 	BT_ZONE_SCOPE("CopyQueueUploadService::QueueTextureZeroFill");
 
@@ -492,7 +533,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 	for (uint32_t slice = 0; slice < slices; ++slice) {
 		for (uint32_t mip = 0; mip < mips; ++mip) {
 			const auto& footprint = footprints[size_t{ slice } * mips + mip];
-			if (!AppendZeroCopies(entry.textureCopies, handle, zeroHandle, mip, slice, footprint, zero->bytes)) return {};
+			if (!AppendZeroCopies(entry.textureCopies, zeroHandle, mip, slice, footprint, zero->bytes)) return {};
 			entry.size += uint64_t{ footprint.rowPitch } * footprint.height * footprint.depth;
 		}
 	}
@@ -501,14 +542,15 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureZeroFil
 	if (auto* tracker = texture.GetStateTracker())
 		tracker->Reset(RangeSpec{}, ResourceState{ rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All });
 	auto ticket = std::make_shared<TrackedUploadTicket>();
+	entry.destinationHold = std::move(hold);
 	entry.destination = std::move(destination.resource);
 	entry.zeroSource = std::move(zero);
 	entry.textureMips = mips;
 	entry.textureSlices = slices;
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Enqueue(std::move(entry));
+	Wake();
 	return ticket;
 }
 
@@ -521,12 +563,17 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 			"single-sampled colour texture", m_config.debugName, texture.GetName());
 		return {};
 	}
+	// Held before the texture is looked at. A commit may be moving it already, and the commits' thread may be waiting for this one, so
+	// nothing waits here: the copies name their texture when the worker records them.
+	relocation::Hold hold(destination.resource, relocation::HoldReason::Upload);
 	// A resource with representations on other devices would be filled on the primary device only.
 	const auto instances = texture.GetRepresentationInstances();
 	if (instances.size() != 1 || instances.front() != BackendInstanceId::Primary) return {};
 	const uint32_t mips = texture.GetMipLevels();
 	const uint32_t slices = texture.GetArraySize();
-	const auto handle = texture.GetAPIResource().GetHandle();
+	// The footprints are the same in whichever memory the texture ends up.
+	const auto version = CaptureBackingVersion(texture);
+	const auto handle = version ? version->allocation.resource.GetHandle() : rhi::ResourceHandle{};
 	if (!mips || !slices || !handle.valid()) return {};
 	BT_ZONE_SCOPE("CopyQueueUploadService::QueueTextureFill");
 
@@ -541,7 +588,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 	// A staging buffer of its own, laid out as the footprints say, so each subresource is one copy. Its batch frees it.
 	auto source = std::make_shared<ZeroSource>();
 	source->bytes = info.totalBytes;
-	auto desc = rhi::helpers::ResourceDesc::Buffer(source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads texture fill");
+	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads texture fill");
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
 	if (rhi::Failed(m_device.CreateCommittedResource(desc, source->buffer)) || !source->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': the fill buffer of '{}' could not be made ({} bytes)", m_config.debugName, texture.GetName(),
@@ -568,7 +615,6 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 			written = writer(mip, slice, footprint.width, footprint.height, footprint.depth, footprint.rowPitch,
 				static_cast<std::byte*>(mapped) + footprint.offset);
 			rhi::BufferTextureCopyFootprint copy{};
-			copy.texture = handle;
 			copy.buffer = sourceHandle;
 			copy.mip = mip;
 			copy.arraySlice = slice;
@@ -587,14 +633,15 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 	if (auto* tracker = texture.GetStateTracker())
 		tracker->Reset(RangeSpec{}, ResourceState{ rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All });
 	auto ticket = std::make_shared<TrackedUploadTicket>();
+	entry.destinationHold = std::move(hold);
 	entry.destination = std::move(destination.resource);
 	entry.zeroSource = std::move(source);
 	entry.textureMips = mips;
 	entry.textureSlices = slices;
 	entry.ticket = ticket;
 	entry.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(entry));
-	m_wake.notify_one();
+	Enqueue(std::move(entry));
+	Wake();
 	return ticket;
 }
 
@@ -648,8 +695,8 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueSignal(std::sh
 	signal.signalValue = value;
 	signal.ticket = ticket;
 	signal.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(signal));
-	m_wake.notify_one();
+	Enqueue(std::move(signal));
+	Wake();
 	return ticket;
 }
 
@@ -660,8 +707,8 @@ bool CopyQueueUploadService::QueueWait(std::span<const std::pair<std::shared_ptr
 		if (timeline && *timeline && value) wait.waits.emplace_back(timeline, value);
 	if (wait.waits.empty()) return true;
 	wait.queued = std::chrono::steady_clock::now();
-	m_intake.Push(std::move(wait));
-	m_wake.notify_one();
+	Enqueue(std::move(wait));
+	Wake();
 	return true;
 }
 
@@ -674,16 +721,21 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 	// These entries end the batch:
 	// - a buffer copy whose source an earlier entry writes,
 	// - an entry that writes a resource an earlier copy reads,
-	// - a wait entry (it holds only what was queued after it).
+	// - a wait entry (it holds only what was queued after it),
+	// - an entry whose resource a move still copies: the batch waits for that copy, which may run behind graph work that waits for
+	//   an earlier entry's signal. The entry holds its resource, so no other move of it can start once this was asked.
 	// That entry is carried over, unclaimed, and opens the next batch. The check uses whole resources, not byte ranges.
 	// That is conservative and cheap.
 	std::unordered_set<Resource*> written;
 	std::unordered_set<Resource*> read;
+	const auto moving = [](const std::shared_ptr<Resource>& resource) {
+		rhi::TimelinePoint point{};
+		return resource && relocation::Service::Get().MoveInFlight(*resource, point);
+	};
 	while (regions < m_config.maxBatchCopies) {
 		if (m_carried) {
 			copy = std::move(*m_carried);
 			m_carried.reset();
-			m_hasCarried.store(false, std::memory_order_release);
 		} else {
 			if (!batch.copies.empty() && m_intake.Count() == 0) break;
 			if (!m_intake.Pop(copy)) break;
@@ -693,9 +745,9 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 		// A second zero fill of one texture would put two barriers from Undefined in one batch, so it ends the batch too.
 		if (!batch.copies.empty() && (!copy.waits.empty() || (copy.source && written.contains(copy.source.get())) ||
 				(copy.destination && read.contains(copy.destination.get())) ||
-				(!copy.textureCopies.empty() && written.contains(copy.destination.get())))) {
+				(!copy.textureCopies.empty() && written.contains(copy.destination.get())) ||
+				moving(copy.destination) || moving(copy.source))) {
 			m_carried = std::move(copy);
-			m_hasCarried.store(true, std::memory_order_release);
 			break;
 		}
 		if (copy.ticket) {
@@ -729,6 +781,24 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		return false;
 	}
 	auto& list = batch.pair.list.Get();
+
+	// The relocation lock-out. Each entry holds its resources from its queueing (Enqueue), so no commit starts moving them now.
+	// A commit that started before the entry was queued is waited out here, before any native resource is taken: the switch is
+	// short and the commit never waits for this thread. Its copy may still run on the GPU, so the batch waits for it.
+	std::vector<rhi::TimelinePoint> relocationWaits;
+	{
+		auto& relocations = relocation::Service::Get();
+		const auto lockOut = [&](const std::shared_ptr<Resource>& resource) {
+			if (!resource) return;
+			resource->WaitWhileRelocating();
+			rhi::TimelinePoint point{};
+			if (relocations.MoveInFlight(*resource, point)) relocationWaits.push_back(point);
+		};
+		for (const auto& copy : batch.copies) {
+			lockOut(copy.destination);
+			lockOut(copy.source);
+		}
+	}
 
 	// Record barriers on each side of the copies. There is one barrier per
 	// distinct destination (to CopyDest) and one per distinct buffer copy source
@@ -772,11 +842,26 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		list.Barriers({ .textures = { textureBarriers.data(), static_cast<uint32_t>(textureBarriers.size()) },
 			.buffers = { barriers.data(), static_cast<uint32_t>(barriers.size()) } });
 	}
+	// The relocation overlap check: the uploader works outside the ledgers, so a copy of a resource that is moving is caught
+	// here. Each resource is noted as its native resource is taken, and checked again just before the submission.
+	std::vector<std::pair<Resource*, uint64_t>> relocationNotes;
+	if (auto& relocations = relocation::Service::Get(); relocations.OverlapCheck()) {
+		for (const auto& copy : batch.copies) {
+			if (!copy.destination) continue;
+			if (const auto noted = relocations.NoteUploadRecorded(*copy.destination, "a copy into it")) relocationNotes.emplace_back(copy.destination.get(), noted);
+			if (copy.source)
+				if (const auto noted = relocations.NoteUploadRecorded(*copy.source, "a copy from it")) relocationNotes.emplace_back(copy.source.get(), noted);
+		}
+	}
 	size_t regions = 0;
 	for (const auto& copy : batch.copies) {
 		if (!copy.destination) continue;
 		if (!copy.textureCopies.empty()) {
-			for (const auto& region : copy.textureCopies) list.CopyBufferToTexture(region);
+			const auto texture = copy.destination->GetAPIResource().GetHandle();
+			for (auto region : copy.textureCopies) {
+				region.texture = texture;
+				list.CopyBufferToTexture(region);
+			}
 			regions += copy.textureCopies.size();
 			continue;
 		}
@@ -835,6 +920,12 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		copy.ticket->isTimelineComplete = [timeline](uint64_t value) {
 			return timeline && *timeline && (*timeline)->GetCompletedValue() >= value;
 		};
+		copy.ticket->onWatched = [handle = std::weak_ptr<WakeHandle>(m_wakeHandle)] {
+			if (const auto live = handle.lock()) {
+				std::lock_guard lock(live->mutex);
+				if (live->service) live->service->Wake();
+			}
+		};
 	}
 	const rhi::CommandList lists[] = { batch.pair.list.Get() };
 	// Signal the batch's own value first. Then signal each signal entry's timeline, at the largest value the batch carries
@@ -878,10 +969,13 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 			}
 		}
 	}
+	// A move's copy is already submitted on its queue (the commit submits before it switches), so the GPU wait is safe.
+	waits.insert(waits.end(), relocationWaits.begin(), relocationWaits.end());
+	for (const auto& [resource, noted] : relocationNotes) relocation::Service::Get().NoteUploadSubmitted(*resource, noted, "a copy");
 	if (rhi::Failed(m_copyQueue.Submit(lists, { .waits = { waits.data(), static_cast<uint32_t>(waits.size()) },
 			.signals = { signals.data(), static_cast<uint32_t>(signals.size()) } }))) {
 		spdlog::error("CopyQueueUploadService '{}': copy queue submission failed{}", m_config.debugName,
-			externalSignals ? fmt::format("; {} external signals dropped (their waiters will not proceed)", externalSignals) : std::string());
+			externalSignals ? std::format("; {} external signals dropped (their waiters will not proceed)", externalSignals) : std::string());
 		FinishBatch(batch, true);
 		return false;
 	}
@@ -935,9 +1029,25 @@ void CopyQueueUploadService::CompleteFinishedBatches(uint64_t completedValue) {
 	}
 }
 
+void CopyQueueUploadService::Wake() noexcept {
+	if (const auto result = m_wake->Notify(); rhi::Failed(result)) {
+		static std::atomic<bool> logged{ false };
+		if (!logged.exchange(true))
+			spdlog::error("CopyQueueUploadService '{}': waking the submitter failed ({})", m_config.debugName, static_cast<int>(result));
+	}
+}
+
+void CopyQueueUploadService::NotifyIdle() {
+	{ std::lock_guard lock(m_idleMutex); }
+	m_idle.notify_all();
+}
+
 void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
+	NameCurrentThread(L"ORG copy-queue submit");
 	try {
 		for (;;) {
+			// Taken before the thread looks for work: a wake after this ends the sleep below at once.
+			const uint64_t seen = m_wake->WakeVersion();
 			if (!m_inFlight.empty()) {
 				CompleteFinishedBatches((*m_timeline)->GetCompletedValue());
 			}
@@ -945,6 +1055,7 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			while (m_inFlight.size() < m_config.maxInFlightBatches &&
 				(m_intake.Count() != 0 || m_carried) && !stopToken.stop_requested()) {
 				Batch batch;
+				m_holdsEntries.store(true, std::memory_order_release);
 				if (!CollectBatch(batch)) break;
 				if (RecordAndSubmit(batch)) {
 					m_inFlight.push_back(std::move(batch));
@@ -952,22 +1063,28 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 					submittedAny = true;
 				}
 			}
-			RetirePages();
-			if (m_inFlight.empty() && m_intake.Count() == 0 && !m_carried) {
-				m_idle.notify_all();
+			const bool pagesHeld = RetirePages();
+			// A wanted page came back, or none is held any more.
+			if (!pagesHeld) m_pageWanted.store(false, std::memory_order_release);
+			if (m_inFlight.empty() && !m_carried) {
+				m_holdsEntries.store(false, std::memory_order_release);
+				if (m_intake.Count() == 0) NotifyIdle();
 			}
 			if (stopToken.stop_requested() && m_inFlight.empty()) break;
 			if (submittedAny) continue;
-			std::unique_lock lock(m_wakeMutex);
-			if (!m_inFlight.empty()) {
-				// Poll completion at millisecond granularity; a new upload wakes us sooner.
-				m_wake.wait_for(lock, stopToken, std::chrono::milliseconds(1), [this] {
-					return m_intake.Count() != 0 || m_hasCarried.load(std::memory_order_acquire);
-				});
-			} else {
-				m_wake.wait(lock, stopToken, [this] {
-					return m_intake.Count() != 0 || m_hasCarried.load(std::memory_order_acquire);
-				});
+			// Sleep until a producer (or Cleanup) wakes the thread. Nothing polls. Batches in flight complete when it next wakes,
+			// unless something needs a completion now: then the oldest batch's completion ends the sleep too.
+			const bool slotsFull = m_inFlight.size() >= m_config.maxInFlightBatches && (m_intake.Count() != 0 || m_carried);
+			const bool needCompletion = slotsFull || (pagesHeld && m_pageWanted.load(std::memory_order_acquire)) ||
+				m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested() || AnyWatched();
+			rhi::TimelinePoint oldest{};
+			uint32_t points = 0;
+			if (!m_inFlight.empty() && needCompletion) {
+				oldest = { (*m_timeline)->GetHandle(), m_inFlight.front().timelineValue };
+				points = 1;
+			}
+			if (rhi::Failed(m_wake->Wait({ &oldest, points }, seen))) {
+				throw std::runtime_error("the wait for the copy queue's completion failed");
 			}
 		}
 	} catch (const std::exception& error) {
@@ -984,13 +1101,19 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 
 bool CopyQueueUploadService::WaitIdle(uint32_t timeoutMs) {
 	if (!Initialized()) return true;
-	std::unique_lock lock(m_wakeMutex);
+	std::unique_lock lock(m_idleMutex);
 	const auto idle = [this] {
-		return m_intake.Count() == 0 && !m_hasCarried.load(std::memory_order_acquire) &&
-			m_inFlightCount.load(std::memory_order_acquire) == 0;
+		// The intake first: an entry leaves it only after the flag is set.
+		return m_intake.Count() == 0 && !m_holdsEntries.load(std::memory_order_acquire);
 	};
 	if (idle()) return true;
-	m_wake.notify_one();
+	// Counted before the wake: the submitter then waits on the GPU for the batches in flight.
+	m_idleWaiters.fetch_add(1, std::memory_order_acq_rel);
+	struct Leave {
+		std::atomic<uint32_t>& waiters;
+		~Leave() { waiters.fetch_sub(1, std::memory_order_acq_rel); }
+	} leave{ m_idleWaiters };
+	Wake();
 	if (timeoutMs == UINT32_MAX) {
 		m_idle.wait(lock, idle);
 		return true;
@@ -1021,7 +1144,7 @@ void CopyQueueUploadService::Cleanup() {
 	// below cancels it.
 	if (m_submitter.joinable()) {
 		m_submitter.request_stop();
-		m_wake.notify_all();
+		Wake();
 		m_submitter.join();
 	}
 	// Drain the carried entry first, because it comes before the intake. Then drain the intake.
@@ -1029,7 +1152,6 @@ void CopyQueueUploadService::Cleanup() {
 		if (m_carried->ticket) m_carried->ticket->Cancel();
 		if (m_carried->page) m_carried->page->pendingRegions.fetch_sub(1, std::memory_order_acq_rel);
 		m_carried.reset();
-		m_hasCarried.store(false, std::memory_order_release);
 	}
 	PendingCopy copy;
 	while (m_intake.Pop(copy)) {
@@ -1039,6 +1161,7 @@ void CopyQueueUploadService::Cleanup() {
 	for (auto& batch : m_inFlight) FinishBatch(batch, true);
 	m_inFlight.clear();
 	m_inFlightCount.store(0, std::memory_order_release);
+	m_holdsEntries.store(false, std::memory_order_release);
 	if (m_timeline && *m_timeline) {
 		const auto last = m_lastSubmittedValue.load(std::memory_order_acquire);
 		if (last != 0) (void)(*m_timeline)->HostWait(last);

@@ -14,7 +14,7 @@
 
 namespace {
 namespace er = org::epoch_recordings;
-using Recording = std::shared_ptr<const org::GraphHost::EpochRecording>;
+using Recording = std::shared_ptr<const org::EpochRecording>;
 
 struct Key {
     int id = 0;
@@ -27,7 +27,7 @@ struct KeyHash {
 };
 
 Recording MakeRecording(std::uint64_t a_build) {
-    auto recording = std::make_shared<org::GraphHost::EpochRecording>();
+    auto recording = std::make_shared<org::EpochRecording>();
     recording->buildGeneration = a_build;
     return recording;
 }
@@ -97,7 +97,7 @@ int TestResultOf() {
         CHECK(!r.recording && !r.error.empty());
     }
     {
-        const auto r = er::ResultOf(nullptr, std::make_exception_ptr(org::GraphHost::EpochRecordingDropped(3)), 3);
+        const auto r = er::ResultOf(nullptr, std::make_exception_ptr(org::EpochRecordingDropped(3)), 3);
         CHECK(r.outcome == er::Outcome::Dropped);
     }
     {

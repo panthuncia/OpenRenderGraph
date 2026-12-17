@@ -1,4 +1,4 @@
-#include "Render/RenderGraph/RenderGraph.h"
+#include "RenderGraph/RenderGraphImpl.h"
 #include "OpenRenderGraph/Runtime.h"
 
 
@@ -45,15 +45,15 @@ void BuilderGraphAccess::RegisterResolvedResourceAlias(RenderGraph* graph, Resou
 }
 
 std::vector<size_t> BuilderGraphAccess::ShaderSlotAliases(RenderGraph* graph, const ResourceIdentifier& id) {
-    return graph ? graph->ShaderSlotAliases(id) : std::vector<size_t>{};
+    return graph ? graph->Internals().ShaderSlotAliases(id) : std::vector<size_t>{};
 }
 
 void BuilderGraphAccess::AddResource(RenderGraph* graph, std::shared_ptr<Resource> resource) {
-    graph->AddResource(std::move(resource));
+    graph->Internals().AddResource(std::move(resource));
 }
 
 Resource* BuilderGraphAccess::Resolve(RenderGraph* graph, ResourceRegistry::RegistryHandle handle) {
-    return graph->_registry.Resolve(handle);
+    return graph->Internals()._registry.Resolve(handle);
 }
 
 void BuilderGraphAccess::AddRenderPass(RenderGraph* graph, std::shared_ptr<RenderPass> pass, RenderPassParameters& resources, std::string name,

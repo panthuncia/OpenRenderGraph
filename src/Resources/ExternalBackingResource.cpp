@@ -64,19 +64,19 @@ std::recursive_mutex* ExternalBackingResource::BackingMutex() noexcept {
 
 bool ExternalBackingResource::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration) {
     std::scoped_lock lock(m_impl->mutex);
-    if (!m_impl->backing || m_impl->generation != fromGeneration) return false;
-    if (next && next->GetSize() != m_impl->backing->GetSize()) return false;
-    if (next) std::swap(m_impl->backing, next);
+    if (!next || !m_impl->backing || m_impl->generation != fromGeneration) return false;
+    if (next->GetSize() != m_impl->backing->GetSize()) return false;
+    std::swap(m_impl->backing, next);
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_impl->generation;
-    ForgetPublishedAllocation();
+    MoveBackingVersion(fromGeneration);
     return true;
 }
 
 std::unique_ptr<GpuBufferBacking> ExternalBackingResource::ReleaseBacking() {
     std::scoped_lock lock(m_impl->mutex);
     ++m_impl->generation;
-    ForgetPublishedAllocation();
+    LeaveBacking();
     return std::move(m_impl->backing);
 }
 
@@ -102,6 +102,8 @@ ExternalBackingResource::ExternalBackingResource(std::unique_ptr<GpuBufferBackin
     m_hasLayout = false;
     m_mipLevels = 1;
     m_arraySize = 1;
+    // An adopted backing's contents are owned outside the graph and outlive any frame.
+    SetContentLifetime(rhi::ContentLifetime::Persistent);
 }
 
 ExternalBackingResource::~ExternalBackingResource() = default;

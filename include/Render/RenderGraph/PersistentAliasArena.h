@@ -13,7 +13,7 @@
 namespace org {
 
 /**
- * @brief The alias pools persistent graphs place their transient resources into (RenderGraph::SetPersistentAliasArena).
+ * @brief The alias pools persistent graphs place their transient resources into (RenderGraph::Impl::SetPersistentAliasArena).
  * Each graph packs its own transients from offset 0 of a pool. Graphs that share an arena share its pools, so the
  * transients of different graphs overlap the same memory. The runtime's alias ledger orders them: a placement's first use
  * in one graph's execution waits for the last use of any placement it overlaps in another graph's earlier execution.

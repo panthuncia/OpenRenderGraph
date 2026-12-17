@@ -3,7 +3,9 @@
 // Requests for revision-driven epoch recordings (GraphHost::RequestEpochRecording) with one set of outcome rules, and a
 // cache that keeps a caller's recordings by what they were recorded for.
 
-#include "OpenRenderGraph/GraphHost.h"
+#include "OpenRenderGraph/Host/EpochBuilds.h"
+#include "OpenRenderGraph/Host/EpochRecording.h"
+#include "OpenRenderGraph/Host/HostAccess.h"
 #include "Render/RunRef.h"
 
 #include <algorithm>
@@ -32,7 +34,7 @@ namespace org::epoch_recordings {
 	/** @brief What a request ended with. */
 	struct Result {
 		Outcome outcome = Outcome::Failed;
-		std::shared_ptr<const GraphHost::EpochRecording> recording;  // Ready only
+		std::shared_ptr<const EpochRecording> recording;  // Ready only
 		std::string error;                                           // Dropped or Failed: why
 	};
 
@@ -52,7 +54,7 @@ namespace org::epoch_recordings {
 	 * - Any other error, or neither a recording nor an error: Failed.
 	 * - Otherwise: Ready.
 	 */
-	Result ResultOf(std::shared_ptr<const GraphHost::EpochRecording> a_recording, std::exception_ptr a_error, std::uint64_t a_buildGeneration);
+	Result ResultOf(std::shared_ptr<const EpochRecording> a_recording, std::exception_ptr a_error, std::uint64_t a_buildGeneration);
 
 	/**
 	 * @brief Any thread. Posts one recording of a_epoch for a_hostData on build a_buildGeneration (0: the attached build),
@@ -63,7 +65,7 @@ namespace org::epoch_recordings {
 		std::uint64_t a_buildGeneration, std::uint32_t a_copy, Done a_done);
 
 	/** @brief The builds of an epoch whose recordings a cache keeps. 0 means none. The host's snapshot (GraphHost::BuildsOf). */
-	using Builds = GraphHost::Builds;
+	using Builds = EpochBuilds;
 
 	/** @brief What a cache does with an entry that a graph build dropped. */
 	enum class AfterDrop : std::uint8_t {
@@ -93,7 +95,7 @@ namespace org::epoch_recordings {
 	template <class Key, std::size_t Keep, AfterDrop Rule, class Hash, class Payload = std::monostate>
 	class Cache {
 	public:
-		using Recording = std::shared_ptr<const GraphHost::EpochRecording>;
+		using Recording = std::shared_ptr<const EpochRecording>;
 
 		/** @brief An entry's state. */
 		struct Status {
@@ -218,7 +220,7 @@ namespace org::epoch_recordings {
 		 * (GraphHost::BuildsOf): its attached and staged builds' recordings stay, every other build's settled ones go.
 		 */
 		EntryPtr Add(const GraphHost& a_host, std::uint32_t a_epoch, Key a_key, std::uint64_t a_use, std::size_t a_requests = 1) {
-			return Add(a_host.BuildsOf(a_epoch), std::move(a_key), a_use, a_requests);
+			return Add(host::BuildsOf(a_host, a_epoch), std::move(a_key), a_use, a_requests);
 		}
 
 		/**

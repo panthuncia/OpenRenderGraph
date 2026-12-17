@@ -4,7 +4,7 @@
 // - its resolver groups. A change in group membership is a binding edit, not a structural one.
 // - its end states,
 // - its queue, backend and wait policy.
-// It reads the pass's current declaration (RenderGraph::RedeclarePass). It never reads the old compiler's declaration cache.
+// It reads the pass's current declaration (RenderGraph::Impl::RedeclarePass). It never reads the old compiler's declaration cache.
 #include "Render/RenderGraph/RenderGraph.h"
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Resources/VersionedResource.h"

@@ -1,11 +1,14 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
+
+#include <rhi.h>
 
 #include "Render/RunRef.h"
 #include "Render/Runtime/SubmissionFrontier.h"
@@ -29,13 +32,38 @@ class Buffer;
 //   never hold a run's chunk. A freed pinned region is reused only once the GPU reached the point it was freed at.
 // - An oversize region (AcquireOversize) has a chunk of its own, of kChunkBytes or more: a client's staging data, such as
 //   vertices or texture rows, which may be larger than a chunk. It starts at the chunk's first byte. It is freed as a
-//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits.
+//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits. Its chunk
+//   is in the arena's memory or in host memory (OversizeMemory).
+//
+// A new chunk is new memory, and the GPU can read new memory only in work submitted after it was made. A batch already
+// submitted, waiting on a semaphore the CPU signals later, must not read a region made after its submission: the driver
+// maps the memory for later submissions only, and that batch faults. Acquire such a batch's regions before submitting it.
 //
 // Every region but an oversize one is zeroed when it is allocated. Any thread.
 class FrameArena : public std::enable_shared_from_this<FrameArena> {
 public:
 	static constexpr uint32_t kAlignment = 256;
 	static constexpr uint32_t kChunkBytes = 256u * 1024u;
+	// Oversize chunks up to this size are a power of two, so close sizes share them. Larger ones round up to kLargeStep.
+	static constexpr uint32_t kLargeOversizeBytes = 4u * 1024u * 1024u;
+	static constexpr uint32_t kLargeStep = 1024u * 1024u;
+	// Oversize chunks of this size and more have a memory allocation of their own (MemoryGroup::MappedLarge): they come in bursts
+	// during a load, and in shared blocks the long-lived small chunks made meanwhile would keep the blocks after them.
+	static constexpr uint32_t kOwnMemoryBytes = 4u * 1024u * 1024u;
+
+	// The smallest GPU upload heap that DeviceUploadHeap uses. Without resizable BAR a device's host-visible video memory is a
+	// BAR window of 256 MB or less. Vulkan still reports it as a GPU upload heap, but the arena alone outgrows it during a load.
+	static constexpr uint64_t kMinDeviceUploadHeapBytes = 1024ull * 1024ull * 1024ull;
+	// The memory for buffers the host writes and the GPU reads every frame: GPUUpload (device-local) when the device's GPU
+	// upload heap is at least kMinDeviceUploadHeapBytes, else Upload (host memory). The arena, latch blocks and CS's engine
+	// buffer ring all use it. Decided once.
+	static rhi::HeapType DeviceUploadHeap();
+
+	// Where an oversize region's chunk lives.
+	// - Arena: the arena's memory, device-local host-visible where the device has it. The GPU reads it at video memory speed, and
+	//   the CPU writes it over the bus.
+	// - Host: host memory. The CPU writes it at memory speed, the GPU reads it over the bus, and it takes no video memory.
+	enum class OversizeMemory : uint8_t { Arena, Host };
 
 	struct Region {
 		Buffer* buffer = nullptr;  // the chunk, alive while the region is
@@ -74,13 +102,23 @@ public:
 	Region AllocatePinned(uint32_t bytes);
 	// The region is reused once the GPU reached what was submitted until now.
 	void FreePinned(const Region& region);
-	// An oversize region of at least `bytes`, in a chunk of its own: the smallest empty oversize chunk that holds it, else a
-	// new one of kChunkBytes or the next power of two. Its offset is 0, so the chunk's view reads it from its start. It is not
-	// zeroed. The last holder frees it, through FreePinned, so the holder must be what the GPU work that reads it retains
-	// (RecordingContext::Retain). Throws when it cannot be made. The arena must be owned by a shared_ptr.
-	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes);
+	// Keeps `owner` until the leased run's lease retires (ReleaseRun), for memory the run's latch values name. A stable run never
+	// retires, so it is refused (std::invalid_argument): its holder keeps the owner itself and lets it go through ReleaseAfterGpu.
+	void HoldForRun(const RunRef& run, std::shared_ptr<const void> owner);
+	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region.
+	void ReleaseAfterGpu(std::shared_ptr<const void> owner);
+	// An oversize region of at least `bytes`, in a chunk of its own in `memory`: the smallest empty oversize chunk there that
+	// holds it and is at most twice the size a new one would be, else a new one (kChunkBytes or the next power of two, past
+	// kLargeOversizeBytes the next kLargeStep). Its offset
+	// is 0, so the chunk's view reads it from its start. It is not zeroed. The last holder frees it, through FreePinned, so the
+	// holder must be what the GPU work that reads it retains (RecordingContext::Retain). Throws when it cannot be made. The arena
+	// must be owned by a shared_ptr.
+	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes, OversizeMemory memory = OversizeMemory::Arena);
 	// The host retired the run's lease: its regions are free.
 	void ReleaseRun(uint32_t lease, uint32_t generation);
+	// Whether the run's lease retired: a region asked for it now would be memory the arena hands to other runs. A stable run
+	// never retires. Any thread, without the arena's lock.
+	bool Retired(const RunRef& run) const noexcept;
 
 	// Frees chunks that stayed empty for more than idleCalls calls, keeping one spare. The host calls it once a frame.
 	void Trim(uint32_t idleCalls = 240);
@@ -92,17 +130,20 @@ private:
 	struct RunRegions {
 		uint32_t generation = 0;
 		std::vector<std::pair<Chunk*, uint32_t>> regions;  // the chunk and the region's size
+		std::vector<std::shared_ptr<const void>> owners;   // HoldForRun's, let go with the regions
 	};
 	struct PendingFree {
-		Chunk* chunk = nullptr;
+		Chunk* chunk = nullptr;  // null for an owner alone (ReleaseAfterGpu)
 		uint32_t size = 0;
 		runtime::SubmissionFrontier frontier;
 		bool open = false;  // freed while an assignment scope was open: frontier is not taken yet
 		uint64_t mark = 0;  // the gate's mark at the free, for an open one
+		std::shared_ptr<const void> owner;
 	};
+	using Owners = std::vector<std::shared_ptr<const void>>;
 
 	enum class Kind : uint8_t { Run, Pinned, Oversize };
-	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind);
+	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory = OversizeMemory::Arena);
 	Region TakeLocked(bool pinned, uint32_t bytes, Chunk** taken = nullptr);
 	void FreeLocked(Chunk& chunk, uint32_t size);
 	void ReleaseRunLocked(RunRegions& run);
@@ -113,7 +154,13 @@ private:
 	Chunk* m_current = nullptr;        // where leased runs bump-allocate
 	Chunk* m_currentPinned = nullptr;  // where pinned regions bump-allocate
 	std::vector<RunRegions> m_runs;    // by lease index
+	// By lease index: the newest generation whose run retired (ReleaseRun). Generations only grow, so a run at or below it is over.
+	static constexpr uint32_t kRetiredSlots = 4096;
+	std::unique_ptr<std::atomic<uint32_t>[]> m_retired = std::make_unique<std::atomic<uint32_t>[]>(kRetiredSlots);
 	std::vector<PendingFree> m_pending;
+	// Owners let go under m_mutex. The caller destroys them after it unlocks: an owner's last reference may free an oversize
+	// region (FreePinned), which takes the lock again.
+	Owners m_dropped;
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;
 	runtime::AssignmentGate m_gate;

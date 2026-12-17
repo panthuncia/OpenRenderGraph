@@ -2,14 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
-#include "Render/ResourceRegistry.h"
-#include "Resources/TrackedAllocation.h"
-#include "Resources/AliasingPlacement.h"
+#include <rhi.h>
 
 namespace org {
 enum class AutoAliasMode : uint8_t {
@@ -23,7 +19,6 @@ enum class AutoAliasPackingStrategy : uint8_t {
 	GreedySweepLine = 0,
 	BranchAndBound = 1,
 };
-class RenderGraph;
 struct TextureDescription;
 }
 

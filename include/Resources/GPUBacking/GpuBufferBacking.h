@@ -21,7 +21,11 @@ namespace org {
 
 class GpuBufferBacking {
 public:
+	// lifetime: how long the buffer's contents live (rhi::ResourceDesc::contentLifetime). BasicRHI refuses Unspecified.
+	// compaction: only a hole in a block that stays will do (rhi::ma::AllocationFlagCompaction). Throws relocation::NoRoom without one.
+	// ownMemory: a memory allocation of its own, in no block.
 	static std::unique_ptr<GpuBufferBacking> CreateUnique(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,
@@ -29,12 +33,15 @@ public:
 		const char* name = nullptr,
 		bool shared = false,
 		rhi::ResourceFlags extraFlags = rhi::RF_None,
-		MemoryGroup group = MemoryGroup::Default) {
-		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group));
+		MemoryGroup group = MemoryGroup::Default,
+		bool compaction = false,
+		bool ownMemory = false) {
+		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, nullptr, shared, extraFlags, group, compaction, ownMemory));
 		return sp;
 	}
 
 	static std::unique_ptr<GpuBufferBacking> CreateUnique(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,
@@ -42,7 +49,7 @@ public:
 		bool unorderedAccess = false,
 		const char* name = nullptr,
 		rhi::ResourceFlags extraFlags = rhi::RF_None) {
-		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(accessType, bufferSize, owningResourceID, unorderedAccess, name, &placement, false, extraFlags));
+		auto sp = std::unique_ptr<GpuBufferBacking>(new GpuBufferBacking(lifetime, accessType, bufferSize, owningResourceID, unorderedAccess, name, &placement, false, extraFlags));
 		return sp;
 	}
 
@@ -62,10 +69,9 @@ public:
 	MemoryGroup GetMemoryGroup() const noexcept { return m_memoryGroup; }
 	// The backing's own allocation. Null for a buffer placed in an alias heap.
 	rhi::ma::Allocation* GetAllocation() noexcept { return m_bufferAllocation.GetAllocation(); }
-	// Defragmentation. Creates this buffer's resource again, with the same description, at the start of destination. Its GPU
-	// address differs from the old one's. The caller owns the result.
-	rhi::Result CreateResourceAt(rhi::ma::Allocation& destination, const char* name, rhi::ResourcePtr& out) const;
 	void SetName(const char* name);
+	// Whether SetName gave it this name. Naming costs about a microsecond, and a new backing is named before it is switched in.
+	bool NamedAs(std::string_view name) const noexcept { return name.empty() ? !m_nameHash : m_nameHash == std::hash<std::string_view>{}(name); }
 	// Debug helper: dumps any live buffers that haven't been destroyed yet.
 	static unsigned int DumpLiveBuffers();
 
@@ -80,7 +86,6 @@ public:
 private:
 	size_t m_size = 0;
 	// The description the buffer was created with. A buffer's description holds no pointers.
-	rhi::ResourceDesc m_resourceDesc{};
 	rhi::BufferBarrier m_barrier = {};
 
 	SymbolicTracker m_stateTracker;
@@ -89,6 +94,7 @@ private:
 	uint64_t m_aliasOffset = 0;
 	uint64_t m_aliasSize = 0;
 	MemoryGroup m_memoryGroup = MemoryGroup::Default;
+	size_t m_nameHash = 0;
 
 public:
 	std::shared_ptr<const AliasHeapGeneration> GetAliasHeap() const { return m_aliasHeap; }
@@ -99,6 +105,7 @@ public:
 private:
 
 	GpuBufferBacking(
+		rhi::ContentLifetime lifetime,
 		rhi::HeapType accessType,
 		uint64_t bufferSize,
 		uint64_t owningResourceID,
@@ -107,7 +114,9 @@ private:
 		const BufferAliasPlacement* aliasPlacement = nullptr,
 		bool shared = false,
 		rhi::ResourceFlags extraFlags = rhi::RF_None,
-		MemoryGroup group = MemoryGroup::Default);
+		MemoryGroup group = MemoryGroup::Default,
+		bool compaction = false,
+		bool ownMemory = false);
 
 	struct LiveAllocInfo {
 		size_t size = 0;

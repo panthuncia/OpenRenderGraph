@@ -9,6 +9,10 @@
 
 #include "Resources/MemoryGroup.h"
 
+namespace org::relocation {
+class RelocationRecord;
+}
+
 // ORG's device allocator for a host: resources the host owns itself, and the allocator's VRAM report.
 namespace org::memory {
 
@@ -17,7 +21,9 @@ namespace org::memory {
 class AllocatedResource {
 public:
     explicit AllocatedResource(rhi::ma::AllocationPtr allocation) noexcept;
-    // Frees the memory through ORG's release gate, which holds frees off during a defragmentation pass.
+    // With an owner record (relocation::RecordOf), which the allocation names from here on.
+    AllocatedResource(rhi::ma::AllocationPtr allocation, std::unique_ptr<relocation::RelocationRecord> record) noexcept;
+    // Frees the memory through ORG's release gate, which holds frees off while the mover reads the allocator's blocks.
     ~AllocatedResource();
     AllocatedResource(const AllocatedResource&) = delete;
     AllocatedResource& operator=(const AllocatedResource&) = delete;
@@ -28,15 +34,25 @@ public:
     rhi::ma::AllocationPlacement Placement() const noexcept;
     // The allocation's size in bytes.
     uint64_t Size() const noexcept;
+    // Any thread. Whether the mover is emptying its block (relocation::Mover), so the owner may make it again elsewhere with
+    // rhi::ma::AllocationFlagCompaction and let this one go.
+    bool InDrainingBlock() const noexcept;
+    // The heap the memory lives in (rhi::ma::Allocation::GetHeap): invalid for committed memory, which is in no block.
+    rhi::HeapHandle Heap() const noexcept;
+    // The owner record, when it was made with one (CreateAllocatedResource's withRecord), else null. It starts Written, so the mover
+    // leaves the memory alone until its owner names the resource (SetOwner), the re-version (SetReversion) and the class ReadOnly.
+    relocation::RelocationRecord* Record() const noexcept { return m_record.get(); }
 
 private:
     rhi::ma::AllocationPtr m_allocation;
+    std::unique_ptr<relocation::RelocationRecord> m_record;  // goes with the allocation, after it
 };
 
 // Any thread. Creates a resource through ORG's allocator. allocationDesc gives the heap, the flags (AllocationFlagSpillable) and
 // the owner label for the report. InvalidCall before the allocator exists (the device is not initialized yet).
+// withRecord gives the allocation an owner record (AllocatedResource::Record), so the relocation mover sees it.
 rhi::Result CreateAllocatedResource(const rhi::ResourceDesc& resourceDesc, const rhi::ma::AllocationDesc& allocationDesc,
-    std::shared_ptr<AllocatedResource>& out) noexcept;
+    std::shared_ptr<AllocatedResource>& out, bool withRecord = false) noexcept;
 
 // Any thread. One row per owner label of ORG's allocator (rhi::ma::Allocator::GetOwnerReport). Empty without an allocator.
 // The rows' owner strings stay valid while the allocator lives.
@@ -44,6 +60,21 @@ std::vector<rhi::ma::OwnerMemoryReport> OwnerReport();
 
 // Any thread. The allocator's figures for video (local) and system (nonLocal) memory. False without an allocator.
 bool AllocatorBudget(rhi::ma::Budget& local, rhi::ma::Budget& nonLocal) noexcept;
+
+// Any thread. Fetches the device's usage and budget for the allocator now (rhi::ma::Allocator::RefreshBudget), so AllocatorBudget
+// sees a budget that changed while nothing allocated.
+void RefreshBudget() noexcept;
+
+// Any thread. For tests: caps the budget the allocator reports for a segment group (rhi::ma::Allocator::SetBudgetLimit; 0 removes
+// the cap), as on a card with less memory or with another application holding some.
+void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept;
+
+// Any thread. The allocator's blocks per segment group (index 0 video memory, 1 system memory). False without an allocator.
+bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
+
+// Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
+// each pool keeps in reserve included. False, freeing nothing, without an allocator.
+bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
 
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept;

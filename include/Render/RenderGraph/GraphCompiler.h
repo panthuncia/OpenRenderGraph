@@ -16,7 +16,8 @@
 #include "Render/Runtime/ITaskService.h"
 
 namespace rhi { class CommandList; }
-namespace org::compiler { struct PreparedTimelineBinding; struct UntouchedResources; }
+#include "Render/RenderGraph/PreparedTimelineBinding.h"
+namespace org::compiler { struct UntouchedResources; class PreparedRhiExecutionBatch; }
 #include "Render/RenderGraph/CompilerAlgorithms.h"
 
 namespace org::compiler {
@@ -87,6 +88,9 @@ struct CompilePass {
     // The pass may skip its writes in some runs (ExternalPassDesc::mayNotWrite). Its first writes are not guaranteed, so the
     // alias planners do not count them as the write that starts a transient's lifetime.
     bool mayNotWrite = false;
+    // The pass does something its declared accesses do not say (RenderPassBuilder::KeepOrder). Such passes of one queue keep their
+    // authored order among themselves.
+    bool keepOrder = false;
     bool operator==(const CompilePass&) const = default;
 };
 struct CompileQueue {
@@ -96,6 +100,11 @@ struct CompileQueue {
     // states its copy-layout steps leave as Common, so the next use, in this execution or a later one, transitions from there.
     bool copyLayoutsCommon = false;
     bool operator==(const CompileQueue&) const = default;
+};
+struct CompileTransient {
+    uint64_t bytes = 0;  // 0: the memory is the resource's own
+    uint32_t heap = 0;   // Only resources of one heap can use each other's memory.
+    bool operator==(const CompileTransient&) const = default;
 };
 struct GraphCompileStructure {
     uint64_t generation = 0;
@@ -117,6 +126,17 @@ struct GraphCompileStructure {
     std::vector<CompileQueue> queues{{}};
     // Empty means dependency/schedule-only capture. Otherwise one per ID.
     std::vector<CompileResourceShape> resourceShapes;
+    // 0: passes run in authored order as far as their dependencies allow. Otherwise the passes that nothing orders are shuffled, by
+    // this seed. A graph that gives another result then has a dependency it does not declare (OpenRenderGraphSettings::passShuffleSeed).
+    uint64_t shuffleSeed = 0;
+    // False: passes run in authored order. True: level by level, where a pass's level is the longest chain of passes it has to wait
+    // for. The barriers of a level are made once, so the GPU runs what nothing orders at the same time
+    // (OpenRenderGraphSettings::passOrder).
+    bool orderByLevel = false;
+    // The memory each resource takes from the first pass that uses it to the last. One per ID, or empty when nothing is transient.
+    // The order by level runs a pass early only where its resources fit: it may take a twentieth more memory than the authored order.
+    // That much is in the noise of how transients are packed, and more would have to be paid for by the work it lets overlap.
+    std::vector<CompileTransient> transients;
     bool operator==(const GraphCompileStructure&) const = default;
 };
 using DependencyEdges = std::vector<std::pair<uint32_t, uint32_t>>;
@@ -173,6 +193,15 @@ struct SymbolicStateStep {
     // Producer compiler pass for cross-queue release placement. UINT32_MAX
     // denotes the execution-boundary state supplied by admission.
     uint32_t previousPass = UINT32_MAX;
+    // Reads can share a step. A read that follows a read has no step of its own when both run on one queue and want one layout: its
+    // access and sync are in the earlier read's `after` (SharesReadStep). These name the last pass that reads through this step,
+    // and its batch. Without such a read they are `pass` and `batch`.
+    uint32_t lastPass = UINT32_MAX, lastBatch = UINT32_MAX;
+    // A buffer whose previous use was on another queue (reads on different queues do not wait for each other): what this step still
+    // has to wait for on its own queue, which no timeline orders. The last use there and its state. No pass, but a state (Common,
+    // All): that use may be an earlier execution's. No state: nothing.
+    uint32_t queuePass = UINT32_MAX;
+    CompileResourceState queueBefore;
     bool operator==(const SymbolicStateStep&) const = default;
 };
 struct SymbolicFinalState {
@@ -203,17 +232,25 @@ struct Schedule {
     DependencyEdges schedulingEdges;
     std::vector<uint32_t> topologicalOrder;
     std::vector<uint32_t> criticality;
+    // The most transient memory in use at once (GraphCompileStructure::transients), summed over the heaps, in authored order and in
+    // this one, if every byte no pass needs any more is used again. Zero unless the passes are ordered by level.
+    uint64_t authoredTransientPeak = 0, transientPeak = 0;
     std::vector<SymbolicBatch> batches;
     // Dense execution placement produced once by the compiler. Admission must
     // not rebuild these graph-structural lookup tables for every frame.
     std::vector<uint32_t> batchByPass;
     std::vector<uint32_t> positionByPass;
+    // Where in its batch a pass's barriers go: before the first pass of its wait group. A wait group is a run of passes of a batch
+    // with no scheduling edge between them. None of them has to wait for another, so they wait once, for everything they need.
+    std::vector<uint32_t> barrierPositionByPass;
+    // Whether a pass runs after another that used the same memory for another resource (GraphCompileStructure::placementEdges).
+    std::vector<uint8_t> reusesMemoryByPass;
     struct BarrierCapacity {
         uint32_t beforeTextures = 0;
         uint32_t beforeBuffers = 0;
         uint32_t afterTextures = 0;
     };
-    // Upper bounds indexed by compiler pass. They are exact for textures and
+    // Upper bounds indexed by compiler pass. A wait group's are at its first pass. They are exact for textures and
     // conservative for buffers whose heap/state policy is admission-bound.
     std::vector<BarrierCapacity> barrierCapacityByPass;
     std::vector<uint32_t> stateDeltaCapacityByBatch;
@@ -243,6 +280,9 @@ void NormalizeCompileInput(GraphCompileInput&);
 // wait reachability. Does not require the live scheduler's exact batch choices.
 std::string ValidateSymbolicSchedule(const GraphCompileInput&, const Schedule&);
 std::string ValidateSymbolicStates(const GraphCompileInput&, const Schedule&);
+// Whether a read can use the state step of an earlier read in the same layout and on the same queue. Only a state that names its
+// accesses and stages can: Common and All have no bits to add.
+bool SharesReadStep(const CompileResourceState&) noexcept;
 
 // A cache of compiled schedules, shared by every graph on a runtime (docs/job-graphs.md, Phase 3).
 // If a compile input matches an earlier one, the earlier schedule is reused instead of compiling again.
@@ -405,6 +445,8 @@ public:
     // Submittable again once the previous submission has completed (PreparedRhiExecutionBatch's replayable packets): a
     // submission commits nothing but its commands, and completion releases nothing; the owner's last reference does.
     virtual bool Replayable() const noexcept { return false; }
+    // The packet as an RHI batch, or null for another kind. A virtual call instead of a dynamic_cast on the submission path.
+    virtual const PreparedRhiExecutionBatch* AsRhi() const noexcept { return nullptr; }
 };
 class ExecutionTimelineAdmission {
 public:
@@ -461,10 +503,6 @@ public:
     // non-critical cleanup lane after owner-thread completion callbacks.
     std::vector<std::shared_ptr<GraphExecutionTimeline>> TakeRetiredGarbage();
     size_t InFlight() const { return m_retained.size() + (m_pending ? 1 : 0); }
-    // Whether the host holds this graph's runs (external epochs). The host may hold more runs than the in-flight limit before
-    // it executes any of them, and its leases bound them. Then Prepare doubles the limit when it is reached. Prepare runs
-    // before submission, so Commit still never allocates.
-    void SetHostHeldRuns(bool held) noexcept { m_hostHeldRuns = held; }
     std::span<const ExecutionTimelinePoint> Submitted() const { return m_submitted; }
     bool Failed() const { return m_failed; }
     const std::optional<FailedExecutionBatch>& Failure() const { return m_failure; }
@@ -476,7 +514,6 @@ private:
     std::vector<std::shared_ptr<GraphExecutionTimeline>> m_retiredGarbage;
     std::vector<ExecutionTimelinePoint> m_completed;
     size_t m_maximumInFlight;
-    bool m_hostHeldRuns = false;
     uint64_t m_sequence = 0;
     uint32_t m_nextBatch = 0;
     bool m_failed = false;

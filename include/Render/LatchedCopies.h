@@ -62,23 +62,37 @@ struct LatchedSource {
 };
 
 // Tracks which parts of each run's latch region already hold bytes that only change with a key. Use it from one thread.
-// A stable run's region is pinned to its lease index, so a host need rewrite those bytes only when the key changes.
+// A stable run's region in a Keep block (LatchBlock::Unwritten::Keep) keeps what was written across submissions, so a host need
+// rewrite those bytes only when the key changes, or when the host cleared or copied over the region since (LatchBlock::Clears).
+// In a Zero block the region is cleared before each submission, so every part is written again each time.
 struct LatchRegionsHeld {
 	struct Slot {
 		RunRef run{};                             // the run whose region the parts were written to
 		std::weak_ptr<const void> latch, source;  // owner identities, so a reused address is not mistaken for the old one
 		uint64_t extra = 0;                       // anything else the bytes depend on
+		uint64_t clears = 0;                      // the region's LatchBlock::Clears when the parts were written
 		std::vector<uint8_t> parts;               // by the caller's part index: written since the key was set
 	};
-	// The record for `run`. It is cleared when it belongs to another run or another key.
-	Slot& Of(const RunRef& run, const std::shared_ptr<const void>& latch, const std::shared_ptr<const void>& source, uint64_t extra) {
+	// The record for `run` in `latch`'s region. It is cleared when it belongs to another run or another key, when the host cleared
+	// the region since (LatchBlock::Clears), and always for a Zero block, whose region holds nothing from an earlier submission.
+	Slot& Of(const RunRef& run, const std::shared_ptr<const LatchBlock>& latch, const std::shared_ptr<const void>& source, uint64_t extra) {
+		if (!latch || latch->UnwrittenPolicy() != LatchBlock::Unwritten::Keep) {
+			auto& slot = OfKey(run, latch, source, extra, 0);
+			slot.parts.clear();
+			return slot;
+		}
+		return OfKey(run, latch, source, extra, latch->Clears(run));
+	}
+	// The record for `run` by key alone: `latch` and `source` name owners, and `clears` the region's clears count.
+	Slot& OfKey(const RunRef& run, const std::shared_ptr<const void>& latch, const std::shared_ptr<const void>& source, uint64_t extra, uint64_t clears) {
 		if (run.lease >= slots.size()) slots.resize(std::size_t(run.lease) + 1);
 		auto& slot = slots[run.lease];
-		if (!(slot.run == run) || !Same(slot.latch, latch) || !Same(slot.source, source) || slot.extra != extra) {
+		if (!(slot.run == run) || !Same(slot.latch, latch) || !Same(slot.source, source) || slot.extra != extra || slot.clears != clears) {
 			slot.run = run;
 			slot.latch = latch;
 			slot.source = source;
 			slot.extra = extra;
+			slot.clears = clears;
 			slot.parts.clear();
 		}
 		return slot;
@@ -142,6 +156,8 @@ void RecordLatchedCopies(rhi::CommandList& commands, const LatchedSource& source
 		for (const auto& list : lists) {
 			if (!list.latch || (list.fixed && !source.copyFixed)) continue;
 			const auto at = list.latch->At(run);
+			// A host-only region (logged by At): nothing the GPU can copy from.
+			if (!at.buffer) continue;
 			const auto latch = at.buffer->GetAPIResource().GetHandle();
 			for (const auto& copy : list.copies) {
 				const rhi::ResourceHandle target = targetOf(copy.target);

@@ -1,4 +1,5 @@
 #include "PersistentLowering.h"
+#include "Render/Runtime/IRenderGraphSettingsService.h"
 
 #include "Interfaces/IResourceResolver.h"
 #include "Render/QueueRegistry.h"
@@ -141,6 +142,7 @@ std::array<uint64_t, 5> FingerprintParts(const LoweredPass& lowered) {
 	parts.push_back(d.backend); parts.push_back(d.preferredQueueSlot); parts.push_back(d.forceBatchIsolation ? 1 : 0);
 	parts.push_back(d.recordAtExecution ? 1 : 0);
 	parts.push_back(d.mayNotWrite ? 0x200 : 0);
+	parts.push_back(d.keepOrder ? 0x400 : 0);
 	{
 		auto slots = d.compatibleQueueSlots; std::sort(slots.begin(), slots.end());
 		for (auto slot : slots) parts.push_back(0x100 + slot);
@@ -182,7 +184,7 @@ std::string DescribeDeclaration(const LoweredPass& lowered) {
 	for (const auto slot : d.compatibleQueueSlots) slots += std::to_string(slot) + ",";
 	return "backend=" + std::to_string(d.backend) + " preferred=" + std::to_string(d.preferredQueueSlot) + " slots=" + slots
 		+ " isolated=" + std::to_string(d.forceBatchIsolation) + " atExecution=" + std::to_string(d.recordAtExecution)
-		+ " mayNotWrite=" + std::to_string(d.mayNotWrite);
+		+ " mayNotWrite=" + std::to_string(d.mayNotWrite) + " keepOrder=" + std::to_string(d.keepOrder);
 }
 
 const char* FingerprintPartName(size_t part) noexcept {
@@ -220,12 +222,20 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 		default: return true;
 		}
 	};
+	// Without async compute (OpenRenderGraphSettings::useAsyncCompute), the graphics queue runs the compute queue's passes.
+	const auto* settings = graph.GetRenderGraphSettingsService();
+	const bool asyncCompute = !settings || settings->GetUseAsyncCompute();
+	const auto preferredKind = resources.preferredQueueKind == QueueKind::Compute && !asyncCompute ? QueueKind::Graphics : resources.preferredQueueKind;
 	for (size_t slot = 0; slot < queues.SlotCount(); ++slot) {
 		const auto index = static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot));
 		if (!queues.IsAutoAssignable(index)) continue;
 		const auto kind = queues.GetKind(index);
+		if (kind == QueueKind::Compute && !asyncCompute) continue;
 		const bool automatic = resources.queueAssignmentPolicy == QueueAssignmentPolicy::Automatic && kindCompatible(kind);
-		if (automatic || kind == resources.preferredQueueKind) compatible.push_back(static_cast<uint32_t>(slot));
+		if (!automatic && kind != preferredKind) continue;
+		// A kind without a queue of its own runs on the queue the device aliases it to, in that queue's slot.
+		const auto physical = static_cast<uint32_t>(ToUnderlying(queues.PhysicalSlot(index)));
+		if (std::find(compatible.begin(), compatible.end(), physical) == compatible.end()) compatible.push_back(physical);
 	}
 	// A pass pinned to a named queue (ExternalPassDesc::queueName) runs there alone, whatever that queue's scheduling policy.
 	if (!resources.queueName.empty()) {
@@ -250,7 +260,7 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 			throw std::runtime_error("Persistent lowering: pass '" + pass.name + "' requires an unavailable backend");
 		compatible = kept.empty() ? onDevice(primary) : std::move(kept);
 	}
-	if (compatible.empty()) compatible.push_back(static_cast<uint32_t>(resources.preferredQueueKind));
+	if (compatible.empty()) compatible.push_back(static_cast<uint32_t>(preferredKind));
 	const auto device = queues.SlotCount() != 0
 		? queues.GetBackendInstance(static_cast<QueueSlotIndex>(static_cast<uint8_t>(compatible.front()))) : BackendInstanceId::Primary;
 	result.device = device;
@@ -377,6 +387,19 @@ LoweredPass LowerPass(RenderGraph& graph, ResourceRegistry& registry, const Queu
 	// A pass recorded at execution shares its batch only with others recorded at execution (GraphCompiler's batching).
 	declaration.forceBatchIsolation = !result.explicitWaits.empty()
 		|| !resources.externalWaitBindingsBeforeTransitions.empty();
+	// What a pass does beyond its declared accesses keeps its order: what it says itself, waits that hold up the passes after it, the
+	// swapchain, whose uses end in the present, and whatever a pass that declares no write is there for.
+	const auto writes = [](const CompileResourceState& state) { return state.write; };
+	const auto presents = [&](const LoweredUse& use) {
+		return graph.IsSwapchainResource(use.resource) || (use.state.access & static_cast<uint64_t>(rhi::ResourceAccessType::Present));
+	};
+	const bool declaresWrite = std::ranges::any_of(result.entries, writes, &LoweredUse::state)
+		|| std::ranges::any_of(result.exits, writes, &LoweredUse::state)
+		|| std::ranges::any_of(result.groups, [&](const LoweredGroup& group) {
+			return std::ranges::any_of(group.templates, [&](const auto& request) { return writes(request.second); });
+		});
+	declaration.keepOrder = resources.keepOrder || declaration.forceBatchIsolation || !declaresWrite
+		|| std::ranges::any_of(result.entries, presents) || std::ranges::any_of(result.exits, presents);
 	// On D3D12, admission emits the producer's release and the consumer's acquire around a cross-queue wait. On other
 	// backends, a pass leaves the graphics route only when nothing it touches needs a queue-family ownership transfer.
 	if (!d3d12OwnedQueueTransfers) {

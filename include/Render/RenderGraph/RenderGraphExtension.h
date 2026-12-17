@@ -93,7 +93,7 @@ struct ExternalPassDesc {
 	// Persistent execution only. The pass is recorded when the epoch executes, not ahead with the other passes:
 	// - of an external epoch (SetExternalPersistentEpochs): in ExternalEpochExecution::Execute, on the host's thread, into the
 	//   host's command buffer. It must run on the graphics queue.
-	// - of any other epoch, when the graph records such passes inline (RenderGraph::SetInlineAtExecution): when the execution
+	// - of any other epoch, when the graph records such passes inline (RenderGraph::Impl::SetInlineAtExecution): when the execution
 	//   submits its batch, on the submitting thread (a ticket's: after the run's commit), into a primary list of the graph's,
 	//   submitted in the batch's place.
 	// Its batch holds only passes recorded at execution. Its barriers come from admission and are recorded around it. Use it for
@@ -105,6 +105,8 @@ struct ExternalPassDesc {
 	// time, for example, and one may draw nothing. So a resource this pass writes first is not known to be written in every
 	// run. The alias planners then keep it out of shared memory, unless a pass without this flag writes it first.
 	bool mayNotWrite = false;
+	// The pass keeps its place among the passes that keep theirs (RenderPassBuilder::KeepOrder).
+	bool keepOrder = false;
 
 	static ExternalPassDesc Render(std::string name, std::shared_ptr<RenderPass> renderPass) {
 		ExternalPassDesc desc{};
@@ -189,6 +191,16 @@ struct ExternalPassDesc {
 		return std::move(*this);
 	}
 
+	ExternalPassDesc& KeepOrder() & {
+		keepOrder = true;
+		return *this;
+	}
+
+	ExternalPassDesc KeepOrder() && {
+		keepOrder = true;
+		return std::move(*this);
+	}
+
 
 	ExternalPassDesc& GeometryPass(bool enabled = true) & {
 		isGeometryPass = enabled;
@@ -255,7 +267,7 @@ struct IRenderGraphExtension {
 	// keeps for the build's thread (such as a snapshot its lookups read) ends here.
 	virtual void FinishBuild(RenderGraph& rg) { (void)rg; }
 
-	// Called once from RenderGraph::Setup() after queue registry is populated.
+	// Called once from RenderGraph::Impl::Setup() after queue registry is populated.
 	// Extensions can create queues, allocate upload instances, etc.
 	virtual void Initialize(RenderGraph& rg) { (void)rg; }
 

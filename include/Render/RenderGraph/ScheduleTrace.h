@@ -81,6 +81,9 @@ struct ScheduleTrace {
         uint64_t objectId = 0;
         bool aliasCandidate = false;
         uint64_t bytes = 0;
+        // Whether the concrete resource's contents outlive the frame: its content lifetime (Resource::GetContentLifetime)
+        // is History, Persistent or Static. Filled by RenderGraph::TraceSelectedSchedule only.
+        bool acrossFrames = false;
     };
 
     std::string label;           // the executable's: "frame" or "epoch <n>"
@@ -112,7 +115,7 @@ struct ScheduleSubmissionWaits {
     struct Batch {
         std::vector<Point> points;
         bool externalEntryBarrier = false, externalExitBarrier = false;
-        // Queue-scoped uploads (RenderGraph::RecordTakenUploads). queueUploadCopies counts the copies recorded on this
+        // Queue-scoped uploads (RenderGraph::Impl::RecordTakenUploads). queueUploadCopies counts the copies recorded on this
         // batch's queue and submitted just ahead of it. queueUploadWaits are that submission's own waits: Incoming points
         // for earlier executions' use of the copy destinations.
         uint64_t queueUploadCopies = 0;

@@ -15,6 +15,7 @@ int TestBindingOwnership(rhi::Device device) {
         // its exact backing even after the original resource owner disappears.
         auto backing = cleanup->Make<rhi::ResourcePtr>();
         rhi::ResourceDesc description{};
+        description.contentLifetime = rhi::ContentLifetime::Transient;
         description.type = rhi::ResourceType::Buffer;
         description.buffer.sizeBytes = 256;
         CHECK(device.CreateCommittedResource(description, *backing) == rhi::Result::Ok);

@@ -15,21 +15,17 @@
 namespace org {
 
 namespace {
-// Device-local memory that the host can write, when the device has it (ReBAR, or D3D12's GPU upload heap). Then every
-// dispatch that reads a region reads video memory instead of host memory over the bus. Otherwise host memory.
-rhi::HeapType ArenaHeap() {
-	static const rhi::HeapType heap = [] {
-		ResourceAllocationFeatureInfo allocation{};
-		const auto device = DeviceManager::GetInstance().GetDevice();
-		const bool deviceLocal = device.QueryFeatureInfo(&allocation.header) == rhi::Result::Ok && allocation.gpuUploadHeapSupported;
-		spdlog::info("[ORG] frame arena in {} memory", deviceLocal ? "device-local host-visible" : "host");
-		return deviceLocal ? rhi::HeapType::GPUUpload : rhi::HeapType::Upload;
-	}();
-	return heap;
-}
 
 uint32_t AlignUp(uint32_t bytes) noexcept {
 	return (bytes + FrameArena::kAlignment - 1) & ~(FrameArena::kAlignment - 1);
+}
+
+// An oversize chunk's capacity for a region of `bytes`: kChunkBytes or the next power of two, past kLargeOversizeBytes the next
+// kLargeStep (a power of two would waste up to half: a 33 MB region would take 64 MB).
+uint32_t OversizeCapacity(uint32_t bytes) noexcept {
+	const uint32_t needed = (std::max)(FrameArena::kChunkBytes, AlignUp(bytes));
+	if (needed <= FrameArena::kLargeOversizeBytes) return std::bit_ceil(needed);
+	return static_cast<uint32_t>((uint64_t{needed} + FrameArena::kLargeStep - 1) / FrameArena::kLargeStep * FrameArena::kLargeStep);
 }
 } // namespace
 
@@ -43,6 +39,7 @@ struct FrameArena::Chunk {
 	uint32_t idle = 0;   // Trim calls it has been empty for
 	bool pinned = false;    // pinned regions, or an oversize one
 	bool oversize = false;  // one oversize region, at offset 0
+	OversizeMemory memory = OversizeMemory::Arena;  // an oversize chunk's memory
 
 	~Chunk() {
 		if (buffer && mapped) buffer->GetAPIResource().Unmap(0, capacity);
@@ -52,36 +49,46 @@ struct FrameArena::Chunk {
 FrameArena::FrameArena() = default;
 
 FrameArena::~FrameArena() {
+	// The owners still held go after the lock: their deleters may take other locks.
+	std::vector<PendingFree> pending;
+	std::vector<RunRegions> runs;
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
-	m_pending.clear();
-	m_runs.clear();
+	pending.swap(m_pending);
+	runs.swap(m_runs);
+	dropped.swap(m_dropped);
 	m_current = m_currentPinned = nullptr;
 	m_chunks.clear();
 }
 
 void FrameArena::SetFrontier(std::function<runtime::SubmissionFrontier()> frontier, runtime::PointReached reached,
 	runtime::AssignmentGate gate) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	m_frontier = std::move(frontier);
 	m_reached = std::move(reached);
 	m_gate = std::move(gate);
 	if (!m_frontier) RetirePendingLocked(true);
+	dropped.swap(m_dropped);
 }
 
-FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind) {
+FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory) {
 	auto chunk = std::make_unique<Chunk>();
 	const bool pinned = kind != Kind::Run;
 	chunk->oversize = kind == Kind::Oversize;
-	chunk->capacity = chunk->oversize ? std::bit_ceil((std::max)(kChunkBytes, AlignUp(bytes))) : (std::max)(kChunkBytes, AlignUp(bytes));
+	chunk->memory = chunk->oversize ? memory : OversizeMemory::Arena;
+	chunk->capacity = chunk->oversize ? OversizeCapacity(bytes) : (std::max)(kChunkBytes, AlignUp(bytes));
 	chunk->pinned = pinned;
 	// No ECS entity: the arena is not a graph resource, and it may grow on any thread. Its last reference may drop on any
 	// thread, and its buffer then goes through ORG's deletion path like any other.
 	Resource::ScopedECSRegistrationSuppression suppressECS;
 	// 32-bit words, read as a ByteAddressBuffer. The host writes it and never reads it back, because device-local
 	// host-visible memory is write-combined.
-	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(chunk->capacity / 4, 4, false, false, false, ArenaHeap());
-	const char* name = chunk->oversize ? "ORG frame arena (oversize) " : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
+	const bool host = chunk->memory == OversizeMemory::Host;
+	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
+	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
 	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
+	if (chunk->oversize && chunk->capacity >= kOwnMemoryBytes) chunk->buffer->SetMemoryGroup(MemoryGroup::MappedLarge);
 	chunk->buffer->Materialize();
 	void* mapped = nullptr;
 	chunk->buffer->GetAPIResource().Map(&mapped, 0, chunk->capacity);
@@ -94,6 +101,19 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind) {
 	else if (pinned) m_stats.pinnedChunks += 1;
 	m_chunks.push_back(std::move(chunk));
 	return m_chunks.back().get();
+}
+
+rhi::HeapType FrameArena::DeviceUploadHeap() {
+	static const rhi::HeapType heap = [] {
+		ResourceAllocationFeatureInfo allocation{};
+		const auto device = DeviceManager::GetInstance().GetDevice();
+		const bool queried = device.QueryFeatureInfo(&allocation.header) == rhi::Result::Ok;
+		const bool deviceLocal = queried && allocation.gpuUploadHeapSupported && allocation.gpuUploadHeapBytes >= kMinDeviceUploadHeapBytes;
+		spdlog::info("[ORG] host-written GPU buffers in {} memory (GPU upload heap: {} MB)", deviceLocal ? "device-local host-visible" : "host",
+			queried && allocation.gpuUploadHeapSupported ? allocation.gpuUploadHeapBytes >> 20 : 0);
+		return deviceLocal ? rhi::HeapType::GPUUpload : rhi::HeapType::Upload;
+	}();
+	return heap;
 }
 
 FrameArena::Region FrameArena::TakeLocked(bool pinned, uint32_t bytes, Chunk** taken) {
@@ -140,7 +160,13 @@ void FrameArena::FreeLocked(Chunk& chunk, uint32_t size) {
 FrameArena::Region FrameArena::Allocate(const RunRef& run, uint32_t bytes) {
 	if (!bytes) throw std::invalid_argument("A frame arena region needs a size");
 	bytes = AlignUp(bytes);
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
+	struct Drop {
+		Owners& from;
+		Owners& to;
+		~Drop() { to.swap(from); }
+	} drop{m_dropped, dropped};
 	if (run.Stable()) return TakeLocked(true, bytes);
 	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
 	auto& regions = m_runs[run.lease];
@@ -160,8 +186,43 @@ FrameArena::Region FrameArena::Allocate(const RunRef& run, uint32_t bytes) {
 FrameArena::Region FrameArena::AllocatePinned(uint32_t bytes) {
 	if (!bytes) throw std::invalid_argument("A frame arena region needs a size");
 	bytes = AlignUp(bytes);
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
-	return TakeLocked(true, bytes);
+	auto region = TakeLocked(true, bytes);
+	dropped.swap(m_dropped);
+	return region;
+}
+
+void FrameArena::HoldForRun(const RunRef& run, std::shared_ptr<const void> owner) {
+	if (!owner) return;
+	if (!run.Leased() || run.Stable()) throw std::invalid_argument("FrameArena::HoldForRun needs a leased run");
+	Owners dropped;
+	std::scoped_lock lock(m_mutex);
+	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
+	auto& regions = m_runs[run.lease];
+	if (regions.generation != run.generation) {
+		ReleaseRunLocked(regions);
+		regions.generation = run.generation;
+	}
+	regions.owners.push_back(std::move(owner));
+	dropped.swap(m_dropped);
+}
+
+void FrameArena::ReleaseAfterGpu(std::shared_ptr<const void> owner) {
+	if (!owner) return;
+	// Without a frontier (a runtime shutting down) it goes now, after the lock.
+	std::shared_ptr<const void> now;
+	std::scoped_lock lock(m_mutex);
+	if (!m_frontier) {
+		now = std::move(owner);
+		return;
+	}
+	// As FreePinned: a submission still queued on a host's submission thread may read what the owner keeps.
+	if (const uint64_t mark = m_gate.Mark(); !m_gate.ClosedBefore(mark)) {
+		m_pending.push_back({nullptr, 0, {}, true, mark, std::move(owner)});
+		return;
+	}
+	m_pending.push_back({nullptr, 0, m_frontier(), false, 0, std::move(owner)});
 }
 
 void FrameArena::FreePinned(const Region& region) {
@@ -184,17 +245,24 @@ void FrameArena::FreePinned(const Region& region) {
 	m_pending.push_back({chunk, region.size, m_frontier()});
 }
 
-std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t bytes) {
+std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t bytes, OversizeMemory memory) {
 	if (!bytes || bytes > (1ull << 31)) throw std::invalid_argument("An oversize frame arena region needs 1 byte to 2 GiB, not " + std::to_string(bytes));
 	const auto size = AlignUp(static_cast<uint32_t>(bytes));
 	Region region;
+	Owners dropped;
 	{
 		std::scoped_lock lock(m_mutex);
 		RetirePendingLocked(false);
+		dropped.swap(m_dropped);
+		// At most twice the capacity a new chunk would have: a large chunk taken by small regions never goes idle, so Trim never
+		// frees it.
+		const uint64_t largest = 2ull * OversizeCapacity(size);
 		Chunk* best = nullptr;
 		for (const auto& chunk : m_chunks)
-			if (chunk->oversize && chunk->live == 0 && chunk->capacity >= size && (!best || chunk->capacity < best->capacity)) best = chunk.get();
-		Chunk& chunk = best ? *best : *MakeChunkLocked(size, Kind::Oversize);
+			if (chunk->oversize && chunk->memory == memory && chunk->live == 0 && chunk->capacity >= size && chunk->capacity <= largest &&
+				(!best || chunk->capacity < best->capacity))
+				best = chunk.get();
+		Chunk& chunk = best ? *best : *MakeChunkLocked(size, Kind::Oversize, memory);
 		region.buffer = chunk.buffer.get();
 		region.srvIndex = chunk.srvIndex;
 		region.offset = 0;
@@ -217,16 +285,25 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 }
 
 void FrameArena::ReleaseRunLocked(RunRegions& run) {
+	for (auto& owner : run.owners) m_dropped.push_back(std::move(owner));
+	run.owners.clear();
 	if (run.regions.empty()) return;
 	for (auto& [chunk, size] : run.regions) FreeLocked(*chunk, size);
 	run.regions.clear();
 	m_stats.runs -= 1;
 }
 
+bool FrameArena::Retired(const RunRef& run) const noexcept {
+	return run.Leased() && !run.Stable() && run.lease < kRetiredSlots && m_retired[run.lease].load(std::memory_order_acquire) >= run.generation;
+}
+
 void FrameArena::ReleaseRun(uint32_t lease, uint32_t generation) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
+	if (lease < kRetiredSlots && m_retired[lease].load(std::memory_order_relaxed) < generation) m_retired[lease].store(generation, std::memory_order_release);
 	if (lease >= m_runs.size() || m_runs[lease].generation != generation) return;
 	ReleaseRunLocked(m_runs[lease]);
+	dropped.swap(m_dropped);
 }
 
 void FrameArena::RetirePendingLocked(bool all) {
@@ -237,19 +314,24 @@ void FrameArena::RetirePendingLocked(bool all) {
 			pending.open = false;
 		}
 		if (!all && !runtime::Reached(pending.frontier, m_reached)) return false;
-		FreeLocked(*pending.chunk, pending.size);
+		if (pending.chunk) FreeLocked(*pending.chunk, pending.size);
+		if (pending.owner) m_dropped.push_back(std::move(pending.owner));
 		return true;
 	});
 }
 
 void FrameArena::Trim(uint32_t idleCalls) {
+	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	RetirePendingLocked(false);
-	// The current chunks stay, and so does the first other empty chunk of each kind: the next runs take it at once.
-	bool spareKept[3] = {false, false, false};
+	dropped.swap(m_dropped);
+	// The current chunks stay, and so does the first other empty chunk of each kind (and oversize memory): the next runs take it
+	// at once.
+	bool spareKept[4] = {false, false, false, false};
 	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {
 		if (chunk->live != 0 || chunk.get() == m_current || chunk.get() == m_currentPinned) return false;
-		if (auto& spare = spareKept[chunk->oversize ? 2 : chunk->pinned ? 1 : 0]; !spare) {
+		const size_t kind = chunk->oversize ? (chunk->memory == OversizeMemory::Host ? 3 : 2) : chunk->pinned ? 1 : 0;
+		if (auto& spare = spareKept[kind]; !spare) {
 			spare = true;
 			return false;
 		}

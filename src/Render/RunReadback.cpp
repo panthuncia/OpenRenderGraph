@@ -109,6 +109,25 @@ struct RunReadback::State {
 		if (scheme != Scheme::Parts) return;
 		std::scoped_lock lock(RegistryMutex());
 		std::erase(Registry(), this);
+		std::scoped_lock committed(CommittedMutex());
+		for (auto& list : CommittedAt()) std::erase(list, this);
+	}
+	// By lease index: the part readbacks with a commit there that no move took yet, so a stage's move asks only those. A leaf lock,
+	// taken inside a state's mutex (Commit) and inside RegistryMutex.
+	static std::mutex& CommittedMutex() {
+		static auto* mutex = new std::mutex;
+		return *mutex;
+	}
+	static std::vector<std::vector<State*>>& CommittedAt() {
+		static auto* lists = new std::vector<std::vector<State*>>;
+		return *lists;
+	}
+	void NoteCommitted(uint32_t lease) {
+		if (scheme != Scheme::Parts) return;
+		std::scoped_lock lock(CommittedMutex());
+		auto& lists = CommittedAt();
+		if (lists.size() <= lease) lists.resize(size_t{lease} + 1);
+		if (std::ranges::find(lists[lease], this) == lists[lease].end()) lists[lease].push_back(this);
 	}
 
 	void Fail(const std::string& why) const { Report(onError, why); }
@@ -250,6 +269,8 @@ public:
 		const auto destination = state.buffer->GetAPIResource().GetHandle();
 		const uint64_t base = uint64_t(run.lease) * state.stride + state.bases[spec.part];
 		const auto latch = spec.latch->At(run);
+		// A host-only region (logged by At): nothing the GPU can copy from.
+		if (!latch.buffer) return;
 		commands.CopyBufferRegion(destination, base, latch.buffer->GetAPIResource().GetHandle(), latch.offset + spec.stamp, sizeof(uint32_t));
 		const auto source = recording.Resolve(bindings.source).GetHandle();
 		if (!spec.texture) {
@@ -271,7 +292,7 @@ private:
 
 // Null, after the error, when it cannot be made.
 std::shared_ptr<Buffer> MakeReadbackBuffer(const RunReadback::State& state, uint64_t bytes) {
-	auto buffer = Buffer::CreateShared(rhi::HeapType::Readback, bytes);
+	auto buffer = Buffer::CreateShared(rhi::ContentLifetime::Transient, rhi::HeapType::Readback, bytes);
 	if (!buffer) {
 		state.Fail(std::format("the buffer {} ({} bytes) could not be made", state.name, bytes));
 		return nullptr;
@@ -340,6 +361,7 @@ uint32_t RunReadback::Commit(const RunRef& run) {
 	const uint32_t stamp = state.NextStamp();
 	state.runs[run.lease] = {.ref = run, .stamp = stamp, .committed = true};
 	state.lastCommitted = run.lease;
+	state.NoteCommitted(run.lease);
 	return stamp;
 }
 
@@ -357,7 +379,13 @@ std::vector<std::byte> RunReadback::Take(uint32_t part, uint32_t* stamp) {
 
 void RunReadback::MoveStagingRun(const RunRef& from, const RunRef& to) {
 	std::scoped_lock lock(State::RegistryMutex());
-	for (auto* state : State::Registry()) state->MoveRun(from, to);
+	std::vector<State*> committed;
+	{
+		std::scoped_lock lists(State::CommittedMutex());
+		auto& at = State::CommittedAt();
+		if (from.lease < at.size()) committed.swap(at[from.lease]);
+	}
+	for (auto* state : committed) state->MoveRun(from, to);
 }
 
 std::shared_ptr<RunReadback> RunReadback::CreateList(std::string_view name, const List& list, uint32_t items, ErrorHandler onError) {

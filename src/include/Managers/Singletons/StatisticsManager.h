@@ -166,6 +166,8 @@ private:
 	std::unordered_map<rhi::QueueKind, rhi::ResourcePtr> m_meshStatsBuffers;
 
 	UINT64    m_gpuTimestampFreq = 0;
+	// Whether an owned range's end needs a barrier to be written after the range's generated commands (EndOwnedRange).
+	bool      m_waitAtRangeEnd = true;
 	unsigned  m_numPasses = 0;
 	unsigned  m_numFramesInFlight = 0;
 	unsigned  m_queryPoolPassCapacity = 0;

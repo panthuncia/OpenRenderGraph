@@ -12,9 +12,8 @@
 namespace org {
 class Resource;
 class AliasHeapGeneration;
+struct BackingVersion;
 class BindingTableVersion;
-class GloballyIndexedResource;
-struct BackingAllocationSnapshot;
 
 // Exact recording version. Incoming states and timeline waits are deliberately
 // absent: those belong to an execution, not a publication.
@@ -27,10 +26,15 @@ struct ResourceBindingSnapshot {
     std::shared_ptr<const void> recordingOwner;
     std::shared_ptr<const void> semanticConsumer;
     std::shared_ptr<const BindingTableVersion> bindingTable;
+    // The pinned backing version (BackingVersionOwner::CaptureBacking) that the memory, the views and their owners came from: the
+    // recording is stale once it is moved away. Null for alias-set backings and resources without one, which never move.
+    std::shared_ptr<const BackingVersion> backingVersion;
     std::shared_ptr<const AliasHeapGeneration> aliasHeap;
     uint64_t aliasPoolID = 0, aliasOffset = 0, aliasSize = 0;
     // The resource is GraphOwnership::ExternalImmutableShaderResource: safe to read through an undeclared descriptor.
     bool externallyImmutable = false;
+    // How many of the references to backingVersion are this snapshot's own.
+    uint32_t VersionReferences() const noexcept;
     // For a resource shared across devices: its representation on each device instance, by index. The primary device's
     // representation is `resource`. Empty for a resource that only the primary device uses.
     std::vector<rhi::Resource> representations;
@@ -48,11 +52,6 @@ public:
     // Capture only on the producer/preparation owner, before making the
     // immutable bundle visible. Workers consume snapshots, never Resource.
     static Snapshot Capture(Resource& resource);
-    // What Capture will return for resource once it adopted a prepared backing (BackedResource::AdoptPreparedBacking): allocation
-    // is that backing's, slots holds the descriptor slots written for it. Any thread: it reads only what does not change with
-    // the backing.
-    static Snapshot CapturePrepared(Resource& resource, std::shared_ptr<const BackingAllocationSnapshot> allocation,
-        const GloballyIndexedResource& slots);
 private:
     std::vector<Snapshot> m_bindings;
     std::vector<std::shared_ptr<const void>> m_semanticOwners;

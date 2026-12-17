@@ -29,7 +29,9 @@ public:
 	static std::unique_ptr<GpuTextureBacking>
 		CreateUnique(const TextureDescription& desc,
 			uint64_t owningResourceID,
-			const char* name = nullptr);
+			const char* name = nullptr,
+			// Only a hole in a block that stays will do (rhi::ma::AllocationFlagCompaction). Throws relocation::NoRoom without one.
+			bool compaction = false);
 
 	static std::unique_ptr<GpuTextureBacking>
 		CreateUnique(const TextureDescription& desc,
@@ -62,9 +64,6 @@ public:
     }
 	// The backing's own allocation. Null for a texture placed in an alias heap.
 	rhi::ma::Allocation* GetAllocation() noexcept { return m_textureHandle.GetAllocation(); }
-	// Defragmentation. Creates this texture's resource again, with the same description and clear value, at the start of
-	// destination. It starts Undefined: a copy into it discards what the memory held. The caller owns the result.
-	rhi::Result CreateResourceAt(rhi::ma::Allocation& destination, const char* name, rhi::ResourcePtr& out) const;
 
 	//rhi::HeapHandle GetPlacedResourceHeap() const {
 	//	return m_placedResourceHeap;
@@ -90,7 +89,8 @@ private:
 	void initialize(const TextureDescription& desc,
 		uint64_t owningResourceID,
 		const TextureAliasPlacement* placement,
-		const char* name);
+		const char* name,
+		bool compaction = false);
 
 	struct LiveAllocInfo {
 		std::string name;

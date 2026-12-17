@@ -32,7 +32,7 @@ namespace {
 
 } // namespace
 
-RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const ExternalPassDesc& d, std::shared_ptr<const ModuleBindingScope> scope)
+RenderGraph::Impl::AnyPassAndResources RenderGraph::Impl::MaterializeExternalPass(const ExternalPassDesc& d, std::shared_ptr<const ModuleBindingScope> scope)
 {
 	const bool traceLifecycle = m_getRenderGraphBatchTraceEnabled && m_getRenderGraphBatchTraceEnabled();
 	const bool logStructuralMaterialize = traceLifecycle;
@@ -61,7 +61,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 		par.epoch = d.epoch;
 		par.recordAtExecution = d.recordAtExecution;
 		{
-			RenderPassBuilder b(this, d.name);
+			RenderPassBuilder b(&m_graph, d.name);
 			b.pass = rp;
 			b.built_ = true;
 			b.params = {};
@@ -78,7 +78,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			if (traceLifecycle) {
 				spdlog::info("RG materialize external render pass '{}' declare begin", d.name);
 			}
-			EnsureProviderRegistered(par.pass.get());
+			m_graph.EnsureProviderRegistered(par.pass.get());
 			{ const ResolverCaptureScope captures; rp->DeclareResourceUsages(&b); }
 			if (logStructuralMaterialize) {
 				spdlog::info(
@@ -101,6 +101,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 			// The same for recording at execution. Before this, a pass that set it on the builder was recorded ahead, and a kept
 			// recording then submitted its commands again without recording it.
 			par.resources.recordAtExecution = d.recordAtExecution || b.m_recordAtExecution;
+			par.resources.keepOrder = d.keepOrder || b.params.keepOrder;
 			par.resources.preferredQueueKind = ResolveExternalPreferredQueueKind(d);
 			par.resources.queueAssignmentPolicy = ResolveExternalQueueAssignmentPolicy(d);
 			par.resources.queueName = d.queueName;
@@ -132,7 +133,7 @@ RenderGraph::AnyPassAndResources RenderGraph::MaterializeExternalPass(const Exte
 	return any;
 }
 
-void RenderGraph::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAndResources& any)
+void RenderGraph::Impl::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAndResources& any)
 {
 	if (d.type == PassType::Render) {
 		auto& rp = std::get<RenderPassAndResources>(any.pass);
@@ -142,7 +143,7 @@ void RenderGraph::RegisterExternalPassName(const ExternalPassDesc& d, AnyPassAnd
 	}
 }
 
-void RenderGraph::CompileStructural() {
+void RenderGraph::Impl::CompileStructural() {
 	// Register resource providers from pass builders
 
 	std::vector<unsigned int> empty;
@@ -156,7 +157,7 @@ void RenderGraph::CompileStructural() {
 			empty.push_back(i); // This pass was not built
 			continue;
 		}
-		EnsureProviderRegistered(prov);
+		m_graph.EnsureProviderRegistered(prov);
 	}
 	unsigned int i = 0;
 	for (auto ptr : m_passBuilderOrder) {
@@ -245,7 +246,7 @@ void RenderGraph::CompileStructural() {
 		{
 			BT_ZONE_SCOPE("RenderGraph::CompileStructural::GatherExtensionPasses");
 			const auto gatherBegin = std::chrono::steady_clock::now();
-			ext->GatherStructuralPasses(*this, local);
+			ext->GatherStructuralPasses(m_graph, local);
 			const auto gatherMs = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - gatherBegin).count();
 			if (gatherMs >= 10.0) {
@@ -650,7 +651,7 @@ static bool RequirementsConflict(
 }
 
 
-void RenderGraph::RedeclarePass(PassAndResources& p, PassType type)
+void RenderGraph::Impl::RedeclarePass(PassAndResources& p, PassType type)
 {
 	BT_ZONE_SCOPE("RenderGraph::RedeclarePass");
 	if (!p.name.empty()) { BT_ZONE_TEXT(p.name.data(), p.name.size()); }
@@ -661,10 +662,10 @@ void RenderGraph::RedeclarePass(PassAndResources& p, PassType type)
 		// A module's pass declares again under the bindings it was first declared with.
 		const auto bindingScope = ApplyBindingScope(p.resources.moduleBindings.get());
 		// Enough of a built builder for pass code that queries ResourceProvider().
-		Builder b(this, p.name);
+		Builder b(&m_graph, p.name);
 		b.pass = pass;
 		b.built_ = true;
-		EnsureProviderRegistered(p.pass.get());
+		m_graph.EnsureProviderRegistered(p.pass.get());
 		{
 			BT_ZONE_SCOPE("RenderGraph::RedeclarePass::DeclareResourceUsages");
 			const ResolverCaptureScope captures;

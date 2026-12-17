@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -9,6 +10,15 @@
 #include "Resources/AliasingPlacement.h"
 
 namespace org {
+
+namespace diagnostics {
+// Diagnostics: while set, every other frame alias reservation starts 4 MB into a range that much larger, so a build made again with
+// the same passes places its resources over other bytes than the build it replaces.
+inline std::atomic<bool>& DiagnosticFrameAliasJitter() {
+    static std::atomic<bool> jitter{false};
+    return jitter;
+}
+} // namespace diagnostics
 
 class PixelBuffer;
 
@@ -29,7 +39,7 @@ struct AliasSpan {
  *
  * The application runs its frame as an ordered list of stages, one graph each. Each user of the arena reserves a range of
  * bytes for a span of those stages:
- * - a graph reserves one range per alias pool for its own transients (RenderGraph::SetFrameAliasRegion). Its planner packs
+ * - a graph reserves one range per alias pool for its own transients (RenderGraph::Impl::SetFrameAliasRegion). Its planner packs
  *   them inside the range, as it packs a pool.
  * - the host reserves a range for resources that several stages use (GraphHost::AddFrameTransients, ReserveTextures). Their
  *   placement never moves. Their span is derived from the graphs that use them and grows in place (Widen).

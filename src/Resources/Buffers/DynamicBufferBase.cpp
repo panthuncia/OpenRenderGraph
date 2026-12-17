@@ -19,7 +19,6 @@
 
 #include "Managers/Singletons/DeviceManager.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
-#include "Render/PublicationBindingBundle.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
 #include "Resources/ExternalBackingResource.h"
 #include "Render/Runtime/IUploadService.h"
@@ -256,6 +255,7 @@ void AsyncBufferBackingResizeState::Schedule(
                 request.byteSize,
                 token);
             result.backing = GpuBufferBacking::CreateUnique(
+                request.contentLifetime,
                 request.heapType,
                 request.byteSize,
                 request.resourceID,
@@ -423,6 +423,7 @@ void BufferBase::RequireBackingMutationAllowed(const char* operation, uint64_t n
 }
 
 BufferBase::BufferBase(
+    rhi::ContentLifetime lifetime,
     rhi::HeapType accessType,
     uint64_t bufferSize,
     bool unorderedAccess,
@@ -431,6 +432,7 @@ BufferBase::BufferBase(
     , m_bufferSize(bufferSize)
     , m_unorderedAccess(unorderedAccess)
 {
+    SetContentLifetime(lifetime);
     if (materialize && bufferSize > 0) {
         Materialize();
     }
@@ -492,7 +494,7 @@ bool BufferBase::TryGetBufferByteSize(uint64_t& outByteSize) const {
 }
 
 bool BufferBase::TryGetRHIResourceDesc(rhi::ResourceDesc& outDesc) const {
-	outDesc = rhi::helpers::ResourceDesc::Buffer(m_bufferSize, m_accessType);
+	outDesc = rhi::helpers::ResourceDesc::Buffer(GetContentLifetime(), m_bufferSize, m_accessType);
 	// Match how GpuBufferBacking creates the buffer. Every graph buffer is shared concurrently by all queue families.
 	outDesc.queueSharing = rhi::QueueSharing::Concurrent;
 	// Some dynamic-buffer implementations install a pre-created backing through SetBacking instead of
@@ -569,6 +571,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
 
     if (options && options->aliasPlacement.has_value()) {
         m_dataBuffer = GpuBufferBacking::CreateUnique(
+            RequiredContentLifetime(),
             m_accessType,
             m_bufferSize,
             GetGlobalResourceID(),
@@ -579,6 +582,7 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
     }
     else {
         m_dataBuffer = GpuBufferBacking::CreateUnique(
+            RequiredContentLifetime(),
             m_accessType,
             m_bufferSize,
             GetGlobalResourceID(),
@@ -586,7 +590,9 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
             nullptr,
             false,
             BackingResourceFlags(),
-            m_memoryGroup);
+            GetMemoryGroup(),
+            false,
+            m_ownMemory);
         if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(m_dataBuffer->m_bufferAllocation, *m_residencyPriority);
     }
 
@@ -596,148 +602,61 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
     ProbeVirtualShadowBufferStep(GetName(), "after descriptor refresh");
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    TakeBacking(GetGlobalResourceID(), m_dataBuffer->GetAPIResource().GetHandle());
     OnBackingMaterialized();
 }
 
-std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking() {
-    std::scoped_lock lock(m_materializationMutex);
+rhi::ContentLifetime BufferBase::RequiredContentLifetime() const {
+    const auto lifetime = GetContentLifetime();
+    if (lifetime == rhi::ContentLifetime::Unspecified)
+        throw std::invalid_argument("Buffer '" + GetName() + "' has no content lifetime (Resource::SetContentLifetime, or its factory)");
+    return lifetime;
+}
+
+std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compaction) {
+    // Only the description is read under the lock: whoever asks for the buffer's memory must not wait for an allocation. A backing
+    // that changed meanwhile has another generation, so this one is never taken.
+    std::unique_lock lock(m_materializationMutex);
     if (!m_dataBuffer || m_dataBuffer->GetAliasHeap()) return {};
-    auto backing = GpuBufferBacking::CreateUnique(
-        m_accessType,
-        m_bufferSize,
-        GetGlobalResourceID(),
-        m_unorderedAccess,
-        nullptr,
-        false,
-        BackingResourceFlags(),
-        m_memoryGroup);
-    if (m_residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *m_residencyPriority);
+    const auto lifetime = RequiredContentLifetime();
+    const auto accessType = m_accessType;
+    const auto size = m_bufferSize;
+    const auto unorderedAccess = m_unorderedAccess;
+    const auto flags = BackingResourceFlags();
+    const auto group = GetMemoryGroup();
+    const auto residencyPriority = m_residencyPriority;
+    const auto named = name;
+    const bool ownMemory = m_ownMemory;
+    lock.unlock();
+    auto backing = GpuBufferBacking::CreateUnique(lifetime, accessType, size, GetGlobalResourceID(), unorderedAccess, nullptr, false, flags,
+        group, compaction, ownMemory);
+    if (residencyPriority) DeviceManager::GetInstance().SetResidencyPriority(backing->m_bufferAllocation, *residencyPriority);
+    // Named here, so the switch has no name to set (Buffer::OnSetName).
+    if (!named.empty()) backing->SetName(named.c_str());
     return backing;
 }
 
-bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration, bool rewriteInPlace,
-    rhi::ResourceHandle previous) {
+bool BufferBase::AdoptRelocatedBacking(std::unique_ptr<GpuBufferBacking>& next, uint64_t fromGeneration) {
     // The swap is a backing change that concurrent captures must not see half done. The backing lock below orders it
     // against them, and the scope tells the buffer checks that it is allowed here.
     ScopedBackingMutation mutation;
     std::scoped_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
+    if (!next || !m_dataBuffer || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
         return false;
-    if (next && next->GetSize() != m_dataBuffer->GetSize()) return false;
-    // A buffer view ref pair is rewritten in place for the new buffer. Shaders may read it while frames are in flight, so the
-    // buffer moves only when the GPU is idle.
+    if (next->GetSize() != m_dataBuffer->GetSize()) return false;
+    // A pair stays with the memory it was made for, so a buffer that has one needs one of its own for the new memory. Made here,
+    // because the old one may be younger than the move's preparation.
     auto device = DeviceManager::GetInstance().GetDevice();
-    if (next) previous = m_dataBuffer->GetAPIResource().GetHandle();
-    const bool hasViewRef = previous.valid() && device.HasBufferViewRef(previous);
-    if (hasViewRef && !rewriteInPlace) return false;
-    if (!rewriteInPlace) RotateDescriptorSlotsForPublication();
-    if (next) std::swap(m_dataBuffer, next);
+    if (device.HasBufferViewRef(m_dataBuffer->GetAPIResource().GetHandle()) && !device.GetBufferViewRef({next->GetAPIResource().GetHandle(), 0}))
+        return false;
+    RotateDescriptorSlotsForPublication();
+    std::swap(m_dataBuffer, next);
     RefreshDescriptorContents();
-    if (hasViewRef) {
-        const auto current = m_dataBuffer->GetAPIResource().GetHandle();
-        if (const auto result = device.RetargetBufferViewRef(previous, current); !rhi::IsOk(result))
-            spdlog::error("BufferBase: '{}' moved, and its buffer view ref could not follow ({}). Refs handed out read the old buffer",
-                GetName(), rhi::ResultName(result));
-    }
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
-    if (next) OnBackingMaterialized();
-    return true;
-}
-
-namespace {
-class PreparedBufferBacking final : public PreparedPlacedBacking {
-public:
-    SymbolicTracker* StateTracker() override { return backing ? backing->GetStateTracker() : nullptr; }
-    std::unique_ptr<GpuBufferBacking> backing;
-    std::shared_ptr<PreparedDescriptorSlots> slots;
-    std::shared_ptr<const BackingAllocationSnapshot> allocation;
-};
-}
-
-std::shared_ptr<PreparedPlacedBacking> BufferBase::PreparePlacedBacking(std::shared_ptr<const AliasHeapGeneration> heap, uint64_t offset,
-    uint64_t poolID, std::string* why) {
-    const auto refuse = [&](const char* reason) -> std::shared_ptr<PreparedPlacedBacking> {
-        if (why) *why = reason;
-        return {};
-    };
-    if (!heap) return refuse("no heap");
-    uint64_t fromGeneration = 0;
-    {
-        std::scoped_lock lock(m_materializationMutex);
-        if (!m_dataBuffer) return refuse("no backing of its own");
-        if (GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) return refuse("an API representation is attached");
-        const auto current = m_dataBuffer->GetAPIResource().GetHandle();
-        if (current.valid() && DeviceManager::GetInstance().GetDevice().HasBufferViewRef(current)) return refuse("it has a buffer view ref pair");
-        fromGeneration = m_backingGeneration;
-    }
-    auto prepared = std::make_shared<PreparedBufferBacking>();
-    prepared->resourceID = GetGlobalResourceID();
-    prepared->fromGeneration = fromGeneration;
-    prepared->heap = heap;
-    prepared->offset = offset;
-    prepared->poolID = poolID;
-    prepared->backing = GpuBufferBacking::CreateUnique(m_accessType, m_bufferSize, GetGlobalResourceID(), BufferAliasPlacement{heap, offset, poolID},
-        m_unorderedAccess, nullptr, BackingResourceFlags());
-    auto native = prepared->backing->GetAPIResource();
-    rhi::ResourceDesc description{};
-    const bool hasDescription = TryGetRHIResourceDesc(description);
-    prepared->slots = PreparedDescriptorSlots::Create(native, hasDescription ? &description : nullptr, nullptr);
-    if (m_descriptorRequirements.has_value()) {
-        // As EnsureVirtualDescriptorSlotsAllocated and RefreshDescriptorContents do for the resource itself.
-        DescriptorHeapManager::ViewRequirements req{};
-        DescriptorHeapManager::ViewRequirements::BufferViews views{};
-        views.createCBV = m_descriptorRequirements->createCBV;
-        views.createSRV = m_descriptorRequirements->createSRV;
-        views.createUAV = m_descriptorRequirements->createUAV;
-        views.createNonShaderVisibleUAV = m_descriptorRequirements->createNonShaderVisibleUAV;
-        views.cbvDesc = m_descriptorRequirements->cbvDesc;
-        views.srvDesc = m_descriptorRequirements->srvDesc;
-        views.uavDesc = m_descriptorRequirements->uavDesc;
-        views.uavCounterOffset = m_descriptorRequirements->uavCounterOffset;
-        req.views = views;
-        auto& rm = DescriptorHeapManager::GetInstance();
-        rm.ReserveDescriptorSlots(*prepared->slots, req);
-        rm.UpdateDescriptorContents(*prepared->slots, native, req);
-    }
-    BackingAllocationSnapshot allocation{
-        GetGlobalResourceID(), fromGeneration + 1, native, prepared->backing->CaptureAllocationLease(), m_bufferSize};
-    allocation.aliasHeap = prepared->backing->GetAliasHeap();
-    allocation.aliasPoolID = prepared->backing->GetAliasPoolID();
-    allocation.aliasOffset = prepared->backing->GetAliasOffset();
-    allocation.aliasSize = prepared->backing->GetAliasSize();
-    if (!allocation) return refuse("the new backing has no allocation lease");
-    prepared->allocation = std::make_shared<const BackingAllocationSnapshot>(std::move(allocation));
-    prepared->snapshot = PublicationBindingBundle::CapturePrepared(*this, prepared->allocation, *prepared->slots);
-    if (!prepared->snapshot) return refuse("the new backing could not be captured");
-    return prepared;
-}
-
-bool BufferBase::AdoptPreparedBacking(PreparedPlacedBacking& base) {
-    auto* prepared = dynamic_cast<PreparedBufferBacking*>(&base);
-    if (!prepared || !prepared->backing || prepared->adopted.load(std::memory_order_acquire)) return false;
-    ClearAPIRepresentations();
-    ScopedBackingMutation mutation;
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_backingGeneration != prepared->fromGeneration) return false;
-    // As Dematerialize then Materialize.
-    TakeDescriptorSlotsFrom(*prepared->slots);
-    m_dataBuffer = std::move(prepared->backing);
-    ApplyRelocationClass(GetGlobalResourceID());
-    ++m_backingGeneration;
-    SeedPublishedAllocation(prepared->allocation, m_backingGeneration);
+    MoveBackingVersion(fromGeneration);
     OnBackingMaterialized();
-    prepared->adopted.store(true, std::memory_order_release);
     return true;
-}
-
-rhi::Result BufferBase::MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out) {
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_dataBuffer->GetAliasHeap() || m_dataBuffer->GetAllocation() != &source
-        || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
-        return rhi::Result::InvalidCall;
-    return m_dataBuffer->CreateResourceAt(destination, GetName().empty() ? nullptr : GetName().c_str(), out);
 }
 
 rhi::ma::Allocation* BufferBase::RelocationAllocation() noexcept {
@@ -773,7 +692,7 @@ void BufferBase::Dematerialize() {
 	RotateDescriptorSlotsForPublication();
     m_dataBuffer.reset();
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    LeaveBacking();
 }
 
 void BufferBase::SetDescriptorRequirements(const DescriptorRequirements& requirements) {
@@ -931,13 +850,16 @@ void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t 
     RefreshDescriptorContents();
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    LeaveBacking();
     if (m_dataBuffer) {
+        TakeBacking(GetGlobalResourceID(), m_dataBuffer->GetAPIResource().GetHandle());
         OnBackingMaterialized();
     }
 }
 
 void BufferBase::CreateAndSetBacking(rhi::HeapType accessType, uint64_t bufferSize, bool unorderedAccess) {
     auto newBacking = GpuBufferBacking::CreateUnique(
+        RequiredContentLifetime(),
         accessType,
         bufferSize,
         GetGlobalResourceID(),
@@ -945,7 +867,7 @@ void BufferBase::CreateAndSetBacking(rhi::HeapType accessType, uint64_t bufferSi
         nullptr,
         false,
         BackingResourceFlags(),
-        m_memoryGroup);
+        GetMemoryGroup());
     SetBacking(std::move(newBacking), bufferSize);
 }
 

@@ -89,10 +89,16 @@ inline bool CheckStates(const Schedule& graph) {
     if (!graph.structure || !graph.states.complete) return false;
     const auto& structure = *graph.structure;
     if (structure.resourceShapes.size() != structure.resourceIDs.size()) return false;
+    // `state` is what the cell's uses since its last step need, and `planned` what that step brings. They differ only where reads
+    // share a step, which then brings what all of them need.
     struct Cell {
-        CompileResourceState state;
+        CompileResourceState state, planned;
         uint32_t pass = UINT32_MAX, batch = UINT32_MAX;
         bool terminal = false;
+    };
+    const auto covers = [](const CompileResourceState& planned, const CompileResourceState& needed) {
+        return planned == needed || (!planned.write && !needed.write && planned.layout == needed.layout
+            && !(needed.access & ~planned.access) && !(needed.sync & ~planned.sync));
     };
     std::vector<std::vector<Cell>> cells;
     for (const auto shape : structure.resourceShapes) {
@@ -122,8 +128,8 @@ inline bool CheckStates(const Schedule& graph) {
                 if (step.pass != passIndex || step.batch != batch) continue;
                 if (!visit(step.resource, step.range, [&](Cell& cell) {
                     if (cell.pass != step.previousPass || cell.batch != step.previousBatch
-                        || cell.state != step.before || cell.pass == passIndex) return false;
-                    cell = {step.after,passIndex,batch,false};
+                        || !covers(step.before,cell.state) || !covers(cell.planned,step.before) || cell.pass == passIndex) return false;
+                    cell = {{0,step.after.layout,0,step.after.write},step.after,passIndex,batch,false};
                     return true;
                 })) return false;
                 consumed[i] = true;
@@ -131,14 +137,20 @@ inline bool CheckStates(const Schedule& graph) {
             const auto& pass = structure.passes[passIndex];
             for (const auto& use : pass.entryStates) {
                 if (!visit(use.resource,use.range,[&](Cell& cell) {
-                    return cell.pass == passIndex && cell.batch == batch
-                        && cell.state == normalized(use.resource,use.state);
+                    const auto state = normalized(use.resource,use.state);
+                    if (cell.pass == UINT32_MAX || !covers(cell.planned,state)) return false;
+                    if (cell.pass != passIndex && graph.batches[cell.batch].queue != graph.batches[batch].queue) return false;
+                    cell.state.access |= state.access;
+                    cell.state.sync |= state.sync;
+                    cell.pass = passIndex;
+                    cell.batch = batch;
+                    return true;
                 })) return false;
             }
             for (const auto& use : pass.exitStates) {
                 if (!visit(use.resource,use.range,[&](Cell& cell) {
                     if (cell.pass != passIndex || cell.batch != batch) return false;
-                    cell.state = normalized(use.resource,use.state);
+                    cell.state = cell.planned = normalized(use.resource,use.state);
                     return true;
                 })) return false;
             }
@@ -147,7 +159,7 @@ inline bool CheckStates(const Schedule& graph) {
     if (std::find(consumed.begin(),consumed.end(),false) != consumed.end()) return false;
     for (const auto& final : graph.states.finalStates) {
         if (!visit(final.resource,final.range,[&](Cell& cell) {
-            if (cell.terminal || cell.batch != final.batch || cell.state != final.state) return false;
+            if (cell.terminal || cell.batch != final.batch || !covers(final.state,cell.state) || !covers(cell.planned,final.state)) return false;
             cell.terminal = true;
             return true;
         })) return false;

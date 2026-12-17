@@ -1,4 +1,6 @@
-#include "OpenRenderGraph/GraphHost.h"
+#include "GraphHostImpl.h"
+
+#include <rhi_interop_vulkan.h>
 
 #include <BasicTelemetry/Tracy.h>
 #include <spdlog/spdlog.h>
@@ -10,6 +12,7 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <format>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -20,12 +23,16 @@
 #include "Resources/Buffers/DynamicBufferBase.h"
 #include "Render/FrameArena.h"
 #include "Render/LatchBlock.h"
+#include "Render/RunGate.h"
 #include "Render/MemoryIntrospectionBackend.h"
 #include "Render/PassExecutionContext.h"
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/RenderGraph/PersistentAliasArena.h"
+#include "Render/Runtime/Deleter.h"
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
+#include "SubmitHold.h"
 #include "Render/Runtime/RuntimeDevice.h"
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "Resources/VersionedResource.h"
@@ -35,14 +42,18 @@
 #include "FramePlacement.h"
 #include "OpenRenderGraph/ExternalClient.h"
 #include "Resources/PixelBuffer.h"
-#include "Resources/Defragmenter.h"
+#include "Resources/BlockReport.h"
+#include "Resources/Mover.h"
+#include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
 #include "../Render/RenderGraph/AliasPacking.h"
+#include "../Render/RenderGraph/PlacementUseCheck.h"
+#include "../Render/RenderGraph/RenderGraphPersistentState.h"
 
 #include <unordered_map>
 
-// Owner-thread checks (GraphHost::CheckOwner). On by default in builds without NDEBUG. Define ORG_THREAD_CHECKS as 0 or 1 to choose.
+// Owner-thread checks (GraphHost::Impl::CheckOwner). On by default in builds without NDEBUG. Define ORG_THREAD_CHECKS as 0 or 1 to choose.
 #ifndef ORG_THREAD_CHECKS
 #ifdef NDEBUG
 #define ORG_THREAD_CHECKS 0
@@ -52,26 +63,6 @@
 #endif
 
 namespace org {
-
-namespace detail {
-// The frame placement view a graph's alias plans read: a staged set's (GraphHost::PlaceEpochGraphs) until the set attaches or the
-// staging closes, then the host's. The flag keeps the attached graphs' per-preparation probe lock-free.
-struct PlacementLink {
-	std::mutex mutex;
-	std::shared_ptr<FramePlacement::Staging> staging;
-	std::atomic<bool> staged{false};
-	std::shared_ptr<FramePlacement::Staging> Get() {
-		if (!staged.load(std::memory_order_acquire)) return nullptr;
-		std::lock_guard lock(mutex);
-		return staging && !staging->Closed() ? staging : nullptr;
-	}
-	void Set(std::shared_ptr<FramePlacement::Staging> value) {
-		std::lock_guard lock(mutex);
-		staging = std::move(value);
-		staged.store(static_cast<bool>(staging), std::memory_order_release);
-	}
-};
-}  // namespace detail
 
 namespace {
 
@@ -95,6 +86,45 @@ bool PointsReached(const TimelinePoints& points) {
 	for (const auto& [timeline, value] : points)
 		if (timeline && *timeline && (*timeline)->GetCompletedValue() < value) return false;
 	return true;
+}
+
+// ORG_LATCH_WRITE_CHECK: each lease index's last submitted points, which LatchBlock's probe compares with the timelines' completed
+// values before a host write into the lease's stable regions. Kept apart from RunLease::points, which retirement clears.
+struct LatchProbeTable {
+	std::mutex mutex;
+	std::vector<std::pair<TimelinePoints, uint64_t>> leases;  // by lease index: the points and the submission number
+};
+LatchProbeTable& LatchProbe() {
+	static LatchProbeTable table;
+	return table;
+}
+void NoteLatchPoints(uint32_t index, const TimelinePoints& points, uint64_t submission) {
+	if (!LatchBlock::WriteCheckEnabled()) return;
+	auto& table = LatchProbe();
+	std::scoped_lock lock(table.mutex);
+	if (table.leases.size() <= index) table.leases.resize(size_t{index} + 1);
+	table.leases[index] = {points, submission};
+}
+bool LatchPointsReached(uint32_t lease, std::string& detail) {
+	TimelinePoints points;
+	uint64_t submission = 0;
+	{
+		auto& table = LatchProbe();
+		std::scoped_lock lock(table.mutex);
+		if (lease >= table.leases.size()) return true;
+		points = table.leases[lease].first;
+		submission = table.leases[lease].second;
+	}
+	bool reached = true;
+	for (const auto& [timeline, value] : points) {
+		if (!timeline || !*timeline) continue;
+		const uint64_t completed = (*timeline)->GetCompletedValue();
+		if (completed == UINT64_MAX || completed >= value) continue;
+		reached = false;
+		detail += std::format("{}timeline {} completed {} < {}", detail.empty() ? "" : "; ", static_cast<const void*>(timeline.get()), completed, value);
+	}
+	if (!reached) detail += std::format(" (submission #{})", submission);
+	return reached;
 }
 
 // Completed values read once per timeline, for a pass over many leases: each read is a driver call.
@@ -121,7 +151,7 @@ struct CompletedValues {
 } // namespace
 
 // One run's lease (RunRef): what the run holds beyond its recording, until its GPU work is done.
-struct GraphHost::RunLease {
+struct GraphHost::Impl::RunLease {
 	enum class State : uint8_t {
 		Free,       // retired: on the free list, or a published copy's lease waiting for its next run
 		Open,       // opened for a run that is not submitted yet (a ticket prepared, an execution running)
@@ -154,21 +184,23 @@ struct GraphHost::RunLease {
 
 // Defined before the constructor: a throwing constructor destroys m_async, and clang instantiates
 // ~unique_ptr<Async> there.
-struct GraphHost::Async {
-	using Ticket = RenderGraph::PersistentTicket;
+struct GraphHost::Impl::Async {
+	using Ticket = RenderGraph::Impl::PersistentTicket;
 	struct Message {
 		// Detach: the host's thread lets go of instances (their epochs' tickets abandoned, their recording requests dropped), says
-		// so (detached) and holds still until the owner thread has built them (holding). Attach: the instances, built again, are the
-		// host's thread's once more, at new build generations.
-		enum class Kind : uint8_t { Submitted, Discard, Detach, Attach, Stop } kind = Kind::Stop;
+		// so (detached) and holds still until the owner thread has built them (holding). The instances built again are the host's
+		// thread's once more as soon as the hold ends (attachAtRelease). Release: retired graphs whose work is done
+		// (ReleaseRetiredGraphs). The host's thread gives back their alias placements and hands them to the runtime's deleter thread.
+		enum class Kind : uint8_t { Submitted, Discard, Detach, Release, Stop } kind = Kind::Stop;
 		std::shared_ptr<Ticket> ticket;
-		RenderGraph::PersistentTicketSubmission submission;
+		RenderGraph::Impl::PersistentTicketSubmission submission;
 		uint32_t epochIndex = 0;
-		std::vector<std::pair<size_t, uint64_t>> instances;  // Detach, Attach: the instances (and Attach: their new build generations)
+		std::vector<std::pair<size_t, uint64_t>> instances;  // Detach: the instances
 		uint64_t hold = 0;  // Detach: the hold it starts, which lasts until released reaches it
 		bool reprepare = false;  // Discard: the epoch's replacement ticket is prepared into the same run lease
 		std::shared_ptr<void> keepAlive;          // the uploads' staging, until the run completes
 		std::shared_ptr<void> retired;            // Submitted: GPU objects that retired at this submission, destroyed on the host's thread
+		std::vector<std::unique_ptr<RenderGraph>> graphs;  // Release: the retired graphs
 		std::shared_ptr<const void> resourceOwner;
 		std::pair<uint32_t, uint64_t> uploadSignal{UINT32_MAX, 0};
 		uint64_t number = 0;  // Submitted: its number (SubmissionsMade)
@@ -194,9 +226,14 @@ struct GraphHost::Async {
 	std::atomic<bool> anyCopiesBusy{false};
 	std::vector<uint8_t> copiesBusyLogged;
 	std::atomic<uint64_t> copiesBusy{0}, copyWaits{0};
+	// Host thread, per epoch index: its last preparation was put off because its copy's last run was still on the GPU
+	// (TakeCopyLease). The thread does not wait for it: the other epochs' tickets go on, and a completion wakes it to try again.
+	std::vector<uint8_t> copyDeferred;
 	// Per epoch index: the published copy its next ticket takes (GraphHost::SetEpochCopy), or RunRef::kNoCopy to take any. The
 	// submitting thread writes it, the host's thread reads it when it prepares the epoch's ticket.
 	std::unique_ptr<std::atomic<uint32_t>[]> pinnedCopy;
+	// Submitting thread, per epoch index: the copy its last pinned submission took, or RunRef::kNoCopy.
+	std::vector<uint32_t> lastPinned;
 	// Recording requests taken from the host's queue (RecordingQueue), by the host's thread, in posting order.
 	struct RecordingRequest {
 		uint32_t epochIndex = 0;
@@ -211,7 +248,7 @@ struct GraphHost::Async {
 	// Host thread, per epoch index: the revision recordings made (admitted by each ticket while their callers hold them), and the
 	// ticket prepared and not yet submitted or discarded, which a recording finished meanwhile is added to before its callback.
 	std::vector<std::vector<std::weak_ptr<const GraphHost::EpochRecording>>> liveRecordings;
-	std::vector<std::shared_ptr<RenderGraph::PersistentTicket>> outstanding;
+	std::vector<std::shared_ptr<RenderGraph::Impl::PersistentTicket>> outstanding;
 	std::atomic<uint64_t> revisionCopiesRecorded{0}, revisionRecordings{0};
 	// Per epoch index: its staged graph (GraphHost::StageEpochGraph) and the generation it takes at its attach (0: none), and the
 	// recordings made on it, which become liveRecordings at the attach. Written by the owner thread while this thread holds still.
@@ -227,7 +264,6 @@ struct GraphHost::Async {
 	struct LiveCopy {
 		std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 		uint64_t generation = 0;
-		uint64_t version = 0;  // the backing version it was recorded under (NoteNewVersions)
 	};
 	std::vector<std::vector<LiveCopy>> liveKept;
 	std::atomic<uint64_t> liveReused{0}, liveKeptCount{0}, liveUnkeepable{0}, liveSpilled{0};
@@ -286,6 +322,10 @@ struct GraphHost::Async {
 	std::vector<uint32_t> inHand, mostAhead, runsThisFrame, runsLastFrame;
 	std::vector<uint64_t> lastSeal;
 	uint32_t nextAhead = 0;  // host thread: the epoch index whose turn it is to prepare a ticket ahead
+	// Host thread (DropSuperseded): the serials of moves and of adoptions, added, and the seal count at its last pass, and whether that
+	// left something for a later one.
+	uint64_t supersededAt = 0, supersededSeal = 0;
+	bool supersededLeft = false;
 	// How many tickets the epoch keeps in hand: as many as it ran last frame (or this frame, when more), at most mostAhead. A
 	// revision-driven epoch keeps one.
 	uint32_t Depth(uint32_t index) const {
@@ -319,7 +359,12 @@ struct GraphHost::Async {
 	std::atomic<uint64_t> detached{0};
 	std::atomic<uint64_t> released{0};
 	uint64_t holds = 0;  // render thread: the last hold begun
+	// The instances a hold built again, with their new build generations. The owner thread writes them while the host's thread
+	// holds still. The host's thread takes them back the moment the hold ends, before it reads anything else, so a recording
+	// request it takes after the hold sees the new generation. A request for the staged graph is never dropped by its own attach.
+	std::vector<std::pair<size_t, uint64_t>> attachAtRelease;
 	bool holding = false;  // render thread: inside a hold
+	double holdDrainMs = 0.0, holdWaitMs = 0.0;  // render thread: the last hold's drain of the submission thread and wait for this thread
 	std::atomic<bool> failed{false};
 	std::string error;  // written before failed is set
 	// Per epoch index: its preparation failed (FailAsyncEpoch). Set by the host's thread. Cleared by the owner thread when a build of
@@ -328,9 +373,6 @@ struct GraphHost::Async {
 	std::unique_ptr<std::atomic<bool>[]> epochFailed;
 	std::vector<std::string> epochErrors;
 	std::thread thread;
-	// Advanced by NoteNewVersions. A ticket prepared under an older value may hold a version that is not the newest: it is not
-	// current (Current).
-	std::atomic<uint64_t> backingVersion{0};
 
 	// Host thread only.
 	// The worker stops on the first completion exception. Preserve the one
@@ -394,10 +436,11 @@ struct GraphHost::Async {
 		Preparation(const Preparation&) = delete;
 		Preparation& operator=(const Preparation&) = delete;
 	};
-	// Every pass it prepared would prepare the same invocation, and no version was published since.
-	bool Current(const Ticket& ticket) const {
-		return RenderGraph::PersistentTicketCurrent(ticket)
-			&& RenderGraph::PersistentTicketHostTag(ticket) == backingVersion.load(std::memory_order_acquire);
+	// Every pass it prepared would prepare the same invocation, every backing it bound may be submitted, and every versioned slot still
+	// has the version it bound.
+	static bool Current(const Ticket& ticket) {
+		return RenderGraph::Impl::PersistentTicketCurrent(ticket) && RenderGraph::Impl::PersistentTicketEligible(ticket)
+			&& RenderGraph::Impl::PersistentTicketVersionsCurrent(ticket);
 	}
 	void ThrowIfFailed() const {
 		if (failed.load(std::memory_order_acquire)) throw std::runtime_error("Async epochs failed: " + error);
@@ -426,11 +469,11 @@ struct GraphHost::Async {
 
 // What CommitTicket hands to FinishTicket: the ticket, checked current after the caller's commit, and the values of the
 // render thread's state that the rest of the submission needs.
-struct GraphHost::TicketCommit {
+struct GraphHost::Impl::TicketCommit {
 	uint32_t index = 0;  // the epoch's index in the async state
-	std::shared_ptr<RenderGraph::PersistentTicket> ticket;
+	std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket;
 	RunRef run{};
-	bool external = false;  // an external epoch's ticket (RenderGraph::IsExternalPersistentEpoch)
+	bool external = false;  // an external epoch's ticket (RenderGraph::Impl::IsExternalPersistentEpoch)
 	// What retired at the commit (the runtime's deletion queues, external runs' releases), destroyed on the host's thread once
 	// the submission completes.
 	std::shared_ptr<void> retired;
@@ -438,27 +481,30 @@ struct GraphHost::TicketCommit {
 	uint64_t number = 0;     // the submission's number (SubmissionsMade)
 	uint64_t seal = 0;       // the seals before it (Seals)
 	uint64_t frameWait = 0;  // what its batches wait for (SetFrameWaitValue), as it was at the commit
-	// The uploads the commit queued, taken from the upload service at its end (RenderGraph::TakePendingUploads). Uploads the render
+	// The uploads the commit queued, taken from the upload service at its end (RenderGraph::Impl::TakePendingUploads). Uploads the render
 	// thread queues later belong to later tickets, so a ticket finished on the submission thread records only its own.
-	RenderGraph::TakenUploads uploads;
+	RenderGraph::Impl::TakenUploads uploads;
 	// Open from the commit until FinishTicket publishes the ticket's queue values. Meanwhile the frontier misses the ticket's work,
 	// so deferred deletions, descriptor releases and freed pinned regions made on the render thread wait for a settled frontier
 	// (Runtime::AssignmentScope).
 	std::unique_ptr<Runtime::AssignmentScope> assigned;
+	// An external ticket's: the execution FinishTicket adds its segments to, handed out at the commit (TakeExternalExecution).
+	std::shared_ptr<ExternalEpochExecution> execution;
+	std::shared_ptr<void> context;  // SetSubmissionContext's, as it was at the commit
 };
 
 // FinishTicket's completion messages, held until the group's last submission is on its queue (FinishTicket's posts).
-struct GraphHost::DeferredPosts {
+struct GraphHost::Impl::DeferredPosts {
 	std::vector<Async::Message> messages;
 };
 
 // A synchronous execution handed to the submission thread (Desc::executeOnSubmissionThread): what ExecuteFrame took on the
 // owner thread, for the thread to finish.
-struct GraphHost::ExecutionEntry {
+struct GraphHost::Impl::ExecutionEntry {
 	size_t index = 0;  // the epoch's instance
 	uint32_t epoch = 0;
 	RenderGraph* graph = nullptr;  // kept alive by its retirement, which waits for this entry (InstallGraph)
-	std::shared_ptr<RenderGraph::PersistentExecution> execution;
+	std::shared_ptr<RenderGraph::Impl::PersistentExecution> execution;
 	PassExecutionContext context{};
 	std::shared_ptr<const void> ownedHostData;  // keeps context.hostData alive when it is owned
 	RunLease* lease = nullptr;
@@ -473,7 +519,7 @@ struct GraphHost::ExecutionEntry {
 
 // The submission thread's queue (Desc::submissionThread). The render thread pushes an entry after each commit. The thread
 // finishes the entries in order.
-struct GraphHost::SubmitQueue {
+struct GraphHost::Impl::SubmitQueue {
 	struct Entry {
 		enum class Kind : uint8_t { Ticket, Closure, Marker, Execution, Stop } kind = Kind::Stop;
 		Async* async = nullptr;  // a ticket's async state
@@ -481,12 +527,15 @@ struct GraphHost::SubmitQueue {
 		std::unique_ptr<ExecutionEntry> execution;  // Kind::Execution
 		std::function<void()> closure;
 		std::shared_ptr<GpuPoint::Pending> marker;  // SubmittedPoint's pending part, filled in when the thread gets here
+		uint64_t queues = 0;                        // a ticket's: the queues it submits to, one bit each (SubmitHold)
+		// Part of a group of tickets. A marker is too: whoever waits for its point waits for the tickets before it anyway.
+		bool Groups() const noexcept { return kind == Kind::Ticket || kind == Kind::Marker; }
 	};
 	// The most entries queued at once. A full queue makes the render thread wait for room (backpressure), so the render thread
 	// never runs further ahead of the queue than this.
 	static constexpr size_t kCapacity = 64;
-	// The most tickets the thread finishes as one group (RunSubmitThread).
-	static constexpr size_t kMostGrouped = 16;
+	// The most entries the thread finishes as one group (RunSubmitThread).
+	static constexpr size_t kMostGrouped = 32;
 	std::mutex mutex;
 	std::condition_variable work;      // the thread waits here for entries
 	std::condition_variable progress;  // a full push waits here for room, a drain for the thread to pass its entries
@@ -501,6 +550,50 @@ struct GraphHost::SubmitQueue {
 	std::thread::id holder;
 	uint32_t holdDepth = 0;
 	std::vector<Entry> held;
+	// Desc::holdTicketSubmissions. While the thread keeps a group open it sleeps on holdWake, not on `work`. Under the mutex:
+	// - keeping: it does, with a group of keptEntries entries that submits to keptQueues,
+	// - waiters: threads that wait for something the thread's progress gives them. It keeps no group open meanwhile.
+	std::unique_ptr<rhi::CompletionWait> holdWake;
+	bool keeping = false;
+	uint64_t keptQueues = 0;
+	size_t keptEntries = 0;
+	uint32_t waiters = 0;
+	// Whether what is queued now ends the open group. Under the mutex.
+	bool EndsHold() const noexcept {
+		if (!keeping) return false;
+		if (waiters || keptEntries + entries.size() >= kMostGrouped) return true;
+		return std::ranges::any_of(entries, [&](const Entry& entry) { return !entry.Groups() || (entry.queues & ~keptQueues); });
+	}
+	// After a push, without the mutex: wakes the thread. a_keeping, a_ends: `keeping` and EndsHold as read under it. A ticket that
+	// only joins the open group wakes nobody.
+	void Wake(bool a_keeping, bool a_ends) noexcept {
+		if (!a_keeping) work.notify_one();
+		else if (a_ends) (void)holdWake->Notify();
+	}
+	// For as long as it lives, the thread keeps no group open: the caller waits for something it does.
+	struct Waiting {
+		SubmitQueue* queue;
+		explicit Waiting(SubmitQueue* a_queue) : queue(a_queue && a_queue->holdWake ? a_queue : nullptr) {
+			if (!queue) return;
+			bool wake = false;
+			{
+				std::scoped_lock lock(queue->mutex);
+				++queue->waiters;
+				wake = queue->keeping;
+			}
+			if (wake) (void)queue->holdWake->Notify();
+		}
+		~Waiting() {
+			if (!queue) return;
+			std::scoped_lock lock(queue->mutex);
+			--queue->waiters;
+		}
+		Waiting(const Waiting&) = delete;
+		Waiting& operator=(const Waiting&) = delete;
+	};
+	// Submission thread: adds the tickets and markers queued behind the group's first. Keeps the group open for more while `hold`
+	// lets it. Returns how long it slept.
+	std::chrono::steady_clock::duration Collect(const SubmitHold& hold, std::span<const SharedQueueTimeline> timelines, std::vector<Entry>& group);
 	// Statistics, under the mutex.
 	GraphHost::SubmitThreadStats stats;
 	std::map<std::string, std::pair<uint64_t, double>> drains;  // by caller
@@ -510,7 +603,7 @@ struct GraphHost::SubmitQueue {
 // The graphs' external clients' router (Desc::executeOnSubmissionThread, O-M7-3). A submission made off the thread while the
 // thread still has entries queued, or while the calling thread holds entries back, goes behind them. Otherwise it is made on
 // the calling thread: what the thread was given has reached the queues, so the submission follows it there too.
-struct GraphHost::ExternalRouter final : ExternalSubmitRouter {
+struct GraphHost::Impl::ExternalRouter final : ExternalSubmitRouter {
 	explicit ExternalRouter(SubmitQueue* a_queue) : queue(a_queue) {}
 	bool MustQueue() const override {
 		std::scoped_lock lock(mutex);
@@ -540,9 +633,52 @@ struct GraphHost::ExternalRouter final : ExternalSubmitRouter {
 	SubmitQueue* queue = nullptr;
 };
 
+std::chrono::steady_clock::duration GraphHost::Impl::SubmitQueue::Collect(const SubmitHold& hold, std::span<const SharedQueueTimeline> timelines,
+	std::vector<Entry>& group) {
+	std::chrono::steady_clock::duration asleep{};
+	uint64_t queues = group.front().queues;
+	bool kept = false;
+	std::unique_lock lock(mutex);
+	for (;;) {
+		bool took = false;
+		while (!entries.empty() && entries.front().Groups() && group.size() < kMostGrouped) {
+			queues |= entries.front().queues;
+			group.push_back(std::move(entries.front()));
+			entries.pop_front();
+			took = true;
+		}
+		if (took) progress.notify_all();
+		if (!holdWake || !entries.empty() || waiters || group.size() >= kMostGrouped || failed.load(std::memory_order_acquire)) return asleep;
+		if (!hold.HasWorkAhead(queues, [&](size_t index) { return (*timelines[index].fence)->GetCompletedValue(); })) {
+			if (kept) ++stats.holdsCaughtUp;
+			return asleep;
+		}
+		if (!std::exchange(kept, true)) ++stats.holds;
+		std::array<rhi::TimelinePoint, SubmitHold::kMostQueues> points{};
+		uint32_t count = 0;
+		for (size_t index = 0; index < timelines.size() && index < points.size(); ++index)
+			if (queues >> index & 1) points[count++] = {(*timelines[index].fence)->GetHandle(), hold.Until(index)};
+		keeping = true;
+		keptQueues = queues;
+		keptEntries = group.size();
+		const auto seen = holdWake->WakeVersion();
+		lock.unlock();
+		const auto start = std::chrono::steady_clock::now();
+		rhi::Result waited;
+		{
+			BT_ZONE_SCOPE("ORG.Host.KeepSubmitGroup");
+			waited = holdWake->Wait({points.data(), count}, seen);
+		}
+		asleep += std::chrono::steady_clock::now() - start;
+		lock.lock();
+		keeping = false;
+		if (waited != rhi::Result::Ok) return asleep;
+	}
+}
+
 // The host's recording requests (RequestEpochRecording): any thread pushes onto a Treiber stack, the host's thread takes it whole
 // and reverses it into posting order. It and the wake live as long as the host, so a request never meets a build's teardown.
-struct GraphHost::RecordingQueue {
+struct GraphHost::Impl::RecordingQueue {
 	struct Request {
 		uint32_t epoch = 0;
 		std::shared_ptr<const IHostExecutionData> hostData;
@@ -576,70 +712,167 @@ struct GraphHost::RecordingQueue {
 	}
 };
 
-GraphHost::GraphHost(Desc desc)
-	: m_desc(std::move(desc)), m_recordingQueue(std::make_unique<RecordingQueue>()) {
-	if (!m_desc.runtime) throw std::invalid_argument("GraphHost requires a runtime");
-	m_device = m_desc.runtime->Device();
-	m_leaseTable = std::make_unique<std::atomic<RunLease*>[]>(Runtime::kMaxSlots);
-	// A graph per epoch, in the frame's order; one of every pass without epochs.
-	if (m_desc.epochOrder.empty()) m_instances.emplace_back();
-	for (const auto epoch : m_desc.epochOrder) {
-		if (epoch == persistent::AllEpochs) throw std::invalid_argument("GraphHost: an epoch order names AllEpochs");
-		if (std::ranges::any_of(m_instances, [&](const Instance& other) { return other.epoch == epoch; }))
-			throw std::invalid_argument("GraphHost: an epoch order names an epoch twice");
-		m_instances.emplace_back().epoch = epoch;
+GraphHost::Impl::Impl(GraphHost& host, Desc desc)
+	: m_host(host), m_desc(std::move(desc)), m_recordingQueue(std::make_unique<RecordingQueue>()) {}
+
+GraphHost::Impl::~Impl() = default;
+
+GraphHost::GraphHost(Desc desc) : m_impl(std::make_unique<Impl>(*this, std::move(desc))) {
+	if (!m_impl->m_desc.runtime) throw std::invalid_argument("GraphHost requires a runtime");
+	m_impl->m_device = m_impl->m_desc.runtime->Device();
+	m_impl->m_leaseTable = std::make_unique<std::atomic<Impl::RunLease*>[]>(Runtime::kMaxSlots);
+	if (LatchBlock::WriteCheckEnabled()) {
+		LatchBlock::SetStableRunProbe(&LatchPointsReached);
+		spdlog::info("[ORG] latch write check on (ORG_LATCH_WRITE_CHECK): host writes into stable runs' regions are checked against their last submission");
 	}
-	m_declared.resize(m_instances.size());
-	m_builds = std::make_unique<BuildsCell[]>(m_instances.size());
-	m_externalSlots = std::make_unique<std::atomic<uint32_t>[]>(m_instances.size());
-	m_framePlacement = std::make_shared<FramePlacement>(m_desc.epochOrder);
+	if (const auto* value = std::getenv("ORG_BLOCK_REPORT")) m_impl->m_blockReportSeconds = std::strtod(value, nullptr);
+	// A graph per epoch, in the frame's order; one of every pass without epochs.
+	if (m_impl->m_desc.epochOrder.empty()) m_impl->m_instances.emplace_back();
+	for (const auto epoch : m_impl->m_desc.epochOrder) {
+		if (epoch == persistent::AllEpochs) throw std::invalid_argument("GraphHost: an epoch order names AllEpochs");
+		if (std::ranges::any_of(m_impl->m_instances, [&](const Impl::Instance& other) { return other.epoch == epoch; }))
+			throw std::invalid_argument("GraphHost: an epoch order names an epoch twice");
+		m_impl->m_instances.emplace_back().epoch = epoch;
+	}
+	m_impl->m_declared.resize(m_impl->m_instances.size());
+	m_impl->m_builds = std::make_unique<Impl::BuildsCell[]>(m_impl->m_instances.size());
+	m_impl->m_externalSlots = std::make_unique<std::atomic<uint32_t>[]>(m_impl->m_instances.size());
+	m_impl->m_framePlacement = std::make_shared<FramePlacement>(m_impl->m_desc.epochOrder, m_impl->m_desc.runtime->Tasks());
 	// Made with the host, so the queue's pointer never changes while another thread drains it.
-	if (m_desc.submissionThread) {
-		if (m_desc.mergeTicketSubmissions) m_submitCarry = RenderGraph::MakeSubmitCarry();
-		m_submitQueue = std::make_unique<SubmitQueue>();
-		m_submitQueue->thread = std::thread([this] { RunSubmitThread(); });
-		if (m_desc.executeOnSubmissionThread) m_externalRouter = std::make_shared<ExternalRouter>(m_submitQueue.get());
+	if (m_impl->m_desc.submissionThread) {
+		if (m_impl->m_desc.mergeTicketSubmissions) m_impl->m_submitCarry = RenderGraph::Impl::MakeSubmitCarry();
+		m_impl->m_submitQueue = std::make_unique<Impl::SubmitQueue>();
+		if (m_impl->m_desc.holdTicketSubmissions && m_impl->m_submitCarry && m_impl->m_device.CreateCompletionWait(m_impl->m_submitQueue->holdWake) != rhi::Result::Ok)
+			throw std::runtime_error("GraphHost could not create the submission thread's completion wait");
+		m_impl->m_submitQueue->thread = std::thread([this] { m_impl->RunSubmitThread(); });
+		if (m_impl->m_desc.executeOnSubmissionThread) m_impl->m_externalRouter = std::make_shared<Impl::ExternalRouter>(m_impl->m_submitQueue.get());
 	}
 }
 
 GraphHost::~GraphHost() {
 	// Nothing queued is completed from here on: its callers may be torn down before the host.
-	m_ending = true;
-	m_recordingQueue->accepting.store(false, std::memory_order_release);
+	m_impl->m_ending = true;
+	if (LatchBlock::WriteCheckEnabled()) LatchBlock::SetStableRunProbe({});
+	m_impl->m_recordingQueue->accepting.store(false, std::memory_order_release);
 	// What the submission thread still holds is finished first: it submits on the async state that StopAsync ends.
-	StopSubmitThread();
-	StopAsync();
+	m_impl->StopSubmitThread();
+	m_impl->StopAsync();
+	// The mover's worker makes backings on the device: it stops first. A batch it published and no commit took goes with it.
+	relocation::Mover::Get().Stop();
+	// Memory kept for the relocation poison goes while the device is alive. Its fills are waited for.
+	relocation::Service::Get().ReleasePoisoned();
 	DestroyGraph();
-	// Its worker stops here. Graphs still alive hold it weakly and publish nothing more.
-	m_framePlacement.reset();
+	// Replaced graphs handed to the deleter hold the runtime, and nothing wakes the deleter once frames stop: left there, they
+	// would keep the runtime and its uploader thread running on a device its owner destroys.
+	runtime::Deleter::Shared()->Drain();
+	// Its steps stop here. Graphs still alive hold it weakly and publish nothing more.
+	m_impl->m_framePlacement.reset();
 	// The host's queue timelines go last: what was submitted on them completes first, and the runtime's ledgers stop waiting on them.
-	for (const auto& timeline : m_timelines) {
+	for (const auto& timeline : m_impl->m_timelines) {
 		const auto next = timeline.nextValue->load(std::memory_order_acquire);
 		if (next > 1) (void)(*timeline.fence)->HostWait(next - 1);
-		m_desc.runtime->UnregisterAssignedTimeline(timeline.fence);
-		m_desc.runtime->Sequencer()->RetireTimeline(m_desc.runtime->TimelineIdentity(timeline.fence->Get()));
-		m_desc.runtime->NoteTimelineDestroyed(timeline.fence->Get());
+		m_impl->m_desc.runtime->UnregisterAssignedTimeline(timeline.fence);
+		m_impl->m_desc.runtime->Sequencer()->RetireTimeline(m_impl->m_desc.runtime->TimelineIdentity(timeline.fence->Get()));
+		m_impl->m_desc.runtime->NoteTimelineDestroyed(timeline.fence->Get());
 	}
-	m_timelines.clear();
-	m_desc.runtime->Retire();
-	{
-		std::scoped_lock lock(m_uncertainOwnersMutex);
-		m_uncertainExecutionOwners.clear();
-		m_uncertainUploadOwners.clear();
-	}
-	m_threadUncertainOwners.clear();
+	m_impl->m_timelines.clear();
+	m_impl->m_desc.runtime->Retire();
+	std::scoped_lock lock(m_impl->m_uncertainOwnersMutex);
+	m_impl->m_uncertainExecutionOwners.clear();
+	m_impl->m_uncertainUploadOwners.clear();
 }
 
-void GraphHost::KeepUncertainOwners(std::shared_ptr<const void> execution, std::shared_ptr<void> uploads) {
+void GraphHost::Impl::KeepUncertainOwners(std::shared_ptr<const void> execution, std::shared_ptr<void> uploads) {
 	if (!execution && !uploads) return;
 	std::scoped_lock lock(m_uncertainOwnersMutex);
 	if (execution) m_uncertainExecutionOwners.push_back(std::move(execution));
 	if (uploads) m_uncertainUploadOwners.push_back(std::move(uploads));
 }
 
+// ---- settings and state ----
+
+bool GraphHost::HasExtension(std::string_view id) const noexcept {
+	m_impl->CheckOwner("HasExtension");
+	return std::ranges::any_of(m_impl->m_extensions, [&](const Impl::Registered& entry) { return entry.id == id; });
+}
+void GraphHost::SetRecordingTimestampMode(RecordingTimestampMode mode) noexcept {
+	if (m_impl->m_recordingTimestamps.exchange(mode, std::memory_order_acq_rel) == mode) return;
+	RequestRebuild("recording timestamps switched");
+}
+bool GraphHost::RecordingTimestamps() const noexcept {
+	return m_impl->m_recordingTimestamps.load(std::memory_order_acquire) != RecordingTimestampMode::Off;
+}
+void GraphHost::SetQueueBoundary(ExternalQueueBoundary boundary) noexcept {
+	m_impl->m_boundaryEntry.store(boundary.entry, std::memory_order_release);
+	m_impl->m_boundaryExit.store(boundary.exit, std::memory_order_release);
+	m_impl->m_boundaryOverridden.store(true, std::memory_order_release);
+	m_impl->m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
+	RequestRebuild("queue boundary overridden");
+}
+void GraphHost::SetScheduleTraceEnabled(bool enabled) noexcept {
+	m_impl->m_scheduleTrace.store(enabled, std::memory_order_release);
+	for (auto& instance : m_impl->m_instances)
+		if (instance.graph) instance.graph->SetScheduleTraceEnabled(enabled);
+}
+bool GraphHost::ScheduleTraceEnabled() const noexcept { return m_impl->m_scheduleTrace.load(std::memory_order_acquire); }
+void GraphHost::SetExplicitBuilds(bool explicitBuilds) noexcept { m_impl->m_explicitBuilds = explicitBuilds; }
+size_t GraphHost::RetiredGraphCount() const noexcept { return m_impl->m_retiredGraphs.size(); }
+void GraphHost::SetEpochFailedCallback(EpochFailedCallback callback) {
+	m_impl->CheckOwner("SetEpochFailedCallback");
+	m_impl->m_epochFailed = std::move(callback);
+}
+void GraphHost::SetCompletedFrameCallback(CompletedFrameCallback callback) { m_impl->m_completedFrame = std::move(callback); }
+void GraphHost::SetRetiredCallback(RetiredCallback callback) { m_impl->m_retired = std::move(callback); }
+bool GraphHost::AsyncEpochs() const noexcept { return static_cast<bool>(m_impl->m_async); }
+std::shared_ptr<ExternalEpochExecution> GraphHost::TakeExternalExecution() noexcept { return std::move(m_impl->m_externalExecution); }
+void GraphHost::UseRun(const RunRef& run) noexcept { m_impl->m_heldRun = run; }
+void GraphHost::EndHeldRun() noexcept { m_impl->m_heldRun.reset(); }
+void GraphHost::UseEpochRecording(std::shared_ptr<const EpochRecording> recording) noexcept { m_impl->m_chosenRecording = std::move(recording); }
+uint64_t GraphHost::BuildGeneration() const noexcept {
+	m_impl->CheckOwner("BuildGeneration");
+	return m_impl->m_buildGeneration;
+}
+RenderGraph* GraphHost::Graph() noexcept { return m_impl->m_instances.empty() ? nullptr : m_impl->m_instances.front().graph.get(); }
+size_t GraphHost::GraphCount() const noexcept { return m_impl->m_instances.size(); }
+RenderGraph* GraphHost::GraphAt(size_t index) noexcept { return index < m_impl->m_instances.size() ? m_impl->m_instances[index].graph.get() : nullptr; }
+uint32_t GraphHost::EpochAt(size_t index) const noexcept { return index < m_impl->m_instances.size() ? m_impl->m_instances[index].epoch : UINT32_MAX; }
+rhi::Device GraphHost::Device() const noexcept { return m_impl->m_device; }
+Runtime& GraphHost::GetRuntime() const noexcept { return *m_impl->m_desc.runtime; }
+std::shared_ptr<PersistentAliasArena> GraphHost::AliasArena() const noexcept { return m_impl->m_aliasArena; }
+RunRef GraphHost::CurrentRun() const noexcept {
+	if (m_impl->m_heldRun && !m_impl->m_submittingTicket) return *m_impl->m_heldRun;
+	if (m_impl->m_externalRun && !m_impl->m_submittingTicket) return *m_impl->m_externalRun;
+	if (!m_impl->m_submittingTicket && !m_impl->m_inBeforePrepare) m_impl->NoteCurrentRunFallback();
+	return m_impl->m_async ? m_impl->m_asyncRun : m_impl->m_syncRun;
+}
+void GraphHost::EndExternalRun() noexcept { m_impl->m_externalRun.reset(); }
+uint64_t GraphHost::LastHostFrame() const noexcept { return m_impl->m_lastHostFrame; }
+uint64_t GraphHost::SubmissionsMade() const noexcept { return m_impl->m_submissions; }
+uint64_t GraphHost::Seals() const noexcept { return m_impl->m_sealsPushed.load(std::memory_order_acquire); }
+void* GraphHost::SubmissionContext() const noexcept { return m_impl->m_finishingContext; }
+void GraphHost::SetFrameWaitValue(uint64_t value) noexcept { m_impl->m_frameWaitValue = value; }
+uint64_t GraphHost::FrameWaitValue() const noexcept { return m_impl->m_frameWaitValue; }
+uint32_t GraphHost::FramesInFlight() const noexcept { return (std::max)(m_impl->m_desc.framesInFlight, 1u); }
+const GraphHost::FrameTimings& GraphHost::LastFrameTimings() const noexcept { return m_impl->m_lastTimings; }
+const GraphHost::Desc& GraphHost::GetDesc() const noexcept { return m_impl->m_desc; }
+bool GraphHost::SubmissionThreadOn() const noexcept { return static_cast<bool>(m_impl->m_submitQueue); }
+bool GraphHost::ExecutionsOnSubmissionThread() const noexcept { return m_impl->m_submitQueue && m_impl->m_desc.executeOnSubmissionThread; }
+KeptStateStore& GraphHost::KeptStates() const noexcept { return *m_impl->m_keptState; }
+void GraphHost::SetRenderExtent(RenderExtent extent) {
+	std::scoped_lock lock(m_impl->m_configMutex);
+	m_impl->m_renderExtent = extent;
+}
+RenderExtent GraphHost::GetRenderExtent() const {
+	std::scoped_lock lock(m_impl->m_configMutex);
+	return m_impl->m_renderExtent;
+}
+const std::vector<uint32_t>& GraphHost::KeptEpochs() const noexcept { return m_impl->m_keptEpochs; }
+void GraphHost::SetKeptRecordingAudit(uint32_t everyN) noexcept { m_impl->m_keptAudit = everyN; }
+void GraphHost::SetKeptBatchReuse(bool on) noexcept { m_impl->m_keptBatchReuse = on; }
+
 // ---- run leases ----
 
-GraphHost::RunLease* GraphHost::OpenLeaseLocked(bool external) {
+GraphHost::Impl::RunLease* GraphHost::Impl::OpenLeaseLocked(bool external) {
 	RunLease* lease = nullptr;
 	if (!m_freeLeases.empty()) {
 		lease = m_leaseStore[m_freeLeases.back()].get();
@@ -662,7 +895,7 @@ GraphHost::RunLease* GraphHost::OpenLeaseLocked(bool external) {
 	return lease;
 }
 
-GraphHost::RunLease& GraphHost::OpenLease(Async* state) {
+GraphHost::Impl::RunLease& GraphHost::Impl::OpenLease(Async* state) {
 	for (;;) {
 		RunLease* lease = nullptr;
 		RunLease* oldest = nullptr;
@@ -693,7 +926,7 @@ GraphHost::RunLease& GraphHost::OpenLease(Async* state) {
 	}
 }
 
-std::vector<GraphHost::RunLease*>& GraphHost::CopyLeases(uint32_t epoch) {
+std::vector<GraphHost::Impl::RunLease*>& GraphHost::Impl::CopyLeases(uint32_t epoch) {
 	for (auto& [owner, copies] : m_copyLeases)
 		if (owner == epoch) return copies;
 	const uint32_t count = (std::max)(m_desc.framesInFlight, 1u);
@@ -729,7 +962,7 @@ std::vector<GraphHost::RunLease*>& GraphHost::CopyLeases(uint32_t epoch) {
 	return m_copyLeases.emplace_back(epoch, std::move(copies)).second;
 }
 
-void GraphHost::RetireLease(RunLease& lease, Async* state) {
+void GraphHost::Impl::RetireLease(RunLease& lease, Async* state) {
 	// The run's queries were resolved by its submission: read them back now. The runtime's statistics, which every graph shares
 	// (a graph's own pointer may be in the middle of a rebuild).
 	if (!lease.external && lease.submission)
@@ -746,7 +979,7 @@ void GraphHost::RetireLease(RunLease& lease, Async* state) {
 	ReleaseLease(lease, state);
 }
 
-void GraphHost::ReleaseLease(RunLease& lease, Async* state) {
+void GraphHost::Impl::ReleaseLease(RunLease& lease, Async* state) {
 	// Its regions in the frame arena (a published copy's are pinned, and stay).
 	if (const auto& arena = m_desc.runtime->Arena()) arena->ReleaseRun(lease.index, lease.generation);
 	// Its lists: the GPU is done with them, or they were never submitted. Each is reset when it is begun again.
@@ -778,14 +1011,14 @@ void GraphHost::ReleaseLease(RunLease& lease, Async* state) {
 	lease.external = false;
 }
 
-uint64_t GraphHost::RetiredSubmissionsLocked(uint64_t seen) const {
+uint64_t GraphHost::Impl::RetiredSubmissionsLocked(uint64_t seen) const {
 	uint64_t retired = seen;
 	for (const auto* lease : m_submittedLeases)
 		if (lease->submission) retired = (std::min)(retired, lease->submission - 1);
 	return retired;
 }
 
-size_t GraphHost::RetireReachedLeases(Async* state) {
+size_t GraphHost::Impl::RetireReachedLeases(Async* state) {
 	std::vector<RunLease*> reached;
 	{
 		std::scoped_lock lock(m_leaseMutex);
@@ -812,73 +1045,73 @@ size_t GraphHost::RetireReachedLeases(Async* state) {
 
 RunRef GraphHost::BeginExternalRun(std::shared_ptr<rhi::TimelinePtr> timeline, uint64_t value) {
 	if (!timeline || !*timeline || !value) throw std::invalid_argument("BeginExternalRun needs the client's timeline and the value it signals");
-	RunLease* lease = nullptr;
+	Impl::RunLease* lease = nullptr;
 	{
-		std::scoped_lock lock(m_leaseMutex);
-		lease = OpenLeaseLocked(true);
+		std::scoped_lock lock(m_impl->m_leaseMutex);
+		lease = m_impl->OpenLeaseLocked(true);
 		if (!lease) throw std::runtime_error("GraphHost: no lease index left for an external run");
 		// Submitted at once: the client's point is its completion, whenever the client signals it.
 		lease->points.emplace_back(timeline, value);
-		lease->state = RunLease::State::Submitted;
-		m_submittedLeases.push_back(lease);
+		lease->state = Impl::RunLease::State::Submitted;
+		m_impl->m_submittedLeases.push_back(lease);
 	}
-	m_externalRun = lease->Ref();
+	m_impl->m_externalRun = lease->Ref();
 	// The client's own work may use ORG objects too (draws in its stream that read a graph's buffers). No ORG queue sees that
 	// work, so deferred deletions and descriptor releases wait for its value.
 	DescriptorHeapManager::GetInstance().PublishQueueFenceSnapshot({ DescriptorHeapManager::QueueFenceSnapshotPoint{ .timeline = timeline->Get(), .value = value } });
-	m_desc.runtime->NoteExternalPoint(timeline->Get(), value);
+	m_impl->m_desc.runtime->NoteExternalPoint(timeline->Get(), value);
 	// The run's upload pages: what was staged since the last submission is the client's run's now. Its index's last run retired.
-	auto* graph = AnyGraph();
+	auto* graph = m_impl->AnyGraph();
 	auto* uploads = graph ? graph->GetUploadService() : nullptr;
-	if (!uploads) return *m_externalRun;
+	if (!uploads) return *m_impl->m_externalRun;
 	uploads->ProcessDeferredReleases(lease->index);
-	if (!m_async) {
-		m_desc.runtime->Retire();
-		return *m_externalRun;
+	if (!m_impl->m_async) {
+		m_impl->m_desc.runtime->Retire();
+		return *m_impl->m_externalRun;
 	}
-	if (auto retired = m_desc.runtime->RetireElsewhere()) m_externalRetired.push_back(std::move(retired));
+	if (auto retired = m_impl->m_desc.runtime->RetireElsewhere()) m_impl->m_externalRetired.push_back(std::move(retired));
 	// No submission came to take them for a while: they go to the runtime's deleter rather than being kept.
-	if (m_externalRetired.size() > 16)
-		for (auto& retired : std::exchange(m_externalRetired, {})) m_desc.runtime->DestroyDetached(std::move(retired), "an external run's deferred deletions");
-	return *m_externalRun;
+	if (m_impl->m_externalRetired.size() > 16)
+		for (auto& retired : std::exchange(m_impl->m_externalRetired, {})) m_impl->m_desc.runtime->DestroyDetached(std::move(retired), "an external run's deferred deletions");
+	return *m_impl->m_externalRun;
 }
 
 GraphHost::RunMemoryStats GraphHost::TakeRunMemoryStats() {
 	RunMemoryStats stats;
 	{
-		std::scoped_lock lock(m_leaseMutex);
-		stats.leasesInFlight = m_leasesInFlight;
-		stats.leasesPeak = std::exchange(m_leasesPeak, m_leasesInFlight);
-		stats.leaseIndices = static_cast<uint32_t>(m_leaseStore.size());
-		for (const auto* lease : m_submittedLeases) stats.externalRuns += lease->external ? 1u : 0u;
-		for (const auto& [epoch, copies] : m_copyLeases) stats.copyLeases += static_cast<uint32_t>(copies.size());
+		std::scoped_lock lock(m_impl->m_leaseMutex);
+		stats.leasesInFlight = m_impl->m_leasesInFlight;
+		stats.leasesPeak = std::exchange(m_impl->m_leasesPeak, m_impl->m_leasesInFlight);
+		stats.leaseIndices = static_cast<uint32_t>(m_impl->m_leaseStore.size());
+		for (const auto* lease : m_impl->m_submittedLeases) stats.externalRuns += lease->external ? 1u : 0u;
+		for (const auto& [epoch, copies] : m_impl->m_copyLeases) stats.copyLeases += static_cast<uint32_t>(copies.size());
 	}
-	if (const auto& statistics = m_desc.runtime->Statistics()) stats.statisticsRanges = statistics->FrameCapacity();
-	if (const auto& arena = m_desc.runtime->Arena()) stats.arena = arena->TakeStats();
+	if (const auto& statistics = m_impl->m_desc.runtime->Statistics()) stats.statisticsRanges = statistics->FrameCapacity();
+	if (const auto& arena = m_impl->m_desc.runtime->Arena()) stats.arena = arena->TakeStats();
 	return stats;
 }
 
-size_t GraphHost::InstanceOf(uint32_t epoch) const noexcept {
+size_t GraphHost::Impl::InstanceOf(uint32_t epoch) const noexcept {
 	for (size_t index = 0; index < m_instances.size(); ++index)
 		if (m_instances[index].epoch == epoch) return index;
 	return kNoInstance;
 }
 
-RenderGraph* GraphHost::AnyGraph() const noexcept {
+RenderGraph* GraphHost::Impl::AnyGraph() const noexcept {
 	for (const auto& instance : m_instances)
 		if (instance.graph) return instance.graph.get();
 	return nullptr;
 }
 
 RenderGraph* GraphHost::Graph(uint32_t epoch) noexcept {
-	const auto index = InstanceOf(epoch);
-	return index == kNoInstance ? nullptr : m_instances[index].graph.get();
+	const auto index = m_impl->InstanceOf(epoch);
+	return index == Impl::kNoInstance ? nullptr : m_impl->m_instances[index].graph.get();
 }
 
 uint64_t GraphHost::BuildGeneration(uint32_t epoch) const noexcept {
-	CheckOwner("BuildGeneration");
-	const auto index = InstanceOf(epoch);
-	return index == kNoInstance ? 0 : m_instances[index].buildGeneration;
+	m_impl->CheckOwner("BuildGeneration");
+	const auto index = m_impl->InstanceOf(epoch);
+	return index == Impl::kNoInstance ? 0 : m_impl->m_instances[index].buildGeneration;
 }
 
 bool GraphHost::EpochRecordingCurrent(const EpochRecording& recording) const noexcept {
@@ -887,13 +1120,13 @@ bool GraphHost::EpochRecordingCurrent(const EpochRecording& recording) const noe
 }
 
 bool GraphHost::EpochRecordingBackingsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
-	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::PersistentRecordingBackingsCurrent(*recording.copies[copy]);
+	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::Impl::PersistentRecordingBackingsCurrent(*recording.copies[copy]);
 }
 
 GraphHost::Builds GraphHost::BuildsOf(uint32_t epoch) const noexcept {
-	const auto index = InstanceOf(epoch);
-	if (index == kNoInstance || !m_builds) return {};
-	const auto& cell = m_builds[index];
+	const auto index = m_impl->InstanceOf(epoch);
+	if (index == Impl::kNoInstance || !m_impl->m_builds) return {};
+	const auto& cell = m_impl->m_builds[index];
 	for (;;) {
 		const auto before = cell.sequence.load(std::memory_order_acquire);
 		Builds builds{cell.attached.load(std::memory_order_relaxed), cell.staged.load(std::memory_order_relaxed)};
@@ -904,7 +1137,7 @@ GraphHost::Builds GraphHost::BuildsOf(uint32_t epoch) const noexcept {
 	}
 }
 
-void GraphHost::PublishBuilds(size_t index) noexcept {
+void GraphHost::Impl::PublishBuilds(size_t index) noexcept {
 	if (!m_builds || index >= m_instances.size()) return;
 	const auto& instance = m_instances[index];
 	const uint64_t attached = instance.graph ? instance.buildGeneration : 0;
@@ -921,14 +1154,21 @@ void GraphHost::PublishBuilds(size_t index) noexcept {
 }
 
 void GraphHost::SetOwnerThread() noexcept {
-	m_ownerThread.store(std::this_thread::get_id(), std::memory_order_release);
+	m_impl->m_ownerThread.store(std::this_thread::get_id(), std::memory_order_release);
 }
 
 bool GraphHost::IsOwnerThread() const noexcept {
-	return m_ownerThread.load(std::memory_order_acquire) == std::this_thread::get_id();
+	return m_impl->m_ownerThread.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
 
-void GraphHost::CheckOwner(const char* api) const noexcept {
+void GraphHost::Impl::CheckNotHolding(const char* api) const {
+	// The hold's Detach named the instances its work may replace. Any other instance is still the host's thread's, at its old
+	// generation, so a swap here would leave that thread recording on the retired graph. No flow attaches inside a hold.
+	if (m_async && m_async->holding)
+		throw std::logic_error(std::string("GraphHost::") + api + " was called inside a hold of the host's thread (from a build or attach on the owner thread)");
+}
+
+void GraphHost::Impl::CheckOwner(const char* api) const noexcept {
 #if ORG_THREAD_CHECKS
 	const auto self = std::this_thread::get_id();
 	auto owner = m_ownerThread.load(std::memory_order_acquire);
@@ -946,7 +1186,7 @@ void GraphHost::CheckOwner(const char* api) const noexcept {
 #endif
 }
 
-void GraphHost::MarkRebuild(Instance& instance, std::string_view reason) noexcept {
+void GraphHost::Impl::MarkRebuild(Instance& instance, std::string_view reason) noexcept {
 	instance.rebuildRequested = true;
 	instance.requests->fetch_add(1, std::memory_order_acq_rel);
 	// The reasons are for the log line alone: a failure to record one never stops the rebuild.
@@ -970,66 +1210,66 @@ void GraphHost::MarkRebuild(Instance& instance, std::string_view reason) noexcep
 }
 
 void GraphHost::RequestRebuild(std::string_view reason) noexcept {
-	for (auto& instance : m_instances) MarkRebuild(instance, reason);
+	for (auto& instance : m_impl->m_instances) m_impl->MarkRebuild(instance, reason);
 }
 
 void GraphHost::RequestRebuild(uint32_t epoch, std::string_view reason) noexcept {
-	if (const auto index = InstanceOf(epoch); index != kNoInstance) MarkRebuild(m_instances[index], reason);
+	if (const auto index = m_impl->InstanceOf(epoch); index != Impl::kNoInstance) m_impl->MarkRebuild(m_impl->m_instances[index], reason);
 }
 
 size_t GraphHost::RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason) noexcept {
 	size_t marked = 0;
-	for (auto& instance : m_instances) {
+	for (auto& instance : m_impl->m_instances) {
 		// A graph's lookups are locked (RenderGraph::LookedUp): the host's thread may be preparing it.
 		if (!instance.graph || !instance.graph->LookedUp(id)) continue;
-		MarkRebuild(instance, reason);
+		m_impl->MarkRebuild(instance, reason);
 		++marked;
 	}
 	return marked;
 }
 
-bool GraphHost::ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept {
+bool GraphHost::Impl::ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept {
 	if (extension.epochs.empty() || epoch == persistent::AllEpochs) return true;
 	return std::ranges::any_of(extension.epochs, [&](uint32_t listed) { return listed == epoch || listed == persistent::AllEpochs; });
 }
 
-void GraphHost::RequestRebuildOf(const Registered& extension, std::string_view reason) noexcept {
+void GraphHost::Impl::RequestRebuildOf(const Registered& extension, std::string_view reason) noexcept {
 	for (auto& instance : m_instances)
 		if (ExtensionInEpoch(extension, instance.epoch)) MarkRebuild(instance, reason);
 }
 
-void GraphHost::NoteConfigurationOf(const Registered& extension) noexcept {
+void GraphHost::Impl::NoteConfigurationOf(const Registered& extension) noexcept {
 	for (auto& instance : m_instances)
 		if (ExtensionInEpoch(extension, instance.epoch)) instance.configuration->fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool GraphHost::RebuildRequested() const noexcept {
-	return std::ranges::any_of(m_instances, [](const Instance& instance) { return instance.rebuildRequested; });
+	return std::ranges::any_of(m_impl->m_instances, [](const Impl::Instance& instance) { return instance.rebuildRequested; });
 }
 
 bool GraphHost::RebuildRequested(uint32_t epoch) const noexcept {
-	CheckOwner("RebuildRequested");
-	const auto index = InstanceOf(epoch);
-	return index != kNoInstance && m_instances[index].rebuildRequested;
+	m_impl->CheckOwner("RebuildRequested");
+	const auto index = m_impl->InstanceOf(epoch);
+	return index != Impl::kNoInstance && m_impl->m_instances[index].rebuildRequested;
 }
 
 uint64_t GraphHost::RebuildRequests(uint32_t epoch) const noexcept {
-	CheckOwner("RebuildRequests");
-	const auto index = InstanceOf(epoch);
-	return index == kNoInstance ? 0 : m_instances[index].requests->load(std::memory_order_acquire);
+	m_impl->CheckOwner("RebuildRequests");
+	const auto index = m_impl->InstanceOf(epoch);
+	return index == Impl::kNoInstance ? 0 : m_impl->m_instances[index].requests->load(std::memory_order_acquire);
 }
 
 std::string GraphHost::RebuildReasons(uint32_t epoch) const {
-	CheckOwner("RebuildReasons");
-	const auto index = InstanceOf(epoch);
+	m_impl->CheckOwner("RebuildReasons");
+	const auto index = m_impl->InstanceOf(epoch);
 	std::string why;
-	if (index == kNoInstance) return why;
-	for (const auto& [reason, count] : m_instances[index].rebuildReasons)
+	if (index == Impl::kNoInstance) return why;
+	for (const auto& [reason, count] : m_impl->m_instances[index].rebuildReasons)
 		why += (why.empty() ? "" : "; ") + reason + (count > 1 ? " (x" + std::to_string(count) + ")" : std::string());
 	return why;
 }
 
-bool GraphHost::InstanceFailed(size_t index) const noexcept {
+bool GraphHost::Impl::InstanceFailed(size_t index) const noexcept {
 	if (m_instances[index].failed) return true;
 	if (!m_async) return false;
 	// The host's thread may know first: its preparation failed and the owner has not polled yet.
@@ -1039,28 +1279,28 @@ bool GraphHost::InstanceFailed(size_t index) const noexcept {
 }
 
 bool GraphHost::EpochFailed(uint32_t epoch) const noexcept {
-	CheckOwner("EpochFailed");
-	const auto index = InstanceOf(epoch);
-	return index != kNoInstance && InstanceFailed(index);
+	m_impl->CheckOwner("EpochFailed");
+	const auto index = m_impl->InstanceOf(epoch);
+	return index != Impl::kNoInstance && m_impl->InstanceFailed(index);
 }
 
-void GraphHost::ReportEpochFailure(EpochFailure failure) {
+void GraphHost::Impl::ReportEpochFailure(EpochFailure failure) {
 	std::scoped_lock lock(m_failureMutex);
 	m_failures.push_back(std::move(failure));
 }
 
 size_t GraphHost::PollEpochFailures() {
-	CheckOwner("PollEpochFailures");
+	m_impl->CheckOwner("PollEpochFailures");
 	std::vector<EpochFailure> failures;
 	{
-		std::scoped_lock lock(m_failureMutex);
-		failures.swap(m_failures);
+		std::scoped_lock lock(m_impl->m_failureMutex);
+		failures.swap(m_impl->m_failures);
 	}
 	size_t delivered = 0;
 	for (auto& failure : failures) {
-		const auto index = InstanceOf(failure.epoch);
-		if (index == kNoInstance) continue;
-		auto& instance = m_instances[index];
+		const auto index = m_impl->InstanceOf(failure.epoch);
+		if (index == Impl::kNoInstance) continue;
+		auto& instance = m_impl->m_instances[index];
 		// A build since replaced the graph that failed: the failure is no longer the epoch's.
 		if (failure.buildGeneration != instance.buildGeneration) continue;
 		if (!failure.keptGraph) {
@@ -1068,12 +1308,12 @@ size_t GraphHost::PollEpochFailures() {
 			instance.failure = failure.error;
 		}
 		++delivered;
-		if (m_epochFailed) m_epochFailed(failure);
+		if (m_impl->m_epochFailed) m_impl->m_epochFailed(failure);
 	}
 	return delivered;
 }
 
-bool GraphHost::AnyBuildDue() const noexcept {
+bool GraphHost::Impl::AnyBuildDue() const noexcept {
 	for (size_t index = 0; index < m_instances.size(); ++index)
 		if (BuildDue(index)) return true;
 	return false;
@@ -1081,76 +1321,76 @@ bool GraphHost::AnyBuildDue() const noexcept {
 
 void GraphHost::AddExtension(std::string id, ExtensionFactory factory, std::vector<uint32_t> epochs, ModuleBindings bindings) {
 	// Added again: the graphs it was made into, and the ones it is now, are built again with it; the others keep theirs.
-	const auto existing = std::ranges::find(m_extensions, id, &Registered::id);
-	const bool again = existing != m_extensions.end();
+	const auto existing = std::ranges::find(m_impl->m_extensions, id, &Impl::Registered::id);
+	const bool again = existing != m_impl->m_extensions.end();
 	const std::string reason = "extension '" + id + (again ? "' added again" : "' added");
-	std::scoped_lock lock(m_configMutex);
+	std::scoped_lock lock(m_impl->m_configMutex);
 	if (again) {
-		RequestRebuildOf(*existing, reason);
-		NoteConfigurationOf(*existing);
-		m_extensions.erase(existing);
+		m_impl->RequestRebuildOf(*existing, reason);
+		m_impl->NoteConfigurationOf(*existing);
+		m_impl->m_extensions.erase(existing);
 	}
 	// Shared by the build inputs of every graph the extension is made into.
 	auto sharedBindings = bindings.Empty() ? nullptr : std::make_shared<const ModuleBindings>(std::move(bindings));
-	m_extensions.push_back({std::move(id), std::move(factory), std::move(epochs), std::move(sharedBindings)});
-	RequestRebuildOf(m_extensions.back(), reason);
-	NoteConfigurationOf(m_extensions.back());
+	m_impl->m_extensions.push_back({std::move(id), std::move(factory), std::move(epochs), std::move(sharedBindings)});
+	m_impl->RequestRebuildOf(m_impl->m_extensions.back(), reason);
+	m_impl->NoteConfigurationOf(m_impl->m_extensions.back());
 }
 
 void GraphHost::RemoveExtension(const std::string& id) {
-	const auto existing = std::ranges::find(m_extensions, id, &Registered::id);
-	if (existing == m_extensions.end()) return;
-	std::scoped_lock lock(m_configMutex);
-	RequestRebuildOf(*existing, "extension '" + id + "' removed");
-	NoteConfigurationOf(*existing);
-	m_extensions.erase(existing);
+	const auto existing = std::ranges::find(m_impl->m_extensions, id, &Impl::Registered::id);
+	if (existing == m_impl->m_extensions.end()) return;
+	std::scoped_lock lock(m_impl->m_configMutex);
+	m_impl->RequestRebuildOf(*existing, "extension '" + id + "' removed");
+	m_impl->NoteConfigurationOf(*existing);
+	m_impl->m_extensions.erase(existing);
 }
 
 runtime::IUploadService* GraphHost::Uploads() noexcept {
-	auto* graph = AnyGraph();
+	auto* graph = m_impl->AnyGraph();
 	return graph ? graph->GetUploadService() : nullptr;
 }
 
 runtime::IDescriptorService* GraphHost::Descriptors() noexcept {
-	CheckOwner("Descriptors");
-	auto* graph = AnyGraph();
+	m_impl->CheckOwner("Descriptors");
+	auto* graph = m_impl->AnyGraph();
 	return graph ? graph->GetDescriptorService() : nullptr;
 }
 
 std::shared_ptr<runtime::IUploadService> GraphHost::RetainUploads() noexcept {
-	auto* graph = AnyGraph();
+	auto* graph = m_impl->AnyGraph();
 	return graph ? graph->RetainUploadService() : nullptr;
 }
 
 void GraphHost::DestroyGraph() {
-	StopAsync();
+	// What the submission thread still holds uses the graphs: a move's copies go through a graph's client.
+	DrainSubmissions("the graphs go");
+	m_impl->StopAsync();
 	// A graph built before this (BuildEpochGraph) is not attached after it.
-	m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
-	if (!AnyGraph() && m_retiredGraphs.empty()) return;
-	// The executions still queued on the submission thread use the graphs: they go to the device first.
-	DrainSubmissions("the graphs' destruction");
-	for (auto& instance : m_instances)
+	m_impl->m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
+	if (!m_impl->AnyGraph() && m_impl->m_retiredGraphs.empty()) return;
+	for (auto& instance : m_impl->m_instances)
 		if (instance.graph) instance.graph->StopFrameProduction();
 	// Adopted devices wait on their own timelines only (never the whole device).
-	(void)m_device.WaitIdle();
+	(void)m_impl->m_device.WaitIdle();
 	// Every run of the host's own is done: their leases retire. An external run waits for its client's point.
 	{
-		std::vector<RunLease*> runs;
+		std::vector<Impl::RunLease*> runs;
 		{
-			std::scoped_lock lock(m_leaseMutex);
-			for (auto* lease : m_submittedLeases)
+			std::scoped_lock lock(m_impl->m_leaseMutex);
+			for (auto* lease : m_impl->m_submittedLeases)
 				if (!lease->external) runs.push_back(lease);
 		}
 		for (auto* lease : runs) {
 			for (const auto& [timeline, value] : lease->points) (void)(*timeline)->HostWait(value);
-			RetireLease(*lease, nullptr);
+			m_impl->RetireLease(*lease, nullptr);
 		}
 	}
-	m_syncLeases.clear();
-	m_syncPending.clear();
-	m_epochPending.clear();
-	m_externalRetired.clear();
-	for (auto& instance : m_instances) {
+	m_impl->m_syncLeases.clear();
+	m_impl->m_syncPending.clear();
+	m_impl->m_epochPending.clear();
+	m_impl->m_externalRetired.clear();
+	for (auto& instance : m_impl->m_instances) {
 		// The next build starts afresh: a failure is the old graphs'.
 		instance.failed = false;
 		instance.failure.clear();
@@ -1160,17 +1400,100 @@ void GraphHost::DestroyGraph() {
 		instance.graph.reset();
 		instance.rebuildRequested = true;
 	}
-	for (size_t index = 0; index < m_instances.size(); ++index) PublishDeclared(index);
-	ReleaseRetiredGraphs(true);
+	for (size_t index = 0; index < m_impl->m_instances.size(); ++index) m_impl->PublishDeclared(index);
+	m_impl->ReleaseRetiredGraphs(true);
 }
 
-void GraphHost::ReleaseRetiredGraphs(bool all) {
+void GraphHost::Impl::RetireGraph(std::unique_ptr<RenderGraph> graph, GpuPoint done, uint32_t epoch) {
+	BT_ZONE_SCOPE("ORG.Host.RetireGraph");
+	// Its running builds, frame-worker tasks and ownership retirements finish on the workers. Those run below the render
+	// thread's priority, so on a busy machine they can take seconds: the graph is released once they have (ReleaseRetiredGraphs).
+	graph->CancelFrameProduction();
+	m_retiredGraphs.push_back({std::move(graph), std::move(done), epoch});
+}
+
+namespace {
+// Retired graphs on the runtime's deleter thread: their task workers are shut down (joining their command-list pools' resets),
+// then they are destroyed. Their alias placements were given back already.
+struct RetiredGraphTeardown {
+	std::vector<std::unique_ptr<RenderGraph>> graphs;
+	double aliasMs = 0.0;  // giving back their alias placements, on the host's thread
+	~RetiredGraphTeardown() {
+		if (graphs.empty()) return;
+		BT_ZONE_SCOPE("ORG.Host.RetiredGraphTeardown");
+		const auto begin = std::chrono::steady_clock::now();
+		// The driver calls made meanwhile, on every thread: what the teardown destroyed, and the resets other threads made during it.
+		const auto before = rhi::vulkan::GetDriverCallCounts();
+		const auto count = graphs.size();
+		for (auto& graph : graphs) {
+			graph->ShutdownTaskWorkers();
+			graph.reset();
+		}
+		const auto after = rhi::vulkan::GetDriverCallCounts();
+		const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+		spdlog::info("GraphHost: {} replaced graph(s) torn down in {:.3f} ms on the deleter thread (alias placements given back in {:.3f} ms on the "
+					 "host's thread)",
+			count, ms, aliasMs);
+		if (after.commandBufferResets != before.commandBufferResets || after.memoryFreed != before.memoryFreed || after.resourcesDestroyed != before.resourcesDestroyed
+			|| after.pipelinesDestroyed != before.pipelinesDestroyed || after.commandBuffersFreed != before.commandBuffersFreed)
+			spdlog::info("GraphHost: during that teardown ({:.3f} ms): {} command buffer resets, {} command buffers freed, {} command pools, {} pipelines, "
+						 "{} query pools, {} descriptor pools, {} semaphores, {} buffers or images destroyed, {} memory frees",
+				ms, after.commandBufferResets - before.commandBufferResets, after.commandBuffersFreed - before.commandBuffersFreed,
+				after.commandPoolsDestroyed - before.commandPoolsDestroyed, after.pipelinesDestroyed - before.pipelinesDestroyed,
+				after.queryPoolsDestroyed - before.queryPoolsDestroyed, after.descriptorPoolsDestroyed - before.descriptorPoolsDestroyed,
+				after.semaphoresDestroyed - before.semaphoresDestroyed, after.resourcesDestroyed - before.resourcesDestroyed,
+				after.memoryFreed - before.memoryFreed);
+	}
+};
+} // namespace
+
+void GraphHost::Impl::ReleaseRetiredGraphs(bool all) {
 	if (m_retiredGraphs.empty()) return;
-	if (!all && std::ranges::none_of(m_retiredGraphs, [](const RetiredGraph& retired) { return retired.done.Reached(); })) return;
+	// GPU work done and CPU work drained. Both only move forward once the graph is retired.
+	const auto releasable = [](RetiredGraph& retired) {
+		if (!retired.done.Reached()) return false;
+		const auto busy = retired.graph->FrameProductionBusy();
+		if (!busy) return true;
+		const auto waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - retired.retired).count();
+		if (!retired.reported && waited >= 100.0) {
+			retired.reported = true;
+			spdlog::info("GraphHost: epoch {}'s replaced graph is held {:.0f} ms after its attach: its GPU work is done, and its{}{}{} "
+						 "tasks still run or wait for a worker",
+				retired.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(retired.epoch), waited,
+				(busy & RenderGraph::kFrameProductionBuild) ? " build" : "", (busy & RenderGraph::kFrameProductionWorker) ? " frame-worker" : "",
+				(busy & RenderGraph::kFrameProductionRetirement) ? " ownership-retirement" : "");
+		}
+		return false;
+	};
+	if (!all && std::ranges::none_of(m_retiredGraphs, releasable)) return;
+	const auto noteReleased = [](const RetiredGraph& retired) {
+		if (retired.reported)
+			spdlog::info("GraphHost: epoch {}'s replaced graph released {:.0f} ms after its attach, once its tasks drained",
+				retired.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(retired.epoch),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - retired.retired).count());
+	};
+	if (m_async && !all) {
+		// Nothing of the teardown runs here. The host's thread gives back the alias placements, in order with its own placements
+		// (it places the graphs' transients), and the deleter thread does the rest. The render thread never holds the host's thread
+		// or joins a task for it.
+		Async::Message message;
+		message.kind = Async::Message::Kind::Release;
+		std::erase_if(m_retiredGraphs, [&](RetiredGraph& retired) {
+			if (!releasable(retired)) return false;
+			noteReleased(retired);
+			// Extensions are the owner thread's (none does anything at shutdown yet).
+			retired.graph->ShutdownExtensions();
+			message.graphs.push_back(std::move(retired.graph));
+			return true;
+		});
+		if (!message.graphs.empty() && !m_async->Post(message)) m_async->ThrowIfFailed();
+		return;
+	}
 	const auto release = [&] {
 		std::erase_if(m_retiredGraphs, [&](RetiredGraph& retired) {
-			if (!all && !retired.done.Reached()) return false;
+			if (!all && !releasable(retired)) return false;
 			if (all) (void)retired.done.Wait();
+			noteReleased(retired);
 			BT_ZONE_SCOPE("ORG.Host.ReleaseRetiredGraph");
 			retired.graph->ShutdownExtensions();
 			retired.graph->ShutdownTaskWorkers();
@@ -1178,7 +1501,7 @@ void GraphHost::ReleaseRetiredGraphs(bool all) {
 			// registries and ledgers, deferred deletion and descriptor release, the upload policy and backing resize registries,
 			// the ECS entity hooks, which defer to their thread). So the rest of its destruction (about 10 ms for a large graph:
 			// its external client's and queues' timelines, its passes and resources, its compiled state) can run on the runtime's
-			// deleter thread. Not with async epochs, whose host thread holds still for it (HoldAsync), nor at a release of all.
+			// deleter thread. With async epochs the host's thread hands it there (Async::Message::Kind::Release). Not at a release of all.
 			const bool detached = m_desc.destroyRetiredGraphsDetached && !all && !m_async && m_desc.runtime;
 			if (detached) {
 				// What other graphs place into goes back here, on the owner thread: they may place it again at once.
@@ -1188,22 +1511,26 @@ void GraphHost::ReleaseRetiredGraphs(bool all) {
 			return true;
 		});
 	};
-	// A graph's teardown touches services the host's thread uses (its upload client's timelines, descriptors): it holds still.
+	const auto begin = std::chrono::steady_clock::now();
+	const auto before = m_retiredGraphs.size();
+	// A release of all with async epochs running: the host's thread holds still meanwhile.
 	if (m_async && !m_async->holding) HoldAsync({}, release);
 	else release();
+	if (const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(); !all && ms >= 10.0)
+		spdlog::info("GraphHost: released {} replaced graph(s) in {:.3f} ms; {} still held", before - m_retiredGraphs.size(), ms, m_retiredGraphs.size());
 }
 
 void GraphHost::SetGpuPassRangeCallbacks(RenderGraph::GpuPassRangeBegin begin, RenderGraph::GpuPassRangeEnd end) {
 	{
-		std::scoped_lock lock(m_configMutex);
-		m_gpuPassRangeBegin = std::move(begin);
-		m_gpuPassRangeEnd = std::move(end);
+		std::scoped_lock lock(m_impl->m_configMutex);
+		m_impl->m_gpuPassRangeBegin = std::move(begin);
+		m_impl->m_gpuPassRangeEnd = std::move(end);
 	}
-	for (auto& instance : m_instances)
-		if (instance.graph) instance.graph->SetGpuPassRangeCallbacks(m_gpuPassRangeBegin, m_gpuPassRangeEnd);
+	for (auto& instance : m_impl->m_instances)
+		if (instance.graph) instance.graph->SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
 }
 
-void GraphHost::EnsureTimelines() {
+void GraphHost::Impl::EnsureTimelines() {
 	// With m_configMutex held: a build on another thread may make them.
 	if (!m_timelines.empty()) return;
 	static constexpr const char* names[] = {"ORG host graphics timeline", "ORG host compute timeline", "ORG host copy timeline"};
@@ -1219,7 +1546,7 @@ void GraphHost::EnsureTimelines() {
 }
 
 // What one instance's graph is built from. Copied under m_configMutex, so a build on another thread sees one consistent state.
-struct GraphHost::BuildInputs {
+struct GraphHost::Impl::BuildInputs {
 	size_t index = 0;
 	uint32_t epoch = UINT32_MAX;
 	struct Extension {
@@ -1241,15 +1568,19 @@ struct GraphHost::BuildInputs {
 	uint32_t framePosition = alias::FrameSpans::kNoPosition;
 	bool frameTransients = false;  // the host has frame transients: the graph reports what its passes use
 	std::shared_ptr<rhi::TimelinePtr> frameWaitTimeline;
+	// The kept recordings' timestamps (SetRecordingTimestampMode). The graph keeps the mode it was built with.
+	RenderGraph::RecordingTimestampMode recordingTimestamps = RenderGraph::RecordingTimestampMode::Off;
 	RenderGraph::GpuPassRangeBegin gpuPassRangeBegin;
 	RenderGraph::GpuPassRangeEnd gpuPassRangeEnd;
 	uint64_t hostConfiguration = 0, epochConfiguration = 0, requests = 0, serial = 0;
 	// A detached build's resolver capture context (BuildEpochGraph); null: the reshaped versions.
 	std::shared_ptr<const ResolverCaptureContext> captureContext;
 	RenderGraph::RenderExtent renderExtent{};  // SetRenderExtent's when the build started
+	// The frame placement the graph is built for, with FramePlacementSettings::staged. Null: it takes the host's, and each new one.
+	std::shared_ptr<FramePlacementPin> placement;
 };
 
-GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
+GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index, bool attached) {
 	std::scoped_lock lock(m_configMutex);
 	// Host-wide: without the timelines no epoch can run.
 	EnsureTimelines();
@@ -1278,6 +1609,7 @@ GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
 	}
 	inputs.frameTransients = static_cast<bool>(m_frameTransients);
 	inputs.frameWaitTimeline = m_frameWaitTimeline;
+	inputs.recordingTimestamps = m_recordingTimestamps.load(std::memory_order_acquire);
 	inputs.gpuPassRangeBegin = m_gpuPassRangeBegin;
 	inputs.gpuPassRangeEnd = m_gpuPassRangeEnd;
 	inputs.hostConfiguration = m_hostConfiguration.load(std::memory_order_acquire);
@@ -1285,6 +1617,11 @@ GraphHost::BuildInputs GraphHost::SnapshotBuildInputs(size_t index) {
 	inputs.requests = instance.requests->load(std::memory_order_acquire);
 	inputs.serial = m_buildSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
 	inputs.renderExtent = m_renderExtent;
+	if (m_framePlacementSettings.enabled) {
+		inputs.placement = std::make_shared<FramePlacementPin>();
+		const bool proposed = !attached && m_buildPlacement && std::ranges::find(m_buildPlacementEpochs, instance.epoch) != m_buildPlacementEpochs.end();
+		inputs.placement->version.store(proposed ? m_buildPlacement : m_framePlacement->Current(), std::memory_order_release);
+	}
 	return inputs;
 }
 
@@ -1312,88 +1649,69 @@ std::shared_ptr<const ResolverCaptureContext> ReshapedCaptureContext() {
 }
 } // namespace
 
-std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads,
-	std::shared_ptr<detail::PlacementLink>* placementLink) {
-	auto link = std::make_shared<detail::PlacementLink>();
-	if (placementLink) *placementLink = link;
+std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads) {
 	auto graph = std::make_unique<RenderGraph>(m_desc.runtime);
 	try {
 		// A detached build may be staged ahead of a new slice count, so it lowers for the pending version.
-		if (detached) graph->SetBuildCaptureContext(inputs.captureContext ? inputs.captureContext : ReshapedCaptureContext());
+		if (detached) graph->Internals().SetBuildCaptureContext(inputs.captureContext ? inputs.captureContext : ReshapedCaptureContext());
 		graph->SetSharedQueueTimelines(inputs.timelines);
 		graph->SetPassEpochFilter(inputs.epoch);
 		// Before the extensions are made: their exports are sized from it (PrepareForBuild).
 		graph->SetRenderExtent(inputs.renderExtent);
 		// Before the extensions gather their passes: one may record a pass at execution when the epoch is external
 		// (RenderGraph::PassEpochInHostStream).
-		graph->SetExternalPersistentEpochs(inputs.externalEpochs);
+		graph->Internals().SetExternalPersistentEpochs(inputs.externalEpochs);
 		// Likewise for a pass recorded at execution inline (RenderGraph::PassEpochRecordsAtExecution).
-		graph->SetInlineAtExecution(inputs.inlineAtExecution);
-		// A detached graph sets up nothing other graphs share until it is attached (RenderGraph::DeferSharedSetup): the upload
+		graph->Internals().SetInlineAtExecution(inputs.inlineAtExecution);
+		// A detached graph sets up nothing other graphs share until it is attached (RenderGraph::Impl::DeferSharedSetup): the upload
 		// service's registry, the shared upload pass and the statistics query heap.
 		auto hostUploads = std::make_unique<HostUploadExtension>(graph->GetUploadService(), detached);
 		if (uploads) *uploads = hostUploads.get();
-		if (detached) graph->DeferSharedSetup({detail::kUploadPassName});
+		if (detached) graph->Internals().DeferSharedSetup({detail::kUploadPassName});
 		graph->RegisterExtension(std::move(hostUploads), "org.host.io");
 		// The extensions' kept state outlives the graph: it is the host's.
 		graph->SetKeptStateStore(m_keptState);
 		// The factories run here, on the building thread.
 		for (const auto& [id, factory, bindings] : inputs.factories)
 			if (auto extension = factory()) graph->RegisterExtension(std::move(extension), id, bindings ? *bindings : ModuleBindings{});
-		for (const auto& bindings : inputs.slotAliasBindings) graph->AddShaderSlotAliases(*bindings);
+		for (const auto& bindings : inputs.slotAliasBindings) graph->Internals().AddShaderSlotAliases(*bindings);
 		runtime::ScopedActiveGraphServices services(graph->GetUploadService(), graph->GetDescriptorService());
 		graph->PrepareExtensionsForBuild();
 		// The graph's memory snapshots (its VRAM dump, a host's memory UI): ORG's tracking world, as the contributor host's.
 		graph->GetMemorySnapshotProvider().SetProvider(memory::CreateECSMemorySnapshotProvider());
-		graph->CompileStructural();
-		if (inputs.epoch != persistent::AllEpochs) graph->SetPersistentEpochOrder({inputs.epoch});
-		graph->SetPersistentExternalHomeStates(m_desc.externalHomeStates);
-		if (inputs.aliasArena) graph->SetPersistentAliasArena(inputs.aliasArena);
+		graph->Internals().CompileStructural();
+		if (inputs.epoch != persistent::AllEpochs) graph->Internals().SetPersistentEpochOrder({inputs.epoch});
+		graph->Internals().SetPersistentExternalHomeStates(m_desc.externalHomeStates);
+		if (inputs.aliasArena) graph->Internals().SetPersistentAliasArena(inputs.aliasArena);
 		// Lane: the epoch plus one, so the epoch's builds may share bytes (lane 0 shares with nothing whose span overlaps).
-		if (inputs.frameArena) graph->SetFrameAliasRegion(inputs.frameArena, inputs.frameSpan, inputs.epoch + 1);
+		if (inputs.frameArena) graph->Internals().SetFrameAliasRegion(inputs.frameArena, inputs.frameSpan, inputs.epoch + 1);
 		// The frame transients' spans grow to this graph's position before it runs (its alias plan reports its resources).
 		if (inputs.frameTransients)
-			graph->SetFrameTransientObserver([this, epoch = inputs.epoch, position = inputs.framePosition, lane = inputs.frameArena ? inputs.epoch + 1 : 0u](
+			graph->Internals().SetFrameTransientObserver([this, epoch = inputs.epoch, position = inputs.framePosition, lane = inputs.frameArena ? inputs.epoch + 1 : 0u](
 												 std::span<Resource* const> resources) { NoteFrameTransientUses(epoch, position, lane, resources); });
 		// Each alias plan publishes the graph's usage summary to the frame placement, with where its own transients go today.
 		{
 			const auto memory = inputs.frameArena ? PlacementMemory::FrameArena
 				: inputs.aliasArena ? PlacementMemory::SharedArena : PlacementMemory::PrivatePools;
-			// A staged set's graphs publish to its staging (PlaceEpochGraphs) until it attaches.
-			graph->SetPlacementSummaryObserver([placement = std::weak_ptr<FramePlacement>(m_framePlacement), memory, link](PlacementSummary summary) {
+			graph->Internals().SetPlacementSummaryObserver([placement = std::weak_ptr<FramePlacement>(m_framePlacement), memory](PlacementSummary summary) {
 				summary.memory = memory;
 				summary.Finish();
-				const auto locked = placement.lock();
-				if (!locked) return;
-				if (const auto staging = link->Get()) locked->PublishStaged(*staging, std::move(summary));
-				else locked->Publish(std::move(summary));
+				if (const auto locked = placement.lock()) locked->Publish(std::move(summary));
 			});
-			// The version the graph's first plan takes: null while the frame placement is off.
-			graph->SetFramePlacementSource([placement = std::weak_ptr<FramePlacement>(m_framePlacement), link]() -> std::shared_ptr<const FramePlacementVersion> {
-				const auto locked = placement.lock();
-				if (!locked) return nullptr;
-				if (const auto staging = link->Get()) return locked->StagedCurrent(*staging);
-				return locked->Current();
-			});
-			graph->SetFramePlacementDecline([placement = std::weak_ptr<FramePlacement>(m_framePlacement), link]() -> bool {
-				const auto locked = placement.lock();
-				const auto staging = link->Get();
-				return locked && staging && locked->DeclineStaged(*staging);
-			});
-			graph->SetFramePlacementProbe([placement = std::weak_ptr<FramePlacement>(m_framePlacement), link]() -> uint64_t {
-				const auto locked = placement.lock();
-				if (!locked) return 0;
-				if (const auto staging = link->Get()) return staging->CurrentId();
-				return locked->CurrentId();
-			});
+			// The layout the graph was built for: null while the frame placement is off.
+			graph->Internals().SetFramePlacementSource(
+				[placement = std::weak_ptr<FramePlacement>(m_framePlacement), pin = inputs.placement]() -> std::shared_ptr<const FramePlacementVersion> {
+					const auto locked = placement.lock();
+					return pin && locked && locked->Enabled() ? pin->version.load(std::memory_order_acquire) : nullptr;
+				});
 			// Versioned slots are candidates only while the frame placement is on.
-			graph->SetFramePlacementEnabled([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> bool {
+			graph->Internals().SetFramePlacementEnabled([placement = std::weak_ptr<FramePlacement>(m_framePlacement)]() -> bool {
 				const auto locked = placement.lock();
 				return locked && locked->Enabled();
 			});
 		}
-		graph->SetPersistentRecordingReuse(m_desc.reuseRecordings);
-		graph->SetPersistentRecordingTimestampMode(m_recordingTimestamps.load(std::memory_order_acquire));
+		graph->Internals().SetPersistentRecordingReuse(m_desc.reuseRecordings);
+		graph->Internals().SetPersistentRecordingTimestampMode(inputs.recordingTimestamps);
 		graph->SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
 		{
 			auto boundary = m_desc.queueBoundary;
@@ -1404,13 +1722,13 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 			graph->SetExternalQueueBoundary(boundary);
 		}
 		// Its external client's submissions made off the submission thread go behind it (O-M7-3).
-		if (m_externalRouter) graph->SetExternalSubmitRouter(m_externalRouter);
+		if (m_externalRouter) graph->Internals().SetExternalSubmitRouter(m_externalRouter);
 		graph->SetFrameWaitTimeline(inputs.frameWaitTimeline);
 		graph->SetScopedFrameWait(m_desc.scopedFrameWait);
-		graph->Setup();
+		graph->Internals().Setup();
 		graph->SetGpuPassRangeCallbacks(inputs.gpuPassRangeBegin, inputs.gpuPassRangeEnd);
 		// The lowering, pipelines and first schedule the first preparation would otherwise build inline on the host's thread.
-		if (detached) graph->PrepareFirstPersistentBuild();
+		if (detached) graph->Internals().PrepareFirstPersistentBuild();
 		graph->FinishExtensionsBuild();
 	} catch (...) {
 		// The half-built graph goes now: nothing was submitted with it.
@@ -1426,29 +1744,25 @@ std::unique_ptr<RenderGraph> GraphHost::MakeGraph(const BuildInputs& inputs, boo
 	return graph;
 }
 
-void GraphHost::InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, uint64_t generation) {
+void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, std::shared_ptr<FramePlacementPin> placement,
+	uint64_t generation) {
 	auto& instance = m_instances[index];
 	// An execution of the graph it replaces may still be queued on the submission thread (Desc::executeOnSubmissionThread). Its
 	// frame production stops behind that execution, on the thread, so the execution still records and submits. The point taken
 	// below comes after the stop, so the graph is released only once both are done.
 	const bool stopBehind = instance.graph && index < m_epochPending.size() && m_epochPending[index]
 		&& !m_epochPending[index]->passed.load(std::memory_order_acquire);
-	if (stopBehind) EnqueueOnSubmitThread([graph = instance.graph.get(), epoch = instance.epoch] {
-		// It waits for the graph's build scope, which can hold the thread at an attach. Logged, to measure that.
-		const auto begin = std::chrono::steady_clock::now();
-		graph->StopFrameProduction();
-		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-		spdlog::info("GraphHost: epoch {}'s replaced graph stopped its frame production on the submission thread in {:.2f} ms", epoch, ms);
-	});
+	if (stopBehind) m_host.EnqueueOnSubmitThread([graph = instance.graph.get()] { graph->CancelFrameProduction(); });
 	// The graph it replaces: its own submitted work is what every queue has been given so far (the timelines are shared), taken
 	// while it is still listed. It is released once that is done, the other epochs running meanwhile.
-	auto done = instance.graph ? SubmittedPoint() : GpuPoint{};
+	auto done = instance.graph ? m_host.SubmittedPoint() : GpuPoint{};
 	if (auto old = std::move(instance.graph)) {
-		if (!stopBehind) old->StopFrameProduction();
-		m_retiredGraphs.push_back({std::move(old), std::move(done)});
+		if (stopBehind) m_retiredGraphs.push_back({std::move(old), std::move(done), instance.epoch});
+		else RetireGraph(std::move(old), std::move(done), instance.epoch);
 		++m_asyncStats.rebuilds;
 	}
 	instance.graph = std::move(graph);
+	instance.placement = std::move(placement);
 	instance.failed = false;
 	instance.failure.clear();
 	instance.attachedSerial = serial;
@@ -1459,7 +1773,7 @@ void GraphHost::InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, u
 	PublishDeclared(index);
 }
 
-bool GraphHost::BuildInstance(size_t index) {
+bool GraphHost::Impl::BuildInstance(size_t index) {
 	BT_ZONE_SCOPE("ORG.Host.Build");
 	const auto begin = std::chrono::steady_clock::now();
 	auto& instance = m_instances[index];
@@ -1471,7 +1785,7 @@ bool GraphHost::BuildInstance(size_t index) {
 		why += (why.empty() ? "" : "; ") + reason + (count > 1 ? " (x" + std::to_string(count) + ")" : std::string());
 	instance.rebuildReasons.clear();
 	if (why.empty()) why = replacing ? "no request named" : "first build";
-	const auto inputs = SnapshotBuildInputs(index);
+	const auto inputs = SnapshotBuildInputs(index, true);
 	// The new graph is built before the old one stops: a build that fails leaves the epoch its old graph.
 	std::unique_ptr<RenderGraph> graph;
 	std::string error;
@@ -1496,7 +1810,7 @@ bool GraphHost::BuildInstance(size_t index) {
 		ReportEpochFailure({instance.epoch, instance.buildGeneration, kept, std::move(error)});
 		return false;
 	}
-	InstallGraph(index, std::move(graph), inputs.serial);
+	InstallGraph(index, std::move(graph), inputs.serial, inputs.placement);
 	instance.rebuildRequested = false;
 	if (replacing)
 		spdlog::info("GraphHost: epoch {}'s graph built again (build {}) in {:.2f} ms; the other epochs' graphs kept; why: {}", epochName,
@@ -1504,12 +1818,7 @@ bool GraphHost::BuildInstance(size_t index) {
 	return true;
 }
 
-uint64_t GraphHost::EpochGraph::PlacedFromVersion() const {
-	const auto version = m_graph ? m_graph->PersistentFramePlacement() : nullptr;
-	return version ? version->Id() : 0;
-}
-
-GraphHost::EpochGraph::~EpochGraph() {
+EpochGraph::~EpochGraph() {
 	if (!m_graph) return;
 	// Never attached, so never prepared or submitted: its teardown waits for nothing.
 	try {
@@ -1526,22 +1835,29 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 
 std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch, std::string_view reason,
 	std::shared_ptr<const ResolverCaptureContext> captureContext) {
+	return BuildEpochGraph(epoch, reason, std::move(captureContext), nullptr);
+}
+
+std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch, std::string_view reason,
+	std::shared_ptr<const ResolverCaptureContext> captureContext, std::shared_ptr<const FramePlacementVersion> placement) {
 	BT_ZONE_SCOPE("ORG.Host.BuildEpochGraph");
-	const auto index = m_desc.epochOrder.empty() && epoch == persistent::AllEpochs ? 0 : InstanceOf(epoch);
-	if (index == kNoInstance) throw std::invalid_argument("BuildEpochGraph: epoch " + std::to_string(epoch) + " is not one of the host's");
+	const auto index = m_impl->m_desc.epochOrder.empty() && epoch == persistent::AllEpochs ? 0 : m_impl->InstanceOf(epoch);
+	if (index == Impl::kNoInstance) throw std::invalid_argument("BuildEpochGraph: epoch " + std::to_string(epoch) + " is not one of the host's");
 	const auto begin = std::chrono::steady_clock::now();
 	std::unique_ptr<EpochGraph> result(new EpochGraph());
-	result->m_epoch = m_instances[index].epoch;
+	result->m_epoch = m_impl->m_instances[index].epoch;
 	result->m_index = index;
 	result->m_reason = reason.empty() ? std::string("unnamed request") : std::string(reason);
 	try {
-		auto inputs = SnapshotBuildInputs(index);
+		auto inputs = m_impl->SnapshotBuildInputs(index, false);
 		inputs.captureContext = std::move(captureContext);
+		if (placement && inputs.placement) inputs.placement->version.store(std::move(placement), std::memory_order_release);
+		result->m_placement = inputs.placement;
 		result->m_hostConfiguration = inputs.hostConfiguration;
 		result->m_epochConfiguration = inputs.epochConfiguration;
 		result->m_requests = inputs.requests;
 		result->m_serial = inputs.serial;
-		result->m_graph = MakeGraph(inputs, true, &result->m_uploads, &result->m_placementLink);
+		result->m_graph = m_impl->MakeGraph(inputs, true, &result->m_uploads);
 	} catch (const std::exception& e) {
 		result->m_error = e.what();
 	} catch (...) {
@@ -1554,19 +1870,23 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 
 GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>& built) {
 	BT_ZONE_SCOPE("ORG.Host.AttachEpochGraph");
-	CheckOwner("AttachEpochGraph");
-	if (!built) return Refuse(AttachRefusal::NoGraph, UINT32_MAX, "no graph");
-	if (built->m_index >= m_instances.size() || m_instances[built->m_index].epoch != built->m_epoch)
-		return Refuse(AttachRefusal::UnknownEpoch, built->m_epoch, "the graph is not one of this host's epochs");
-	if (!built->m_graph) return Refuse(AttachRefusal::BuildFailed, built->m_epoch, "its build failed: " + built->m_error);
+	m_impl->CheckOwner("AttachEpochGraph");
+	m_impl->CheckNotHolding("AttachEpochGraph");
+	if (!built) return m_impl->Refuse(AttachRefusal::NoGraph, UINT32_MAX, "no graph");
+	if (built->m_index >= m_impl->m_instances.size() || m_impl->m_instances[built->m_index].epoch != built->m_epoch)
+		return m_impl->Refuse(AttachRefusal::UnknownEpoch, built->m_epoch, "the graph is not one of this host's epochs");
+	if (!built->m_graph) return m_impl->Refuse(AttachRefusal::BuildFailed, built->m_epoch, "its build failed: " + built->m_error);
 	const auto index = built->m_index;
-	auto& instance = m_instances[index];
-	if (built->m_hostConfiguration != m_hostConfiguration.load(std::memory_order_acquire))
-		return Refuse(AttachRefusal::HostConfiguration, instance.epoch, "the host's configuration changed since its build started");
+	auto& instance = m_impl->m_instances[index];
+	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
+		return m_impl->Refuse(AttachRefusal::HostConfiguration, instance.epoch, "the host's configuration changed since its build started");
 	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
-		return Refuse(AttachRefusal::EpochConfiguration, instance.epoch, "the epoch's extensions or external state changed since its build started");
+		return m_impl->Refuse(AttachRefusal::EpochConfiguration, instance.epoch, "the epoch's extensions or external state changed since its build started");
 	if (built->m_serial < instance.attachedSerial)
-		return Refuse(AttachRefusal::NewerAttached, instance.epoch, "the epoch runs a graph whose build started later");
+		return m_impl->Refuse(AttachRefusal::NewerAttached, instance.epoch, "the epoch runs a graph whose build started later");
+	std::shared_ptr<const FramePlacementVersion> adopt;
+	const Impl::PlacementMember member{instance.epoch, built->m_placement.get()};
+	if (auto refused = m_impl->CheckPlacement({&member, 1}, adopt); !refused.attached) return refused;
 	const auto epochName = instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch);
 	const auto begin = std::chrono::steady_clock::now();
 	const bool replacing = static_cast<bool>(instance.graph);
@@ -1576,21 +1896,20 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		// The steps the build left out because other graphs share their objects. Nothing else uses them now: the host's thread
 		// holds still. A failure here leaves the epoch its old graph.
 		try {
-			graph.FinishSharedSetup();
+			graph.Internals().FinishSharedSetup();
 			if (built->m_uploads) built->m_uploads->ApplyResolveContext();
 		} catch (const std::exception& e) {
 			failure = std::string("its shared setup failed: ") + e.what();
 			return false;
 		}
 		// What changed since the build without changing what it is built from.
-		graph.SetGpuPassRangeCallbacks(m_gpuPassRangeBegin, m_gpuPassRangeEnd);
-		graph.SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
+		graph.SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
+		graph.SetScheduleTraceEnabled(m_impl->m_scheduleTrace.load(std::memory_order_acquire));
 		built->m_uploads = nullptr;
-		// The frame placement version and summaries it placed from at its build go live with it.
-		CommitPlacementStaging(*built);
 		// A graph staged for the epoch is older than this attach's (or would have been rejected below): it goes.
-		RetireStaged(index);
-		InstallGraph(index, std::move(built->m_graph), built->m_serial);
+		m_impl->RetireStaged(index);
+		m_impl->InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement);
+		if (adopt) m_impl->AdoptPlacement(std::exchange(adopt, nullptr));
 		// Requests made before the build started are answered by it. A later one stays.
 		if (instance.requests->load(std::memory_order_acquire) == built->m_requests) {
 			instance.rebuildRequested = false;
@@ -1598,16 +1917,11 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		}
 		return true;
 	};
-	// An attach is a frame boundary: the next frame takes the current version.
-	if (m_framePlacementFrozen) {
-		m_framePlacement->Thaw();
-		m_framePlacementFrozen = false;
-	}
-	if (m_async && !m_async->holding) ReplaceAsyncInstances({&index, 1}, replace);
+	if (m_impl->m_async) m_impl->ReplaceAsyncInstances({&index, 1}, replace);
 	else (void)replace(index);
-	if (!failure.empty()) return Refuse(AttachRefusal::SharedSetupFailed, instance.epoch, std::move(failure));
-	PlaceAttachedAliases(index);
-	m_attachCount.fetch_add(1, std::memory_order_relaxed);
+	if (!failure.empty()) return m_impl->Refuse(AttachRefusal::SharedSetupFailed, instance.epoch, std::move(failure));
+	m_impl->PlaceAttachedAliases(index);
+	m_impl->m_attachCount.fetch_add(1, std::memory_order_relaxed);
 	spdlog::info("GraphHost: epoch {}'s graph {} (build {}): built in {:.2f} ms off the host, attached in {:.3f} ms; why: {}", epochName,
 		replacing ? "replaced" : "attached", instance.buildGeneration, built->m_buildMs,
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), built->m_reason);
@@ -1616,17 +1930,15 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 }
 
 std::vector<uint32_t> GraphHost::StaleAliasPlacementEpochs() const {
-	CheckOwner("StaleAliasPlacementEpochs");
+	m_impl->CheckOwner("StaleAliasPlacementEpochs");
 	std::vector<uint32_t> stale;
 	// An epoch with a staged graph is not stale: the staged graph's placement grew the pool, and it replaces the attached one.
-	// A graph placed from an older frame placement is not stale either: it places again from the current one in place, at its
-	// next preparation, before it records (RenderGraph::SetFramePlacementProbe).
-	for (const auto& instance : m_instances)
-		if (instance.graph && !instance.staged && !instance.graph->PersistentAliasPlacementsCurrent()) stale.push_back(instance.epoch);
+	for (const auto& instance : m_impl->m_instances)
+		if (instance.graph && !instance.staged && !instance.graph->Internals().PersistentAliasPlacementsCurrent()) stale.push_back(instance.epoch);
 	return stale;
 }
 
-void GraphHost::RetireStaged(size_t index) {
+void GraphHost::Impl::RetireStaged(size_t index) {
 	auto& instance = m_instances[index];
 	if (m_async)
 		for (uint32_t i = 0; i < m_async->epochs.size(); ++i) {
@@ -1635,15 +1947,10 @@ void GraphHost::RetireStaged(size_t index) {
 			m_async->stagedGeneration[i] = 0;
 			m_async->stagedRecordings[i].clear();
 		}
-	// Its staging, if it placed from one, publishes nothing now. (A set's other graphs keep it, closed, until they go too.)
-	if (instance.staged && instance.staged->m_placementLink && m_framePlacement)
-		if (const auto staging = instance.staged->m_placementLink->Get()) m_framePlacement->DropStaging(*staging);
 	if (instance.staged && instance.staged->m_graph) {
 		// Never submitted: it is released once the work submitted so far is done, like a replaced graph.
 		instance.staged->m_uploads = nullptr;
-		auto graph = std::move(instance.staged->m_graph);
-		graph->StopFrameProduction();
-		m_retiredGraphs.push_back({std::move(graph), SubmittedPoint()});
+		RetireGraph(std::move(instance.staged->m_graph), m_host.SubmittedPoint(), instance.epoch);
 	}
 	instance.staged.reset();
 	instance.stagedGeneration = 0;
@@ -1652,21 +1959,22 @@ void GraphHost::RetireStaged(size_t index) {
 
 GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& built) {
 	BT_ZONE_SCOPE("ORG.Host.StageEpochGraph");
-	CheckOwner("StageEpochGraph");
+	m_impl->CheckOwner("StageEpochGraph");
+	m_impl->CheckNotHolding("StageEpochGraph");
 	StageResult result;
 	const auto refuse = [&](AttachRefusal refusal, std::string reason) {
-		auto refused = Refuse(refusal, built ? built->m_epoch : UINT32_MAX, std::move(reason));
+		auto refused = m_impl->Refuse(refusal, built ? built->m_epoch : UINT32_MAX, std::move(reason));
 		result.reason = std::move(refused.reason);
 		result.refusal = refusal;
 		return result;
 	};
 	if (!built) return refuse(AttachRefusal::NoGraph, "no graph");
-	if (built->m_index >= m_instances.size() || m_instances[built->m_index].epoch != built->m_epoch)
+	if (built->m_index >= m_impl->m_instances.size() || m_impl->m_instances[built->m_index].epoch != built->m_epoch)
 		return refuse(AttachRefusal::UnknownEpoch, "the graph is not one of this host's epochs");
 	const auto index = built->m_index;
-	auto& instance = m_instances[index];
+	auto& instance = m_impl->m_instances[index];
 	// Nothing runs that a staging would keep: attached at once.
-	if ((m_async && m_async->holding) || !instance.graph) {
+	if (!instance.graph) {
 		const auto attached = AttachEpochGraph(built);
 		result.attached = attached.attached;
 		result.reason = attached.reason;
@@ -1675,7 +1983,10 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		return result;
 	}
 	if (!built->m_graph) return refuse(AttachRefusal::BuildFailed, "its build failed: " + built->m_error);
-	if (built->m_hostConfiguration != m_hostConfiguration.load(std::memory_order_acquire))
+	if (built->m_placement && m_impl->m_buildPlacement && built->m_placement->version.load(std::memory_order_acquire) != m_impl->m_buildPlacement
+		&& std::ranges::find(m_impl->m_buildPlacementEpochs, built->m_epoch) != m_impl->m_buildPlacementEpochs.end())
+		return refuse(AttachRefusal::PlacementStale, "its build started before the epoch's builds were for a new frame placement");
+	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
 		return refuse(AttachRefusal::HostConfiguration, "the host's configuration changed since its build started");
 	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
 		return refuse(AttachRefusal::EpochConfiguration, "the epoch's extensions or external state changed since its build started");
@@ -1691,27 +2002,27 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		// The shared setup steps but the upload service's registry, which the attach points at the new graph: the running graphs'
 		// uploads keep resolving as before until then.
 		try {
-			graph.FinishSharedSetup();
+			graph.Internals().FinishSharedSetup();
 		} catch (const std::exception& e) {
 			failure = std::string("its shared setup failed: ") + e.what();
 			return;
 		}
-		graph.SetGpuPassRangeCallbacks(m_gpuPassRangeBegin, m_gpuPassRangeEnd);
-		graph.SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
-		RetireStaged(index);
+		graph.SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
+		graph.SetScheduleTraceEnabled(m_impl->m_scheduleTrace.load(std::memory_order_acquire));
+		m_impl->RetireStaged(index);
 		auto* raw = built->m_graph.get();
 		instance.staged = std::move(built);
 		instance.stagedGeneration = generation;
 		instance.lastGeneration = generation;
-		if (m_async) {
+		if (m_impl->m_async) {
 			// The staged graph's first recording places its transients, which may move ones the attached graph binds. From here the
 			// attached graph keeps what it bound, and records nothing new.
 			instance.graph->FreezeAliasedBindings();
-			for (uint32_t i = 0; i < m_async->epochs.size(); ++i) {
-				if (m_async->instanceOf[i] != index) continue;
-				m_async->stagedGraph[i] = raw;
-				m_async->stagedGeneration[i] = generation;
-				m_async->stagedRecordings[i].clear();
+			for (uint32_t i = 0; i < m_impl->m_async->epochs.size(); ++i) {
+				if (m_impl->m_async->instanceOf[i] != index) continue;
+				m_impl->m_async->stagedGraph[i] = raw;
+				m_impl->m_async->stagedGeneration[i] = generation;
+				m_impl->m_async->stagedRecordings[i].clear();
 			}
 			// Requests made before the build started are answered by it. A later one stays. Without async epochs the attach
 			// answers them (SwapStagedIn): a staged graph dropped before its attach answers nothing.
@@ -1720,14 +2031,14 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 				instance.rebuildReasons.clear();
 			}
 		}
-		PublishDeclared(index);
+		m_impl->PublishDeclared(index);
 	};
 	// With async epochs the host's thread holds still while its view of the epoch changes. Nothing is detached: the attached graph
 	// keeps its tickets. Without them nothing else runs now.
-	if (m_async) HoldAsync({}, stage);
+	if (m_impl->m_async) m_impl->HoldAsync({}, stage);
 	else stage();
 	if (!failure.empty()) return refuse(AttachRefusal::SharedSetupFailed, std::move(failure));
-	m_stageCount.fetch_add(1, std::memory_order_relaxed);
+	m_impl->m_stageCount.fetch_add(1, std::memory_order_relaxed);
 	result.staged = true;
 	result.generation = generation;
 	spdlog::info("GraphHost: epoch {}'s graph staged (build {}): built in {:.2f} ms off the host, staged in {:.3f} ms; why: {}", epochName, generation,
@@ -1735,7 +2046,7 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 	return result;
 }
 
-bool GraphHost::SwapStagedIn(size_t index) {
+bool GraphHost::Impl::SwapStagedIn(size_t index) {
 	auto& instance = m_instances[index];
 	auto& built = instance.staged;
 	const auto generation = instance.stagedGeneration;
@@ -1750,7 +2061,7 @@ bool GraphHost::SwapStagedIn(size_t index) {
 			m_async->stagedGraph[i] = nullptr;
 			m_async->stagedGeneration[i] = 0;
 		}
-	InstallGraph(index, std::move(built->m_graph), built->m_serial, generation);
+	InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement, generation);
 	// Without async epochs the requests made before the build started are answered here (with them, at the staging).
 	if (!m_async && instance.requests->load(std::memory_order_acquire) == built->m_requests) {
 		instance.rebuildRequested = false;
@@ -1768,63 +2079,163 @@ bool GraphHost::SwapStagedIn(size_t index) {
 
 GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint32_t> epochs) {
 	BT_ZONE_SCOPE("ORG.Host.AttachStagedEpochGraphs");
-	CheckOwner("AttachStagedEpochGraphs");
+	m_impl->CheckOwner("AttachStagedEpochGraphs");
+	m_impl->CheckNotHolding("AttachStagedEpochGraphs");
 	// Every epoch is checked before anything changes. A refusal leaves every staged graph staged.
 	// The set itself first: every epoch the host's, each once.
 	std::vector<size_t> indices;
 	indices.reserve(epochs.size());
 	for (const auto epoch : epochs) {
-		const auto index = InstanceOf(epoch);
-		if (index == kNoInstance) return Refuse(AttachRefusal::UnknownEpoch, epoch, "the epoch is not one of the host's");
-		if (std::ranges::find(indices, index) != indices.end()) return Refuse(AttachRefusal::Duplicate, epoch, "the set names the epoch twice");
+		const auto index = m_impl->InstanceOf(epoch);
+		if (index == Impl::kNoInstance) return m_impl->Refuse(AttachRefusal::UnknownEpoch, epoch, "the epoch is not one of the host's");
+		if (std::ranges::find(indices, index) != indices.end()) return m_impl->Refuse(AttachRefusal::Duplicate, epoch, "the set names the epoch twice");
 		indices.push_back(index);
 	}
 	for (const auto index : indices) {
-		const auto epoch = m_instances[index].epoch;
-		const auto& instance = m_instances[index];
-		if (!instance.staged) return Refuse(AttachRefusal::NotStaged, epoch, "no graph is staged");
+		const auto epoch = m_impl->m_instances[index].epoch;
+		const auto& instance = m_impl->m_instances[index];
+		if (!instance.staged) return m_impl->Refuse(AttachRefusal::NotStaged, epoch, "no graph is staged");
 		const auto& built = *instance.staged;
-		if (built.m_hostConfiguration != m_hostConfiguration.load(std::memory_order_acquire))
-			return Refuse(AttachRefusal::HostConfiguration, epoch, "the host's configuration changed since its build started");
+		if (built.m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
+			return m_impl->Refuse(AttachRefusal::HostConfiguration, epoch, "the host's configuration changed since its build started");
 		if (built.m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
-			return Refuse(AttachRefusal::EpochConfiguration, epoch, "the epoch's extensions or external state changed since its build started");
+			return m_impl->Refuse(AttachRefusal::EpochConfiguration, epoch, "the epoch's extensions or external state changed since its build started");
 		if (built.m_serial < instance.attachedSerial)
-			return Refuse(AttachRefusal::NewerAttached, epoch, "the epoch runs a graph whose build started later");
+			return m_impl->Refuse(AttachRefusal::NewerAttached, epoch, "the epoch runs a graph whose build started later");
 	}
 	// Inside a submission callback on this thread the host's thread cannot be held.
-	if (!m_desc.submissionThread && m_submittingTicket && !indices.empty())
-		return Refuse(AttachRefusal::BeingSubmitted, epochs.front(), "called inside a submission");
+	if (!m_impl->m_desc.submissionThread && m_impl->m_submittingTicket && !indices.empty())
+		return m_impl->Refuse(AttachRefusal::BeingSubmitted, epochs.front(), "called inside a submission");
 	if (indices.empty()) return {true, {}};
+	std::shared_ptr<const FramePlacementVersion> adopt;
+	std::vector<Impl::PlacementMember> members;
+	for (const auto index : indices) members.push_back({m_impl->m_instances[index].epoch, m_impl->m_instances[index].staged->m_placement.get()});
+	if (auto refused = m_impl->CheckPlacement(members, adopt); !refused.attached) return refused;
 	const auto begin = std::chrono::steady_clock::now();
 	std::string names;
 	for (const auto index : indices) {
-		const auto& instance = m_instances[index];
+		const auto& instance = m_impl->m_instances[index];
 		names += (names.empty() ? "" : ", ")
 			+ (instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch)) + " (build "
 			+ std::to_string(instance.stagedGeneration) + ")";
 	}
-	// The frame placement stagings the set's graphs placed from at their build (PlaceEpochGraphs) go live, before any of them
-	// prepares. An attach is a frame boundary: the next frame takes the current version.
-	if (m_framePlacementFrozen) {
-		m_framePlacement->Thaw();
-		m_framePlacementFrozen = false;
-	}
-	for (const auto index : indices)
-		if (m_instances[index].staged) CommitPlacementStaging(*m_instances[index].staged);
-	if (m_async && !m_async->holding) ReplaceAsyncInstances(indices, [&](size_t i) { return SwapStagedIn(i); });
+	const auto swap = [&](size_t i) {
+		const bool swapped = m_impl->SwapStagedIn(i);
+		// With the last one, while nothing is prepared.
+		if (i == indices.back() && adopt) m_impl->AdoptPlacement(std::exchange(adopt, nullptr));
+		return swapped;
+	};
+	if (m_impl->m_async) m_impl->ReplaceAsyncInstances(indices, swap);
 	else
-		for (const auto index : indices) (void)SwapStagedIn(index);
+		for (const auto index : indices) (void)swap(index);
 	// Without async epochs: the set's graphs place in the host's epoch order (instances are in that order), before any prepares.
-	if (!m_async) {
+	if (!m_impl->m_async) {
 		auto ordered = indices;
 		std::ranges::sort(ordered);
-		for (const auto index : ordered) PlaceAttachedAliases(index);
+		for (const auto index : ordered) m_impl->PlaceAttachedAliases(index);
 	}
-	m_attachCount.fetch_add(indices.size(), std::memory_order_relaxed);
-	m_setAttachCount.fetch_add(1, std::memory_order_relaxed);
-	spdlog::info("GraphHost: staged graphs of epochs {} attached together in {:.3f} ms", names,
-		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+	m_impl->m_attachCount.fetch_add(indices.size(), std::memory_order_relaxed);
+	m_impl->m_setAttachCount.fetch_add(1, std::memory_order_relaxed);
+	spdlog::info("GraphHost: staged graphs of epochs {} attached together in {:.3f} ms (submission drain {:.3f} ms, host thread's hold {:.3f} ms)", names,
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), m_impl->m_async ? m_impl->m_async->holdDrainMs : 0.0,
+		m_impl->m_async ? m_impl->m_async->holdWaitMs : 0.0);
 	return {true, {}};
+}
+
+GraphHost::AttachResult GraphHost::Impl::CheckPlacement(std::span<const PlacementMember> members, std::shared_ptr<const FramePlacementVersion>& adopt) {
+	const auto current = m_framePlacement ? m_framePlacement->Current() : nullptr;
+	std::shared_ptr<const FramePlacementVersion> brought;
+	uint32_t broughtBy = UINT32_MAX;
+	for (const auto& member : members) {
+		if (!member.pin) continue;
+		auto version = member.pin->version.load(std::memory_order_acquire);
+		if (version == current || (brought && version == brought)) continue;
+		if (!version || (current && version->Id() < current->Id())) {
+			// Built for a layout before the host's. It runs all the same when nothing of its epoch moved since.
+			if (std::ranges::binary_search(current->ChangedEpochs(version.get()), member.epoch))
+				return Refuse(AttachRefusal::PlacementStale, member.epoch, "a newer frame placement moved something of the epoch since its build started");
+			member.pin->version.store(current, std::memory_order_release);
+			continue;
+		}
+		if (brought) return Refuse(AttachRefusal::PlacementMixed, member.epoch, "the set's graphs were built for different frame placements");
+		brought = std::move(version);
+		broughtBy = member.epoch;
+	}
+	if (!brought) return {true, {}};
+	if (brought->BaseId() != (current ? current->Id() : 0))
+		return Refuse(AttachRefusal::PlacementStale, broughtBy, "the set's frame placement was computed from another one than the host runs");
+	const auto changed = brought->ChangedEpochs(current.get());
+	// One built for the host's layout runs the same on the new one, unless the new one moves something of its epoch.
+	for (const auto& member : members)
+		if (member.pin && member.pin->version.load(std::memory_order_acquire) != brought && std::ranges::binary_search(changed, member.epoch))
+			return Refuse(AttachRefusal::PlacementMixed, member.epoch, "the set's graphs were built for different frame placements");
+	for (const auto epoch : changed) {
+		if (std::ranges::any_of(members, [&](const auto& member) { return member.epoch == epoch; })) continue;
+		const auto index = InstanceOf(epoch);
+		if (index != kNoInstance && m_instances[index].graph)
+			return Refuse(AttachRefusal::PlacementIncomplete, epoch, "the set's frame placement moves something of the epoch, and it isn't in the set");
+	}
+	adopt = std::move(brought);
+	return {true, {}};
+}
+
+void GraphHost::Impl::AdoptPlacement(std::shared_ptr<const FramePlacementVersion> placement) {
+	for (auto& instance : m_instances)
+		if (instance.graph && instance.placement) instance.placement->version.store(placement, std::memory_order_release);
+	m_framePlacement->Adopt(std::move(placement));
+	std::scoped_lock lock(m_configMutex);
+	m_buildPlacement.reset();
+	m_buildPlacementEpochs.clear();
+}
+
+std::vector<uint32_t> GraphHost::BuildForPlacement(std::shared_ptr<const FramePlacementVersion> placement, std::string_view reason) {
+	m_impl->CheckOwner("BuildForPlacement");
+	auto epochs = placement ? EpochsChangedBy(*placement) : std::vector<uint32_t>{};
+	std::vector<uint32_t> ended;
+	if (m_impl->m_framePlacement) m_impl->m_framePlacement->SetBuilding(placement);
+	{
+		std::scoped_lock lock(m_impl->m_configMutex);
+		ended = std::exchange(m_impl->m_buildPlacementEpochs, epochs);
+		m_impl->m_buildPlacement = std::move(placement);
+	}
+	for (const auto epoch : epochs) RequestRebuild(epoch, reason);
+	for (const auto epoch : ended)
+		if (std::ranges::find(epochs, epoch) == epochs.end()) RequestRebuild(epoch, reason);
+	return epochs;
+}
+
+std::vector<uint32_t> GraphHost::EpochsAwaitingPlacement() {
+	m_impl->CheckOwner("EpochsAwaitingPlacement");
+	std::vector<uint32_t> awaiting;
+	for (const auto epoch : m_impl->m_buildPlacementEpochs) {
+		const auto index = m_impl->InstanceOf(epoch);
+		if (index == Impl::kNoInstance || !m_impl->m_instances[index].graph) continue;
+		const auto& instance = m_impl->m_instances[index];
+		if (instance.staged && instance.staged->m_placement
+			&& instance.staged->m_placement->version.load(std::memory_order_acquire) == m_impl->m_buildPlacement) continue;
+		awaiting.push_back(epoch);
+		if (!instance.rebuildRequested) RequestRebuild(epoch, "its graph for a new frame placement is missing");
+	}
+	return awaiting;
+}
+
+std::shared_ptr<const FramePlacementVersion> GraphHost::ProposedFramePlacement() const {
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Proposed() : nullptr;
+}
+
+std::shared_ptr<const FramePlacementVersion> GraphHost::AdoptedFramePlacement() const {
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Current() : nullptr;
+}
+
+std::vector<uint32_t> GraphHost::EpochsChangedBy(const FramePlacementVersion& placement) const {
+	m_impl->CheckOwner("EpochsChangedBy");
+	const auto current = AdoptedFramePlacement();
+	auto changed = placement.ChangedEpochs(current.get());
+	std::erase_if(changed, [&](uint32_t epoch) {
+		const auto index = m_impl->InstanceOf(epoch);
+		return index == Impl::kNoInstance || !m_impl->m_instances[index].graph;
+	});
+	return changed;
 }
 
 std::vector<uint32_t> GraphHost::EpochsDeclaring(std::span<const IVersionedResource* const> slots) const {
@@ -1834,10 +2245,10 @@ std::vector<uint32_t> GraphHost::EpochsDeclaring(std::span<const IVersionedResou
 		if (slot) keys.push_back(slot->Key());
 	std::vector<uint32_t> epochs;
 	if (keys.empty()) return epochs;
-	std::vector<DeclaredGraphs> declared;
+	std::vector<Impl::DeclaredGraphs> declared;
 	{
-		std::scoped_lock lock(m_declaredMutex);
-		declared = m_declared;
+		std::scoped_lock lock(m_impl->m_declaredMutex);
+		declared = m_impl->m_declared;
 	}
 	const auto declares = [&](const std::shared_ptr<const RenderGraph::DeclaredVersions>& graph) {
 		if (!graph) return false;
@@ -1847,98 +2258,75 @@ std::vector<uint32_t> GraphHost::EpochsDeclaring(std::span<const IVersionedResou
 			if (std::binary_search(set->begin(), set->end(), key)) return true;
 		return false;
 	};
-	for (size_t index = 0; index < declared.size() && index < m_instances.size(); ++index)
-		if (declares(declared[index].attached) || declares(declared[index].staged)) epochs.push_back(m_instances[index].epoch);
+	for (size_t index = 0; index < declared.size() && index < m_impl->m_instances.size(); ++index)
+		if (declares(declared[index].attached) || declares(declared[index].staged)) epochs.push_back(m_impl->m_instances[index].epoch);
 	return epochs;
 }
 
 std::vector<uint32_t> GraphHost::EpochsAwaitingSlices(const IVersionedResource& slot, uint32_t slices) const {
 	const void* key = slot.Key();
-	std::vector<DeclaredGraphs> declared;
+	std::vector<Impl::DeclaredGraphs> declared;
 	{
-		std::scoped_lock lock(m_declaredMutex);
-		declared = m_declared;
+		std::scoped_lock lock(m_impl->m_declaredMutex);
+		declared = m_impl->m_declared;
 	}
 	std::vector<uint32_t> epochs;
-	for (size_t index = 0; index < declared.size() && index < m_instances.size(); ++index) {
+	for (size_t index = 0; index < declared.size() && index < m_impl->m_instances.size(); ++index) {
 		const auto& next = declared[index].staged ? declared[index].staged : declared[index].attached;
-		if (next && next->DeclaresOtherSlices(key, slices)) epochs.push_back(m_instances[index].epoch);
+		if (next && next->DeclaresOtherSlices(key, slices)) epochs.push_back(m_impl->m_instances[index].epoch);
 	}
 	return epochs;
 }
 
 size_t GraphHost::DropStagedEpochGraphs(std::span<const uint32_t> epochs) {
 	BT_ZONE_SCOPE("ORG.Host.DropStagedEpochGraphs");
-	CheckOwner("DropStagedEpochGraphs");
+	m_impl->CheckOwner("DropStagedEpochGraphs");
 	std::vector<size_t> indices;
 	for (const auto epoch : epochs) {
-		const auto index = InstanceOf(epoch);
-		if (index == kNoInstance || !m_instances[index].staged || std::ranges::find(indices, index) != indices.end()) continue;
+		const auto index = m_impl->InstanceOf(epoch);
+		if (index == Impl::kNoInstance || !m_impl->m_instances[index].staged || std::ranges::find(indices, index) != indices.end()) continue;
 		indices.push_back(index);
 	}
 	if (indices.empty()) return 0;
 	const auto drop = [&] {
-		for (const auto index : indices) RetireStaged(index);
+		for (const auto index : indices) m_impl->RetireStaged(index);
 	};
 	// RetireStaged changes the host thread's view of the epochs: it holds still meanwhile.
-	if (m_async && !m_async->holding) HoldAsync({}, drop);
+	if (m_impl->m_async && !m_impl->m_async->holding) m_impl->HoldAsync({}, drop);
 	else drop();
 	spdlog::info("GraphHost: {} staged graph(s) dropped before their attach", indices.size());
 	return indices.size();
 }
 
-void GraphHost::CommitPlacementStaging(EpochGraph& graph) {
-	if (!graph.m_placementLink) return;
-	if (const auto staging = graph.m_placementLink->Get(); staging && m_framePlacement) m_framePlacement->CommitStaging(*staging);
-	graph.m_placementLink->Set(nullptr);
-}
-
 size_t GraphHost::PlaceEpochGraphs(std::span<EpochGraph* const> graphs) {
 	BT_ZONE_SCOPE("ORG.Host.PlaceEpochGraphs");
-	if (m_async || !m_framePlacement || !m_framePlacement->Enabled()) return 0;
+	// With async epochs each graph places at its first preparation, on the host's thread: nothing to spare the caller.
+	if (m_impl->m_async || !m_impl->m_framePlacement || !m_impl->m_framePlacement->Enabled()) return 0;
 	std::vector<EpochGraph*> ordered;
 	for (auto* graph : graphs)
-		if (graph && graph->m_graph && graph->m_placementLink && !graph->m_placementLink->Get()) ordered.push_back(graph);
+		if (graph && graph->m_graph && graph->m_placement) ordered.push_back(graph);
 	if (ordered.empty()) return 0;
-	// In the host's epoch order (instances are in it): a version a later epoch's graph needs then exists before the earlier
-	// graphs' next plan, as at an attach.
+	// In the host's epoch order (instances are in it), as their first preparations would place them.
 	std::ranges::stable_sort(ordered, {}, [](const EpochGraph* graph) { return graph->m_index; });
-	std::vector<uint32_t> epochs;
-	for (const auto* graph : ordered) epochs.push_back(graph->m_epoch);
 	const auto begin = std::chrono::steady_clock::now();
-	const auto staging = m_framePlacement->BeginStaging(epochs);
-	// Every graph's usage summary first: the version the first graph's new transients need is then computed from all of the set's,
-	// so it places the later graphs' too, and none of them needs a newer one. A newer one (an earlier graph's transient now shared
-	// with a later graph, live together with what it shared bytes with) moved resources the earlier graph had placed, which then
-	// placed again at its first preparation on the render thread (Visibility at a resize: 4-5 ms, M5 step 5).
-	size_t summaries = 0;
-	bool summariesFirst = true;
+	// A resource of several epochs is not a transient of any one graph. The graphs learn it here, before they place: their first
+	// preparations, which mark it otherwise, come after this.
 	{
-		std::scoped_lock lock(m_configMutex);
-		summariesFirst = m_framePlacementSettings.summariesFirst;
-	}
-	if (summariesFirst) {
-		m_framePlacement->CollectStaged(*staging, true);
-		for (auto* graph : ordered) {
-			graph->m_placementLink->Set(staging);
-			try {
-				if (graph->m_graph->PublishPlacementSummaryAtBuild()) ++summaries;
-			} catch (const std::exception& e) {
-				spdlog::warn("GraphHost: epoch {}'s usage summary was not published before the set placed: {}", graph->m_epoch, e.what());
+		std::unordered_map<const Resource*, uint32_t> graphsUsing;
+		for (auto* graph : ordered)
+			for (auto* resource : graph->m_graph->Internals().AliasCandidates()) {
+				const auto [entry, first] = graphsUsing.try_emplace(resource, graph->m_epoch);
+				if (!first && entry->second != graph->m_epoch) NoteUsedByEpochs(resource);
 			}
-		}
-		m_framePlacement->CollectStaged(*staging, false);
 	}
 	size_t placed = 0;
 	std::string outcomes;
-	std::vector<char> placedOk;  // by index in ordered
 	for (auto* graph : ordered) {
-		graph->m_placementLink->Set(staging);
 		const auto graphBegin = std::chrono::steady_clock::now();
 		std::string why;
 		bool ok = false;
 		try {
-			ok = graph->m_graph->PlaceDeferredAliasesAtBuild(&why);
+			ok = graph->m_graph->Internals().PlaceDeferredAliasesAtBuild(&why);
 		} catch (const std::exception& e) {
 			// Half placed: the graph cannot be attached. It never ran, so dropping it touches nothing the running graphs use.
 			graph->m_error = std::string("its alias placement at the build failed: ") + e.what();
@@ -1947,61 +2335,15 @@ size_t GraphHost::PlaceEpochGraphs(std::span<EpochGraph* const> graphs) {
 			why = graph->m_error;
 		}
 		if (ok) ++placed;
-		placedOk.push_back(ok);
-		// The version it placed from, or the staging's when it left its placement to the attach (it places from that one there): the
-		// set keeps it, and a later graph of the set cannot decline it.
-		if (graph->m_graph) {
-			const auto version = graph->m_graph->PersistentFramePlacement();
-			m_framePlacement->NoteStagedPlacement(*staging, ok && version ? version->Id() : staging->CurrentId(), graph->m_epoch, ok);
-		}
 		const auto epochName = graph->m_epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(graph->m_epoch);
 		outcomes += (outcomes.empty() ? "" : "; ") + epochName + (ok ? " placed" : " left for its attach (" + why + ")")
-			+ fmt::format(" in {:.2f} ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - graphBegin).count());
-	}
-	// A later graph of the set may have needed a newer version than an earlier one placed from (its new transients were not
-	// covered yet). The set's attach publishes the newest, and an earlier graph placed from another would place again at its first
-	// preparation, on the render thread (4-5 ms for Visibility at a resize). The set's graphs run nothing yet, so they place again
-	// here from the newest one; a graph left for its attach tries again too. Twice at most: a pass that changes nothing ends it.
-	for (int round = 0; round < 2; ++round) {
-		const auto newest = staging->CurrentId();
-		bool changed = false;
-		for (size_t index = 0; index < ordered.size(); ++index) {
-			auto* graph = ordered[index];
-			if (!graph->m_graph) continue;
-			const auto version = graph->m_graph->PersistentFramePlacement();
-			// Placed from the newest, or placed with nothing from a version (no transients a version places).
-			if (version ? version->Id() == newest : placedOk[index]) continue;
-			const auto graphBegin = std::chrono::steady_clock::now();
-			std::string why;
-			bool ok = false;
-			try {
-				ok = graph->m_graph->PlaceAgainAtBuild(&why);
-			} catch (const std::exception& e) {
-				graph->m_error = std::string("its alias placement at the build failed: ") + e.what();
-				graph->m_uploads = nullptr;
-				graph->m_graph.reset();
-				why = graph->m_error;
-			}
-			const bool wasLeft = !placedOk[index];
-			if (ok && wasLeft) ++placed;
-			placedOk[index] = placedOk[index] || ok;
-			if (graph->m_graph && ok) {
-				const auto now = graph->m_graph->PersistentFramePlacement();
-				m_framePlacement->NoteStagedPlacement(*staging, now ? now->Id() : staging->CurrentId(), graph->m_epoch, true);
-				changed = changed || (now && now != version);
-			}
-			const auto epochName = graph->m_epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(graph->m_epoch);
-			outcomes += "; " + epochName + (ok ? (wasLeft ? " placed" : " took") : wasLeft ? " left for its attach (" + why + ")" : " kept its placement (" + why + ")")
-				+ " from " + std::to_string(newest)
-				+ fmt::format(" in {:.2f} ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - graphBegin).count());
-		}
-		if (!changed || staging->CurrentId() == newest) break;
+			+ std::format(" in {:.2f} ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - graphBegin).count());
 	}
 	// Each graph's external client (readbacks, streaming uploads, copies after the frame) makes a queue slot at its first submission
 	// on it, and that submission waits for the slot's first command list. The slots the epoch's graphs used are made ready now.
 	for (auto* graph : ordered) {
-		if (!graph->m_graph || !m_externalSlots || graph->m_index >= m_instances.size()) continue;
-		if (const auto slots = m_externalSlots[graph->m_index].load(std::memory_order_acquire)) {
+		if (!graph->m_graph || graph->m_index >= m_impl->m_instances.size()) continue;
+		if (const auto slots = m_impl->m_externalSlots[graph->m_index].load(std::memory_order_acquire)) {
 			try {
 				graph->m_graph->GetExternalClient().Prewarm(slots);
 			} catch (const std::exception& e) {
@@ -2009,25 +2351,16 @@ size_t GraphHost::PlaceEpochGraphs(std::span<EpochGraph* const> graphs) {
 			}
 		}
 	}
-	// A version the set made: its heaps now, on this thread, so neither the attach nor a graph left for it allocates them.
-	const auto acquireBegin = std::chrono::steady_clock::now();
-	try {
-		m_framePlacement->AcquireStagedBlocks(*staging);
-	} catch (const std::exception& e) {
-		spdlog::warn("GraphHost: a staged frame placement's memory was not allocated at the build ({}); its attach allocates it", e.what());
-	}
-	spdlog::info("GraphHost: transients of {} of {} built graphs placed at the build in {:.2f} ms (from frame placement {}; heaps {:.2f} ms; "
-		"{} summaries first): {}",
-		placed, ordered.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), staging->CurrentId(),
-		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquireBegin).count(), summaries, outcomes);
+	spdlog::info("GraphHost: transients of {} of {} built graphs placed at the build in {:.2f} ms: {}", placed, ordered.size(),
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(), outcomes);
 	return placed;
 }
 
-void GraphHost::PlaceAttachedAliases(size_t index) {
+void GraphHost::Impl::PlaceAttachedAliases(size_t index) {
 	auto& instance = m_instances[index];
 	if (m_async || !instance.graph) return;
 	try {
-		instance.graph->PlaceDeferredAliasesNow();
+		instance.graph->Internals().PlaceDeferredAliasesNow();
 	} catch (const std::exception& e) {
 		instance.failed = true;
 		instance.failure = std::string("its alias placement at the attach failed: ") + e.what();
@@ -2040,10 +2373,10 @@ void GraphHost::PlaceAttachedAliases(size_t index) {
 
 GraphHost::AttachStats GraphHost::AttachStatsTotal() const noexcept {
 	AttachStats stats;
-	stats.attached = m_attachCount.load(std::memory_order_relaxed);
-	stats.staged = m_stageCount.load(std::memory_order_relaxed);
-	stats.setsAttached = m_setAttachCount.load(std::memory_order_relaxed);
-	for (size_t i = 0; i < stats.refusals.size(); ++i) stats.refusals[i] = m_refusalCounts[i].load(std::memory_order_relaxed);
+	stats.attached = m_impl->m_attachCount.load(std::memory_order_relaxed);
+	stats.staged = m_impl->m_stageCount.load(std::memory_order_relaxed);
+	stats.setsAttached = m_impl->m_setAttachCount.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < stats.refusals.size(); ++i) stats.refusals[i] = m_impl->m_refusalCounts[i].load(std::memory_order_relaxed);
 	return stats;
 }
 
@@ -2061,12 +2394,15 @@ const char* GraphHost::AttachRefusalName(AttachRefusal refusal) noexcept {
 	case AttachRefusal::NewerStaged: return "newer build staged";
 	case AttachRefusal::BeingSubmitted: return "being submitted";
 	case AttachRefusal::SharedSetupFailed: return "shared setup failed";
+	case AttachRefusal::PlacementMixed: return "frame placements mixed";
+	case AttachRefusal::PlacementStale: return "frame placement stale";
+	case AttachRefusal::PlacementIncomplete: return "frame placement incomplete";
 	case AttachRefusal::Count: break;
 	}
 	return "?";
 }
 
-GraphHost::AttachResult GraphHost::Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept {
+GraphHost::AttachResult GraphHost::Impl::Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept {
 	m_refusalCounts[static_cast<size_t>(refusal)].fetch_add(1, std::memory_order_relaxed);
 	AttachResult result;
 	result.reason = std::move(reason);
@@ -2075,7 +2411,7 @@ GraphHost::AttachResult GraphHost::Refuse(AttachRefusal refusal, uint32_t epoch,
 	return result;
 }
 
-void GraphHost::PublishDeclared(size_t index) {
+void GraphHost::Impl::PublishDeclared(size_t index) {
 	const auto& instance = m_instances[index];
 	DeclaredGraphs graphs;
 	if (instance.graph) graphs.attached = instance.graph->PersistentDeclaredVersions();
@@ -2091,7 +2427,7 @@ uint64_t GraphHost::StagedGeneration(uint32_t epoch) const noexcept {
 	return BuildsOf(epoch).staged;
 }
 
-bool GraphHost::BuildDueInstances(bool all) {
+bool GraphHost::Impl::BuildDueInstances(bool all) {
 	std::vector<size_t> due;
 	for (size_t index = 0; index < m_instances.size(); ++index) {
 		auto& instance = m_instances[index];
@@ -2099,7 +2435,7 @@ bool GraphHost::BuildDueInstances(bool all) {
 		// the pool's memory again, and the old generation is freed.
 		// With Desc::reportStaleAliasPlacements the application rebuilds them instead (StaleAliasPlacementEpochs).
 		if (!m_desc.reportStaleAliasPlacements && instance.graph && !instance.rebuildRequested && !instance.staged
-			&& !instance.graph->PersistentAliasPlacementsCurrent()) {
+			&& !instance.graph->Internals().PersistentAliasPlacementsCurrent()) {
 			MarkRebuild(instance, "its alias placements are in a pool another epoch's build grew");
 			basic_telemetry::AddCounter("ORG.Host.AliasArenaRebuilds");
 		}
@@ -2118,12 +2454,12 @@ bool GraphHost::BuildDueInstances(bool all) {
 
 void GraphHost::SetFrameWaitTimeline(std::shared_ptr<rhi::TimelinePtr> timeline) {
 	{
-		std::scoped_lock lock(m_configMutex);
-		m_frameWaitTimeline = std::move(timeline);
+		std::scoped_lock lock(m_impl->m_configMutex);
+		m_impl->m_frameWaitTimeline = std::move(timeline);
 	}
-	m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
+	m_impl->m_hostConfiguration.fetch_add(1, std::memory_order_acq_rel);
 	// Every packet binds its timelines when it is prepared: the graphs' present ones cannot wait on it.
-	if (AnyGraph()) RequestRebuild("frame-wait timeline set");
+	if (m_impl->AnyGraph()) RequestRebuild("frame-wait timeline set");
 }
 
 namespace {
@@ -2141,20 +2477,24 @@ void PushSubmitEntries(Queue& queue, std::unique_lock<std::mutex>& a_lock, Entri
 	for (auto& entry : a_entries) queue.entries.push_back(std::move(entry));
 	queue.pushed += a_entries.size();
 	queue.stats.peakDepth = (std::max)(queue.stats.peakDepth, queue.pushed - queue.passed);
+	const bool keeping = queue.keeping, ends = queue.EndsHold();
 	a_lock.unlock();
-	queue.work.notify_one();
+	queue.Wake(keeping, ends);
 }
 
-// Pushes a_entry, or keeps it with the held ones when the calling thread holds (GraphHost::HoldSubmissions).
+// Pushes a_entry, or keeps it with the held ones when the calling thread holds (GraphHost::HoldSubmissions). False, with nothing
+// pushed, when the queue is full and the caller does not wait for room.
 template <class Queue>
-void PushOrHold(Queue& queue, typename Queue::Entry a_entry) {
+bool PushOrHold(Queue& queue, typename Queue::Entry a_entry, bool a_wait = true) {
 	std::unique_lock lock(queue.mutex);
 	if (queue.holdDepth && queue.holder == std::this_thread::get_id()) {
 		queue.held.push_back(std::move(a_entry));
-		return;
+		return true;
 	}
+	if (!a_wait && queue.entries.size() >= Queue::kCapacity) return false;
 	std::array<typename Queue::Entry, 1> one{std::move(a_entry)};
 	PushSubmitEntries(queue, lock, one);
+	return true;
 }
 
 // Pushes what the calling thread holds, with a_lock held; a_lock is held again on return.
@@ -2169,7 +2509,7 @@ void PushHeld(Queue& queue, std::unique_lock<std::mutex>& a_lock) {
 }  // namespace
 
 GraphHost::GpuPoint GraphHost::SubmittedPoint() const {
-	if (auto* queue = m_submitQueue.get()) {
+	if (auto* queue = m_impl->m_submitQueue.get()) {
 		std::unique_lock lock(queue->mutex);
 		// What this thread holds goes first: the point must come after it.
 		if (queue->holder == std::this_thread::get_id()) PushHeld(*queue, lock);
@@ -2177,27 +2517,28 @@ GraphHost::GpuPoint GraphHost::SubmittedPoint() const {
 		// the thread fills in with the values then. The thread's own calls are in order already.
 		if (std::this_thread::get_id() != queue->threadId && queue->passed < queue->pushed) {
 			std::shared_ptr<GpuPoint::Pending> marker;
-			if (!queue->entries.empty() && queue->entries.back().kind == SubmitQueue::Entry::Kind::Marker) {
+			if (!queue->entries.empty() && queue->entries.back().kind == Impl::SubmitQueue::Entry::Kind::Marker) {
 				marker = queue->entries.back().marker;
 			} else {
 				marker = std::make_shared<GpuPoint::Pending>();
-				SubmitQueue::Entry entry;
-				entry.kind = SubmitQueue::Entry::Kind::Marker;
+				Impl::SubmitQueue::Entry entry;
+				entry.kind = Impl::SubmitQueue::Entry::Kind::Marker;
 				entry.marker = marker;
 				queue->entries.push_back(std::move(entry));
 				++queue->pushed;
+				const bool keeping = queue->keeping, ends = queue->EndsHold();
 				lock.unlock();
-				queue->work.notify_one();
+				queue->Wake(keeping, ends);
 			}
 			GpuPoint point;
 			point.pending = std::move(marker);
 			return point;
 		}
 	}
-	return SubmittedPointNow();
+	return m_impl->SubmittedPointNow();
 }
 
-GraphHost::GpuPoint GraphHost::SubmittedPointNow() const {
+GraphHost::GpuPoint GraphHost::Impl::SubmittedPointNow() const {
 	// Every queue of every graph, each timeline once: the shared ones' values are the host's, the same in each registry.
 	GpuPoint point;
 	for (const auto& instance : m_instances) {
@@ -2217,49 +2558,42 @@ GraphHost::GpuPoint GraphHost::SubmittedPointNow() const {
 }
 
 void GraphHost::SealSubmitted() {
-	auto* queue = m_submitQueue.get();
-	if (queue && m_desc.queuedSeals && std::this_thread::get_id() != queue->threadId) {
+	auto* queue = m_impl->m_submitQueue.get();
+	if (queue && m_impl->m_desc.queuedSeals && std::this_thread::get_id() != queue->threadId) {
 		// The seal goes behind the tickets queued so far. Until the thread passes it, the sealed point is that pending part: its
 		// waits wait for the thread first, which never waits for this thread.
 		auto marker = std::make_shared<GpuPoint::Pending>();
 		{
-			std::scoped_lock lock(m_sealedMutex);
-			m_sealed = {};
-			m_sealed.pending = marker;
+			std::scoped_lock lock(m_impl->m_sealedMutex);
+			m_impl->m_sealed = {};
+			m_impl->m_sealed.pending = marker;
 		}
 		// Counted now: the commits after this one are behind the seal in the queue.
-		m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
-		EnqueueOnSubmitThread([this, marker] { PassSeal(marker); });
+		m_impl->m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
+		EnqueueOnSubmitThread([this, marker] { m_impl->PassSeal(marker); });
 	} else {
 		// Sealed means on the device's queues: what the submission thread still holds goes first.
 		DrainSubmissions("a seal (the frame's end)");
-		m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
-		PassSeal(nullptr);
-	}
-	// The frame's end: the next frame takes the current frame placement version.
-	if (m_framePlacementFrozen) {
-		m_framePlacement->Thaw();
-		m_framePlacementFrozen = false;
+		m_impl->m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
+		m_impl->PassSeal(nullptr);
 	}
 	// Once a frame: chunks the runs in flight have not needed for a while go.
-	if (const auto& arena = m_desc.runtime->Arena()) arena->Trim();
+	if (const auto& arena = m_impl->m_desc.runtime->Arena()) arena->Trim();
 	// The frame boundary: relocations switch here, before the next frame prepares anything.
-	(void)CommitRelocationsNow(false);
-	// And an offered frame placement version is published here, once the graphs prepared their re-placements for it.
-	// The thread that runs the frames (not the submission thread, which never prepares a graph).
-	if (!queue || std::this_thread::get_id() != queue->threadId) AdvanceFramePlacementOffer();
+	(void)m_impl->CommitRelocationsNow();
+	if (m_impl->m_blockReportSeconds > 0) m_impl->LogBlockReport();
 	// Now and then, where alias memory goes (FramePlacementSettings::memoryLogSeconds). The owner thread reads the instances.
-	if (m_framePlacement && IsOwnerThread() && m_framePlacement->MemoryLogDue()) LogFramePlacementMemory();
+	if (m_impl->m_framePlacement && IsOwnerThread() && m_impl->m_framePlacement->MemoryLogDue()) m_impl->LogFramePlacementMemory();
 }
 
-void GraphHost::LogFramePlacementMemory() const {
+void GraphHost::Impl::LogFramePlacementMemory() const {
 	// Which frame placement version each graph's latest alias plan placed from, with the epochs. A graph that has not planned
 	// yet (built, never prepared) holds nothing.
 	std::map<uint64_t, std::pair<uint64_t, std::string>> byVersion;  // version: (resources placed, epochs)
 	size_t unplanned = 0;
 	for (const auto& instance : m_instances) {
 		if (!instance.graph) continue;
-		const auto use = instance.graph->FramePlacementInUse();
+		const auto use = instance.graph->Internals().FramePlacementInUse();
 		if (!use.planned) {
 			++unplanned;
 			continue;
@@ -2276,143 +2610,138 @@ void GraphHost::LogFramePlacementMemory() const {
 	m_framePlacement->LogMemory(m_aliasArena.get(), graphs);
 }
 
-size_t GraphHost::CommitRelocations(bool gpuIdle) {
-	CheckOwner("CommitRelocations");
-	const auto committed = CommitRelocationsNow(gpuIdle);
-	AdvanceFramePlacementOffer();
-	return committed;
+size_t GraphHost::CommitRelocations() {
+	m_impl->CheckOwner("CommitRelocations");
+	return m_impl->CommitRelocationsNow();
 }
 
-uint64_t GraphHost::CurrentFramePlacementId() const noexcept {
-	return m_framePlacement ? m_framePlacement->CurrentId() : 0;
-}
-
-void GraphHost::AdvanceFramePlacementOffer() {
-	if (!m_framePlacement) return;
-	const auto offered = m_framePlacement->Offered();
-	if (!offered) {
-		m_offerPrepared = 0;
-		return;
-	}
-	const auto id = offered->Id();
-	const auto now = std::chrono::steady_clock::now();
-	// A graph with a structural build in flight cannot re-place until the build installs, so a version published now would leave it
-	// binding what another graph moves. The offer waits for such builds (they take a few frames), 2 s at most, as it then would anyway.
-	bool buildPending = false;
-	if (!m_async)
-		for (const auto& instance : m_instances)
-			if (instance.graph && instance.graph->PersistentStructuralBuildPending()) buildPending = true;
-	if (m_offerPrepared != id && buildPending) {
-		if (m_offerWaitSince == 0 || m_offerWaitSince != id) {
-			m_offerWaitSince = id;
-			m_offerWaitStarted = now;
-		}
-		if (now - m_offerWaitStarted < std::chrono::seconds(2)) return;
-	}
-	if (m_offerPrepared != id) {
-		m_offerPrepared = id;
-		m_offerStarted = now;
-		m_offerGraphs = 0;
-		// Async epochs prepare on the host's thread, which this does not drive: the version is published as it is.
-		if (!m_async)
-			for (auto& instance : m_instances)
-				if (instance.graph && !instance.failed && instance.graph->PrepareFramePlacementReplacement(offered)) ++m_offerGraphs;
-		// The graphs prepare during the frames that follow; the next boundary looks again.
-		if (m_offerGraphs) return;
-	}
-	bool settled = true;
-	for (const auto& instance : m_instances)
-		if (instance.graph && !instance.graph->FramePlacementReplacementSettled(id)) settled = false;
-	// A preparation that takes this long is left behind: its graph re-places at its preparation, as without preparations.
-	if (!settled && now - m_offerStarted < std::chrono::milliseconds(500)) return;
-	if (buildPending && now - m_offerStarted < std::chrono::seconds(2)) return;
-	if (m_framePlacement->PublishOffered(id))
-		spdlog::info("Frame placement {}: published at a frame boundary after {} graphs prepared their re-placements on a worker ({:.2f} ms{})", id,
-			m_offerGraphs, std::chrono::duration<double, std::milli>(now - m_offerStarted).count(), settled ? "" : "; some had not finished");
-	m_offerPrepared = 0;
-}
-
-size_t GraphHost::CommitRelocationsNow(bool gpuIdle) {
+size_t GraphHost::Impl::CommitRelocationsNow() {
 	// Before the first build there is no queue to copy on. Sources keep what they have until then.
 	auto* graph = AnyGraph();
 	if (!graph) return 0;
 	try {
 		relocation::CommitContext context;
-		context.gpuIdle = gpuIdle;
 		const auto& queues = graph->GetQueueRegistry();
-		context.client = &graph->GetExternalClient();
+		context.client = &graph->GetRelocationClient();
 		context.copySlot = static_cast<uint32_t>(ToUnderlying(queues.FindGraphicsSlot()));
 		for (size_t index = 0; index < queues.SlotCount(); ++index)
 			context.queues.push_back(queues.GetQueue(static_cast<QueueSlotIndex>(static_cast<uint8_t>(index))));
-		return relocation::Service::Get().Commit(context);
+		if (m_submitQueue && m_desc.queuedRelocations) context.enqueue = [this](std::function<void()> closure) { return m_host.TryEnqueueOnSubmitThread(std::move(closure)); };
+		context.beforeSubmit = [this] { return m_host.DrainSubmissions("relocation commit"); };
+		context.submissionsAhead = [this]() -> size_t {
+			auto* queue = m_submitQueue.get();
+			if (!queue) return 0;
+			std::scoped_lock lock(queue->mutex);
+			return static_cast<size_t>(queue->pushed - queue->passed);
+		};
+		if (m_desc.relocationFence) {
+			// Every registered queue's latest submission (the uploader's queue included, which no graph slot names), but not the
+			// graphics queue's own: the batch runs after it anyway. Only queue progress: a host timeline's value may not be
+			// submitted yet.
+			context.fencePoints = [this, queue = queues.GetQueue(queues.FindGraphicsSlot())] {
+				const auto graphics = queue.Progress().timeline;
+				std::vector<rhi::TimelinePoint> points;
+				for (const auto& point : m_desc.runtime->Frontier()) {
+					if (!point.source || std::string_view(point.source) != "queue" || !point.timeline.IsValid()) continue;
+					const auto handle = point.timeline.GetHandle();
+					if (graphics.IsValid() && handle.index == graphics.GetHandle().index && handle.generation == graphics.GetHandle().generation)
+						continue;
+					points.push_back({handle, point.value});
+				}
+				return points;
+			};
+		}
+		const auto superseded = BackingVersion::SupersededSerial();
+		auto committed = relocation::Service::Get().Commit(context);
+		if (auto* ranges = RangePool::Active()) committed += ranges->Commit(context);
+		// The host's thread lets go of what the moves left behind (DropSuperseded), though nothing else may wake it.
+		if (m_async && BackingVersion::SupersededSerial() != superseded) (void)m_async->completionWake->Notify();
+		return committed;
 	} catch (const std::exception& error) {
 		spdlog::error("GraphHost: committing relocations failed: {}", error.what());
 		return 0;
 	}
 }
 
-relocation::DefragmentReport GraphHost::DefragmentAtIdle(const relocation::DefragmentBudget& budget) {
-	CheckOwner("DefragmentAtIdle");
-	relocation::DefragmentReport report;
-	auto* allocator = DeviceManager::GetInstance().GetAllocator();
-	if (!AnyGraph() || !allocator) return report;
-	// Only at a settled point. A graph whose shared pools another graph changed (a resource it pooled went to memory of its own)
-	// waits for its rebuild. A move would make its kept recordings record again against the old placement, which the binding
-	// check refuses. The next call tries again.
-	for (const auto& instance : m_instances)
-		if (instance.graph && !instance.graph->PersistentAliasPlacementsCurrent()) {
-			static uint32_t logged = 0;
-			if (logged < 8) {
-				++logged;
-				spdlog::info("ORG defragmenter: waiting, epoch {}'s graph is waiting for a rebuild of its alias placements", instance.epoch);
-			}
-			return report;
-		}
-	auto& defragmenter = relocation::Defragmenter::Get();
-	if (!defragmenter.WantsCall(budget, *allocator)) return report;
-	BT_ZONE_SCOPE("ORG.Defragmenter.Call");
-	using Clock = std::chrono::steady_clock;
-	const auto milliseconds = [](Clock::time_point from, Clock::time_point to) {
-		return std::chrono::duration<double, std::milli>(to - from).count();
-	};
-	const auto start = Clock::now();
-	// Every queue the graphs use reaches what was submitted so far. A bounded wait: a GPU that does not go idle in time skips the
-	// call rather than stall the loading screen.
-	constexpr uint32_t kIdleTimeoutMs = 2000;
-	bool idle = true;
-	const auto waitIdle = [&] {
-		const auto from = Clock::now();
-		DrainSubmissions("defragmentation");
-		idle = SubmittedPoint().Wait(kIdleTimeoutMs);
-		report.waitMilliseconds += milliseconds(from, Clock::now());
-	};
-	while (report.passes < budget.maxPasses && milliseconds(start, Clock::now()) < budget.maxMilliseconds) {
-		waitIdle();
-		if (!idle) {
-			spdlog::warn("ORG defragmenter: the GPU did not go idle within {} ms. No pass this call", kIdleTimeoutMs);
-			break;
-		}
-		// Retirements whose GPU work is done go now. Old ranges of the last pass free their blocks here, so the next pass counts them.
-		(void)DescriptorHeapManager::GetInstance().ProcessDeferredReleasesElsewhere();
-		if (!defragmenter.ArmPass(budget, *allocator)) break;
-		const auto passStart = Clock::now();
-		(void)CommitRelocationsNow(true);
-		const double passMs = milliseconds(passStart, Clock::now());
-		defragmenter.FinishPass(passMs, report, waitIdle);
-		report.passMilliseconds += passMs;
-		++report.passes;
+void GraphHost::Impl::ListKept(relocation::Keepers& keepers) {
+	const auto named = [](uint32_t epoch) { return epoch == persistent::AllEpochs ? std::string("the frame") : "epoch " + std::to_string(epoch); };
+	for (const auto& instance : m_instances) {
+		if (instance.graph) instance.graph->Internals().ListKept(named(instance.epoch), keepers);
+		if (instance.staged && instance.staged->Graph()) instance.staged->Graph()->Internals().ListKept(named(instance.epoch) + " (staged)", keepers);
 	}
-	report.campaignActive = defragmenter.CampaignActive();
-	if (report.moves) basic_telemetry::AddCounter("ORG.Defragmenter.Moves", static_cast<int64_t>(report.moves));
+	for (const auto& retired : m_retiredGraphs)
+		if (retired.graph) retired.graph->Internals().ListKept(named(retired.epoch) + " (replaced)", keepers);
+	if (m_chosenRecording)
+		for (const auto& copy : m_chosenRecording->copies)
+			if (copy) RenderGraph::Impl::ListKept("the next submission", *copy, keepers);
+	if (!m_async) return;
+	const auto& async = *m_async;
+	const auto seals = m_seals.load(std::memory_order_acquire);
+	for (uint32_t index = 0; index < async.epochs.size(); ++index) {
+		const auto name = named(async.epochs[index]);
+		const auto idle = seals - (std::min)(seals, async.lastSeal[index]);
+		const auto asleep = idle > 1 ? " (not run for " + std::to_string(idle) + " frames)" : std::string();
+		for (const auto& kept : async.liveKept[index])
+			if (kept.recording) RenderGraph::Impl::ListKept(name + "'s kept recordings" + asleep, *kept.recording, keepers);
+		for (const auto* recordings : {&async.liveRecordings[index], &async.stagedRecordings[index]})
+			for (const auto& weak : *recordings)
+				if (const auto recording = weak.lock())
+					for (const auto& copy : recording->copies)
+						if (copy) RenderGraph::Impl::ListKept(name + "'s recordings, which the application holds" + asleep, *copy, keepers);
+		const auto ticket = [&](const std::shared_ptr<Async::Ticket>& entry) {
+			if (entry) RenderGraph::Impl::ListKept(name + "'s next run" + asleep, *entry, keepers);
+		};
+		ticket(async.outstanding[index]);
+		auto& queue = async.queues[index];
+		std::scoped_lock lock(queue.mutex);
+		for (const auto& entry : queue.ready) ticket(entry);
+		ticket(queue.reprepared);
+	}
+	for (const auto& request : async.pendingRequests)
+		if (request->result)
+			for (const auto& copy : request->result->copies)
+				if (copy) RenderGraph::Impl::ListKept(named(async.epochs[request->epochIndex]) + "'s recording under way", *copy, keepers);
+}
+
+relocation::BlockReport GraphHost::Impl::ReportBlocksNow() {
+	BT_ZONE_SCOPE("ORG.Host.ReportBlocks");
+	const auto begin = std::chrono::steady_clock::now();
+	relocation::BlockReport report;
+	{
+		relocation::Keepers keepers;
+		const auto read = [&] {
+			ListKept(keepers);
+			report = relocation::ReadBlocks(keepers);
+		};
+		if (m_async && !m_async->holding) HoldAsync({}, read);
+		else read();
+	}
+	report.stillMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+	for (auto& point : m_desc.runtime->Frontier()) {
+		if (!point.timeline.IsValid() || m_desc.runtime->Reached(point)) continue;
+		report.pending.push_back({std::format("{} {}", point.source ? point.source : "timeline", point.sourceIndex), point.timeline.GetCompletedValue(), point.value});
+	}
+	relocation::PlanReleases(report);
 	return report;
 }
 
-void GraphHost::EndDefragmentation() {
-	CheckOwner("EndDefragmentation");
-	relocation::Defragmenter::Get().EndCampaign("the idle point ended");
+relocation::BlockReport GraphHost::ReportBlocks() {
+	m_impl->CheckOwner("ReportBlocks");
+	return m_impl->ReportBlocksNow();
 }
 
-void GraphHost::PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker) {
+void GraphHost::Impl::LogBlockReport() {
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_blockReportAt || !AnyGraph()) return;
+	m_blockReportAt = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(m_blockReportSeconds));
+	try {
+		for (const auto& line : ReportBlocksNow().Lines()) spdlog::info("ORG blocks: {}", line);
+	} catch (const std::exception& error) {
+		spdlog::error("ORG blocks: no report: {}", error.what());
+	}
+}
+
+void GraphHost::Impl::PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker) {
 	auto point = SubmittedPointNow();
 	if (a_marker) {
 		a_marker->points = point.points;
@@ -2432,21 +2761,21 @@ void GraphHost::PassSeal(const std::shared_ptr<GpuPoint::Pending>& a_marker) {
 }
 
 GraphHost::GpuPoint GraphHost::PassedSealedPoint() const {
-	std::scoped_lock lock(m_sealedMutex);
-	return m_sealedPassed;
+	std::scoped_lock lock(m_impl->m_sealedMutex);
+	return m_impl->m_sealedPassed;
 }
 
 GraphHost::GpuPoint GraphHost::SealedPoint() const {
-	std::scoped_lock lock(m_sealedMutex);
-	return m_sealed;
+	std::scoped_lock lock(m_impl->m_sealedMutex);
+	return m_impl->m_sealed;
 }
 
 bool GraphHost::NudgeHostThread() {
 	// A requester that waits for the host's thread wakes it again: the thread sleeping with a request queued means a wake was lost.
-	auto* async = m_async.get();
+	auto* async = m_impl->m_async.get();
 	if (!async || !async->completionWake) return false;
 	const auto sleeping = async->sleepingAt.load(std::memory_order_acquire);
-	if (!sleeping || !m_recordingQueue->head.load(std::memory_order_acquire)) return false;
+	if (!sleeping || !m_impl->m_recordingQueue->head.load(std::memory_order_acquire)) return false;
 	if (!async->nudgeLogged.exchange(true))
 		spdlog::warn("GraphHost: the host's thread slept on wake version {} with a recording request queued (version now {}): woken again", sleeping - 1,
 			async->completionWake->WakeVersion());
@@ -2455,50 +2784,50 @@ bool GraphHost::NudgeHostThread() {
 }
 
 void* GraphHost::SubmitThreadNativeHandle() noexcept {
-	if (!m_submitQueue || !m_submitQueue->thread.joinable()) return nullptr;
-	return reinterpret_cast<void*>(m_submitQueue->thread.native_handle());
+	if (!m_impl->m_submitQueue || !m_impl->m_submitQueue->thread.joinable()) return nullptr;
+	return reinterpret_cast<void*>(m_impl->m_submitQueue->thread.native_handle());
 }
 
 void* GraphHost::HostThreadNativeHandle() noexcept {
-	if (!m_async || !m_async->thread.joinable()) return nullptr;
-	return reinterpret_cast<void*>(m_async->thread.native_handle());
+	if (!m_impl->m_async || !m_impl->m_async->thread.joinable()) return nullptr;
+	return reinterpret_cast<void*>(m_impl->m_async->thread.native_handle());
 }
 
 std::string GraphHost::DescribeAsyncState(bool a_pollTimelines) const {
 	// Read racily from another thread: a message for a failure, never a decision.
-	const auto* async = m_async.get();
+	const auto* async = m_impl->m_async.get();
 	if (!async) return "no async host thread";
 	const auto n = [](uint64_t a_value) { return std::to_string(a_value); };
 	// A completed value takes the RHI's timeline lock. A caller inside a submission may hold it already.
 	const auto completed = [&](auto& a_timeline) {
 		return a_pollTimelines ? n(a_timeline->GetCompletedValue()) : std::string("?");
 	};
-	const uint64_t seals = m_seals.load(std::memory_order_acquire);
+	const uint64_t seals = m_impl->m_seals.load(std::memory_order_acquire);
 	std::string out = "host thread: failed " + n(async->failed.load()) + ", messages written " + n(async->written.load()) + " read " +
 		n(async->read.load()) + ", wakes on GPU " + n(async->wakesOnGpu.load()) + ", sleeping on " + n(async->sleepingAt.load()) + " (version + 1), wake version " +
-		n(async->completionWake ? async->completionWake->WakeVersion() : 0) + ", requests queued " + n(m_recordingQueue->head.load() != nullptr) +
-		", accepting " + n(m_recordingQueue->accepting.load()) + ", seals " + n(seals) + ", requests held " + n(async->pendingRequests.size());
+		n(async->completionWake ? async->completionWake->WakeVersion() : 0) + ", requests queued " + n(m_impl->m_recordingQueue->head.load() != nullptr) +
+		", accepting " + n(m_impl->m_recordingQueue->accepting.load()) + ", seals " + n(seals) + ", requests held " + n(async->pendingRequests.size());
 	out += "; epochs (index:epoch paused/in hand/queued/failed/copiesBusy/generation):";
 	for (size_t i = 0; i < async->epochs.size(); ++i) {
-		const auto busy = async->copiesBusyAt ? async->copiesBusyAt[i].load() : Async::kNoSeal;
+		const auto busy = async->copiesBusyAt ? async->copiesBusyAt[i].load() : Impl::Async::kNoSeal;
 		out += " " + n(i) + ":" + n(async->epochs[i]) + " " + n(async->paused[i]) + "/" + n(i < async->inHand.size() ? async->inHand[i] : 0) +
 			"/" + n(async->queues ? async->queues[i].count.load() : 0) + "/" + n(async->epochFailed && async->epochFailed[i].load()) + "/" +
-			(busy == Async::kNoSeal ? std::string("-") : n(busy)) + "/" + n(async->generation[i]);
+			(busy == Impl::Async::kNoSeal ? std::string("-") : n(busy)) + "/" + n(async->generation[i]);
 	}
 	out += "; host timelines (t<index> last assigned/completed):";
-	for (const auto& timeline : m_timelines)
+	for (const auto& timeline : m_impl->m_timelines)
 		if (timeline.fence && *timeline.fence)
 			out += " t" + n((*timeline.fence)->GetHandle().index) + " " + n(timeline.nextValue->load() - 1) + "/" + completed(*timeline.fence);
 	// The runs in flight, oldest first, and what each waits for. Without polling, never block: the lease lock's holder may be
 	// waiting for the RHI lock the caller holds.
-	std::unique_lock lock(m_leaseMutex, std::defer_lock);
+	std::unique_lock lock(m_impl->m_leaseMutex, std::defer_lock);
 	if (a_pollTimelines)
 		lock.lock();
 	else if (!lock.try_lock())
 		return out + "; leases: (locked)";
-	out += "; leases: " + n(m_leasesInFlight) + " in flight of " + n(m_leaseStore.size()) + "; submitted (index#submission s=seal, points):";
+	out += "; leases: " + n(m_impl->m_leasesInFlight) + " in flight of " + n(m_impl->m_leaseStore.size()) + "; submitted (index#submission s=seal, points):";
 	size_t listed = 0;
-	for (const auto* lease : m_submittedLeases) {
+	for (const auto* lease : m_impl->m_submittedLeases) {
 		if (++listed > 32) {
 			out += " ...";
 			break;
@@ -2513,9 +2842,9 @@ std::string GraphHost::DescribeAsyncState(bool a_pollTimelines) const {
 }
 
 bool GraphHost::BuildIfRequested() {
-	CheckOwner("BuildIfRequested");
-	ReleaseRetiredGraphs(false);
-	return BuildDueInstances(true);
+	m_impl->CheckOwner("BuildIfRequested");
+	m_impl->ReleaseRetiredGraphs(false);
+	return m_impl->BuildDueInstances(true);
 }
 
 void GraphHost::ExecuteFrame(const UpdateExecutionContext& frame, const FrameCallback& beforePrepare, uint32_t epoch,
@@ -2523,45 +2852,45 @@ void GraphHost::ExecuteFrame(const UpdateExecutionContext& frame, const FrameCal
 	struct Restore {
 		const UpdateExecutionContext*& context;
 		~Restore() { context = nullptr; }
-	} restore{m_frameContext};
-	m_frameContext = &frame;
+	} restore{m_impl->m_frameContext};
+	m_impl->m_frameContext = &frame;
 	ExecuteFrame(frame.hostData, beforePrepare, epoch, std::move(resourceOwner));
 }
 
 void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCallback& beforePrepare,
 	uint32_t epoch, std::shared_ptr<const void> resourceOwner) {
 	BT_ZONE_SCOPE("ORG.Host.ExecuteFrame");
-	if (m_async) throw std::logic_error("ExecuteFrame while async epochs run: the host's thread owns the graphs (use SubmitEpoch)");
-	m_lastTimings = {};
+	if (m_impl->m_async) throw std::logic_error("ExecuteFrame while async epochs run: the host's thread owns the graphs (use SubmitEpoch)");
+	m_impl->m_lastTimings = {};
 	auto lap = [last = std::chrono::steady_clock::now()](double& a_into) mutable {
 		const auto now = std::chrono::steady_clock::now();
 		a_into += std::chrono::duration<double, std::micro>(now - last).count();
 		last = now;
 	};
-	const auto index = epoch == persistent::AllEpochs ? 0 : InstanceOf(epoch);
-	if (index == kNoInstance) throw std::invalid_argument("ExecuteFrame: epoch " + std::to_string(epoch) + " is not one of the host's");
+	const auto index = epoch == persistent::AllEpochs ? 0 : m_impl->InstanceOf(epoch);
+	if (index == Impl::kNoInstance) throw std::invalid_argument("ExecuteFrame: epoch " + std::to_string(epoch) + " is not one of the host's");
 	// Desc::executeOnSubmissionThread: the execution goes to the submission thread after the epoch's Update.
 	const bool threaded = ExecutionsOnSubmissionThread();
-	ReleaseRetiredGraphs(false);
+	m_impl->ReleaseRetiredGraphs(false);
 	// The external client slots the epoch's graph used by now (the renderer's work after the last frame included).
-	if (m_externalSlots && m_instances[index].graph)
-		if (const auto used = m_instances[index].graph->ExternalClientSlots())
-			m_externalSlots[index].fetch_or(used, std::memory_order_acq_rel);
-	if (BuildDue(index)) (void)BuildInstance(index);
-	lap(m_lastTimings.buildUs);
+	if (m_impl->m_instances[index].graph)
+		if (const auto used = m_impl->m_instances[index].graph->Internals().ExternalClientSlots())
+			m_impl->m_externalSlots[index].fetch_or(used, std::memory_order_acq_rel);
+	if (m_impl->BuildDue(index)) (void)m_impl->BuildInstance(index);
+	lap(m_impl->m_lastTimings.buildUs);
 	// An epoch whose graph failed runs nothing; the others are not affected.
-	if (!m_instances[index].graph || m_instances[index].failed)
-		throw EpochFailedError(m_instances[index].epoch, m_instances[index].failure);
-	auto& graph = *m_instances[index].graph;
+	if (!m_impl->m_instances[index].graph || m_impl->m_instances[index].failed)
+		throw EpochFailedError(m_impl->m_instances[index].epoch, m_impl->m_instances[index].failure);
+	auto& graph = *m_impl->m_instances[index].graph;
 	// A failure preparing or recording this epoch's graph is the epoch's: it is marked failed and reported, and runs nothing until
 	// it is built again. What Execute may have submitted before it failed keeps its owner (m_uncertainExecutionOwners).
 	const auto failEpoch = [&](const std::string& error) {
-		auto& instance = m_instances[index];
+		auto& instance = m_impl->m_instances[index];
 		instance.failed = true;
 		instance.failure = error;
 		spdlog::error("GraphHost: epoch {}'s graph failed to prepare (build {}); the other epochs keep running: {}",
 			instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch), instance.buildGeneration, error);
-		ReportEpochFailure({instance.epoch, instance.buildGeneration, false, error});
+		m_impl->ReportEpochFailure({instance.epoch, instance.buildGeneration, false, error});
 		return EpochFailedError(instance.epoch, error);
 	};
 	runtime::ScopedActiveGraphServices services(graph.GetUploadService(), graph.GetDescriptorService());
@@ -2570,149 +2899,138 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 	{
 		// Per epoch: its run framesInFlight of its own executions back, so no epoch's graph has more runs in flight than its
 		// admission holds, however often each epoch executes in a frame.
-		const size_t inFlight = (std::max)(m_desc.framesInFlight, 1u);
-		const size_t positions = inFlight * (std::max<size_t>)(m_instances.size(), 1);
-		if (m_syncLeases.size() != positions) {
-			m_syncLeases.assign(positions, nullptr);
-			m_syncSubmissions.assign(positions, 0);
-			m_syncExecutions.assign(m_instances.size(), 0);
-			m_syncPending.assign(positions, nullptr);
+		const size_t inFlight = (std::max)(m_impl->m_desc.framesInFlight, 1u);
+		const size_t positions = inFlight * (std::max<size_t>)(m_impl->m_instances.size(), 1);
+		if (m_impl->m_syncLeases.size() != positions) {
+			m_impl->m_syncLeases.assign(positions, nullptr);
+			m_impl->m_syncSubmissions.assign(positions, 0);
+			m_impl->m_syncExecutions.assign(m_impl->m_instances.size(), 0);
+			m_impl->m_syncPending.assign(positions, nullptr);
 		}
-		m_syncPosition = index * inFlight + m_syncExecutions[index]++ % inFlight;
+		m_impl->m_syncPosition = index * inFlight + m_impl->m_syncExecutions[index]++ % inFlight;
 		// A run still queued on the submission thread has no points yet: the thread passes it first. Its lease is read after.
-		if (auto& pending = m_syncPending[m_syncPosition]) {
-			WaitExecutionPassed(pending, "frame pacing");
-			pending.reset();
+		if (auto& queued = m_impl->m_syncPending[m_impl->m_syncPosition]) {
+			m_impl->WaitExecutionPassed(queued, "frame pacing");
+			queued.reset();
 		}
 		// The run at a position, if its lease still holds it and it is not complete.
-		const auto pending = [&](size_t position) -> RunLease* {
-			auto* run = m_syncLeases[position];
-			return run && run->state == RunLease::State::Submitted && run->submission == m_syncSubmissions[position] ? run : nullptr;
+		const auto pending = [&](size_t position) -> Impl::RunLease* {
+			auto* run = m_impl->m_syncLeases[position];
+			return run && run->state == Impl::RunLease::State::Submitted && run->submission == m_impl->m_syncSubmissions[position] ? run : nullptr;
 		};
-		auto* previous = pending(m_syncPosition);
-		m_syncLeases[m_syncPosition] = nullptr;
+		auto* previous = pending(m_impl->m_syncPosition);
+		m_impl->m_syncLeases[m_impl->m_syncPosition] = nullptr;
 		if (previous) {
 			BT_ZONE_SCOPE("ORG.Host.WaitFramePacing");
 			for (const auto& [timeline, value] : previous->points) (void)(*timeline)->HostWait(value);
 		}
-		(void)RetireReachedLeases(nullptr);
+		(void)m_impl->RetireReachedLeases(nullptr);
 	}
-	lap(m_lastTimings.waitUs);
+	lap(m_impl->m_lastTimings.waitUs);
 	// A kept epoch's run takes its next kept copy (SetKeptEpochs), whose regions and recording stay at its index.
-	const bool keptEpoch = std::ranges::find(m_keptEpochs, m_instances[index].epoch) != m_keptEpochs.end();
-	auto& lease = keptEpoch ? TakeSyncCopy(index) : OpenLease(nullptr);
+	const bool keptEpoch = std::ranges::find(m_impl->m_keptEpochs, m_impl->m_instances[index].epoch) != m_impl->m_keptEpochs.end();
+	auto& lease = keptEpoch ? m_impl->TakeSyncCopy(index) : m_impl->OpenLease(nullptr);
 	const uint32_t slot = lease.index;
-	m_syncRun = lease.Ref();
+	m_impl->m_syncRun = lease.Ref();
 	// A failure before submission gives the lease back: nothing of the run reached the GPU. Once Execute ran, the lease holds its
 	// points (below), and it retires with a later pacing pass.
 	struct ReleaseUnsubmitted {
-		GraphHost& host;
-		RunLease& lease;
+		Impl& host;
+		Impl::RunLease& lease;
 		~ReleaseUnsubmitted() {
-			if (lease.state == RunLease::State::Open) host.ReleaseLease(lease, nullptr);
+			if (lease.state == Impl::RunLease::State::Open) host.ReleaseLease(lease, nullptr);
 		}
-	} releaseUnsubmitted{*this, lease};
+	} releaseUnsubmitted{*m_impl, lease};
 	if (threaded) {
 		// The epoch's previous execution must have gone through the submission thread before its Update. A pass's Update may write
 		// what its own Record at execution reads (the upscaler's run values), and the graph's preparation and retirement change
 		// state that execution reads. Normally it passed long ago, and this costs nothing.
-		WaitEpochPassed(index, "the epoch's previous execution");
+		m_impl->WaitEpochPassed(index, "the epoch's previous execution");
 		// It failed there: the epoch fails now, as it would have failed inside Execute.
 		std::optional<std::string> failure;
 		{
-			std::scoped_lock lock(m_threadExecutionsMutex);
-			if (index < m_threadFailures.size()) failure = std::exchange(m_threadFailures[index], std::nullopt);
+			std::scoped_lock lock(m_impl->m_threadExecutionsMutex);
+			if (index < m_impl->m_threadFailures.size()) failure = std::exchange(m_impl->m_threadFailures[index], std::nullopt);
 		}
 		if (failure) {
-			auto& instance = m_instances[index];
+			auto& instance = m_impl->m_instances[index];
 			instance.failed = true;
 			instance.failure = *failure;
 			graph.StopFrameProduction();
-			ReportEpochFailure({instance.epoch, instance.buildGeneration, false, *failure});
+			m_impl->ReportEpochFailure({instance.epoch, instance.buildGeneration, false, *failure});
 			throw EpochFailedError(instance.epoch, *failure);
 		}
 	}
 	// The run's index retired before it was opened: its upload pages are free again, and what was staged since takes it.
 	if (auto* uploads = graph.GetUploadService()) uploads->ProcessDeferredReleases(slot);
-	m_desc.runtime->Retire();
-	lap(m_lastTimings.releaseUs);
+	m_impl->m_desc.runtime->Retire();
+	lap(m_impl->m_lastTimings.releaseUs);
 	// On the submission thread, the execution's queue values are assigned after this frame's Update. Deferred deletions and
 	// descriptor releases made from here on (beforePrepare, the passes' updates, the preparation) wait until they are published.
-	auto assigned = threaded ? std::make_unique<Runtime::AssignmentScope>(*m_desc.runtime) : nullptr;
-	graph.SetPersistentEpoch(epoch);
-	graph.SetFrameWaitValue(m_frameWaitValue);
+	auto assigned = threaded ? std::make_unique<Runtime::AssignmentScope>(*m_impl->m_desc.runtime) : nullptr;
+	graph.Internals().SetPersistentEpoch(epoch);
+	graph.SetFrameWaitValue(m_impl->m_frameWaitValue);
 	// The shared upload service resolves registry handles in one registry. A pass queues an upload by a handle of its own graph's
 	// registry in its Update, and this graph's upload pass records it in Execute below, so the service resolves in this graph's
 	// registry while the graph is prepared and executed. Otherwise a host of several graphs resolves every handle in the registry
 	// of the graph attached last, which names another resource (or none) at that index.
-	if (m_instances.size() > 1)
+	if (m_impl->m_instances.size() > 1)
 		if (auto* uploads = graph.GetUploadService()) uploads->SetUploadResolveContext({&graph.GetResourceRegistry(), 0});
 	// The copy's regions still hold its last run's values. A new lease's would be zeros, and a client whose commit does not
 	// write its block this run relies on that.
 	if (keptEpoch) LatchBlock::ZeroStableRun(lease.index);
 	if (beforePrepare) {
 		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
+		struct Preparing {
+			Impl& host;
+			~Preparing() { host.m_inBeforePrepare = false; }
+		} preparing{*m_impl};
+		m_impl->m_inBeforePrepare = true;
 		beforePrepare(graph);
 	}
-	lap(m_lastTimings.beforePrepareUs);
+	lap(m_impl->m_lastTimings.beforePrepareUs);
 	UpdateExecutionContext update{};
 	update.frameIndex = slot;
 	update.preparationSlot = slot;
-	update.run = m_syncRun;
-	update.frameFenceValue = m_frameNumber + 1;
+	update.run = m_impl->m_syncRun;
+	update.frameFenceValue = m_impl->m_frameNumber + 1;
 	update.hostData = hostData;
-	if (m_frameContext) {
-		update.resolverCaptureContext = m_frameContext->resolverCaptureContext;
-		update.deltaTime = m_frameContext->deltaTime;
-		update.ownedHostData = m_frameContext->ownedHostData;
-		update.beforeCompileFrame = m_frameContext->beforeCompileFrame;
+	if (m_impl->m_frameContext) {
+		update.resolverCaptureContext = m_impl->m_frameContext->resolverCaptureContext;
+		update.deltaTime = m_impl->m_frameContext->deltaTime;
+		update.ownedHostData = m_impl->m_frameContext->ownedHostData;
+		update.beforeCompileFrame = m_impl->m_frameContext->beforeCompileFrame;
 	}
-	if (graph.CurrencyProbeOn() != m_currencyProbe) graph.SetCurrencyProbe(m_currencyProbe);
-	if (graph.KeptRecordingAudit() != m_keptAudit) graph.SetKeptRecordingAudit(m_keptAudit);
-	if (graph.KeptBatchReuse() != m_keptBatchReuse) graph.SetKeptBatchReuse(m_keptBatchReuse);
-	RenderGraph::PersistentExecutionOptions options{};
-	options.run = m_syncRun;
+	if (graph.KeptRecordingAudit() != m_impl->m_keptAudit) graph.SetKeptRecordingAudit(m_impl->m_keptAudit);
+	if (graph.KeptBatchReuse() != m_impl->m_keptBatchReuse) graph.SetKeptBatchReuse(m_impl->m_keptBatchReuse);
+	RenderGraph::Impl::PersistentExecutionOptions options{};
+	options.run = m_impl->m_syncRun;
 	if (keptEpoch) options.keptCopy = lease.copy;
 	try {
-		graph.Update(update, m_device, options);
+		graph.Internals().Update(update, m_impl->m_device, options);
 	} catch (const std::exception& e) {
 		throw failEpoch(e.what());
 	}
-	lap(m_lastTimings.updateUs);
-	m_lastTimings.update = graph.LastPersistentUpdateTimings();
-	if (m_currencyProbe) {
-		m_lastTimings.probe = graph.TakeCurrencyProbeStats();
-		m_lastTimings.probed = true;
-	}
+	lap(m_impl->m_lastTimings.updateUs);
+	m_impl->m_lastTimings.update = graph.LastPersistentUpdateTimings();
 	PassExecutionContext execute{};
-	execute.device = m_device;
+	execute.device = m_impl->m_device;
 	execute.frameIndex = slot;
-	execute.frameFenceValue = m_frameNumber + 1;
+	execute.frameFenceValue = m_impl->m_frameNumber + 1;
 	execute.hostData = hostData;
-	if (m_frameContext) execute.ownedHostData = m_frameContext->ownedHostData;
-	// The frame's frame placement version: the one this graph recorded with. The later epochs of the frame place from it, whatever
-	// is published meanwhile (the worker's settled or trimmed versions), so none moves a resource this graph wrote this frame.
-	// Set by the preparation: Execute does not change it.
-	const auto freezeFramePlacement = [&] {
-		if (m_framePlacement && !m_framePlacementFrozen)
-			if (auto version = graph.PersistentFramePlacement()) {
-				m_framePlacement->Freeze(std::move(version));
-				m_framePlacementFrozen = true;
-			}
-	};
+	if (m_impl->m_frameContext) execute.ownedHostData = m_impl->m_frameContext->ownedHostData;
 	if (threaded) {
 		// The submission thread does the rest (FinishExecution). The lease is queued: frame pacing, kept copies and retirement wait
 		// for the thread to pass it before they read it.
-		std::shared_ptr<RenderGraph::PersistentExecution> taken;
+		std::shared_ptr<RenderGraph::Impl::PersistentExecution> taken;
 		try {
-			taken = graph.TakePersistentExecution();
+			taken = graph.Internals().TakePersistentExecution();
 		} catch (const std::exception& e) {
 			throw failEpoch(e.what());
 		}
-		freezeFramePlacement();
-		auto entry = std::make_unique<ExecutionEntry>();
+		auto entry = std::make_unique<Impl::ExecutionEntry>();
 		entry->index = index;
-		entry->epoch = m_instances[index].epoch;
+		entry->epoch = m_impl->m_instances[index].epoch;
 		entry->graph = &graph;
 		entry->execution = std::move(taken);
 		entry->context = execute;
@@ -2720,44 +3038,44 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		entry->lease = &lease;
 		entry->resourceOwner = std::move(resourceOwner);
 		entry->kept = keptEpoch;
-		entry->hostFrame = m_frameNumber;
+		entry->hostFrame = m_impl->m_frameNumber;
 		entry->assigned = std::move(assigned);
 		entry->pending = std::make_shared<GpuPoint::Pending>();
 		lease.queued = entry->pending;
-		lease.hostFrame = m_frameNumber;
-		lease.submission = ++m_submissions;
-		lease.seal = m_sealsPushed.load(std::memory_order_relaxed);
+		lease.hostFrame = m_impl->m_frameNumber;
+		lease.submission = ++m_impl->m_submissions;
+		lease.seal = m_impl->m_sealsPushed.load(std::memory_order_relaxed);
 		{
-			std::scoped_lock lock(m_leaseMutex);
-			lease.state = RunLease::State::Queued;
-			m_submittedLeases.push_back(&lease);
+			std::scoped_lock lock(m_impl->m_leaseMutex);
+			lease.state = Impl::RunLease::State::Queued;
+			m_impl->m_submittedLeases.push_back(&lease);
 		}
-		m_syncLeases[m_syncPosition] = &lease;
-		m_syncSubmissions[m_syncPosition] = lease.submission;
-		m_syncPending[m_syncPosition] = entry->pending;
-		if (m_epochPending.size() < m_instances.size()) m_epochPending.resize(m_instances.size());
-		m_epochPending[index] = entry->pending;
-		SubmitQueue::Entry queued;
-		queued.kind = SubmitQueue::Entry::Kind::Execution;
+		m_impl->m_syncLeases[m_impl->m_syncPosition] = &lease;
+		m_impl->m_syncSubmissions[m_impl->m_syncPosition] = lease.submission;
+		m_impl->m_syncPending[m_impl->m_syncPosition] = entry->pending;
+		if (m_impl->m_epochPending.size() < m_impl->m_instances.size()) m_impl->m_epochPending.resize(m_impl->m_instances.size());
+		m_impl->m_epochPending[index] = entry->pending;
+		Impl::SubmitQueue::Entry queued;
+		queued.kind = Impl::SubmitQueue::Entry::Kind::Execution;
 		queued.execution = std::move(entry);
-		PushOrHold(*m_submitQueue, std::move(queued));
-		lap(m_lastTimings.executeUs);
+		PushOrHold(*m_impl->m_submitQueue, std::move(queued));
+		lap(m_impl->m_lastTimings.executeUs);
 		// After the hand-over, on this thread (the extensions' after-execution work reads the caller's state).
-		graph.RunPersistentAfterExecute();
-		lap(m_lastTimings.signalUs);
-		m_lastHostFrame = m_frameNumber;
-		++m_frameNumber;
+		graph.Internals().RunPersistentAfterExecute();
+		lap(m_impl->m_lastTimings.signalUs);
+		m_impl->m_lastHostFrame = m_impl->m_frameNumber;
+		++m_impl->m_frameNumber;
 		return;
 	}
 	// Reserve CPU ownership before submission. Execute may fail after accepting a
 	// prefix of its batches, in which case recovery retains this owner.
 	const bool heldResources = static_cast<bool>(resourceOwner);
 	const auto heldOwner = resourceOwner;
-	if (heldResources) KeepUncertainOwners(std::move(resourceOwner), nullptr);
+	if (heldResources) m_impl->KeepUncertainOwners(std::move(resourceOwner), nullptr);
 	try {
 		// Execute takes and publishes the queues' values: deferred deletions are not sealed meanwhile.
-		Runtime::AssignmentScope assigning(*m_desc.runtime);
-		graph.Execute(execute);
+		Runtime::AssignmentScope assigning(*m_impl->m_desc.runtime);
+		graph.Internals().Execute(execute);
 	} catch (const std::exception& e) {
 		// Some of its batches may have been accepted: the lease waits for every queue's current value.
 		auto& queues = graph.GetQueueRegistry();
@@ -2766,22 +3084,22 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 			const auto queueSlot = static_cast<QueueSlotIndex>(static_cast<uint8_t>(queueIndex));
 			if (const auto next = queues.GetCurrentFenceValue(queueSlot); next > 1) lease.points.emplace_back(queues.GetFenceOwner(queueSlot), next - 1);
 		}
+		NoteLatchPoints(lease.index, lease.points, 0);
 		{
-			std::scoped_lock lock(m_leaseMutex);
-			lease.state = RunLease::State::Submitted;
-			m_submittedLeases.push_back(&lease);
+			std::scoped_lock lock(m_impl->m_leaseMutex);
+			lease.state = Impl::RunLease::State::Submitted;
+			m_impl->m_submittedLeases.push_back(&lease);
 		}
 		throw failEpoch(e.what());
 	}
-	lap(m_lastTimings.executeUs);
+	lap(m_impl->m_lastTimings.executeUs);
 	if (keptEpoch) {
 		const auto& run = graph.LastKeptRun();
-		m_lastTimings.kept = run.outcome;
-		std::scoped_lock lock(m_keptStatsMutex);
-		AddKeptRun(index, run);
+		m_impl->m_lastTimings.kept = run.outcome;
+		std::scoped_lock lock(m_impl->m_keptStatsMutex);
+		m_impl->AddKeptRun(index, run);
 	}
-	freezeFramePlacement();
-	m_lastTimings.execute = graph.LastPersistentExecuteTimings();
+	m_impl->m_lastTimings.execute = graph.LastPersistentExecuteTimings();
 	// Execute submitted the frame: every batch signalled its queue's timeline, so the value each queue
 	// has reached is the run's completion on it.
 	{
@@ -2792,9 +3110,10 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 			if (const auto next = queues.GetCurrentFenceValue(queueSlot); next > 1)
 				lease.points.emplace_back(queues.GetFenceOwner(queueSlot), next - 1);
 		}
-		lease.hostFrame = m_frameNumber;
-		lease.submission = ++m_submissions;
-		lease.seal = m_sealsPushed.load(std::memory_order_relaxed);
+		lease.hostFrame = m_impl->m_frameNumber;
+		lease.submission = ++m_impl->m_submissions;
+		NoteLatchPoints(lease.index, lease.points, lease.submission);
+		lease.seal = m_impl->m_sealsPushed.load(std::memory_order_relaxed);
 		if (heldResources) {
 			const auto& owner = heldOwner;
 			if (owner && !lease.points.empty()) {
@@ -2805,24 +3124,24 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 				DescriptorHeapManager::GetInstance().RetireExecutionLease(owner, std::move(points));
 			}
 			// Its own entry: the submission thread may have added others since (FinishTicket).
-			std::scoped_lock lock(m_uncertainOwnersMutex);
-			const auto found = std::find(m_uncertainExecutionOwners.rbegin(), m_uncertainExecutionOwners.rend(), heldOwner);
-			if (found != m_uncertainExecutionOwners.rend()) m_uncertainExecutionOwners.erase(std::next(found).base());
+			std::scoped_lock lock(m_impl->m_uncertainOwnersMutex);
+			const auto found = std::find(m_impl->m_uncertainExecutionOwners.rbegin(), m_impl->m_uncertainExecutionOwners.rend(), heldOwner);
+			if (found != m_impl->m_uncertainExecutionOwners.rend()) m_impl->m_uncertainExecutionOwners.erase(std::next(found).base());
 		}
 		{
-			std::scoped_lock lock(m_leaseMutex);
-			lease.state = RunLease::State::Submitted;
-			m_submittedLeases.push_back(&lease);
+			std::scoped_lock lock(m_impl->m_leaseMutex);
+			lease.state = Impl::RunLease::State::Submitted;
+			m_impl->m_submittedLeases.push_back(&lease);
 		}
-		m_syncLeases[m_syncPosition] = &lease;
-		m_syncSubmissions[m_syncPosition] = lease.submission;
+		m_impl->m_syncLeases[m_impl->m_syncPosition] = &lease;
+		m_impl->m_syncSubmissions[m_impl->m_syncPosition] = lease.submission;
 	}
-	lap(m_lastTimings.signalUs);
-	m_lastHostFrame = m_frameNumber;
-	++m_frameNumber;
+	lap(m_impl->m_lastTimings.signalUs);
+	m_impl->m_lastHostFrame = m_impl->m_frameNumber;
+	++m_impl->m_frameNumber;
 }
 
-void GraphHost::AddKeptRun(size_t index, const RenderGraph::KeptRun& run) {
+void GraphHost::Impl::AddKeptRun(size_t index, const RenderGraph::KeptRun& run) {
 	if (m_keptStats.size() < m_instances.size()) m_keptStats.resize(m_instances.size());
 	auto& stats = m_keptStats[index];
 	++stats.runs;
@@ -2852,11 +3171,11 @@ void GraphHost::AddKeptRun(size_t index, const RenderGraph::KeptRun& run) {
 
 // ---- synchronous executions on the submission thread (Desc::executeOnSubmissionThread) ----
 
-bool GraphHost::LeaseQueued(const RunLease& lease) noexcept {
+bool GraphHost::Impl::LeaseQueued(const RunLease& lease) noexcept {
 	return lease.queued && !lease.queued->passed.load(std::memory_order_acquire);
 }
 
-void GraphHost::WaitExecutionPassed(const std::shared_ptr<GpuPoint::Pending>& pending, const char* why) {
+void GraphHost::Impl::WaitExecutionPassed(const std::shared_ptr<GpuPoint::Pending>& pending, const char* why) {
 	if (!pending || pending->passed.load(std::memory_order_acquire)) return;
 	auto* queue = m_submitQueue.get();
 	if (!queue) return;
@@ -2867,6 +3186,7 @@ void GraphHost::WaitExecutionPassed(const std::shared_ptr<GpuPoint::Pending>& pe
 	}
 	BT_ZONE_SCOPE("ORG.Host.WaitQueuedExecution");
 	const auto start = std::chrono::steady_clock::now();
+	SubmitQueue::Waiting waiting(queue);
 	// The thread passes every entry without waiting for this thread, and marks a failed execution passed too.
 	while (!pending->passed.load(std::memory_order_acquire)) pending->passed.wait(false, std::memory_order_acquire);
 	const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
@@ -2878,17 +3198,17 @@ void GraphHost::WaitExecutionPassed(const std::shared_ptr<GpuPoint::Pending>& pe
 	reason.second += us;
 }
 
-void GraphHost::WaitEpochPassed(size_t index, const char* why) {
+void GraphHost::Impl::WaitEpochPassed(size_t index, const char* why) {
 	if (index < m_epochPending.size()) WaitExecutionPassed(m_epochPending[index], why);
 }
 
 void GraphHost::WaitForEpochExecution(uint32_t epoch, const char* why) {
 	if (!ExecutionsOnSubmissionThread()) return;
-	const auto index = epoch == persistent::AllEpochs ? 0 : InstanceOf(epoch);
-	if (index != kNoInstance) WaitEpochPassed(index, why);
+	const auto index = epoch == persistent::AllEpochs ? 0 : m_impl->InstanceOf(epoch);
+	if (index != Impl::kNoInstance) m_impl->WaitEpochPassed(index, why);
 }
 
-bool GraphHost::FinishExecution(ExecutionEntry& entry) {
+bool GraphHost::Impl::FinishExecution(ExecutionEntry& entry) {
 	BT_ZONE_SCOPE("ORG.Host.SubmitThread.Execution");
 	BT_ZONE_VALUE(entry.epoch);
 	auto& graph = *entry.graph;
@@ -2905,7 +3225,7 @@ bool GraphHost::FinishExecution(ExecutionEntry& entry) {
 	std::string error;
 	try {
 		// The context names the owned host data, which the entry keeps alive.
-		graph.ExecuteTakenPersistentFrame(*entry.execution, entry.context);
+		graph.Internals().ExecuteTakenPersistentFrame(*entry.execution, entry.context);
 	} catch (const std::exception& e) {
 		record.failed = true;
 		error = e.what();
@@ -2936,8 +3256,7 @@ bool GraphHost::FinishExecution(ExecutionEntry& entry) {
 			DescriptorHeapManager::GetInstance().RetireExecutionLease(entry.resourceOwner, std::move(retire));
 		} else {
 			// Its completion is not known: kept until the device is torn down.
-			std::scoped_lock lock(m_threadExecutionsMutex);
-			m_threadUncertainOwners.push_back(std::move(entry.resourceOwner));
+			KeepUncertainOwners(std::move(entry.resourceOwner), nullptr);
 		}
 		entry.resourceOwner.reset();
 	}
@@ -2962,6 +3281,7 @@ bool GraphHost::FinishExecution(ExecutionEntry& entry) {
 	{
 		std::scoped_lock lock(m_leaseMutex);
 		lease.points = points;
+		NoteLatchPoints(lease.index, lease.points, lease.submission);
 		lease.state = RunLease::State::Submitted;
 	}
 	lap(record.signalUs);
@@ -2977,38 +3297,38 @@ bool GraphHost::FinishExecution(ExecutionEntry& entry) {
 }
 
 std::vector<GraphHost::SubmittedExecution> GraphHost::TakeSubmittedExecutions() {
-	std::scoped_lock lock(m_threadExecutionsMutex);
-	return std::exchange(m_threadExecutions, {});
+	std::scoped_lock lock(m_impl->m_threadExecutionsMutex);
+	return std::exchange(m_impl->m_threadExecutions, {});
 }
 
 // ---- kept recordings of synchronous epochs ----
 
 void GraphHost::SetKeptEpochs(std::vector<uint32_t> epochs) {
-	CheckOwner("SetKeptEpochs");
+	m_impl->CheckOwner("SetKeptEpochs");
 	for (const auto epoch : epochs)
-		if (InstanceOf(epoch) == kNoInstance) throw std::invalid_argument("A kept epoch must be one of the host's epochs");
+		if (m_impl->InstanceOf(epoch) == Impl::kNoInstance) throw std::invalid_argument("A kept epoch must be one of the host's epochs");
 	// An epoch that stops keeping lets go of what it kept. Its runs take leases of their own again.
-	for (const auto epoch : m_keptEpochs) {
+	for (const auto epoch : m_impl->m_keptEpochs) {
 		if (std::ranges::find(epochs, epoch) != epochs.end()) continue;
-		const auto index = InstanceOf(epoch);
+		const auto index = m_impl->InstanceOf(epoch);
 		// An execution still queued on the submission thread keeps its recording for its copy when it is done.
-		if (index != kNoInstance) WaitEpochPassed(index, "a kept epoch that stops keeping");
-		if (index != kNoInstance && m_instances[index].graph) m_instances[index].graph->DropKeptRecordings();
+		if (index != Impl::kNoInstance) m_impl->WaitEpochPassed(index, "a kept epoch that stops keeping");
+		if (index != Impl::kNoInstance && m_impl->m_instances[index].graph) m_impl->m_instances[index].graph->Internals().DropKeptRecordings();
 	}
-	m_keptEpochs = std::move(epochs);
-	std::scoped_lock lock(m_configMutex);
-	m_keptEpochsShared = m_keptEpochs;
+	m_impl->m_keptEpochs = std::move(epochs);
+	std::scoped_lock lock(m_impl->m_configMutex);
+	m_impl->m_keptEpochsShared = m_impl->m_keptEpochs;
 }
 
 GraphHost::StagedRecordings GraphHost::RecordStagedCopies(EpochGraph& built, const UpdateExecutionContext& frame) {
-	return RecordStagedRuns(built, std::span<const UpdateExecutionContext>(&frame, 1), true);
+	return m_impl->RecordStagedRuns(built, std::span<const UpdateExecutionContext>(&frame, 1), true);
 }
 
 GraphHost::StagedRecordings GraphHost::RecordStagedCopies(EpochGraph& built, std::span<const UpdateExecutionContext> runs) {
-	return RecordStagedRuns(built, runs, false);
+	return m_impl->RecordStagedRuns(built, runs, false);
 }
 
-GraphHost::StagedRecordings GraphHost::RecordStagedRuns(EpochGraph& built, std::span<const UpdateExecutionContext> runs, bool everyCopy) {
+GraphHost::StagedRecordings GraphHost::Impl::RecordStagedRuns(EpochGraph& built, std::span<const UpdateExecutionContext> runs, bool everyCopy) {
 	BT_ZONE_SCOPE("ORG.Host.RecordStagedCopies");
 	const auto begin = std::chrono::steady_clock::now();
 	StagedRecordings result;
@@ -3049,7 +3369,7 @@ GraphHost::StagedRecordings GraphHost::RecordStagedRuns(EpochGraph& built, std::
 		context.frameIndex = context.preparationSlot = run.lease;
 		context.run = run;
 		context.beforeCompileFrame = {};
-		if (!graph.RecordStagedCopy(m_device, context, copy, run, why)) break;
+		if (!graph.Internals().RecordStagedCopy(m_device, context, copy, run, why)) break;
 		++result.recorded;
 	}
 	if (!everyCopy && result.recorded) {
@@ -3064,13 +3384,13 @@ GraphHost::StagedRecordings GraphHost::RecordStagedRuns(EpochGraph& built, std::
 }
 
 GraphHost::KeptStats GraphHost::TakeKeptStats(uint32_t epoch) {
-	const auto index = InstanceOf(epoch);
-	std::scoped_lock lock(m_keptStatsMutex);
-	if (index == kNoInstance || index >= m_keptStats.size()) return {};
-	return std::exchange(m_keptStats[index], {});
+	const auto index = m_impl->InstanceOf(epoch);
+	std::scoped_lock lock(m_impl->m_keptStatsMutex);
+	if (index == Impl::kNoInstance || index >= m_impl->m_keptStats.size()) return {};
+	return std::exchange(m_impl->m_keptStats[index], {});
 }
 
-GraphHost::RunLease& GraphHost::TakeSyncCopy(size_t index) {
+GraphHost::Impl::RunLease& GraphHost::Impl::TakeSyncCopy(size_t index) {
 	if (m_syncCopyLeases.size() < m_instances.size()) {
 		std::scoped_lock lock(m_leaseMutex);
 		m_syncCopyLeases.resize(m_instances.size());
@@ -3163,34 +3483,34 @@ GraphHost::RunLease& GraphHost::TakeSyncCopy(size_t index) {
 
 
 void GraphHost::SetAsyncEpochs(std::vector<uint32_t> epochs, std::vector<uint32_t> revisionEpochs) {
-	StopAsync();
+	m_impl->StopAsync();
 	for (const auto epoch : epochs)
-		if (InstanceOf(epoch) == kNoInstance) throw std::invalid_argument("An async epoch must be one of the host's epochs");
-	m_asyncEpochs = std::move(epochs);
+		if (m_impl->InstanceOf(epoch) == Impl::kNoInstance) throw std::invalid_argument("An async epoch must be one of the host's epochs");
+	m_impl->m_asyncEpochs = std::move(epochs);
 	for (const auto epoch : revisionEpochs)
-		if (std::ranges::find(m_asyncEpochs, epoch) == m_asyncEpochs.end())
+		if (std::ranges::find(m_impl->m_asyncEpochs, epoch) == m_impl->m_asyncEpochs.end())
 			throw std::invalid_argument("A revision-driven epoch must be an async epoch");
-	if (!revisionEpochs.empty() && !m_desc.reuseRecordings)
+	if (!revisionEpochs.empty() && !m_impl->m_desc.reuseRecordings)
 		throw std::logic_error("Revision-driven epochs need Desc::reuseRecordings (replayable recordings)");
-	m_revisionEpochs = std::move(revisionEpochs);
+	m_impl->m_revisionEpochs = std::move(revisionEpochs);
 	// Their copies' leases are made now, on the owner thread before the host's thread starts. EpochCopyRun then reads them on any
 	// thread, and nothing adds to the list afterwards.
-	for (const auto epoch : m_revisionEpochs) (void)CopyLeases(epoch);
-	if (m_asyncEpochs.empty()) {
-		m_recordingQueue->accepting.store(false, std::memory_order_release);
+	for (const auto epoch : m_impl->m_revisionEpochs) (void)m_impl->CopyLeases(epoch);
+	if (m_impl->m_asyncEpochs.empty()) {
+		m_impl->m_recordingQueue->accepting.store(false, std::memory_order_release);
 		return;
 	}
-	BuildDueInstances(false);
-	StartAsync();
+	m_impl->BuildDueInstances(false);
+	m_impl->StartAsync();
 }
 
 void GraphHost::SetPrivateAliasEpochs(std::vector<uint32_t> epochs) {
-	CheckOwner("SetPrivateAliasEpochs");
-	std::scoped_lock lock(m_configMutex);
-	m_privateAliasEpochs = std::move(epochs);
+	m_impl->CheckOwner("SetPrivateAliasEpochs");
+	std::scoped_lock lock(m_impl->m_configMutex);
+	m_impl->m_privateAliasEpochs = std::move(epochs);
 }
 
-struct GraphHost::FrameTransients {
+struct GraphHost::Impl::FrameTransients {
 	std::mutex mutex;
 	alias::FrameSpans spans;
 	struct Group {
@@ -3210,38 +3530,38 @@ std::string DescribeSpan(alias::FrameSpans::Span span) {
 }
 
 void GraphHost::SetFramePositions(std::vector<FramePosition> positions) {
-	CheckOwner("SetFramePositions");
-	std::scoped_lock lock(m_configMutex);
-	if (!m_frameAliasArena) m_frameAliasArena = FrameAliasArena::Create();
-	if (!m_frameTransients) {
-		m_frameTransients = std::make_shared<FrameTransients>();
-		m_frameTransients->arena = m_frameAliasArena;
+	m_impl->CheckOwner("SetFramePositions");
+	std::scoped_lock lock(m_impl->m_configMutex);
+	if (!m_impl->m_frameAliasArena) m_impl->m_frameAliasArena = FrameAliasArena::Create();
+	if (!m_impl->m_frameTransients) {
+		m_impl->m_frameTransients = std::make_shared<Impl::FrameTransients>();
+		m_impl->m_frameTransients->arena = m_impl->m_frameAliasArena;
 	}
 	uint32_t last = 0;
 	for (const auto& entry : positions) last = (std::max)(last, entry.position);
 	{
-		std::scoped_lock spans(m_frameTransients->mutex);
-		m_frameTransients->spans.SetLastPosition(last);
+		std::scoped_lock spans(m_impl->m_frameTransients->mutex);
+		m_impl->m_frameTransients->spans.SetLastPosition(last);
 	}
-	m_framePositions = std::move(positions);
-	m_framePlacement->SetFrameArena(m_frameAliasArena);
-	// The frame placement's worker makes no version until each epoch with a position has a summary (the first plan with
-	// candidates makes one at once).
+	m_impl->m_framePositions = std::move(positions);
+	m_impl->m_framePlacement->SetFrameArena(m_impl->m_frameAliasArena);
+	// The frame placement's worker waits a bounded time for a summary of each epoch with a position before its first
+	// version.
 	std::vector<uint32_t> epochs;
-	for (const auto& entry : m_framePositions) epochs.push_back(entry.epoch);
-	m_framePlacement->SetFrameEpochs(std::move(epochs));
+	for (const auto& entry : m_impl->m_framePositions) epochs.push_back(entry.epoch);
+	m_impl->m_framePlacement->SetFrameEpochs(std::move(epochs));
 }
 
 std::shared_ptr<FrameAliasArena> GraphHost::FrameArena() const {
-	std::scoped_lock lock(m_configMutex);
-	return m_frameAliasArena;
+	std::scoped_lock lock(m_impl->m_configMutex);
+	return m_impl->m_frameAliasArena;
 }
 
 std::shared_ptr<const void> GraphHost::AddFrameTransients(std::span<const std::shared_ptr<PixelBuffer>> textures, std::string label) {
-	std::shared_ptr<FrameTransients> state;
+	std::shared_ptr<Impl::FrameTransients> state;
 	{
-		std::scoped_lock lock(m_configMutex);
-		state = m_frameTransients;
+		std::scoped_lock lock(m_impl->m_configMutex);
+		state = m_impl->m_frameTransients;
 	}
 	if (!state || !state->arena) return nullptr;
 	std::scoped_lock lock(state->mutex);
@@ -3269,7 +3589,7 @@ std::shared_ptr<const void> GraphHost::AddFrameTransients(std::span<const std::s
 		DescribeSpan(span));
 	// The owner keeps the reservations; when it goes, the group leaves the derivation.
 	struct Owner {
-		std::weak_ptr<FrameTransients> state;
+		std::weak_ptr<Impl::FrameTransients> state;
 		uint64_t group = 0;
 		std::vector<std::shared_ptr<FrameAliasArena::Reservation>> reservations;
 		~Owner() {
@@ -3288,7 +3608,7 @@ std::shared_ptr<const void> GraphHost::AddFrameTransients(std::span<const std::s
 	return owner;
 }
 
-void GraphHost::NoteFrameTransientUses(uint32_t epoch, uint32_t position, uint32_t lane, std::span<Resource* const> resources) {
+void GraphHost::Impl::NoteFrameTransientUses(uint32_t epoch, uint32_t position, uint32_t lane, std::span<Resource* const> resources) {
 	std::shared_ptr<FrameTransients> state;
 	{
 		std::scoped_lock lock(m_configMutex);
@@ -3328,10 +3648,10 @@ void GraphHost::NoteFrameTransientUses(uint32_t epoch, uint32_t position, uint32
 }
 
 std::optional<GraphHost::FrameTransientInfo> GraphHost::FrameTransientOf(std::string_view name) const {
-	std::shared_ptr<FrameTransients> state;
+	std::shared_ptr<Impl::FrameTransients> state;
 	{
-		std::scoped_lock lock(m_configMutex);
-		state = m_frameTransients;
+		std::scoped_lock lock(m_impl->m_configMutex);
+		state = m_impl->m_frameTransients;
 	}
 	if (!state) return std::nullopt;
 	std::scoped_lock lock(state->mutex);
@@ -3341,10 +3661,10 @@ std::optional<GraphHost::FrameTransientInfo> GraphHost::FrameTransientOf(std::st
 }
 
 std::vector<GraphHost::FrameTransientGroup> GraphHost::FrameTransientGroups() const {
-	std::shared_ptr<FrameTransients> state;
+	std::shared_ptr<Impl::FrameTransients> state;
 	{
-		std::scoped_lock lock(m_configMutex);
-		state = m_frameTransients;
+		std::scoped_lock lock(m_impl->m_configMutex);
+		state = m_impl->m_frameTransients;
 	}
 	std::vector<FrameTransientGroup> out;
 	if (!state) return out;
@@ -3360,15 +3680,15 @@ std::vector<GraphHost::FrameTransientGroup> GraphHost::FrameTransientGroups() co
 }
 
 void GraphHost::SetEpochCopy(uint32_t epoch, uint32_t copy) {
-	if (!m_async) return;
-	auto& async = *m_async;
+	if (!m_impl->m_async) return;
+	auto& async = *m_impl->m_async;
 	const auto index = async.IndexOf(epoch);
 	if (!async.revisionDriven[index]) throw std::invalid_argument("SetEpochCopy: epoch " + std::to_string(epoch) + " is not revision-driven");
 	async.pinnedCopy[index].store(copy % async.copyCount, std::memory_order_release);
 }
 
 RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
-	for (const auto& [owner, copies] : m_copyLeases)
+	for (const auto& [owner, copies] : m_impl->m_copyLeases)
 		if (owner == epoch) {
 			if (copy >= copies.size()) break;
 			return copies[copy]->Ref();
@@ -3376,8 +3696,20 @@ RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
 	throw std::invalid_argument("EpochCopyRun: epoch " + std::to_string(epoch) + " has no published copy " + std::to_string(copy));
 }
 
+void GraphHost::Impl::NoteCurrentRunFallback() const noexcept {
+	static std::atomic<uint32_t> reports{0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+	try {
+		const RunRef run = m_async ? m_asyncRun : m_syncRun;
+		spdlog::error("GraphHost: CurrentRun() was asked outside every run window (beforeSubmit, beforePrepare, UseRun, an external run). It "
+			"returns the last run submitted, lease {} generation {} copy {}, whose values may already be on the GPU (logged 32 times)",
+			run.lease, run.generation, run.copy == RunRef::kNoCopy ? -1 : static_cast<int64_t>(run.copy));
+	} catch (...) {
+	}
+}
+
 RunRef GraphHost::EpochStagingRun(uint32_t epoch, uint32_t copy) const {
-	for (const auto& [owner, leases] : m_stagingLeases)
+	for (const auto& [owner, leases] : m_impl->m_stagingLeases)
 		if (owner == epoch) {
 			if (copy >= leases.size()) break;
 			// Generation 0 and no copy: a stable run (RunRef::Stable) that no lease ever opens.
@@ -3387,31 +3719,31 @@ RunRef GraphHost::EpochStagingRun(uint32_t epoch, uint32_t copy) const {
 }
 
 void GraphHost::SetEpochTicketsAhead(uint32_t epoch, uint32_t most) {
-	CheckOwner("SetEpochTicketsAhead");
-	std::erase_if(m_ticketsAhead, [&](const auto& entry) { return entry.first == epoch; });
-	if (most > 1) m_ticketsAhead.emplace_back(epoch, most);
+	m_impl->CheckOwner("SetEpochTicketsAhead");
+	std::erase_if(m_impl->m_ticketsAhead, [&](const auto& entry) { return entry.first == epoch; });
+	if (most > 1) m_impl->m_ticketsAhead.emplace_back(epoch, most);
 	// An epoch with several tickets ahead runs several times a frame: a repeated epoch for the frame placement.
-	ApplyFramePlacementSettings();
+	m_impl->ApplyFramePlacementSettings();
 }
 
 void GraphHost::SetFramePlacement(FramePlacementSettings settings) {
-	CheckOwner("SetFramePlacement");
+	m_impl->CheckOwner("SetFramePlacement");
 	{
-		std::scoped_lock lock(m_configMutex);
+		std::scoped_lock lock(m_impl->m_configMutex);
 		// The frame placement packs the graphs, so their arena regions go. Frame transients kept apart then free those blocks.
-		if (!m_frameAliasArena) m_frameAliasArena = FrameAliasArena::Create();
-		m_frameAliasArena->SetSeparateFrameTransients(settings.enabled);
-		m_framePlacementSettings = std::move(settings);
+		if (!m_impl->m_frameAliasArena) m_impl->m_frameAliasArena = FrameAliasArena::Create();
+		m_impl->m_frameAliasArena->SetSeparateFrameTransients(settings.enabled);
+		m_impl->m_framePlacementSettings = std::move(settings);
 	}
-	ApplyFramePlacementSettings();
+	m_impl->ApplyFramePlacementSettings();
 }
 
 GraphHost::FramePlacementSettings GraphHost::GetFramePlacement() const {
-	std::scoped_lock lock(m_configMutex);
-	return m_framePlacementSettings;
+	std::scoped_lock lock(m_impl->m_configMutex);
+	return m_impl->m_framePlacementSettings;
 }
 
-void GraphHost::ApplyFramePlacementSettings() {
+void GraphHost::Impl::ApplyFramePlacementSettings() {
 	FramePlacement::Settings applied;
 	{
 		std::scoped_lock lock(m_configMutex);
@@ -3420,86 +3752,93 @@ void GraphHost::ApplyFramePlacementSettings() {
 		applied.beamSearch = m_framePlacementSettings.beamSearch;
 		applied.logLifetimes = m_framePlacementSettings.logLifetimes;
 		applied.settle = std::chrono::milliseconds(m_framePlacementSettings.settleMilliseconds);
-		applied.sizing.headroom = m_framePlacementSettings.heapHeadroom;
-		applied.sizing.shrinkFactor = m_framePlacementSettings.heapShrinkFactor;
+		applied.missingEpochs = std::chrono::milliseconds(m_framePlacementSettings.missingEpochMilliseconds);
+		applied.rest = std::chrono::milliseconds(m_framePlacementSettings.restMilliseconds);
 		applied.memoryLogPeriod = std::chrono::seconds(m_framePlacementSettings.memoryLogSeconds);
-		applied.trimAfter = std::chrono::milliseconds(m_framePlacementSettings.heapTrimMilliseconds);
-		applied.keepRunning = m_framePlacementSettings.keepRunning;
-		applied.offerVersions = m_framePlacementSettings.prepareReplacements;
+		applied.compactAfter = std::chrono::milliseconds(m_framePlacementSettings.compactMilliseconds);
+		placement_check::SetOn(m_framePlacementSettings.enabled && m_framePlacementSettings.checkUses);
 	}
 	for (const auto& [epoch, most] : m_ticketsAhead)
 		if (std::ranges::find(applied.repeatedEpochs, epoch) == applied.repeatedEpochs.end()) applied.repeatedEpochs.push_back(epoch);
 	m_framePlacement->SetSettings(std::move(applied));
 }
 
+void GraphHost::SetFramePlacementMemoryShort(bool isShort) {
+	if (m_impl->m_framePlacement) m_impl->m_framePlacement->SetMemoryShort(isShort);
+}
+
 void GraphHost::LogFramePlacement(bool detailed) const {
-	if (m_framePlacement) m_framePlacement->Log(detailed);
+	if (m_impl->m_framePlacement) m_impl->m_framePlacement->Log(detailed);
 }
 
 std::vector<std::shared_ptr<const PlacementSummary>> GraphHost::PlacementSummaries() const {
-	return m_framePlacement ? m_framePlacement->Summaries() : std::vector<std::shared_ptr<const PlacementSummary>>{};
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Summaries() : std::vector<std::shared_ptr<const PlacementSummary>>{};
 }
 
 std::shared_ptr<const FramePlacementVersion> GraphHost::LatestFramePlacement() const {
-	return m_framePlacement ? m_framePlacement->Latest() : nullptr;
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Latest() : nullptr;
 }
 
 GraphHost::FramePlacementUse GraphHost::FramePlacementInUse(uint32_t epoch) const {
-	CheckOwner("FramePlacementInUse");
-	for (const auto& instance : m_instances) {
+	m_impl->CheckOwner("FramePlacementInUse");
+	for (const auto& instance : m_impl->m_instances) {
 		if (instance.epoch != epoch || !instance.graph) continue;
-		const auto use = instance.graph->FramePlacementInUse();
+		const auto use = instance.graph->Internals().FramePlacementInUse();
 		return {use.planned, use.version, use.placed};
 	}
 	return {};
 }
 
-std::vector<FramePlacementMemory::HeapInfo> GraphHost::FramePlacementHeaps() const {
-	return m_framePlacement ? m_framePlacement->Heaps() : std::vector<FramePlacementMemory::HeapInfo>{};
+uint64_t GraphHost::FramePlacementStaleUses() const { return placement_check::StaleUses(); }
+
+std::vector<FramePlacementHeapInfo> GraphHost::FramePlacementHeaps() const {
+	return m_impl->m_framePlacement ? m_impl->m_framePlacement->Heaps() : std::vector<FramePlacementHeapInfo>{};
 }
 
 void GraphHost::SetExternalEpochs(std::vector<uint32_t> epochs) {
-	std::scoped_lock lock(m_configMutex);
+	std::scoped_lock lock(m_impl->m_configMutex);
 	// An epoch whose graph becomes or stops being external is built again; the rest keep theirs.
-	for (const auto& instance : m_instances) {
-		const bool was = std::ranges::find(m_externalEpochs, instance.epoch) != m_externalEpochs.end();
+	for (const auto& instance : m_impl->m_instances) {
+		const bool was = std::ranges::find(m_impl->m_externalEpochs, instance.epoch) != m_impl->m_externalEpochs.end();
 		const bool is = std::ranges::find(epochs, instance.epoch) != epochs.end();
 		if (was != is) {
 			RequestRebuild(instance.epoch, is ? "its epoch made external" : "its epoch no longer external");
 			instance.configuration->fetch_add(1, std::memory_order_acq_rel);
 		}
 	}
-	m_externalEpochs = std::move(epochs);
+	m_impl->m_externalEpochs = std::move(epochs);
 }
 
 void GraphHost::SetInlineAtExecution(bool enabled) {
-	std::scoped_lock lock(m_configMutex);
-	if (m_inlineAtExecution == enabled) return;
+	std::scoped_lock lock(m_impl->m_configMutex);
+	if (m_impl->m_inlineAtExecution == enabled) return;
 	// Every external epoch keeps its graph: its passes recorded at execution are its host's either way.
-	for (const auto& instance : m_instances) {
-		if (std::ranges::find(m_externalEpochs, instance.epoch) != m_externalEpochs.end()) continue;
+	for (const auto& instance : m_impl->m_instances) {
+		if (std::ranges::find(m_impl->m_externalEpochs, instance.epoch) != m_impl->m_externalEpochs.end()) continue;
 		RequestRebuild(instance.epoch, enabled ? "passes recorded at execution made inline" : "passes recorded at execution no longer inline");
 		instance.configuration->fetch_add(1, std::memory_order_acq_rel);
 	}
-	m_inlineAtExecution = enabled;
+	m_impl->m_inlineAtExecution = enabled;
 }
 
 bool GraphHost::InlineAtExecution() const {
-	std::scoped_lock lock(m_configMutex);
-	return m_inlineAtExecution;
+	std::scoped_lock lock(m_impl->m_configMutex);
+	return m_impl->m_inlineAtExecution;
 }
 
 namespace {
-std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>> ExternalSegmentPoints(const ExternalEpochExecution& execution) {
-	std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>> points;
-	points.reserve(execution.segments.size());
-	for (const auto& segment : execution.segments) points.emplace_back(segment.waits, segment.signals);
+using SegmentPoints = ExternalEpochExecution::SegmentPoints;
+
+std::vector<SegmentPoints> ExternalSegmentPoints(std::span<const ExternalEpochExecution::Segment> segments) {
+	std::vector<SegmentPoints> points;
+	points.reserve(segments.size());
+	for (const auto& segment : segments) points.push_back({segment.waits, segment.signals});
 	return points;
 }
 }  // namespace
 
-void GraphHost::SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progress, size_t from,
-	const std::vector<std::pair<std::vector<rhi::TimelinePoint>, std::vector<rhi::TimelinePoint>>>& segments) {
+void GraphHost::Impl::SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progress, size_t from,
+	std::span<const ExternalEpochExecution::SegmentPoints> segments) {
 	if (!m_async) throw std::logic_error("An external execution without async epochs");
 	if (from >= segments.size()) return;
 	// Segments ahead of the settled ones are the caller's no more: Execute refuses them from here on.
@@ -3511,8 +3850,8 @@ void GraphHost::SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progr
 		size_t expected = index;
 		const bool claimed = progress.settled.compare_exchange_strong(expected, index + 1, std::memory_order_acq_rel);
 		if (!claimed && expected > index) continue;
-		auto waits = segments[index].first;
-		auto signals = segments[index].second;
+		auto waits = segments[index].waits;
+		auto signals = segments[index].signals;
 		const auto result = m_async->graphicsQueue.Submit({}, {{waits.data(), static_cast<uint32_t>(waits.size())},
 			{signals.data(), static_cast<uint32_t>(signals.size())}});
 		if (result != rhi::Result::Ok)
@@ -3521,25 +3860,29 @@ void GraphHost::SubmitUnexecutedSegments(ExternalEpochExecution::Progress& progr
 }
 
 void GraphHost::SignalExternalExecutionUnexecuted(const ExternalEpochExecution& execution, size_t a_first) {
-	SubmitUnexecutedSegments(*execution.SharedProgress(), a_first == SIZE_MAX ? execution.ExecutedSegments() : a_first,
-		ExternalSegmentPoints(execution));
+	m_impl->SubmitUnexecutedSegments(*execution.SharedProgress(), a_first == SIZE_MAX ? execution.ExecutedSegments() : a_first,
+		ExternalSegmentPoints(execution.segments));
 }
 
-void GraphHost::SettleExternalExecutions(bool settleLive) {
-	if (m_issuedExternal.empty()) return;
-	std::erase_if(m_issuedExternal, [&](IssuedExternalExecution& issued) {
-		if (issued.progress->Settled(issued.segments.size())) return true;
-		if (!settleLive && !issued.execution.expired()) return false;
-		// Dropped unsettled (or the host is stopping): what its caller did not execute completes without running.
-		spdlog::warn("ORG: an external execution was {} with {} of {} segments settled; the rest are signalled unexecuted",
-			issued.execution.expired() ? "dropped" : "held past StopAsync", issued.progress->settled.load(std::memory_order_acquire),
-			issued.segments.size());
-		SubmitUnexecutedSegments(*issued.progress, issued.progress->settled.load(std::memory_order_acquire), issued.segments);
+void GraphHost::Impl::SettleDroppedExternalExecutions() {
+	std::erase_if(m_issuedExternal, [&](const IssuedExternalExecution& issued) {
+		// Held by its caller, or by a ticket not finished yet: not dropped. Its caller may execute it at any time, on any thread.
+		if (!issued.execution.expired()) return false;
+		std::vector<ExternalEpochExecution::SegmentPoints> segments;
+		{
+			std::scoped_lock lock(issued.progress->pointsMutex);
+			segments = issued.progress->points;
+		}
+		if (issued.progress->Settled(segments.size())) return true;
+		const auto settled = issued.progress->settled.load(std::memory_order_acquire);
+		spdlog::warn("ORG: an external execution was dropped with {} of {} segments settled; the rest are signalled unexecuted", settled,
+			segments.size());
+		SubmitUnexecutedSegments(*issued.progress, settled, segments);
 		return true;
 	});
 }
 
-void GraphHost::StartAsync() {
+void GraphHost::Impl::StartAsync() {
 	if (m_async || m_asyncEpochs.empty()) return;
 	// Every epoch built, or failed: a failed epoch starts paused and runs nothing, and the others start without it.
 	if (std::ranges::any_of(m_instances, [](const Instance& instance) { return !instance.graph && !instance.failed; })) return;
@@ -3575,9 +3918,11 @@ void GraphHost::StartAsync() {
 	async->sealsPushed = &m_sealsPushed;
 	async->copiesBusyAt = std::make_unique<std::atomic<uint64_t>[]>(async->epochs.size());
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_relaxed);
+	async->copyDeferred.assign(async->epochs.size(), 0);
 	async->copiesBusyLogged.assign(async->epochs.size(), 0);
 	async->pinnedCopy = std::make_unique<std::atomic<uint32_t>[]>(async->epochs.size());
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->pinnedCopy[index].store(RunRef::kNoCopy, std::memory_order_relaxed);
+	async->lastPinned.assign(async->epochs.size(), RunRef::kNoCopy);
 	async->queues = std::make_unique<Async::TicketQueue[]>(async->epochs.size());
 	async->inHand.assign(async->epochs.size(), 0);
 	async->mostAhead.assign(async->epochs.size(), 1);
@@ -3623,12 +3968,13 @@ void GraphHost::StartAsync() {
 		if (!pool) pool = std::make_shared<CommandListPool>(m_device, queueKind);
 	}
 	async->queueLists.resize(queues.SlotCount());
-	// Staged uploads go straight into each submission's upload list (RenderGraph::RecordTakenUploads).
+	// Staged uploads go straight into each submission's upload list (RenderGraph::Impl::RecordTakenUploads).
 	if (auto* uploads = firstGraph->GetUploadService()) uploads->SetStagedUploadsRecordedDirectly(true);
 	auto* state = async.get();
 	state->thread = std::thread([this, state] {
+		NameCurrentThread(L"ORG async epochs");
 		const auto graphOf = [&](uint32_t epochIndex) -> RenderGraph& { return *m_instances[state->instanceOf[epochIndex]].graph; };
-		RenderGraph::CompletedTimelineValues completedValues;
+		RenderGraph::Impl::CompletedTimelineValues completedValues;
 		try {
 			for (;;) {
 				const auto seen = state->completionWake->WakeVersion();
@@ -3640,10 +3986,10 @@ void GraphHost::StartAsync() {
 					switch (message.kind) {
 					case Async::Message::Kind::Submitted: {
 						auto& graph = graphOf(message.epochIndex);
-						auto& lease = *m_leaseTable[RenderGraph::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
+						auto& lease = *m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
 						state->uncertainUploadOwner = std::move(message.keepAlive);
 						state->uncertainResourceOwner = std::move(message.resourceOwner);
-						auto completion = graph.CompletePersistentTicket(*message.ticket, message.submission);
+						auto completion = graph.Internals().CompletePersistentTicket(*message.ticket, message.submission);
 						if (message.uploadSignal.first != UINT32_MAX) {
 							auto found = std::ranges::find(completion, message.uploadSignal.first, &std::pair<uint32_t, uint64_t>::first);
 							if (found == completion.end()) completion.push_back(message.uploadSignal);
@@ -3652,8 +3998,9 @@ void GraphHost::StartAsync() {
 						lease.points.clear();
 						for (const auto& [queue, value] : completion)
 							lease.points.emplace_back(graph.GetQueueRegistry().GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(queue))), value);
-						lease.hostFrame = RenderGraph::PersistentTicketHostFrame(*message.ticket);
+						lease.hostFrame = RenderGraph::Impl::PersistentTicketHostFrame(*message.ticket);
 						lease.submission = message.number;
+						NoteLatchPoints(lease.index, lease.points, message.number);
 						lease.seal = message.seal;
 						state->submissionsSeen = (std::max)(state->submissionsSeen, message.number);
 						if (state->outstanding[message.epochIndex] == message.ticket) state->outstanding[message.epochIndex].reset();
@@ -3680,9 +4027,9 @@ void GraphHost::StartAsync() {
 						break;
 					}
 					case Async::Message::Kind::Discard: {
-						auto& lease = *m_leaseTable[RenderGraph::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
+						auto& lease = *m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*message.ticket).lease].load(std::memory_order_acquire);
 						if (state->outstanding[message.epochIndex] == message.ticket) state->outstanding[message.epochIndex].reset();
-						(void)graphOf(message.epochIndex).CompletePersistentTicket(*message.ticket, {});
+						(void)graphOf(message.epochIndex).Internals().CompletePersistentTicket(*message.ticket, {});
 						// A reprepare is a stale ticket's: its replacement is prepared here, in the same step, into the run lease whose
 						// latch regions the render thread wrote and whose upload lists it records next. Marking the epoch as needing a
 						// ticket instead would let the proactive pass below prepare one into a new lease.
@@ -3711,8 +4058,8 @@ void GraphHost::StartAsync() {
 							state->paused[index] = 1;
 							// The render thread holds none of them: it waits for this detach.
 							for (const auto& ticket : state->TakeAll(index)) {
-								(void)graphOf(index).CompletePersistentTicket(*ticket, {});
-								ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), state);
+								(void)graphOf(index).Internals().CompletePersistentTicket(*ticket, {});
+								ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), state);
 							}
 							state->inHand[index] = 0;
 							state->outstanding[index].reset();
@@ -3735,10 +4082,9 @@ void GraphHost::StartAsync() {
 								seen = state->released.load(std::memory_order_acquire))
 								state->released.wait(seen, std::memory_order_acquire);
 						}
-						break;
-					}
-					case Async::Message::Kind::Attach:
-						for (const auto& [instance, generation] : message.instances)
+						// The instances the hold built again are this thread's once more, at their new generations. A failed build with no
+						// graph to keep is not among them and stays detached.
+						for (const auto& [instance, generation] : std::exchange(state->attachAtRelease, {}))
 							for (uint32_t index = 0; index < state->epochs.size(); ++index) {
 								if (state->instanceOf[index] != instance) continue;
 								// A new build's failure was cleared while this thread held still (RebuildAsyncInstances).
@@ -3747,6 +4093,19 @@ void GraphHost::StartAsync() {
 								state->inHand[index] = 0;
 							}
 						break;
+					}
+					case Async::Message::Kind::Release: {
+						// Given back here, in order with this thread's own placements: another graph may place the memory at its next
+						// preparation. Their GPU work and tasks are done.
+						BT_ZONE_SCOPE("ORG.Host.ReleaseAliasPlacements");
+						auto teardown = std::make_shared<RetiredGraphTeardown>();
+						const auto begin = std::chrono::steady_clock::now();
+						for (auto& graph : message.graphs) graph->ReleaseAliasPlacements();
+						teardown->aliasMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+						teardown->graphs = std::move(message.graphs);
+						m_desc.runtime->DestroyDetached(std::move(teardown), "retired epoch graphs");
+						break;
+					}
 					case Async::Message::Kind::Stop:
 						stop = true;
 						break;
@@ -3791,10 +4150,11 @@ void GraphHost::StartAsync() {
 				// whose work the GPU has reached returns at once.
 				completedValues.Clear();
 				for (uint32_t index = 0; index < state->epochs.size(); ++index)
-					if (!state->paused[index]) graphOf(index).RetirePersistentExecutions(&completedValues);
+					if (!state->paused[index]) graphOf(index).Internals().RetirePersistentExecutions(&completedValues);
 				// Every run whose GPU work is done retires: its statistics are read, and its lists, arena regions, upload staging and
 				// owners are freed, even if no later run takes its lease again.
 				(void)RetireReachedLeases(state);
+				DropSuperseded(*state);
 				// The next tickets: an epoch keeps Async::Depth of them in hand. That is one, prepared once the last one was submitted,
 				// or up to its runs last frame (SetEpochTicketsAhead).
 				// - First, a ticket for every epoch with none in hand: the render thread may be about to wait for it.
@@ -3821,6 +4181,8 @@ void GraphHost::StartAsync() {
 						state->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_release);
 					}
 					PrepareTicket(*state, index, nullptr);
+					// Put off: its copy is still on the GPU. The next epoch's ticket comes first; the copy's completion wakes this thread.
+					if (std::exchange(state->copyDeferred[index], uint8_t{0})) continue;
 					prepared = true;
 					// A message waits (an attach holding for this thread, say): read it before the next epoch's first ticket. The
 					// epochs still without one come first again on the next pass.
@@ -3902,9 +4264,11 @@ void GraphHost::StartAsync() {
 	(void)m_completionWake->Notify();
 }
 
-void GraphHost::HoldAsync(std::span<const size_t> detach, const std::function<void()>& work) {
+void GraphHost::Impl::HoldAsync(std::span<const size_t> detach, const std::function<void()>& work) {
 	// The work changes graphs that tickets still on the submission thread were prepared on: they are submitted first.
-	DrainSubmissions("a hold of the host's thread (a build)");
+	const auto begin = std::chrono::steady_clock::now();
+	m_host.DrainSubmissions("a hold of the host's thread (a build)");
+	const auto drained = std::chrono::steady_clock::now();
 	auto& async = *m_async;
 	async.ThrowIfFailed();
 	// The host's thread lets go of the instances to detach and holds still while the work runs: whatever it was given before
@@ -3934,19 +4298,19 @@ void GraphHost::HoldAsync(std::span<const size_t> detach, const std::function<vo
 			async.detached.wait(seen, std::memory_order_acquire);
 		}
 	}
+	async.holdDrainMs = std::chrono::duration<double, std::milli>(drained - begin).count();
+	async.holdWaitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drained).count();
 	async.ThrowIfFailed();
 	work();
 }
 
-void GraphHost::RebuildAsyncInstances(std::span<const size_t> indices) {
+void GraphHost::Impl::RebuildAsyncInstances(std::span<const size_t> indices) {
 	BT_ZONE_SCOPE("ORG.Host.RebuildAsyncInstances");
 	ReplaceAsyncInstances(indices, [&](size_t index) { return BuildInstance(index); });
 }
 
-void GraphHost::ReplaceAsyncInstances(std::span<const size_t> indices, const std::function<bool(size_t)>& replace) {
+void GraphHost::Impl::ReplaceAsyncInstances(std::span<const size_t> indices, const std::function<bool(size_t)>& replace) {
 	if (indices.empty()) return;
-	Async::Message attach;
-	attach.kind = Async::Message::Kind::Attach;
 	HoldAsync(indices, [&] {
 		auto& async = *m_async;
 		for (const auto index : indices) {
@@ -3959,10 +4323,9 @@ void GraphHost::ReplaceAsyncInstances(std::span<const size_t> indices, const std
 				}
 			}
 			// A failed build with no graph to keep stays detached: its epoch runs nothing until a build of it succeeds.
-			if (m_instances[index].graph) attach.instances.emplace_back(index, m_instances[index].buildGeneration);
+			if (m_instances[index].graph) async.attachAtRelease.emplace_back(index, m_instances[index].buildGeneration);
 		}
 	});
-	if (!m_async->Post(attach)) m_async->ThrowIfFailed();
 }
 
 std::shared_ptr<runtime::ResourceCleanupQueue> GraphHost::ResourceCleanup() const {
@@ -3970,8 +4333,8 @@ std::shared_ptr<runtime::ResourceCleanupQueue> GraphHost::ResourceCleanup() cons
 }
 
 bool GraphHost::ReleaseEpochTicket(uint32_t epoch) {
-	if (!m_async) return false;
-	auto& async = *m_async;
+	if (!m_impl->m_async) return false;
+	auto& async = *m_impl->m_async;
 	const auto found = std::ranges::find(async.epochs, epoch);
 	if (found == async.epochs.end()) return false;
 	const auto index = static_cast<uint32_t>(found - async.epochs.begin());
@@ -3979,8 +4342,8 @@ bool GraphHost::ReleaseEpochTicket(uint32_t epoch) {
 	if (!ticket) return false;
 	// The host's thread counts the ticket in hand until it reads the discard. A ticket the mailbox has no room for goes back to
 	// the front of the queue.
-	Async::Message discard;
-	discard.kind = Async::Message::Kind::Discard;
+	Impl::Async::Message discard;
+	discard.kind = Impl::Async::Message::Kind::Discard;
 	discard.epochIndex = index;
 	discard.ticket = ticket;
 	if (async.TryPost(discard)) return true;
@@ -3992,9 +4355,9 @@ bool GraphHost::RequestEpochRecording(uint32_t epoch, std::shared_ptr<const IHos
 	uint64_t generation) {
 	// The host's queue alone (never m_async, which a build moves out from under any other thread): the host's thread validates the
 	// epoch when it takes it, and a build drops what it did not take (StopAsync, an epoch's Detach), each completed.
-	auto& queue = *m_recordingQueue;
+	auto& queue = *m_impl->m_recordingQueue;
 	if (!done || !queue.accepting.load(std::memory_order_acquire)) return false;
-	auto* node = new RecordingQueue::Request{epoch, std::move(hostData), std::move(done), copy, generation, nullptr};
+	auto* node = new Impl::RecordingQueue::Request{epoch, std::move(hostData), std::move(done), copy, generation, nullptr};
 	auto* head = queue.head.load(std::memory_order_relaxed);
 	do node->next = head;
 	while (!queue.head.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_relaxed));
@@ -4006,7 +4369,7 @@ bool GraphHost::RequestEpochRecording(uint32_t epoch, std::shared_ptr<const IHos
 	return true;
 }
 
-bool GraphHost::AdvanceRecordingRequests(Async& state) {
+bool GraphHost::Impl::AdvanceRecordingRequests(Async& state) {
 	bool advanced = false;
 	for (auto it = state.pendingRequests.begin(); it != state.pendingRequests.end();) {
 		// A message from the render thread waits (an attach holding for this thread, a submission): it is read before the next copy, so
@@ -4057,13 +4420,12 @@ bool GraphHost::AdvanceRecordingRequests(Async& state) {
 				std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 				{
 					Async::Preparation preparation;
-					const auto version = state.backingVersion.load(std::memory_order_acquire);
-					auto ticket = graph.PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, version, request.hostData);
-					recording = RenderGraph::PersistentTicketRecording(*ticket);
+					auto ticket = graph.Internals().PreparePersistentTicket(m_device, request.result->epoch, lease.Ref(), state.hostFrame, request.hostData);
+					recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
 					// Recorded only: its admission is abandoned, never submitted.
-					(void)graph.CompletePersistentTicket(*ticket, {});
+					(void)graph.Internals().CompletePersistentTicket(*ticket, {});
 				}
-				if (!recording || !RenderGraph::PersistentRecordingReplayable(*recording))
+				if (!recording || !RenderGraph::Impl::PersistentRecordingReplayable(*recording))
 					throw std::logic_error("A revision-driven epoch's recording is not replayable (a pass with lifecycle effects, or a late-bound slot)");
 				request.result->copies[copy] = std::move(recording);
 				request.recorded[copy] = 1;
@@ -4108,7 +4470,7 @@ bool GraphHost::AdvanceRecordingRequests(Async& state) {
 	return advanced;
 }
 
-GraphHost::RunLease* GraphHost::TakeCopyLease(Async& state, uint32_t epochIndex) {
+GraphHost::Impl::RunLease* GraphHost::Impl::TakeCopyLease(Async& state, uint32_t epochIndex) {
 	auto& copies = CopyLeases(state.epochs[epochIndex]);
 	const uint64_t seals = m_seals.load(std::memory_order_acquire);
 	// An idle copy first, the least recently submitted. Else the least recently submitted copy whose last run may be waited for:
@@ -4146,10 +4508,15 @@ GraphHost::RunLease* GraphHost::TakeCopyLease(Async& state, uint32_t epochIndex)
 		return nullptr;
 	}
 	if (taken->state == RunLease::State::Submitted) {
-		// Sealed: on the device, so the wait ends. Its lists, statistics range and pinned regions are reused next.
-		BT_ZONE_SCOPE("ORG.Host.WaitCopy");
-		state.copyWaits.fetch_add(1, std::memory_order_relaxed);
-		for (const auto& [timeline, value] : taken->points) (void)(*timeline)->HostWait(value);
+		// Sealed: on the device, so it completes. Its lists, statistics range and pinned regions are reused next, so the ticket waits
+		// for that. This thread does not: blocked here, it prepared no other epoch's ticket, and the render thread waited for those
+		// (a 12-15 ms frame on 2-5% of frames). The ticket is put off until the run completes. This thread sleeps on the submitted
+		// runs' completions when it has nothing else to do.
+		if (!PointsReached(taken->points)) {
+			state.copyWaits.fetch_add(1, std::memory_order_relaxed);
+			state.copyDeferred[epochIndex] = 1;
+			return nullptr;
+		}
 		RetireLease(*taken, &state);
 	}
 	std::scoped_lock lock(m_leaseMutex);
@@ -4159,7 +4526,7 @@ GraphHost::RunLease* GraphHost::TakeCopyLease(Async& state, uint32_t epochIndex)
 	return taken;
 }
 
-GraphHost::RunLease* GraphHost::TakeLiveCopy(Async& state, uint32_t epochIndex) {
+GraphHost::Impl::RunLease* GraphHost::Impl::TakeLiveCopy(Async& state, uint32_t epochIndex) {
 	const uint32_t epoch = state.epochs[epochIndex];
 	auto found = std::ranges::find(m_liveCopyLeases, epoch, &std::pair<uint32_t, std::vector<RunLease*>>::first);
 	if (found == m_liveCopyLeases.end()) found = m_liveCopyLeases.insert(m_liveCopyLeases.end(), std::pair<uint32_t, std::vector<RunLease*>>{epoch, {}});
@@ -4197,7 +4564,7 @@ GraphHost::RunLease* GraphHost::TakeLiveCopy(Async& state, uint32_t epochIndex) 
 	return taken;
 }
 
-void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* reprepare) {
+void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* reprepare) {
 	BT_ZONE_SCOPE("ORG.Host.PrepareTicket.Worker");
 	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
 	// A stale ticket's reprepare takes the lease it held: its latch regions were written for it. Otherwise a new run lease, or a
@@ -4225,19 +4592,8 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 	// holds its allocator, and on Vulkan each allocator is a command pool with driver memory of its own, so a queue of tickets
 	// with open lists would make a pool for each.
 	lease->queueUploads.resize(state.queueUploadKinds.size());
-	// Only an external epoch's: any other epoch's lists are begun by SubmitTicket, and only for a ticket with uploads (most
-	// have none).
-	if ((reprepare || state.inHand[epochIndex] == 0) && graph.IsExternalPersistentEpoch(state.epochs[epochIndex])) {
-		// A reprepared lease's lists are still open from its first preparation, and nothing is recorded into them before the
-		// ticket is submitted. Each is begun only when it is not open already: D3D12 cannot reset a list that records.
-		// The render thread records an external epoch's uploads into the secondary, which its execution runs first.
-		if (!lease->uploadSecondary.Recording()) state.uploadSecondaryPool->Begin(lease->uploadSecondary);
-		// The run's queue upload lists likewise.
-		for (size_t queue = 0; queue < state.queueUploadKinds.size(); ++queue) {
-			if (!state.queueUploadKinds[queue] || lease->queueUploads[queue].Recording()) continue;
-			state.queueUploadPools[static_cast<size_t>(*state.queueUploadKinds[queue])]->Begin(lease->queueUploads[queue]);
-		}
-	}
+	// Every epoch's lists, external ones' too, are begun by FinishTicket, and only for a ticket with uploads (most have none):
+	// a list begun here would have to be closed on the render thread for nothing.
 	// The descriptors are released here; the objects behind them and the deferred deletions are freed on the runtime's deleter
 	// thread. A driver free can block until the GPU is done with the memory. The GPU may be waiting for a signal of work this
 	// thread prepares, so a free here could wait forever.
@@ -4249,40 +4605,37 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 	try {
 		if (state.revisionDriven[epochIndex]) {
 			// Nothing from live state: the ticket admits the revisions' recordings' copies for its run, the ones still held.
-			ticket = graph.PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
+			ticket = graph.Internals().PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
 			auto& live = state.liveRecordings[epochIndex];
 			std::erase_if(live, [](const auto& a_recording) { return a_recording.expired(); });
 			for (const auto& weak : live)
 				if (const auto recording = weak.lock()) AddRevisionCandidate(state, epochIndex, *ticket, *recording);
 		} else {
-			const auto version = state.backingVersion.load(std::memory_order_acquire);
 			// A kept recording of an older build or older versions never binds again, yet holds what it bound. Every copy's goes
 			// now, not only when its copy is next taken: a copy may not be taken again for a long time. A run still in flight
 			// holds its own reference.
-			// A kept recording that bound a backing that moved since goes too (relocation::Service): it would keep the old memory.
+			// A kept recording that bound a backing that moved since goes too (DropSuperseded).
 			if (keepsLive)
 				for (auto& entry : state.liveKept[epochIndex])
-					if (entry.recording && (entry.generation != state.generation[epochIndex] || entry.version != version
-						|| !RenderGraph::PersistentRecordingBackingsCurrent(*entry.recording))) entry = {};
+					if (entry.recording && (entry.generation != state.generation[epochIndex] || RenderGraph::Impl::PersistentRecordingSuperseded(*entry.recording)))
+						entry = {};
 			// A live epoch's kept copy.
 			const bool liveCopy = keepsLive && lease->copy != RunRef::kNoCopy;
 			if (liveCopy && !reprepare) {
 				// The copy's regions still hold its last run's values. A new lease's would be zeros, and a client whose commit does
-				// not write its block this run relies on that.
+				// not write its block this run relies on that. Its gates' open bits go with the words.
 				LatchBlock::ZeroStableRun(lease->index);
+				RunGate::ClearOpenAll(lease->Ref());
 				auto& kept = state.liveKept[epochIndex];
 				if (lease->copy < kept.size() && kept[lease->copy].recording) {
 					auto& entry = kept[lease->copy];
 					// The kept recording, bound now. It is checked again at submission, after the commit, like any ticket.
-					if (entry.generation == state.generation[epochIndex] && entry.version == version) {
+					if (entry.generation == state.generation[epochIndex]) {
 						// The host's loop retires every graph's finished executions on each pass: no retirement here.
-						auto reuse = graph.PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++, false);
-						graph.AddPersistentTicketCandidate(*reuse, entry.recording);
-						if (RenderGraph::BindPersistentTicketRecording(*reuse, entry.recording, version, nullptr)) {
-							RenderGraph::SetPersistentTicketHostTag(*reuse, version);
-							if (state.Current(*reuse)) ticket = std::move(reuse);
-						}
-						if (reuse) (void)graph.CompletePersistentTicket(*reuse, {});
+						auto reuse = graph.Internals().PrepareRevisionTicket(state.epochs[epochIndex], lease->Ref(), state.hostFrame++, false);
+						graph.Internals().AddPersistentTicketCandidate(*reuse, entry.recording);
+						if (RenderGraph::Impl::BindPersistentTicketRecording(*reuse, entry.recording) && state.Current(*reuse)) ticket = std::move(reuse);
+						if (reuse) (void)graph.Internals().CompletePersistentTicket(*reuse, {});
 					}
 					if (ticket) state.liveReused.fetch_add(1, std::memory_order_relaxed);
 					else entry = {};
@@ -4290,14 +4643,13 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 			}
 			if (!ticket) {
 				Async::Preparation preparation;
-				ticket = graph.PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++, version);
-				RenderGraph::SetPersistentTicketHostTag(*ticket, version);
+				ticket = graph.Internals().PreparePersistentTicket(m_device, state.epochs[epochIndex], lease->Ref(), state.hostFrame++);
 				if (liveCopy) {
 					auto& kept = state.liveKept[epochIndex];
 					if (kept.size() <= lease->copy) kept.resize(size_t{lease->copy} + 1);
-					auto recording = RenderGraph::PersistentTicketRecording(*ticket);
-					if (recording && RenderGraph::PersistentRecordingReplayable(*recording)) {
-						kept[lease->copy] = {std::move(recording), state.generation[epochIndex], version};
+					auto recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
+					if (recording && RenderGraph::Impl::PersistentRecordingReplayable(*recording)) {
+						kept[lease->copy] = {std::move(recording), state.generation[epochIndex]};
 						state.liveKeptCount.fetch_add(1, std::memory_order_relaxed);
 					} else {
 						kept[lease->copy] = {};
@@ -4315,7 +4667,7 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 		// The lease is free again: no ticket holds it. A ticket made before the failure gives up what it prepared.
 		if (ticket) {
 			try {
-				(void)graph.CompletePersistentTicket(*ticket, {});
+				(void)graph.Internals().CompletePersistentTicket(*ticket, {});
 			} catch (...) {
 			}
 		}
@@ -4335,7 +4687,7 @@ void GraphHost::PrepareTicket(Async& state, uint32_t epochIndex, RunLease* repre
 	state.ticketWake.notify_all();
 }
 
-void GraphHost::DropStaleTickets(Async& state, uint32_t epochIndex) {
+void GraphHost::Impl::DropStaleTickets(Async& state, uint32_t epochIndex) {
 	if (state.revisionDriven[epochIndex]) return;
 	auto& queue = state.queues[epochIndex];
 	std::vector<std::shared_ptr<Async::Ticket>> stale;
@@ -4349,16 +4701,64 @@ void GraphHost::DropStaleTickets(Async& state, uint32_t epochIndex) {
 		});
 		queue.count.store(static_cast<uint32_t>(queue.ready.size()), std::memory_order_release);
 	}
-	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
-	for (const auto& ticket : stale) {
-		(void)graph.CompletePersistentTicket(*ticket, {});
-		ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), &state);
-		if (state.inHand[epochIndex]) --state.inHand[epochIndex];
-		state.staleAhead.fetch_add(1, std::memory_order_relaxed);
+	AbandonTickets(state, epochIndex, stale);
+	state.staleAhead.fetch_add(stale.size(), std::memory_order_relaxed);
+}
+
+void GraphHost::Impl::DropSuperseded(Async& state) {
+	// An epoch that has not run for this many frames may not run again for a long time.
+	constexpr uint64_t kDormantSeals = 8;
+	// Each only grows, so their sum moves when either does.
+	const auto serial = BackingVersion::SupersededSerial() + IVersionedResource::AdoptionSerial();
+	const auto seals = m_seals.load(std::memory_order_acquire);
+	if (serial == state.supersededAt && !(state.supersededLeft && seals != state.supersededSeal)) return;
+	state.supersededAt = serial;
+	state.supersededSeal = seals;
+	state.supersededLeft = false;
+	for (uint32_t index = 0; index < state.epochs.size(); ++index) {
+		if (state.paused[index] || state.epochFailed[index].load(std::memory_order_relaxed)) continue;
+		for (auto& entry : state.liveKept[index])
+			if (entry.recording && RenderGraph::Impl::PersistentRecordingSuperseded(*entry.recording)) entry = {};
+		// The tickets prepared ahead. An epoch that runs every frame takes its ticket in the next one, which may still run when all it
+		// bound is a replica: dropping it would make the render thread wait for another.
+		const bool dormant = seals - (std::min)(seals, state.lastSeal[index]) >= kDormantSeals;
+		// The recordings a revision's ticket admits are its application's. While it holds them, another ticket would admit the same.
+		const bool held = state.revisionDriven[index] && std::ranges::any_of(state.liveRecordings[index], [](const auto& weak) {
+			const auto recording = weak.lock();
+			return recording && std::ranges::any_of(recording->copies, [](const auto& copy) {
+				return copy && RenderGraph::Impl::PersistentRecordingSuperseded(*copy);
+			});
+		});
+		std::vector<std::shared_ptr<Async::Ticket>> dropped;
+		{
+			auto& queue = state.queues[index];
+			std::scoped_lock lock(queue.mutex);
+			std::erase_if(queue.ready, [&](std::shared_ptr<Async::Ticket>& ticket) {
+				if (!RenderGraph::Impl::PersistentTicketSuperseded(*ticket)) return false;
+				if (!dormant || held) {
+					state.supersededLeft = true;
+					return false;
+				}
+				dropped.push_back(std::move(ticket));
+				return true;
+			});
+			queue.count.store(static_cast<uint32_t>(queue.ready.size()), std::memory_order_release);
+		}
+		AbandonTickets(state, index, dropped);
 	}
 }
 
-void GraphHost::FailAsyncEpoch(Async& state, uint32_t epochIndex, std::string error) {
+void GraphHost::Impl::AbandonTickets(Async& state, uint32_t epochIndex, std::span<const std::shared_ptr<RenderGraph::Impl::PersistentTicket>> tickets) {
+	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
+	for (const auto& ticket : tickets) {
+		(void)graph.Internals().CompletePersistentTicket(*ticket, {});
+		ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), &state);
+		if (state.inHand[epochIndex]) --state.inHand[epochIndex];
+		if (state.outstanding[epochIndex] == ticket) state.outstanding[epochIndex].reset();
+	}
+}
+
+void GraphHost::Impl::FailAsyncEpoch(Async& state, uint32_t epochIndex, std::string error) {
 	const auto epoch = state.epochs[epochIndex];
 	spdlog::error("GraphHost: epoch {}'s graph failed to prepare (build {}); the other epochs keep running: {}", epoch,
 		state.generation[epochIndex], error);
@@ -4375,39 +4775,34 @@ void GraphHost::FailAsyncEpoch(Async& state, uint32_t epochIndex, std::string er
 	state.ticketWake.notify_all();
 }
 
-void GraphHost::AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::PersistentTicket& ticket, const EpochRecording& recording) {
-	const auto run = RenderGraph::PersistentTicketRun(ticket);
+void GraphHost::Impl::AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::Impl::PersistentTicket& ticket, const EpochRecording& recording) {
+	const auto run = RenderGraph::Impl::PersistentTicketRun(ticket);
 	if (!run.Published() || run.copy >= recording.copies.size())
 		throw std::logic_error("A revision recording has no copy for its epoch's ticket");
 	// A recording of some copies only (RequestEpochRecording's copy) is no candidate for a run of another copy.
 	if (!recording.copies[run.copy]) return;
-	m_instances[state.instanceOf[epochIndex]].graph->AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
-}
-
-void GraphHost::NoteNewVersions() noexcept {
-	// After the version's publication (release), so a preparation that reads the new value resolves the new version.
-	if (m_async) m_async->backingVersion.fetch_add(1, std::memory_order_acq_rel);
+	m_instances[state.instanceOf[epochIndex]].graph->Internals().AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
 }
 
 bool GraphHost::EpochRecordingVersionsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
-	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::PersistentRecordingVersionsCurrent(*recording.copies[copy]);
+	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::Impl::PersistentRecordingVersionsCurrent(*recording.copies[copy]);
 }
 
 std::string GraphHost::EpochRecordingStaleVersion(const EpochRecording& recording, uint32_t copy) const {
 	if (copy >= recording.copies.size() || !recording.copies[copy]) return "no copy " + std::to_string(copy);
-	if (auto stale = RenderGraph::PersistentRecordingStaleVersion(*recording.copies[copy]); !stale.empty()) return stale;
-	return RenderGraph::PersistentRecordingStaleBacking(*recording.copies[copy]);
+	if (auto stale = RenderGraph::Impl::PersistentRecordingStaleVersion(*recording.copies[copy]); !stale.empty()) return stale;
+	return RenderGraph::Impl::PersistentRecordingStaleBacking(*recording.copies[copy]);
 }
 
-void GraphHost::StopAsync() {
+void GraphHost::Impl::StopAsync() {
 	BT_ZONE_SCOPE("ORG.Host.StopAsync");
 	if (!m_async) return;
 	// Tickets still on the submission thread submit on this async state: they go first.
-	DrainSubmissions("async epochs stopping");
-	// External executions not settled - dropped by their callers, or still held - are signalled unexecuted, or the runs' timelines
-	// below would wait for them forever. One still held cannot be executed after this.
+	m_host.DrainSubmissions("async epochs stopping");
+	// External executions their callers dropped, and one nobody took, are signalled unexecuted: the runs' timelines below would
+	// wait for them forever. One still held is its caller's to execute or to signal.
 	m_externalExecution.reset();
-	SettleExternalExecutions(true);
+	SettleDroppedExternalExecutions();
 	auto async = std::move(m_async);
 	Async::Message stop;
 	stop.kind = Async::Message::Kind::Stop;
@@ -4446,8 +4841,8 @@ void GraphHost::StopAsync() {
 		auto tickets = async->TakeAll(index);
 		for (const auto& ticket : tickets) {
 			if (!async->failed.load())
-				if (auto& graph = m_instances[async->instanceOf[index]].graph) (void)graph->CompletePersistentTicket(*ticket, {});
-			ReleaseLease(*m_leaseTable[RenderGraph::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), async.get());
+				if (auto& graph = m_instances[async->instanceOf[index]].graph) (void)graph->Internals().CompletePersistentTicket(*ticket, {});
+			ReleaseLease(*m_leaseTable[RenderGraph::Impl::PersistentTicketRun(*ticket).lease].load(std::memory_order_acquire), async.get());
 		}
 	}
 	m_frameNumber = (std::max)(m_frameNumber, async->hostFrame);
@@ -4477,111 +4872,119 @@ void GraphHost::StopAsync() {
 GraphHost::AsyncStats GraphHost::TakeAsyncStats() noexcept {
 	{
 		// What the submission thread counted (FinishTicket's counts there).
-		std::scoped_lock lock(m_threadStatsMutex);
-		m_asyncStats.submitted += m_threadStats.submitted;
-		m_asyncStats.uploads += m_threadStats.uploads;
-		m_asyncStats.queueUploadCopies += m_threadStats.queueUploadCopies;
-		m_asyncStats.sparedUploadWaits += m_threadStats.sparedUploadWaits;
-		m_asyncStats.lateRoutedUploads += m_threadStats.lateRoutedUploads;
-		m_asyncStats.lateUploadWaits += m_threadStats.lateUploadWaits;
-		m_asyncStats.undeclaredUploads += m_threadStats.undeclaredUploads;
-		m_threadStats = {};
+		std::scoped_lock lock(m_impl->m_threadStatsMutex);
+		m_impl->m_asyncStats.submitted += m_impl->m_threadStats.submitted;
+		m_impl->m_asyncStats.uploads += m_impl->m_threadStats.uploads;
+		m_impl->m_asyncStats.queueUploadCopies += m_impl->m_threadStats.queueUploadCopies;
+		m_impl->m_asyncStats.sparedUploadWaits += m_impl->m_threadStats.sparedUploadWaits;
+		m_impl->m_asyncStats.lateRoutedUploads += m_impl->m_threadStats.lateRoutedUploads;
+		m_impl->m_asyncStats.lateUploadWaits += m_impl->m_threadStats.lateUploadWaits;
+		m_impl->m_asyncStats.undeclaredUploads += m_impl->m_threadStats.undeclaredUploads;
+		m_impl->m_threadStats = {};
 	}
-	m_asyncStats.recorded = 0;
-	m_asyncStats.predicted = m_asyncStats.planned = 0;
-	for (auto& instance : m_instances) {
+	m_impl->m_asyncStats.recorded = 0;
+	m_impl->m_asyncStats.predicted = m_impl->m_asyncStats.planned = 0;
+	for (auto& instance : m_impl->m_instances) {
 		if (!instance.graph) continue;
-		const auto recordings = instance.graph->TakePersistentRecordingStats();
-		m_asyncStats.recorded += recordings.recorded;
-		m_asyncStats.predicted += recordings.predicted;
-		m_asyncStats.planned += recordings.planned;
+		const auto recordings = instance.graph->Internals().TakePersistentRecordingStats();
+		m_impl->m_asyncStats.recorded += recordings.recorded;
+		m_impl->m_asyncStats.predicted += recordings.predicted;
+		m_impl->m_asyncStats.planned += recordings.planned;
 	}
-	if (m_async) {
-		m_asyncStats.revisionCopiesRecorded = m_async->revisionCopiesRecorded.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.revisionRecordings = m_async->revisionRecordings.exchange(0, std::memory_order_relaxed);
+	if (m_impl->m_async) {
+		m_impl->m_asyncStats.revisionCopiesRecorded = m_impl->m_async->revisionCopiesRecorded.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.revisionRecordings = m_impl->m_async->revisionRecordings.exchange(0, std::memory_order_relaxed);
 		{
-			std::scoped_lock lock(m_async->postLock);
-			m_asyncStats.wakesSkipped = std::exchange(m_async->wakesSkipped, 0);
+			std::scoped_lock lock(m_impl->m_async->postLock);
+			m_impl->m_asyncStats.wakesSkipped = std::exchange(m_impl->m_async->wakesSkipped, 0);
 		}
-		m_asyncStats.copiesBusy = m_async->copiesBusy.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.copyWaits = m_async->copyWaits.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.staleAhead = m_async->staleAhead.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.liveReused = m_async->liveReused.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.liveKept = m_async->liveKeptCount.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.liveUnkeepable = m_async->liveUnkeepable.exchange(0, std::memory_order_relaxed);
-		m_asyncStats.liveSpilled = m_async->liveSpilled.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.copiesBusy = m_impl->m_async->copiesBusy.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.copyWaits = m_impl->m_async->copyWaits.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.staleAhead = m_impl->m_async->staleAhead.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.liveReused = m_impl->m_async->liveReused.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.liveKept = m_impl->m_async->liveKeptCount.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.liveUnkeepable = m_impl->m_async->liveUnkeepable.exchange(0, std::memory_order_relaxed);
+		m_impl->m_asyncStats.liveSpilled = m_impl->m_async->liveSpilled.exchange(0, std::memory_order_relaxed);
 	}
-	return std::exchange(m_asyncStats, {});
+	return std::exchange(m_impl->m_asyncStats, {});
 }
 
 void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner,
 	std::shared_ptr<const EpochRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Host.SubmitEpoch");
 	// A failed submission thread submits nothing more. The caller hears of it here, as of a failed submission on this thread.
-	ThrowIfSubmitThreadFailed();
-	m_lastTimings = {};
-	m_lastTimings.async = true;
+	m_impl->ThrowIfSubmitThreadFailed();
+	m_impl->m_lastTimings = {};
+	m_impl->m_lastTimings.async = true;
 	auto lap = [last = std::chrono::steady_clock::now()](double& a_into) mutable {
 		const auto now = std::chrono::steady_clock::now();
 		a_into += std::chrono::duration<double, std::micro>(now - last).count();
 		last = now;
 	};
-	ReleaseRetiredGraphs(false);
-	const auto instance = InstanceOf(epoch);
-	if (instance == kNoInstance) throw std::invalid_argument("SubmitEpoch: epoch " + std::to_string(epoch) + " is not one of the host's");
-	if (!m_async && !m_asyncEpochs.empty()) {
-		BuildDueInstances(false);
-		StartAsync();
+	m_impl->ReleaseRetiredGraphs(false);
+	const auto instance = m_impl->InstanceOf(epoch);
+	if (instance == Impl::kNoInstance) throw std::invalid_argument("SubmitEpoch: epoch " + std::to_string(epoch) + " is not one of the host's");
+	if (!m_impl->m_async && !m_impl->m_asyncEpochs.empty()) {
+		m_impl->BuildDueInstances(false);
+		m_impl->StartAsync();
 	}
-	if (!m_async) throw std::logic_error("SubmitEpoch requires async epochs");
+	if (!m_impl->m_async) throw std::logic_error("SubmitEpoch requires async epochs");
 	// The epoch's own graph: built again here when due, the other epochs' tickets kept.
-	if (BuildDue(instance)) RebuildAsyncInstances({&instance, 1});
-	lap(m_lastTimings.buildUs);
-	auto& async = *m_async;
+	if (m_impl->BuildDue(instance)) m_impl->RebuildAsyncInstances({&instance, 1});
+	lap(m_impl->m_lastTimings.buildUs);
+	auto& async = *m_impl->m_async;
 	async.ThrowIfFailed();
 	const auto index = async.IndexOf(epoch);
 	// An epoch whose graph failed runs nothing until a build of it succeeds; the others run on.
-	if (!m_instances[instance].graph || m_instances[instance].failed)
-		throw EpochFailedError(epoch, m_instances[instance].failure);
+	if (!m_impl->m_instances[instance].graph || m_impl->m_instances[instance].failed)
+		throw EpochFailedError(epoch, m_impl->m_instances[instance].failure);
 	if (async.epochFailed[index].load(std::memory_order_acquire)) throw EpochFailedError(epoch, async.epochErrors[index]);
-	m_heldRun.reset();
+	m_impl->m_heldRun.reset();
 	auto ticket = async.TakeReady(index);
 	if (!ticket) {
-		++m_asyncStats.waited;
+		++m_impl->m_asyncStats.waited;
+		// The ticket may only be prepared once an earlier one is submitted.
+		Impl::SubmitQueue::Waiting waiting(m_impl->m_submitQueue.get());
 		ticket = async.WaitTicket(index);
 	}
 	// A pinned epoch (SetEpochCopy): a ticket of another copy goes back, and one for the named copy takes its place. Then the
-	// next ticket is prepared for the copy after it, which is what a caller that names its frame slots asks for next.
+	// next ticket is prepared for the copy the epoch's runs step to, which is what a caller that names its frame slots asks for
+	// next: the step between its last two runs. An epoch that runs every other frame steps two copies, not one.
 	if (async.revisionDriven[index]) {
 		const uint32_t pinned = async.pinnedCopy[index].load(std::memory_order_acquire);
 		if (pinned != RunRef::kNoCopy) {
-			if (RenderGraph::PersistentTicketRun(*ticket).copy != pinned) {
-				++m_asyncStats.copyRepins;
-				Async::Message discard;
-				discard.kind = Async::Message::Kind::Discard;
+			if (RenderGraph::Impl::PersistentTicketRun(*ticket).copy != pinned) {
+				++m_impl->m_asyncStats.copyRepins;
+				Impl::Async::Message discard;
+				discard.kind = Impl::Async::Message::Kind::Discard;
 				discard.epochIndex = index;
 				discard.ticket = std::move(ticket);
 				if (!async.Post(discard)) async.ThrowIfFailed();
+				Impl::SubmitQueue::Waiting waiting(m_impl->m_submitQueue.get());
 				ticket = async.WaitTicket(index);
 			}
-			async.pinnedCopy[index].store((pinned + 1) % async.copyCount, std::memory_order_release);
+			const uint32_t last = std::exchange(async.lastPinned[index], pinned);
+			const uint32_t step = last == RunRef::kNoCopy ? 1 : (pinned + async.copyCount - last) % async.copyCount;
+			async.pinnedCopy[index].store((pinned + step) % async.copyCount, std::memory_order_release);
 		}
 	}
-	lap(m_lastTimings.ticketWaitUs);
-	if (m_submitQueue && !m_instances[instance].graph->IsExternalPersistentEpoch(epoch)) {
-		// The commit here; the rest on the submission thread, in order after the tickets before it.
-		auto commit = CommitTicket(async, index, std::move(ticket), beforeSubmit, std::move(resourceOwner), std::move(recording));
-		EnqueueTicket(async, std::move(commit));
+	lap(m_impl->m_lastTimings.ticketWaitUs);
+	if (m_impl->m_submitQueue) {
+		// The commit here; the rest on the submission thread, in order after the tickets before it. An external epoch's execution
+		// is handed out now and filled in there.
+		auto commit = m_impl->CommitTicket(async, index, std::move(ticket), beforeSubmit, std::move(resourceOwner), std::move(recording));
+		m_impl->EnqueueTicket(async, std::move(commit));
 	} else {
-		// An external epoch's submission stays on this thread: it comes after every ticket the thread still holds.
-		DrainSubmissions("a submission on the calling thread");
-		SubmitTicket(async, index, std::move(ticket), beforeSubmit, std::move(resourceOwner), std::move(recording));
+		m_impl->SubmitTicket(async, index, std::move(ticket), beforeSubmit, std::move(resourceOwner), std::move(recording));
 	}
 }
 
-void GraphHost::RunSubmitThread() {
+void GraphHost::Impl::RunSubmitThread() {
+	NameCurrentThread(L"ORG submission");
+	// Above normal: it submits and presents every frame, and mostly waits in the driver.
+	SetCurrentThreadPriority(ThreadPriority::AboveNormal);
 	auto& queue = *m_submitQueue;
-	constexpr size_t kMostGrouped = SubmitQueue::kMostGrouped;
+	SubmitHold hold;
 	{
 		std::scoped_lock lock(queue.mutex);
 		queue.threadId = std::this_thread::get_id();
@@ -4605,7 +5008,7 @@ void GraphHost::RunSubmitThread() {
 			queue.progress.notify_all();
 			return;
 		}
-		const auto start = std::chrono::steady_clock::now();
+		auto start = std::chrono::steady_clock::now();
 		uint64_t discarded = 0, finished = 0, joined = 0, entries = 1, executed = 0, failedExecutions = 0;
 		if (kind == SubmitQueue::Entry::Kind::Execution && entry.execution) {
 			// A synchronous execution (Desc::executeOnSubmissionThread). A failure is the epoch's: FinishExecution records it for
@@ -4615,35 +5018,37 @@ void GraphHost::RunSubmitThread() {
 		} else if (kind == SubmitQueue::Entry::Kind::Ticket) {
 			BT_ZONE_SCOPE("ORG.Host.SubmitThread.Ticket");
 			// The tickets queued right behind it go with it, as one group: their queue submissions may share a vkQueueSubmit
-			// (RenderGraph::SubmitCarry). Only what is queued now: the thread never waits for more.
+			// (RenderGraph::Impl::SubmitCarry). Only what is queued now, unless the group may be kept open (Desc::holdTicketSubmissions).
 			std::vector<SubmitQueue::Entry> group;
 			group.push_back(std::move(entry));
-			if (m_submitCarry) {
-				{
-					std::scoped_lock lock(queue.mutex);
-					while (!queue.entries.empty() && queue.entries.front().kind == SubmitQueue::Entry::Kind::Ticket && group.size() < kMostGrouped) {
-						group.push_back(std::move(queue.entries.front()));
-						queue.entries.pop_front();
-					}
-				}
-				queue.progress.notify_all();
-			}
+			if (m_submitCarry) start += queue.Collect(hold, m_timelines, group);
 			entries = group.size();
-			const bool merge = group.size() > 1;
+			const auto isTicket = [](const SubmitQueue::Entry& member) { return member.kind == SubmitQueue::Entry::Kind::Ticket; };
+			const auto tickets = static_cast<size_t>(std::ranges::count_if(group, isTicket));
+			const bool merge = tickets > 1;
 			// The sequencer stays held across the group: no other submitter's work comes between a held submission and the ticket
 			// that joins it (a wait on a value the held one signals would then never end).
 			std::unique_lock<std::recursive_mutex> sequencer;
 			if (merge && !queue.failed.load(std::memory_order_acquire)) {
 				auto& first = *group.front().async;
-				sequencer = m_instances[first.instanceOf[group.front().commit->index]].graph->HoldPersistentSequencer();
+				sequencer = m_instances[first.instanceOf[group.front().commit->index]].graph->Internals().HoldPersistentSequencer();
 			}
 			DeferredPosts posts;
 			AsyncStats stats{};
-			for (size_t i = 0; i < group.size(); ++i) {
-				auto& async = *group[i].async;
-				auto& commit = *group[i].commit;
+			size_t seen = 0;
+			for (auto& member : group) {
+				if (!isTicket(member)) {
+					// Its point: the tickets before it, whose values are given out now. It passes once the group is submitted.
+					member.marker->points = SubmittedPointNow().points;
+					continue;
+				}
+				++seen;
+				auto& async = *member.async;
+				auto& commit = *member.commit;
 				if (queue.failed.load(std::memory_order_acquire)) {
 					// After a failure nothing more is submitted. The ticket goes back to the host's thread unadmitted, which frees its lease.
+					// Its execution's reader stops waiting for it.
+					if (commit.execution) std::exchange(commit.execution, nullptr)->FinishTicket(false);
 					if (commit.ticket) {
 						Async::Message discard;
 						discard.kind = Async::Message::Kind::Discard;
@@ -4655,7 +5060,7 @@ void GraphHost::RunSubmitThread() {
 					continue;
 				}
 				FrameTimings timings{};
-				const bool carryOut = merge && i + 1 < group.size();
+				const bool carryOut = merge && seen < tickets;
 				try {
 					FinishTicket(async, commit, timings, stats, merge ? m_submitCarry.get() : nullptr, carryOut, merge ? &posts : nullptr);
 					++finished;
@@ -4669,13 +5074,21 @@ void GraphHost::RunSubmitThread() {
 				// The group's last held submission, then the completions, in order, once the sequencer is free (the host's thread
 				// takes it to retire runs).
 				uint32_t held = 0;
-				if (!RenderGraph::FlushSubmitCarry(*m_submitCarry, &held))
-					FailSubmitThread(*group.back().async, group.back().commit->index, "a held queue submission was refused");
+				if (!RenderGraph::Impl::FlushSubmitCarry(*m_submitCarry, &held))
+					FailSubmitThread(*group.front().async, group.front().commit->index, "a held queue submission was refused");
 				if (sequencer.owns_lock()) sequencer.unlock();
 				for (auto& message : posts.messages)
 					(void)group.front().async->Post(message, message.kind == Async::Message::Kind::Submitted);
-				joined = RenderGraph::TakeSubmitCarryJoins(*m_submitCarry);
+				joined = RenderGraph::Impl::TakeSubmitCarryJoins(*m_submitCarry);
 			}
+			for (auto& member : group) {
+				if (isTicket(member)) continue;
+				member.marker->passed.store(true, std::memory_order_release);
+				member.marker->passed.notify_all();
+			}
+			if (queue.holdWake)
+				for (size_t i = 0; i < m_timelines.size() && i < SubmitHold::kMostQueues; ++i)
+					hold.NoteSubmitted(i, m_timelines[i].nextValue->load(std::memory_order_acquire) - 1);
 			std::scoped_lock lock(m_threadStatsMutex);
 			m_threadStats.submitted += stats.submitted;
 			m_threadStats.uploads += stats.uploads;
@@ -4716,9 +5129,9 @@ void GraphHost::RunSubmitThread() {
 	}
 }
 
-void GraphHost::StopSubmitThread() {
+void GraphHost::Impl::StopSubmitThread() {
 	if (!m_submitQueue || !m_submitQueue->thread.joinable()) return;
-	DrainSubmissions("the host's end");
+	m_host.DrainSubmissions("the host's end");
 	// External client submissions from here on are made on their calling threads. One queued meanwhile is ahead of the stop.
 	if (m_externalRouter) m_externalRouter->Close();
 	{
@@ -4732,7 +5145,7 @@ void GraphHost::StopSubmitThread() {
 
 
 void GraphHost::HoldSubmissions() {
-	auto* queue = m_submitQueue.get();
+	auto* queue = m_impl->m_submitQueue.get();
 	if (!queue) return;
 	std::scoped_lock lock(queue->mutex);
 	if (queue->holdDepth && queue->holder != std::this_thread::get_id())
@@ -4742,7 +5155,7 @@ void GraphHost::HoldSubmissions() {
 }
 
 void GraphHost::ReleaseSubmissions() {
-	auto* queue = m_submitQueue.get();
+	auto* queue = m_impl->m_submitQueue.get();
 	if (!queue) return;
 	std::unique_lock lock(queue->mutex);
 	if (!queue->holdDepth || queue->holder != std::this_thread::get_id()) return;
@@ -4751,27 +5164,47 @@ void GraphHost::ReleaseSubmissions() {
 	PushHeld(*queue, lock);
 }
 
-void GraphHost::EnqueueTicket(Async& async, TicketCommit commit) {
+void GraphHost::Impl::EnqueueTicket(Async& async, TicketCommit commit) {
 	BT_ZONE_SCOPE("ORG.Host.EnqueueTicket");
 	SubmitQueue::Entry entry;
 	entry.kind = SubmitQueue::Entry::Kind::Ticket;
 	entry.async = &async;
+	if (m_submitQueue->holdWake) {
+		const auto& queues = m_instances[async.instanceOf[commit.index]].graph->GetQueueRegistry();
+		for (size_t slot = 0; slot < queues.SlotCount(); ++slot) {
+			if (!RenderGraph::Impl::PersistentTicketUsesQueue(*commit.ticket, static_cast<uint32_t>(slot))) continue;
+			const auto fence = queues.GetFenceOwner(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot)));
+			const auto found = std::ranges::find_if(m_timelines, [&](const auto& timeline) { return timeline.fence == fence; });
+			const auto index = static_cast<size_t>(found - m_timelines.begin());
+			entry.queues |= found != m_timelines.end() && index < SubmitHold::kMostQueues ? uint64_t{1} << index : SubmitHold::kOtherQueue;
+		}
+	}
 	entry.commit.emplace(std::move(commit));
 	PushOrHold(*m_submitQueue, std::move(entry));
 }
 
+std::shared_ptr<void> GraphHost::SetSubmissionContext(std::shared_ptr<void> a_context) {
+	return std::exchange(m_impl->m_submissionContext, std::move(a_context));
+}
+
+bool GraphHost::OnSubmissionThread() const noexcept {
+	if (!m_impl->m_submitQueue) return false;
+	std::scoped_lock lock(m_impl->m_submitQueue->mutex);
+	return m_impl->m_submitQueue->threadId == std::this_thread::get_id();
+}
+
 void GraphHost::EnqueueOnSubmitThread(std::function<void()> a_closure) {
-	if (!m_submitQueue) {
+	if (!m_impl->m_submitQueue) {
 		a_closure();
 		return;
 	}
-	SubmitQueue::Entry entry;
-	entry.kind = SubmitQueue::Entry::Kind::Closure;
+	Impl::SubmitQueue::Entry entry;
+	entry.kind = Impl::SubmitQueue::Entry::Kind::Closure;
 	entry.closure = std::move(a_closure);
-	PushOrHold(*m_submitQueue, std::move(entry));
+	PushOrHold(*m_impl->m_submitQueue, std::move(entry));
 }
 
-bool GraphHost::ExternalRouter::Queue(std::function<void()> submit) {
+bool GraphHost::Impl::ExternalRouter::Queue(std::function<void()> submit) {
 	SubmitQueue* target = nullptr;
 	{
 		std::scoped_lock lock(mutex);
@@ -4797,39 +5230,54 @@ bool GraphHost::ExternalRouter::Queue(std::function<void()> submit) {
 	return true;
 }
 
-void GraphHost::DrainSubmissions(const char* why) {
-	auto* queue = m_submitQueue.get();
-	if (!queue) return;
+bool GraphHost::TryEnqueueOnSubmitThread(std::function<void()> a_closure) {
+	if (!m_impl->m_submitQueue) {
+		a_closure();
+		return true;
+	}
+	Impl::SubmitQueue::Entry entry;
+	entry.kind = Impl::SubmitQueue::Entry::Kind::Closure;
+	entry.closure = std::move(a_closure);
+	return PushOrHold(*m_impl->m_submitQueue, std::move(entry), false);
+}
+
+bool GraphHost::DrainSubmissions(const char* why) {
+	auto* queue = m_impl->m_submitQueue.get();
+	if (!queue) return false;
 	std::unique_lock lock(queue->mutex);
 	// The thread's own work (a pass recorded there that reaches a drain) is already in order.
-	if (std::this_thread::get_id() == queue->threadId) return;
+	if (std::this_thread::get_id() == queue->threadId) return false;
 	// What this thread holds goes first, or the drain would wait for entries never pushed.
 	if (queue->holder == std::this_thread::get_id()) PushHeld(*queue, lock);
 	const auto target = queue->pushed;
-	if (queue->passed >= target) return;
+	if (queue->passed >= target) return false;
 	BT_ZONE_SCOPE("ORG.Host.DrainSubmissions");
 	const auto start = std::chrono::steady_clock::now();
+	++queue->waiters;
+	if (queue->keeping) (void)queue->holdWake->Notify();
 	queue->progress.wait(lock, [&] { return queue->passed >= target; });
+	--queue->waiters;
 	const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
 	++queue->stats.drains;
 	queue->stats.drainUs += us;
 	auto& caller = queue->drains[why ? why : "unnamed"];
 	++caller.first;
 	caller.second += us;
+	return true;
 }
 
 GraphHost::SubmitThreadStats GraphHost::TakeSubmitThreadStats() {
-	if (!m_submitQueue) return {};
-	std::scoped_lock lock(m_submitQueue->mutex);
-	auto stats = std::exchange(m_submitQueue->stats, {});
-	for (auto& [why, counts] : m_submitQueue->drains) stats.drainsByCaller.emplace_back(why, counts);
-	m_submitQueue->drains.clear();
-	for (auto& [why, counts] : m_submitQueue->epochWaits) stats.epochWaitsByReason.emplace_back(why, counts);
-	m_submitQueue->epochWaits.clear();
+	if (!m_impl->m_submitQueue) return {};
+	std::scoped_lock lock(m_impl->m_submitQueue->mutex);
+	auto stats = std::exchange(m_impl->m_submitQueue->stats, {});
+	for (auto& [why, counts] : m_impl->m_submitQueue->drains) stats.drainsByCaller.emplace_back(why, counts);
+	m_impl->m_submitQueue->drains.clear();
+	for (auto& [why, counts] : m_impl->m_submitQueue->epochWaits) stats.epochWaitsByReason.emplace_back(why, counts);
+	m_impl->m_submitQueue->epochWaits.clear();
 	return stats;
 }
 
-void GraphHost::FailSubmitThread(Async& async, uint32_t epochIndex, const std::string& error) {
+void GraphHost::Impl::FailSubmitThread(Async& async, uint32_t epochIndex, const std::string& error) {
 	auto& queue = *m_submitQueue;
 	{
 		std::scoped_lock lock(queue.mutex);
@@ -4843,13 +5291,13 @@ void GraphHost::FailSubmitThread(Async& async, uint32_t epochIndex, const std::s
 	ReportEpochFailure({async.epochs[epochIndex], instance.buildGeneration, false, "The submission thread failed: " + error});
 }
 
-void GraphHost::ThrowIfSubmitThreadFailed() const {
+void GraphHost::Impl::ThrowIfSubmitThreadFailed() const {
 	if (!m_submitQueue || !m_submitQueue->failed.load(std::memory_order_acquire)) return;
 	std::scoped_lock lock(m_submitQueue->mutex);
 	throw std::runtime_error("The submission thread failed: " + m_submitQueue->error);
 }
 
-void GraphHost::SubmitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+void GraphHost::Impl::SubmitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 	const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Host.SubmitTicket");
 	BT_ZONE_VALUE(async.epochs[index]);
@@ -4857,7 +5305,7 @@ void GraphHost::SubmitTicket(Async& async, uint32_t index, std::shared_ptr<Rende
 	FinishTicket(async, commit, m_lastTimings, m_asyncStats);
 }
 
-GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::PersistentTicket> ticket,
+GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
 	const FrameCallback& beforeSubmit, std::shared_ptr<const void> resourceOwner, std::shared_ptr<const EpochRecording> recording) {
 	BT_ZONE_SCOPE("ORG.Host.CommitTicket");
 	// A discard always wakes the host's thread.
@@ -4870,7 +5318,7 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		last = now;
 	};
 	auto& graph = *m_instances[async.instanceOf[index]].graph;
-	const auto run = RenderGraph::PersistentTicketRun(*ticket);
+	const auto run = RenderGraph::Impl::PersistentTicketRun(*ticket);
 	const uint32_t slot = run.lease;
 	m_asyncRun = run;
 	runtime::ScopedActiveGraphServices services(graph.GetUploadService(), graph.GetDescriptorService());
@@ -4880,10 +5328,19 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 	if (auto* uploads = graph.GetUploadService()) uploads->ProcessDeferredReleases(slot);
 	std::shared_ptr<void> retired = m_desc.runtime->RetireElsewhere();
 	lap(m_lastTimings.releaseUs);
+	// A published copy's run is the same at every submission, and its regions still hold the last one's values. Blocks whose policy
+	// is Zero are cleared, with the run gates' open bits, so a writer that skips them this time leaves zeros. Keep blocks hold
+	// their values. The copy's last run is done: it was taken only then (TakeCopyLease). A stage's staging copy
+	// (LatchBlock::CopyStableRun) comes after, inside beforeSubmit, and makes the run exactly what was staged.
+	if (async.revisionDriven[index] && run.Published()) {
+		BT_ZONE_SCOPE("ORG.Host.ResetCopyLatches");
+		LatchBlock::ResetStableRun(run.lease);
+		RunGate::ClearOpenAll(run);
+	}
 	if (beforeSubmit) {
 		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
 		struct Submitting {
-			GraphHost& host;
+			Impl& host;
 			~Submitting() { host.m_submittingTicket = nullptr; }
 		} submitting{*this};
 		m_submittingTicket = ticket.get();
@@ -4902,31 +5359,46 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		postDiscard(discard);
 		throw std::logic_error("A revision's recording was given for a live epoch, which records every run");
 	}
+	// After the last bind or preparation, so it is the recording that will run: one that bound memory whose contents are lost, or not
+	// there yet, is never submitted.
+	const auto refuseIneligible = [&](const char* what) {
+		std::string why;
+		if (RenderGraph::Impl::PersistentTicketEligible(*ticket, &why)) return;
+		Async::Message discard;
+		discard.kind = Async::Message::Kind::Discard;
+		discard.epochIndex = index;
+		discard.ticket = std::move(ticket);
+		postDiscard(discard);
+		throw std::logic_error(std::string(what) + " may not be submitted: it bound " + why);
+	};
 	if (async.revisionDriven[index]) {
-		std::string why = "no recording given";
+		std::string why;  // empty unless the bind says why (no allocation on the common path)
 		const bool bound = recording && recording->epoch == async.epochs[index] && run.Published() && run.copy < recording->copies.size()
-			&& RenderGraph::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], async.backingVersion.load(std::memory_order_acquire), &why);
+			&& RenderGraph::Impl::BindPersistentTicketRecording(*ticket, recording->copies[run.copy], &why);
 		if (!bound) {
 			Async::Message discard;
 			discard.kind = Async::Message::Kind::Discard;
 			discard.epochIndex = index;
 			discard.ticket = std::move(ticket);
 			postDiscard(discard);
-			throw std::logic_error("A revision-driven epoch was submitted without its revision's copy for the run: " + why);
+			throw std::logic_error("A revision-driven epoch was submitted without its revision's copy for the run: "
+				+ (why.empty() ? std::string("no recording given") : why));
 		}
+		// Nothing can take its place here: a revision is recorded by its owner.
+		refuseIneligible("A revision's recording");
 		++m_asyncStats.revisionSubmissions;
 	}
 	// The revision check stays with the commit. Each pass's revision reads the caller's state, and so does the preparation of a
 	// replacement. Both must see that state as the commit left it, before the render thread moves on to the next run.
 	if (!async.revisionDriven[index] && !async.Current(*ticket)) {
 		BT_ZONE_SCOPE("ORG.Host.ReprepareStaleTicket");
-		m_asyncStats.staleBacking += RenderGraph::PersistentTicketCurrent(*ticket);
+		m_asyncStats.staleBacking += RenderGraph::Impl::PersistentTicketCurrent(*ticket);
 		{
 			// Why tickets were stale, by epoch and reason: the counts are logged every 500 stale tickets.
 			static std::mutex reasonsLock;
 			static std::map<std::string, uint32_t> reasons;
 			static uint32_t seen = 0;
-			auto reason = "epoch " + std::to_string(async.epochs[index]) + ": " + RenderGraph::PersistentTicketStaleReason(*ticket);
+			auto reason = "epoch " + std::to_string(async.epochs[index]) + ": " + RenderGraph::Impl::PersistentTicketStaleReason(*ticket);
 			std::lock_guard guard(reasonsLock);
 			++reasons[reason];
 			if (++seen % 500 == 0) {
@@ -4947,17 +5419,20 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 		// can prepare the epoch's next ticket into another (the Discard handler).
 		discard.reprepare = true;
 		postDiscard(discard);
+		SubmitQueue::Waiting waiting(m_submitQueue.get());
 		ticket = async.WaitTicket(index, true);
-		if (!(RenderGraph::PersistentTicketRun(*ticket) == run))
+		if (!(RenderGraph::Impl::PersistentTicketRun(*ticket) == run))
 			throw std::logic_error("A reprepared async epoch ticket is not for the run whose upload list the render thread records");
+		// The owner still names a version that may not be used: preparing it again would bind the same one.
+		refuseIneligible("A live epoch's ticket, prepared again,");
 	}
 	// The submitted ticket's frame: one prepared again above has a new number, and the completed-frame callback
 	// reports it by that one.
-	m_lastHostFrame = RenderGraph::PersistentTicketHostFrame(*ticket);
+	m_lastHostFrame = RenderGraph::Impl::PersistentTicketHostFrame(*ticket);
 	TicketCommit commit;
 	commit.index = index;
 	commit.run = run;
-	commit.external = graph.IsExternalPersistentEpoch(async.epochs[index]);
+	commit.external = graph.Internals().IsExternalPersistentEpoch(async.epochs[index]);
 	if (!m_externalRetired.empty()) {
 		m_externalRetired.push_back(std::move(retired));
 		retired = std::make_shared<std::vector<std::shared_ptr<void>>>(std::exchange(m_externalRetired, {}));
@@ -4969,20 +5444,50 @@ GraphHost::TicketCommit GraphHost::CommitTicket(Async& async, uint32_t index, st
 	commit.seal = m_sealsPushed.load(std::memory_order_relaxed);
 	commit.frameWait = m_frameWaitValue;
 	// What the commit queued goes with this ticket, wherever it is finished.
-	commit.uploads = graph.TakePendingUploads(m_device, slot);
+	commit.uploads = graph.Internals().TakePendingUploads(m_device, slot);
 	commit.assigned = std::make_unique<Runtime::AssignmentScope>(*m_desc.runtime);
+	if (commit.external) {
+		// The execution the caller takes now. FinishTicket adds this ticket's segments to it.
+		if (!m_externalExecution) {
+			// What earlier callers dropped unsettled completes first.
+			SettleDroppedExternalExecutions();
+			m_externalExecution = std::make_shared<ExternalEpochExecution>();
+			m_issuedExternal.push_back({m_externalExecution, m_externalExecution->SharedProgress()});
+		}
+		++m_externalExecution->tickets;
+		commit.execution = m_externalExecution;
+	}
+	commit.context = m_submissionContext;
 	commit.ticket = std::move(ticket);
 	lap(m_lastTimings.checkUs);
+	// The ticket's inline late batches are recorded here, after the commit they read, on the thread that made it. The submitting
+	// thread then admits and submits finished lists.
+	if (!commit.external) {
+		BT_ZONE_SCOPE("ORG.Host.RecordLate");
+		graph.Internals().RecordPersistentTicketLate(*commit.ticket);
+	}
 	return commit;
 }
 
-void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::SubmitCarry* carry,
+void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& timings, AsyncStats& stats, RenderGraph::Impl::SubmitCarry* carry,
 	bool carryOut, DeferredPosts* posts) {
 	BT_ZONE_SCOPE("ORG.Host.FinishTicket");
 	// The epoch, so a capture can attribute the submission thread's time to it.
 	BT_ZONE_VALUE(async.epochs[commit.index]);
 	const auto index = commit.index;
 	auto& ticket = commit.ticket;
+	// The ticket's context for the hooks its submission calls. Its execution's reader is told once the segments are added, or
+	// the finish failed.
+	struct Finishing {
+		Impl& host;
+		std::shared_ptr<ExternalEpochExecution> execution;
+		bool ok = false;
+		~Finishing() {
+			host.m_finishingContext = nullptr;
+			if (execution) execution->FinishTicket(ok);
+		}
+	} finishing{*this, std::move(commit.execution)};
+	m_finishingContext = commit.context.get();
 	// A submission's completion message wakes the host's thread lazily (wakesOnGpu); a discard always wakes it.
 	auto postControl = [&](Async::Message& message) {
 		const bool lazy = message.kind == Async::Message::Kind::Submitted;
@@ -5000,17 +5505,18 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	runtime::ScopedActiveGraphServices services(graph.GetUploadService(), graph.GetDescriptorService());
 	// An external epoch's uploads go into the slot's secondary, which its execution runs first: nothing is submitted here.
 	const bool external = commit.external;
-	// Taken at the commit: a ticket without uploads begins, records and closes no list.
-	const bool hasUploads = external || commit.uploads.Any() || !commit.uploads.supported;
-	// An external epoch's ticket prepared behind others of its epoch has its upload lists begun here (PrepareTicket begins only
-	// the first one's); any other epoch's are begun here when it has uploads.
+	// Taken at the commit: a ticket without uploads begins, records and closes no list (most have none). Its lists are begun
+	// here, external epochs' too. Another queue's list only for a ticket with batches on that queue: uploads go only to the queue of
+	// a batch that uses them (PlanTicketUploads), so nothing is routed to the others.
+	const bool hasUploads = commit.uploads.Any() || !commit.uploads.supported;
 	if (hasUploads && !(external ? lease.uploadSecondary : lease.upload).Recording()) {
 		BT_ZONE_SCOPE("ORG.Host.BeginUploadLists");
 		if (external) async.uploadSecondaryPool->Begin(lease.uploadSecondary);
 		else async.uploadPool->Begin(lease.upload);
 		lease.queueUploads.resize(async.queueUploadKinds.size());
-		for (size_t queue = 0; queue < async.queueUploadKinds.size(); ++queue)
-			if (async.queueUploadKinds[queue] && !lease.queueUploads[queue].Recording())
+		for (size_t queue = 0; queue < async.queueUploadKinds.size() && m_desc.queueScopedUploads; ++queue)
+			if (async.queueUploadKinds[queue] && !lease.queueUploads[queue].Recording()
+				&& RenderGraph::Impl::PersistentTicketUsesQueue(*ticket, static_cast<uint32_t>(queue)))
 				async.queueUploadPools[static_cast<size_t>(*async.queueUploadKinds[queue])]->Begin(lease.queueUploads[queue]);
 	}
 	lap(timings.checkUs);
@@ -5036,26 +5542,26 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	} publishQueueValues{queues, async.queueValues};
 	// Admitted now, against the ledgers as they are: the upload plan by queue and the submission's handoff read it. The sequencer
 	// stays held until the ticket is submitted and committed, so no other admission comes between.
-	auto sequencer = graph.HoldPersistentSequencer();
+	auto sequencer = graph.Internals().HoldPersistentSequencer();
 	// Fresh textures the uploads write: their ledger states first, so the ticket's entry barriers start from what the copies leave.
-	if (hasUploads) graph.SeedTakenTextureUploads(commit.uploads, async.graphicsSlot);
-	graph.AdmitPersistentTicket(*ticket, async.queueValues);
+	if (hasUploads) graph.Internals().SeedTakenTextureUploads(commit.uploads, async.graphicsSlot);
+	graph.Internals().AdmitPersistentTicket(*ticket, async.queueValues);
 	struct AbandonUnsubmitted {
 		RenderGraph& graph;
-		RenderGraph::PersistentTicket* ticket;
-		~AbandonUnsubmitted() { if (ticket) graph.AbandonPersistentTicketAdmission(*ticket); }
+		RenderGraph::Impl::PersistentTicket* ticket;
+		~AbandonUnsubmitted() { if (ticket) graph.Internals().AbandonPersistentTicketAdmission(*ticket); }
 	} abandonUnsubmitted{graph, ticket.get()};
 	// A ticket handed back to the host's thread unsubmitted gives up its admission first (the host's thread completes it).
 	auto abandonBeforeDiscard = [&] {
 		abandonUnsubmitted.ticket = nullptr;
-		graph.AbandonPersistentTicketAdmission(*ticket);
+		graph.Internals().AbandonPersistentTicketAdmission(*ticket);
 	};
 	// The uploads queued since the last submission, as plain copies ahead of the ticket (the list ends with a full barrier).
 	auto& list = lease.upload;  // begun by the host's thread (PrepareTicket), or above; unused by an external epoch
 	std::shared_ptr<void> keepAlive;
 	bool recorded = false;
 	auto& secondary = lease.uploadSecondary;
-	if (external) {
+	if (external && hasUploads) {
 		rhi::SecondaryInheritance outside{};
 		outside.insideRendering = false;
 		outside.debugName = "ORG external ticket uploads";
@@ -5072,20 +5578,20 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	auto& queueUploadLists = lease.queueUploads;
 	const bool queueScoped = m_desc.queueScopedUploads;
 	for (size_t queue = 0; queue < async.queueLists.size(); ++queue)
-		async.queueLists[queue] = queueScoped && queue < queueUploadLists.size() && queueUploadLists[queue].list
+		async.queueLists[queue] = queueScoped && queue < queueUploadLists.size() && queueUploadLists[queue].list && queueUploadLists[queue].Recording()
 			? queueUploadLists[queue].list.Get() : rhi::CommandList{};
 	size_t queueCopies = 0;
 	uploadLists.clear();
 	// BasicRHI's command census names the upload lists (diagnostics).
 	if (rhi::census::Enabled()) rhi::census::SetLabel("upload");
-	const bool supported = !hasUploads || graph.RecordTakenUploads(commit.uploads, commands, keepAlive, recorded,
+	const bool supported = !hasUploads || graph.Internals().RecordTakenUploads(commit.uploads, commands, keepAlive, recorded,
 		queueScoped ? ticket.get() : nullptr, queueScoped ? std::span<rhi::CommandList>(async.queueLists) : std::span<rhi::CommandList>{}, &queueCopies);
 	if (hasUploads) {
 		BT_ZONE_SCOPE("ORG.Host.CloseUploadList");
 		(external ? secondary : list).list->End();
 		// Every one the host's thread began, used or not (they go back to their pools when the run retires).
 		for (auto& queueUploads : queueUploadLists)
-			if (queueUploads.list) queueUploads.list->End();
+			if (queueUploads.list && queueUploads.Recording()) queueUploads.list->End();
 		// Closed, so their allocators' claims go.
 		list.EndRecording();
 		secondary.EndRecording();
@@ -5102,7 +5608,7 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 		throw std::runtime_error("Async epochs cannot record these uploads (only pointer-targeted buffer copies)");
 	}
 	// The ticket's uploads, for SubmitPersistentTicket to submit (none when it recorded nothing).
-	RenderGraph::TicketUploads uploads;
+	RenderGraph::Impl::TicketUploads uploads;
 	Async::Message submitted;
 	submitted.kind = Async::Message::Kind::Submitted;
 	submitted.number = commit.number;
@@ -5130,14 +5636,17 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	try {
 		// Submits and commits, or abandons its admission itself.
 		abandonUnsubmitted.ticket = nullptr;
-		ok = graph.SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
+		ok = graph.Internals().SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
 			external && recorded, carry, carryOut, uploads.lists.empty() ? nullptr : &uploads);
 	} catch (...) {
 		// The queue may have accepted a prefix of this ticket. Completion is
 		// unknown, so preserve both owners until device teardown.
 		KeepUncertainOwners(std::move(submitted.resourceOwner), std::move(submitted.keepAlive));
+		if (!commit.uploads.owners.empty()) KeepUncertainOwners(nullptr, std::make_shared<runtime::StagedOwners>(std::move(commit.uploads.owners)));
 		throw;
 	}
+	// What the uploads wrote into is kept until the GPU is past them. A failed ticket's owners go without having been copied.
+	if (ok) runtime::StagedUploadBatch::RetireOwners(std::move(commit.uploads.owners));
 	publishQueueValues.Publish();
 	assigning.reset();
 	// Published: the frontier covers this ticket's work from here on.
@@ -5155,21 +5664,30 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	if (external && ok) {
 		// The caller's to execute (TakeExternalExecution): the uploads first, then the handoff into the execution.
 		auto execution = submitted.submission.external;
-		if (!execution) throw std::logic_error("An external epoch's ticket gave no execution");
+		if (!execution || !finishing.execution) throw std::logic_error("An external epoch's ticket gave no execution");
 		if (recorded) {
 			if (execution->segments.empty()) execution->segments.emplace_back();
 			auto& leading = execution->segments.front().leading;
 			leading.insert(leading.begin(), commands);
 		}
-		// What earlier callers dropped unsettled completes first (an untaken execution replaced here is one of them).
-		m_externalExecution.reset();
-		SettleExternalExecutions(false);
-		m_issuedExternal.push_back({execution, execution->SharedProgress(), ExternalSegmentPoints(*execution)});
-		m_externalExecution = std::move(execution);
+		// This ticket's segments run after those of the earlier tickets in the same execution. When a batch of those off the
+		// stream waits for one of their segments, their exit needed a host submission of its own (exitSplit): this ticket's
+		// segments, which may wait for that batch, start one.
+		auto& into = *finishing.execution;
+		if (!execution->segments.empty() && into.exitSplit) execution->segments.front().split = true;
+		into.exitSplit = into.exitSplit || execution->exitSplit;
+		// What the host signals if the caller drops the execution (SettleDroppedExternalExecutions).
+		{
+			std::scoped_lock lock(into.SharedProgress()->pointsMutex);
+			auto points = ExternalSegmentPoints(execution->segments);
+			std::ranges::move(points, std::back_inserter(into.SharedProgress()->points));
+		}
+		for (auto& segment : execution->segments) into.segments.push_back(std::move(segment));
+		into.keepAlive.insert(into.keepAlive.end(), execution->keepAlive.begin(), execution->keepAlive.end());
 	}
-	if (submitted.uploadSignal.second) stats.sparedUploadWaits += RenderGraph::PersistentTicketSparedUploadWaits(*ticket);
+	if (submitted.uploadSignal.second) stats.sparedUploadWaits += RenderGraph::Impl::PersistentTicketSparedUploadWaits(*ticket);
 	{
-		const auto uploads = RenderGraph::PersistentTicketUploadStats(*ticket);
+		const auto uploads = RenderGraph::Impl::PersistentTicketUploadStats(*ticket);
 		stats.lateRoutedUploads += uploads.lateRouted;
 		stats.lateUploadWaits += uploads.lateWaits;
 		stats.undeclaredUploads += uploads.undeclared;
@@ -5182,6 +5700,7 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 		posts->messages.push_back(std::move(submitted));
 		lap(timings.postUs);
 		if (!ok) throw std::runtime_error("Async epoch submission failed");
+		finishing.ok = true;
 		return;
 	}
 	try {
@@ -5193,6 +5712,7 @@ void GraphHost::FinishTicket(Async& async, TicketCommit& commit, FrameTimings& t
 	lap(timings.postUs);
 	++stats.submitted;
 	if (!ok) throw std::runtime_error("Async epoch submission failed");
+	finishing.ok = true;
 }
 
 } // namespace org

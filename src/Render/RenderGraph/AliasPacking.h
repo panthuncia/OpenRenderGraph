@@ -24,7 +24,15 @@ struct PackingResult {
 // Sweeps the items in order. Callers sort them by first use. Each item goes in the smallest free range that fits it.
 PackingResult PackGreedySweepLine(std::span<const PackingItem> items);
 
-// Beam search over placements, heaviest items first by size times lifetime. The greedy result seeds and bounds the
+// Places the items in the given order, each at the lowest offset that is free for its whole lifetime. `order` lists every
+// item index once.
+PackingResult PackLowestOffset(std::span<const PackingItem> items, std::span<const size_t> order);
+
+// The smallest result of several greedy packings: the sweep in two orders, and the lowest offset by size, by size times
+// lifetime and by lifetime. No order wins for every pool. Callers sort the items by first use. Of equal results the first wins.
+PackingResult PackGreedy(std::span<const PackingItem> items);
+
+// Beam search over placements, heaviest items first by size times lifetime. The result of PackGreedy seeds and bounds the
 // search, so the result is never larger than the greedy one.
 PackingResult PackBeamSearch(std::span<const PackingItem> items);
 

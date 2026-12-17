@@ -10,14 +10,16 @@ using namespace org;
 
 namespace {
 
-ReadOrderPass Pass(uint32_t position, std::string name, std::vector<std::string> reads, std::vector<std::string> writes) {
-	return { position, std::move(name), std::move(reads), std::move(writes) };
+ReadOrderPass Pass(uint32_t position, std::string name, std::vector<std::string> reads, std::vector<std::string> writes,
+	std::vector<std::string> acrossFrames = {}) {
+	return { position, std::move(name), std::move(reads), std::move(writes), std::move(acrossFrames) };
 }
 
 // Plan order is batch then position, and each resource is listed once per access kind.
 int TestAppendOrder() {
 	ScheduleTrace trace;
 	trace.resources = { { "colour", 1, true }, { "", 7, false } };
+	trace.resources[0].acrossFrames = true;
 	ScheduleTrace::Pass late;
 	late.name = "late";
 	late.batch = 1;
@@ -37,20 +39,22 @@ int TestAppendOrder() {
 	CHECK(passes[0].reads == std::vector<std::string>{ "#5" });
 	CHECK(passes[1].name == "late");
 	CHECK(passes[1].reads == std::vector<std::string>{ "colour" });
+	// Reads and writes carry the resource's acrossFrames fact.
+	CHECK(passes[0].acrossFrames == std::vector<std::string>{ "colour" });
+	CHECK(passes[1].acrossFrames == std::vector<std::string>{ "colour" });
 	CHECK(passes[1].writes == std::vector<std::string>{ "#7" });
 	return 0;
 }
 
-// A read whose first writer comes later is a finding, unless it is the previous frame's or the reader's position
+// A read whose first writer comes later is a finding, unless its contents outlive the frame or the reader's position
 // allows it. A read nothing writes comes from outside.
 int TestLaterWriters() {
 	const std::vector<ReadOrderPass> passes = {
-		Pass(0, "a", { "history", "late", "late", "outside" }, {}),
+		Pass(0, "a", { "history", "late", "late", "outside" }, {}, { "history" }),
 		Pass(1, "b", { "declared" }, { "x" }),
 		Pass(2, "c", { "x" }, { "history", "late", "declared" }),
 	};
 	ReadOrderInputs inputs;
-	inputs.previousFrame = [](std::string_view name) { return name == "history"; };
 	inputs.allowsLaterWriter = [](uint32_t position) { return position == 1; };
 	const auto report = CheckReadOrder(passes, inputs);
 	CHECK(report.findings.size() == 1);
@@ -81,14 +85,13 @@ int TestUnwrittenTransients() {
 // Frame transients: a use outside the span is reported per pass, and a first use that reads is reported once.
 int TestFrameTransients() {
 	const std::vector<ReadOrderPass> passes = {
-		Pass(0, "early", { "f" }, {}),
+		// "early" reads f before "inside" writes it, so f outlives the frame here, to keep that finding out.
+		Pass(0, "early", { "f" }, {}, { "f" }),
 		Pass(1, "inside", { "f" }, { "f" }),
 		Pass(3, "late", { "f" }, {}),
 		Pass(3, "late2", { "g" }, { "g" }),
 	};
 	ReadOrderInputs inputs;
-	// "early" reads f before "inside" writes it, so f is the previous frame's here, to keep that finding out.
-	inputs.previousFrame = [](std::string_view name) { return name == "f"; };
 	inputs.frameTransient = [](std::string_view name) -> std::optional<ReadOrderTransient> {
 		if (name == "f") return ReadOrderTransient{ "group", { 1, 2 } };
 		if (name == "g") return ReadOrderTransient{ "unused", { 1, 0 } };
@@ -131,12 +134,28 @@ int TestFindingOrder() {
 
 }  // namespace
 
+// The lifetime check lists a resource kept across frames whose first use writes it without reading it. A first use that
+// reads, or that reads and writes (accumulation), keeps it off the list, and so does a resource not kept across frames.
+int TestLifetimeCheck() {
+	const std::vector<ReadOrderPass> passes = {
+		Pass(0, "a", { "accum" }, { "accum", "kept", "plain" }, { "accum", "kept" }),
+		Pass(1, "b", { "kept", "history" }, { "history" }, { "kept", "history" }),
+	};
+	ReadOrderInputs inputs;
+	CHECK(CheckReadOrder(passes, inputs).writtenFirst.empty());
+	inputs.lifetimeCheck = true;
+	const auto report = CheckReadOrder(passes, inputs);
+	CHECK(report.writtenFirst == std::vector<std::string>{ "kept" });
+	return 0;
+}
+
 int main() {
 	if (const int line = TestAppendOrder()) return line;
 	if (const int line = TestLaterWriters()) return line;
 	if (const int line = TestUnwrittenTransients()) return line;
 	if (const int line = TestFrameTransients()) return line;
 	if (const int line = TestFindingOrder()) return line;
+	if (const int line = TestLifetimeCheck()) return line;
 	std::printf("ReadOrderCheck tests passed\n");
 	return 0;
 }

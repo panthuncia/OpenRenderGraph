@@ -54,11 +54,27 @@ bool BackingAccessAdmissionLedger::RetireCompleted(rhi::ResourceHandle resource,
     const auto* grid = m_accesses.Find(key);
     if (!grid) return true;
     for (const auto& cell : grid->cells) {
-        if (!PointCompleted(PointOf(cell.writer), completed)) return false;
+        for (const auto& writer : cell.writers) if (!PointCompleted(PointOf(writer), completed)) return false;
         for (const auto& reader : cell.readers) if (!PointCompleted(PointOf(reader), completed)) return false;
     }
     m_accesses.Erase(key);
+    ++m_changes;
     return true;
+}
+void BackingAccessAdmissionLedger::CollectAccesses(rhi::ResourceHandle resource, std::vector<ExecutionTimelinePoint>& out) const {
+    const auto* grid = m_accesses.Find((uint64_t{resource.generation} << 32) | resource.index);
+    if (!grid) return;
+    const auto note = [&](const AccessRef& ref) {
+        const auto point = PointOf(ref);
+        if (!point.timeline) return;
+        const auto found = std::ranges::find(out, point.timeline, &ExecutionTimelinePoint::timeline);
+        if (found == out.end()) out.push_back(point);
+        else found->value = (std::max)(found->value, point.value);
+    };
+    for (const auto& cell : grid->cells) {
+        for (const auto& writer : cell.writers) note(writer);
+        for (const auto& reader : cell.readers) note(reader);
+    }
 }
 bool AliasAccessAdmissionLedger::RetireCompleted(const AliasHeapGeneration* heap,
     const std::weak_ptr<const AliasHeapGeneration>& owner, const std::map<uint64_t, uint64_t>& completed) {
@@ -69,9 +85,43 @@ bool AliasAccessAdmissionLedger::RetireCompleted(const AliasHeapGeneration* heap
         || owner.owner_before(recorded->second) || recorded->second.owner_before(owner)) return false;
     for (const auto& occupant : found->second.occupants)
         for (auto point : occupant.accesses) if (!PointCompleted(point, completed)) return false;
+    for (const auto& [key, slot] : found->second.occupantByHandle) m_heapOf.erase(key);
     m_heaps.erase(found);
     m_heapOwners.erase(heap);
     return true;
+}
+void AliasAccessAdmissionLedger::Retire(rhi::ResourceHandle resource) {
+    const auto key = (uint64_t{resource.generation} << 32) | resource.index;
+    const auto placed = m_heapOf.find(key);
+    if (placed == m_heapOf.end()) return;
+    const auto found = m_heaps.find(placed->second);
+    m_heapOf.erase(placed);
+    if (found == m_heaps.end()) return;
+    auto& heap = found->second;
+    const auto entry = heap.occupantByHandle.find(key);
+    if (entry == heap.occupantByHandle.end()) return;
+    const auto slot = entry->second;
+    heap.occupantByHandle.erase(entry);
+    const auto gone = std::move(heap.occupants[slot]);
+    if (slot + 1 != heap.occupants.size()) {
+        heap.occupants[slot] = std::move(heap.occupants.back());
+        const auto moved = heap.occupants[slot].handle;
+        heap.occupantByHandle[(uint64_t{moved.generation} << 32) | moved.index] = slot;
+    }
+    heap.occupants.pop_back();
+    if (heap.occupants.empty()) {
+        m_heapOwners.erase(found->first);
+        m_heaps.erase(found);
+        return;
+    }
+    for (auto& occupant : heap.occupants)
+        for (auto& range : occupant.ranges)
+            for (const auto& over : gone.ranges)
+                if (over.sequence > range.sequence && (std::max)(over.begin, range.begin) < (std::min)(over.end, range.end))
+                    range.overwritten = true;
+}
+void BackingAccessAdmissionLedger::Retire(rhi::ResourceHandle resource) {
+    m_accesses.Retire((uint64_t{resource.generation} << 32) | resource.index);
 }
 namespace {
 uint64_t Key(rhi::ResourceHandle handle) {
@@ -93,12 +143,22 @@ void Visit(const CompileResourceShape& shape, CompileRange range, auto&& fn) {
             fn(mip, slice);
 }
 
+// A state grid's fingerprint is the XOR of its cells' hashes, so a commit updates it for the cells it changes alone.
+uint64_t MixBits(uint64_t value) {
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+    return value ^ (value >> 31);
+}
+uint64_t CellHash(size_t cell, const CompileResourceState& state, uint32_t queue) {
+    uint64_t hash = MixBits(cell * 0x9E3779B97F4A7C15ull + state.access);
+    hash = MixBits(hash ^ state.layout);
+    hash = MixBits(hash ^ state.sync);
+    return MixBits(hash ^ ((uint64_t{state.write} << 32) | queue));
+}
 template<class Grid>
 uint64_t Fingerprint(const Grid& grid) {
-    uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
-    for (const auto& cell : grid.cells) { mix(cell.access); mix(cell.layout); mix(cell.sync); mix(cell.write); }
-    for (const auto queue : grid.queues) mix(queue);
+    uint64_t hash = 0;
+    for (size_t cell = 0; cell < grid.cells.size(); ++cell) hash ^= CellHash(cell, grid.cells[cell], grid.queues[cell]);
     return hash;
 }
 
@@ -140,7 +200,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
     result.batches.resize(graph.batches.size());
     if (graph.batchByPass.size() != graph.structure->passes.size()
         || graph.positionByPass.size() != graph.structure->passes.size()
+        || graph.barrierPositionByPass.size() != graph.structure->passes.size()
         || graph.barrierCapacityByPass.size() != graph.structure->passes.size()
+        || graph.reusesMemoryByPass.size() != graph.structure->passes.size()
         || graph.stateDeltaCapacityByBatch.size() != graph.batches.size()
         || graph.stateSeedCapacityByBatch.size() != graph.batches.size())
         throw std::invalid_argument("Compiled graph has no execution placement index");
@@ -263,7 +325,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         // Externally immutable: it rests in its shader-read state and nothing writes it, so nothing to plan.
         if (captured.exempt) continue;
         auto& output = result.batches[step.batch];
-        auto& beforePass = output.beforePass[graph.positionByPass[step.pass]];
+        auto& beforePass = output.beforePass[graph.barrierPositionByPass[step.pass]];
         const bool crossQueue = step.previousBatch != UINT32_MAX
             && graph.batches[step.previousBatch].queue != graph.batches[step.batch].queue;
         // A buffer state imported at the beginning of an execution has no producer
@@ -399,6 +461,10 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (crossDevice) { toExternal(release, rhi::QueueOwnership::Release); toExternal(acquire, rhi::QueueOwnership::Acquire); }
                     afterProducer->buffers.push_back(release);
                     beforePass.buffers.push_back(acquire);
+                    const auto ownAccess = static_cast<rhi::ResourceAccessType>(step.queueBefore.access);
+                    const auto ownSync = static_cast<rhi::ResourceSyncState>(step.queueBefore.sync);
+                    if (step.queueBefore.sync && !crossDevice && NeedsWholeBufferBarrier(ownAccess, afterAccess, ownSync, afterSync))
+                        beforePass.buffers.push_back(MakeWholeBufferBarrier(consumerHandle, ownAccess, afterAccess, ownSync, afterSync));
                 }
                 if (!fixedHeapState && previousQueue == consumerQueue
                     && beforeAccess != rhi::ResourceAccessType::None
@@ -486,6 +552,17 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         afterAccess, rhi::ResourceSyncState::All, afterSync);
                     toExternal(acquire, rhi::QueueOwnership::Acquire);
                     boundaryBuffers.push_back(acquire);
+                } else if (!fixedHeapState && invalidatedState && aliasedBacking) {
+                    // The memory's previous occupant has to be done with it: a resource of this graph (the placement orders the two, by
+                    // the compiled graph alone), or one of an earlier execution.
+                    const auto after = MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
+                        rhi::ResourceSyncState::All, afterSync);
+                    if (graph.reusesMemoryByPass[step.pass]) beforePass.buffers.push_back(after);
+                    if (wasInvalidated(handle)) output.buffers.push_back(after);
+                } else if (!fixedHeapState && queueHandoff && !uniformBefore->write) {
+                    // The ledger knows the last use alone, a read on another queue. It did not wait for the reads of this queue before it.
+                    boundaryBuffers.push_back(MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
+                        rhi::ResourceSyncState::All, afterSync));
                 } else if (!fixedHeapState && copyCompatible && !queueHandoff
                     && beforeAccess != rhi::ResourceAccessType::None
                     && beforeAccess != rhi::ResourceAccessType::Common
@@ -664,9 +741,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (index == UINT32_MAX) continue;
                     // A buffer (one cell) or each texture cell, released after its own last use.
                     const auto& last = graph.states.steps[index];
-                    const auto queue = graph.batches[last.batch].queue;
-                    auto& output = result.batches[last.batch];
-                    auto& after = output.afterPass[graph.positionByPass[last.pass]];
+                    const auto queue = graph.batches[last.lastBatch].queue;
+                    auto& output = result.batches[last.lastBatch];
+                    auto& after = output.afterPass[graph.positionByPass[last.lastPass]];
                     if (captured.shape.hasLayout) {
                         rhi::TextureBarrier barrier{};
                         barrier.texture = handleOn(captured, queue);
@@ -762,8 +839,8 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (captured.shape.hasLayout && home.layout == static_cast<uint64_t>(rhi::ResourceLayout::Undefined))
                         home = {static_cast<uint64_t>(rhi::ResourceAccessType::Common), static_cast<uint64_t>(rhi::ResourceLayout::Common),
                             static_cast<uint64_t>(rhi::ResourceSyncState::All), false};
-                    auto& output = result.batches[last.batch];
-                    const auto lastQueue = graph.batches[last.batch].queue;
+                    auto& output = result.batches[last.lastBatch];
+                    const auto lastQueue = graph.batches[last.lastBatch].queue;
                     if (external && lastQueue != 0 && !fixedHeapState) {
                         // Released on its last use's queue to graphics, from where it was left to Common, and acquired on
                         // graphics, repeating it (Vulkan pairs them exactly; a backend whose transfer collapses drops the acquire),
@@ -779,7 +856,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         barrier.afterSync = rhi::ResourceSyncState::All;
                         barrier.queueOwnership = rhi::QueueOwnership::Release;
                         barrier.ownershipPeer = rhi::QueueKind::Graphics;
-                        if (!entryOnly) output.afterPass[graph.positionByPass[last.pass]].textures.push_back(barrier);
+                        if (!entryOnly) output.afterPass[graph.positionByPass[last.lastPass]].textures.push_back(barrier);
                         barrier.queueOwnership = rhi::QueueOwnership::Acquire;
                         barrier.ownershipPeer = OwnershipPeerForQueue(lastQueue);
                         result.homeAcquires.textures.push_back(barrier);
@@ -795,8 +872,8 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                             toHome.afterSync = rhi::ResourceSyncState::All;
                             result.homeAcquires.home.push_back(toHome);
                         }
-                        if (std::ranges::find(result.homeAcquires.producers, last.batch) == result.homeAcquires.producers.end())
-                            result.homeAcquires.producers.push_back(last.batch);
+                        if (std::ranges::find(result.homeAcquires.producers, last.lastBatch) == result.homeAcquires.producers.end())
+                            result.homeAcquires.producers.push_back(last.lastBatch);
                     } else if (captured.shape.hasLayout && !fixedHeapState && home.layout != last.after.layout
                         && !(external && entryOnly)) {
                         rhi::TextureBarrier barrier{};
@@ -808,14 +885,14 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         barrier.afterLayout = static_cast<rhi::ResourceLayout>(home.layout);
                         barrier.beforeSync = static_cast<rhi::ResourceSyncState>(last.after.sync);
                         barrier.afterSync = rhi::ResourceSyncState::All;
-                        output.afterPass[graph.positionByPass[last.pass]].textures.push_back(barrier);
+                        output.afterPass[graph.positionByPass[last.lastPass]].textures.push_back(barrier);
                     }
-                    if (pending.active && pending.batch == last.batch && pending.slice == slice && pending.mip + pending.mips == mip
+                    if (pending.active && pending.batch == last.lastBatch && pending.slice == slice && pending.mip + pending.mips == mip
                         && pending.state == home) {
                         ++pending.mips;
                     } else {
                         flush();
-                        pending = {true, mip, 1, slice, last.batch, home};
+                        pending = {true, mip, 1, slice, last.lastBatch, home};
                     }
                 }
         }
@@ -866,6 +943,32 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         output.committedStates.resize(next);
         output.committedQueues.resize(next);
     }
+    // Across batches: per resource and cell, the nearest later batch that commits it (from the last batch back). A commit is
+    // superseded from the latest of those over its cells on.
+    std::vector<std::vector<uint32_t>> nextCommit(ordered.size());
+    for (size_t batch = result.batches.size(); batch-- > 0;) {
+        auto& output = result.batches[batch];
+        const auto count = output.committedStates.size();
+        output.committedSupersededAt.assign(count, UINT32_MAX);
+        for (size_t i = 0; i < count; ++i) {
+            const auto resource = output.committedIndices[i];
+            if (resource >= ordered.size() || nextCommit[resource].empty()) continue;
+            const auto& shape = ordered[resource].shape;
+            uint32_t at = 0;
+            Visit(shape, output.committedStates[i].range,
+                [&](uint32_t mip, uint32_t slice) { at = (std::max)(at, nextCommit[resource][CellIndex(shape, mip, slice)]); });
+            output.committedSupersededAt[i] = at;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto resource = output.committedIndices[i];
+            if (resource >= ordered.size()) continue;
+            const auto& shape = ordered[resource].shape;
+            auto& cells = nextCommit[resource];
+            if (cells.empty()) cells.assign(size_t{shape.mips} * shape.slices, UINT32_MAX);
+            Visit(shape, output.committedStates[i].range,
+                [&](uint32_t mip, uint32_t slice) { cells[CellIndex(shape, mip, slice)] = static_cast<uint32_t>(batch); });
+        }
+    }
     BT_PLOT("ORG.Execution.StateBarrierSteps", static_cast<int64_t>(entrySteps));
     BT_PLOT("ORG.Execution.IntraBatchStateBarrierSteps", static_cast<int64_t>(intraBatchSteps));
     BT_PLOT("ORG.Execution.CrossQueueStateBarrierSteps", static_cast<int64_t>(crossQueueSteps));
@@ -883,6 +986,7 @@ void BackingStateAdmissionLedger::SeedBatch(const PreparedBatchBarriers& batch) 
         if (m_states.Contains(key) && !authoritative) continue;
         auto& grid = m_states.Emplace(key);
         grid = StateGrid{};
+        grid.changedIn = ++m_changes;
         grid.shape = seed.shape;
         grid.cells.resize(size_t{grid.shape.mips} * grid.shape.slices);
         grid.queues.assign(grid.cells.size(), UINT32_MAX);
@@ -904,10 +1008,93 @@ void BackingStateAdmissionLedger::SeedUniform(rhi::ResourceHandle resource, cons
     if (m_states.Contains(key)) throw std::logic_error("A backing the ledger holds cannot be seeded again");
     auto& grid = m_states.Emplace(key);
     grid = StateGrid{};
+    grid.changedIn = ++m_changes;
     grid.shape = shape;
     grid.cells.assign(size_t{shape.mips} * shape.slices, state);
     grid.queues.assign(grid.cells.size(), queue);
     grid.fingerprint = Fingerprint(grid);
+}
+
+void BackingStateAdmissionLedger::AppendWholeHandoff(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    std::span<const PreparedStateRegion> seed, const CompileResourceState& after, uint32_t queue, uint32_t queueCount,
+    WholeHandoff& out) const {
+    const auto* grid = m_states.Find(Key(resource));
+    if (grid && grid->shape != shape) throw std::invalid_argument("Backing shape changed without a new backing identity");
+    const auto afterAccess = static_cast<rhi::ResourceAccessType>(after.access);
+    const auto afterLayout = static_cast<rhi::ResourceLayout>(after.layout);
+    const auto afterSync = static_cast<rhi::ResourceSyncState>(after.sync);
+    const auto add = [&](const CompileRange& range, const CompileResourceState& before, uint32_t previousQueue) {
+        const auto beforeAccess = static_cast<rhi::ResourceAccessType>(before.access);
+        const bool otherQueue = previousQueue != queue && previousQueue < queueCount;
+        if (!shape.hasLayout) {
+            // Work on another queue is ordered by its timeline wait, and a buffer nothing used yet has nothing to wait for: both
+            // come from Common. A buffer barrier cannot name no access (D3D12).
+            const bool known = !otherQueue && beforeAccess != rhi::ResourceAccessType::None;
+            out.buffers.push_back(MakeWholeBufferBarrier(resource, known ? beforeAccess : rhi::ResourceAccessType::Common, afterAccess,
+                rhi::ResourceSyncState::All, afterSync));
+            return;
+        }
+        rhi::TextureBarrier barrier{};
+        barrier.texture = resource;
+        barrier.range = {range.mip, range.mips, range.slice, range.slices};
+        barrier.beforeAccess = beforeAccess;
+        barrier.afterAccess = afterAccess;
+        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(before.layout);
+        barrier.afterLayout = afterLayout;
+        barrier.beforeSync = rhi::ResourceSyncState::All;
+        barrier.afterSync = afterSync;
+        barrier.discard = barrier.beforeLayout == rhi::ResourceLayout::Undefined;
+        if (otherQueue && !barrier.discard) {
+            // Released there to Common and acquired here, repeating it (Vulkan pairs them exactly), then taken on from Common.
+            auto release = barrier;
+            release.afterAccess = rhi::ResourceAccessType::Common;
+            release.afterLayout = rhi::ResourceLayout::Common;
+            release.beforeSync = static_cast<rhi::ResourceSyncState>(before.sync);
+            release.afterSync = rhi::ResourceSyncState::All;
+            release.queueOwnership = rhi::QueueOwnership::Release;
+            release.ownershipPeer = OwnershipPeerForQueue(queue);
+            auto acquire = release;
+            acquire.queueOwnership = rhi::QueueOwnership::Acquire;
+            acquire.ownershipPeer = OwnershipPeerForQueue(previousQueue);
+            auto found = std::ranges::find(out.releases, previousQueue, &WholeHandoff::Release::queue);
+            if (found == out.releases.end()) found = out.releases.insert(found, {previousQueue, {}});
+            found->textures.push_back(release);
+            out.acquires.push_back(acquire);
+            barrier.beforeAccess = rhi::ResourceAccessType::Common;
+            barrier.beforeLayout = rhi::ResourceLayout::Common;
+        }
+        out.textures.push_back(barrier);
+    };
+    if (!grid) {
+        for (const auto& region : seed) add(region.range, region.state, UINT32_MAX);
+        return;
+    }
+    const auto same = [&](size_t a, size_t b) { return grid->cells[a] == grid->cells[b] && grid->queues[a] == grid->queues[b]; };
+    bool uniform = true;
+    for (size_t cell = 1; uniform && cell < grid->cells.size(); ++cell) uniform = same(0, cell);
+    if (uniform) {
+        add({0, shape.mips, 0, shape.slices}, grid->cells[0], grid->queues[0]);
+        return;
+    }
+    // Runs of mips in one state, slice by slice.
+    for (uint32_t slice = 0; slice < shape.slices; ++slice)
+        for (uint32_t mip = 0; mip < shape.mips;) {
+            const auto first = CellIndex(shape, mip, slice);
+            uint32_t count = 1;
+            while (mip + count < shape.mips && same(first, first + count)) ++count;
+            add({mip, count, slice, 1}, grid->cells[first], grid->queues[first]);
+            mip += count;
+        }
+}
+
+void BackingStateAdmissionLedger::CommitWhole(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    const CompileResourceState& state, uint32_t queue) {
+    auto* grid = m_states.Find(Key(resource));
+    if (!grid) {
+        SeedUniform(resource, shape, state, queue);
+        return;
+    }
+    if (CommitCells(*grid, {{0, shape.mips, 0, shape.slices}, state}, queue)) grid->changedIn = ++m_changes;
 }
 
 void BackingStateAdmissionLedger::CommitBatch(const PreparedBatchBarriers& batch) {
@@ -920,18 +1107,28 @@ void BackingStateAdmissionLedger::CommitBatch(const PreparedBatchBarriers& batch
         auto* grid = m_states.Find(key);
         if (!grid)
             throw std::logic_error("Backing state was not seeded before commit");
-        const auto& update = batch.committedStates[i];
-        Visit(grid->shape, update.range, [&](uint32_t mip, uint32_t slice) {
-            const auto cellIndex = CellIndex(grid->shape, mip, slice);
-            grid->cells[cellIndex] = update.state;
-            grid->queues[cellIndex] = batch.committedQueues[i];
-        });
-        grid->fingerprint = Fingerprint(*grid);
+        if (CommitCells(*grid, batch.committedStates[i], batch.committedQueues[i])) grid->changedIn = ++m_changes;
     }
 }
 
+bool BackingStateAdmissionLedger::CommitCells(StateGrid& grid, const PreparedStateRegion& update, uint32_t queue) {
+    // A commit that leaves the cells as they were (an execution that returns what it touches to where it found it, a closed one's
+    // home states) writes nothing, and the fingerprint stands.
+    bool changed = false;
+    Visit(grid.shape, update.range, [&](uint32_t mip, uint32_t slice) {
+        const auto cell = CellIndex(grid.shape, mip, slice);
+        if (grid.cells[cell] == update.state && grid.queues[cell] == queue) return;
+        grid.fingerprint ^= CellHash(cell, grid.cells[cell], grid.queues[cell]) ^ CellHash(cell, update.state, queue);
+        grid.cells[cell] = update.state;
+        grid.queues[cell] = queue;
+        changed = true;
+    });
+    return changed;
+}
+
 UntouchedResources FindUntouched(const Schedule& graph, std::span<const PreparedBackingState> backings,
-    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late, const UntouchedResources* ahead) {
+    std::span<const std::vector<uint8_t>> skips, std::span<const uint8_t> late, const UntouchedResources* ahead,
+    std::span<const std::pair<uint32_t, const PreparedBackingState*>> overrides) {
     UntouchedResources result;
     if (!graph.structure) return result;
     const auto& passes = graph.structure->passes;
@@ -962,7 +1159,8 @@ UntouchedResources FindUntouched(const Schedule& graph, std::span<const Prepared
     uint64_t signature = 1469598103934665603ull;
     for (uint32_t resource = 0; resource < count; ++resource) {
         if (state[resource] != 1) continue;
-        const auto& backing = backings[resource];
+        const auto overridden = std::ranges::find(overrides, resource, &std::pair<uint32_t, const PreparedBackingState*>::first);
+        const auto& backing = overridden != overrides.end() ? *overridden->second : backings[resource];
         if (!backing.resource.valid() || backing.exempt) continue;
         result.indices.push_back(resource);
         result.keys.push_back(Key(backing.resource));
@@ -977,8 +1175,10 @@ UntouchedResources FindUntouched(const Schedule& graph, std::span<const Prepared
 }
 
 void BackingStateAdmissionLedger::Invalidate(std::span<const rhi::ResourceHandle> resources) {
-    for (const auto resource : resources) if (resource.valid()) m_states.Erase(Key(resource));
+    for (const auto resource : resources) if (resource.valid() && m_states.Erase(Key(resource))) ++m_changes;
 }
+
+void BackingStateAdmissionLedger::Retire(rhi::ResourceHandle resource) { m_states.Retire(Key(resource)); }
 
 void BackingStateAdmissionLedger::Capture(StatePrediction& prediction, const Schedule& graph,
     std::span<const PreparedBackingState> initial, uint64_t backingSet) const {
@@ -1016,44 +1216,63 @@ bool BackingStateAdmissionLedger::Predicts(const StatePrediction& prediction, st
     return true;
 }
 
-void BackingStateAdmissionLedger::CommitBatch(const PreparedBatchBarriers& batch, std::span<const PreparedBackingState> backings,
-    uint64_t backingSet, std::span<const uint32_t> unmoved) {
+void BackingStateAdmissionLedger::CommitBatches(std::span<const PreparedBatchBarriers> batches,
+    std::span<const PreparedBackingState> backings, uint64_t backingSet, std::span<const uint32_t> unmoved) {
     BT_ZONE_SCOPE("ORG.Execution.CommitStates");
-    if (batch.committedResources.size() != batch.committedStates.size()
-        || batch.committedQueues.size() != batch.committedStates.size()
-        || batch.committedIndices.size() != batch.committedStates.size())
-        throw std::invalid_argument("Invalid backing-state commit");
-    // Seeds first: the first executions of a backing, and the aliased backings that enter from Undefined, whose grids are made
-    // again. Making a grid moves no address (the table's entries stay put), so the commits below still find them by index.
-    if (!batch.seeds.empty() && batch.committedIndices.size() != batch.committedStates.size()) {
-        CommitBatch(batch);
-        return;
-    }
-    SeedBatch(batch);
-    auto& resolved = m_states.Resolve(backings, backingSet);
-    for (size_t i = 0; i < batch.committedStates.size(); ++i) {
-        const auto index = batch.committedIndices[i];
-        // No running pass touched it: it stays as the execution found it.
-        if (!unmoved.empty() && std::binary_search(unmoved.begin(), unmoved.end(), index)) continue;
-        StateGrid* grid = index < resolved.size() ? resolved[index] : nullptr;
-        if (!grid) {
-            grid = m_states.Find(Key(batch.committedResources[i]));
-            if (!grid) throw std::logic_error("Backing state was not seeded before commit");
-            if (index < resolved.size()) resolved[index] = grid;
+    // What a batch's commit depends on besides the batch: how many batches commit with it (superseded commits), and the
+    // unmoved resources.
+    uint64_t key = (1469598103934665603ull ^ batches.size()) * 1099511628211ull;
+    for (const auto index : unmoved) key = (key ^ index) * 1099511628211ull;
+    // The same call as the last one to commit these batches (backings, key): a grid that has not changed since is as that call
+    // left it, so its commits write nothing there. A grid is skipped or committed as a whole (in batch order): its commits from
+    // one batch redone without a later batch's could leave a cell they share in the earlier state. Commits to different grids
+    // are independent.
+    uint64_t since = 0;
+    if (!batches.empty() && std::ranges::all_of(batches, [&](const PreparedBatchBarriers& batch) {
+            const auto& last = batch.lastCommit;
+            return last.ledger == this && last.changes == batches.front().lastCommit.changes && last.backingSet == backingSet
+                && last.key == key;
+        }))
+        since = batches.front().lastCommit.changes;
+    // Nothing in the ledger changed since.
+    if (since == m_changes) return;
+    {
+        BT_ZONE_SCOPE("ORG.Execution.CommitStateCells");
+        basic_telemetry::AddCounter("ORG.Execution.StateCommitVisits");
+        // Found once: a seed makes a grid without moving another's address (the table's entries stay put), and a grid the set had
+        // none of when resolved is found by key below and kept.
+        auto& resolved = m_states.Resolve(backings, backingSet);
+        for (const auto& batch : batches) {
+            if (batch.committedResources.size() != batch.committedStates.size()
+                || batch.committedQueues.size() != batch.committedStates.size()
+                || batch.committedIndices.size() != batch.committedStates.size()
+                || (!batch.committedSupersededAt.empty() && batch.committedSupersededAt.size() != batch.committedStates.size()))
+                throw std::invalid_argument("Invalid backing-state commit");
+            const bool superseding = !batch.committedSupersededAt.empty();
+            // Seeds first: the first executions of a backing, and the aliased backings that enter from Undefined, whose grids are made
+            // again.
+            if (!batch.seeds.empty()) SeedBatch(batch);
+            for (size_t i = 0; i < batch.committedStates.size(); ++i) {
+                // A later batch committed here commits its cells again.
+                if (superseding && batch.committedSupersededAt[i] < batches.size()) continue;
+                const auto index = batch.committedIndices[i];
+                // No running pass touched it: it stays as the execution found it.
+                if (!unmoved.empty() && std::binary_search(unmoved.begin(), unmoved.end(), index)) continue;
+                StateGrid* grid = index < resolved.size() ? resolved[index] : nullptr;
+                if (!grid) {
+                    grid = m_states.Find(Key(batch.committedResources[i]));
+                    if (!grid) throw std::logic_error("Backing state was not seeded before commit");
+                    if (index < resolved.size()) resolved[index] = grid;
+                }
+                // Unchanged since this call last left it. A grid this call changes keeps a stamp after `since`, so its later
+                // commits in this call are made too.
+                if (grid->changedIn <= since) continue;
+                if (CommitCells(*grid, batch.committedStates[i], batch.committedQueues[i])) grid->changedIn = ++m_changes;
+            }
         }
-        const auto& update = batch.committedStates[i];
-        // A commit that leaves the cells as they were (an execution that returns what it touches to where it found it, a closed
-        // one's home states) writes nothing, and the fingerprint stands.
-        bool changed = false;
-        Visit(grid->shape, update.range, [&](uint32_t mip, uint32_t slice) {
-            const auto cellIndex = CellIndex(grid->shape, mip, slice);
-            if (grid->cells[cellIndex] == update.state && grid->queues[cellIndex] == batch.committedQueues[i]) return;
-            grid->cells[cellIndex] = update.state;
-            grid->queues[cellIndex] = batch.committedQueues[i];
-            changed = true;
-        });
-        if (changed) grid->fingerprint = Fingerprint(*grid);
     }
+    // The ledger as this call leaves it.
+    for (const auto& batch : batches) batch.lastCommit = {this, m_changes, backingSet, key};
 }
 
 namespace {
@@ -1095,7 +1314,7 @@ void AppendWait(std::vector<ExecutionTimelinePoint>& waits, ExecutionTimelinePoi
 
 uint64_t BackingAccessAdmissionLedger::OpenStream(uint32_t batches) {
     const auto stream = m_nextStream++;
-    auto& producers = m_streams[stream];
+    auto& producers = m_streams[stream].producers;
     producers.reserve(batches);
     for (uint32_t batch = 0; batch < batches; ++batch) {
         uint32_t id = 0;
@@ -1115,35 +1334,43 @@ uint64_t BackingAccessAdmissionLedger::OpenStream(uint32_t batches) {
 void BackingAccessAdmissionLedger::CloseStream(uint64_t stream) {
     const auto found = m_streams.find(stream);
     if (found == m_streams.end()) return;
-    for (const auto id : found->second) m_producers[id].closed = true;
-    m_closedProducers += found->second.size();
+    for (const auto id : found->second.producers) m_producers[id].closed = true;
+    m_closedProducers += found->second.producers.size();
     m_streams.erase(found);
     if (m_closedProducers >= 1024) FixClosedProducers();
 }
 
-void BackingAccessAdmissionLedger::FixClosedProducers() {
-    m_accesses.ForEach([&](uint64_t, AccessGrid& grid) {
-        bool changed = false;
-        const auto fix = [&](AccessRef& ref) {
-            if (!ref.producer || !m_producers[ref.producer].closed) return;
-            ref = {0, m_producers[ref.producer].signal};
-            changed = true;
-        };
-        for (auto& cell : grid.cells) {
-            fix(cell.writer);
-            for (auto& reader : cell.readers) fix(reader);
-            // Fixed points keep one reader per timeline, the latest.
-            auto& readers = cell.readers;
-            for (size_t i = 0; i < readers.size(); ++i) {
-                if (readers[i].producer) continue;
-                for (size_t j = readers.size(); j-- > i + 1;)
-                    if (!readers[j].producer && readers[j].point.timeline == readers[i].point.timeline) {
-                        readers[i].point.value = (std::max)(readers[i].point.value, readers[j].point.value);
-                        readers.erase(readers.begin() + static_cast<std::ptrdiff_t>(j));
-                    }
+bool BackingAccessAdmissionLedger::FoldClosed(std::vector<AccessRef>& refs) const {
+    bool fixed = false;
+    for (auto& ref : refs) {
+        if (!ref.producer || !m_producers[ref.producer].closed) continue;
+        ref = {0, m_producers[ref.producer].signal};
+        fixed = true;
+    }
+    if (!fixed) return false;
+    for (size_t i = 0; i < refs.size(); ++i) {
+        if (refs[i].producer) continue;
+        for (size_t j = refs.size(); j-- > i + 1;)
+            if (!refs[j].producer && refs[j].point.timeline == refs[i].point.timeline) {
+                refs[i].point.value = (std::max)(refs[i].point.value, refs[j].point.value);
+                refs.erase(refs.begin() + static_cast<std::ptrdiff_t>(j));
             }
+    }
+    return true;
+}
+
+void BackingAccessAdmissionLedger::FixClosedProducers() {
+    uint64_t change = 0;
+    m_accesses.ForEach([&](uint64_t, AccessGrid& grid) {
+        bool changed = false, writersChanged = false;
+        for (auto& cell : grid.cells) {
+            if (FoldClosed(cell.writers)) changed = writersChanged = true;
+            if (FoldClosed(cell.readers)) changed = true;
         }
-        if (changed) grid.fingerprint = Fingerprint(grid);
+        if (!changed) return;
+        if (!change) change = ++m_changes;
+        grid.changedIn = change;
+        if (writersChanged) grid.writersChangedIn = change;
     });
     for (uint32_t id = 1; id < m_producers.size(); ++id)
         if (m_producers[id].closed) {
@@ -1153,19 +1380,41 @@ void BackingAccessAdmissionLedger::FixClosedProducers() {
     m_closedProducers = 0;
 }
 
-uint64_t BackingAccessAdmissionLedger::Fingerprint(const AccessGrid& grid) {
-    uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
-    const auto mixRef = [&](const AccessRef& ref) {
-        if (ref.producer) mix(0x8000000000000000ull | ref.producer);
-        else { mix(ref.point.timeline); mix(ref.point.value); }
-    };
-    for (const auto& cell : grid.cells) {
-        mixRef(cell.writer);
-        mix(cell.readers.size());
-        for (const auto& reader : cell.readers) mixRef(reader);
+namespace {
+// Adds an access to a cell's writers or readers: a producer once, a fixed point as the latest of its timeline. True when it
+// changed them.
+bool AddAccess(std::vector<AccessRef>& refs, const AccessRef& ref) {
+    if (ref.producer) {
+        if (std::ranges::find(refs, ref) != refs.end()) return false;
+        refs.push_back(ref);
+        return true;
     }
-    return hash;
+    const auto found = std::ranges::find_if(refs,
+        [&](const AccessRef& other) { return !other.producer && other.point.timeline == ref.point.timeline; });
+    if (found == refs.end()) {
+        refs.push_back(ref);
+        return true;
+    }
+    if (found->point.value >= ref.point.value) return false;
+    found->point = ref.point;
+    return true;
+}
+}
+
+void BackingAccessAdmissionLedger::CommitWholeWrite(rhi::ResourceHandle resource, const CompileResourceShape& shape,
+    ExecutionTimelinePoint point) {
+    if (!point.timeline || !point.value) throw std::invalid_argument("Unsubmitted hazard point");
+    bool inserted = false;
+    auto& grid = m_accesses.Emplace(Key(resource), &inserted);
+    if (inserted) {
+        grid.shape = shape;
+        grid.cells.resize(size_t{shape.mips} * shape.slices);
+    } else if (grid.shape != shape) {
+        throw std::invalid_argument("Backing access shape changed without identity change");
+    }
+    for (auto& cell : grid.cells)
+        if (AddAccess(cell.writers, {0, point})) FoldClosed(cell.writers);
+    grid.changedIn = grid.writersChangedIn = ++m_changes;
 }
 
 void BackingAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,
@@ -1179,27 +1428,37 @@ void BackingAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,
     if (graph.incomingBoundaryAccessesByBatch.size() != graph.batches.size())
         throw std::invalid_argument("Compiled graph has no boundary access stream");
     auto& resolved = m_accesses.Resolve(resources, backingSet);
-    // A capture lists each resource once, and each batch's sources once; one with very many sources is not kept.
+    // A capture lists each resource once (taken: 1 listed, 3 also written), and each batch's sources once. A producer is found
+    // listed by its mark, a fixed point by a search among the batch's fixed points (there are few).
     std::vector<uint8_t> taken;
-    bool keep = capture != nullptr;
     if (capture) {
         capture->valid = false;
+        capture->generation = m_changes;
         capture->entries.clear();
+        capture->consumers.resize(graph.batches.size());
         capture->waits.assign(graph.batches.size(), {});
         taken.assign(ordered.size(), 0);
     }
+    if (m_producerMarks.size() < m_producers.size()) m_producerMarks.resize(m_producers.size(), 0);
     uint64_t waitsAdded = 0;
     for (uint32_t batchIndex = 0; batchIndex < graph.batches.size(); ++batchIndex) {
         const auto& batch = graph.batches[batchIndex];
         const auto consumerTimeline = queues[batch.queue].timeline;
         const auto before = incoming[batchIndex].size();
+        const uint64_t mark = ++m_mark;
+        if (capture) capture->consumers[batchIndex] = consumerTimeline;
+        // Each producer once per batch; fixed points merge in AppendWait (the latest per timeline).
         const auto add = [&](const AccessRef& ref) {
-            AppendWait(incoming[batchIndex], PointOf(ref), consumerTimeline);
-            if (!keep || (!ref.producer && !ref.point.value)) return;
+            if (ref.producer) {
+                if (m_producerMarks[ref.producer] == mark) return;
+                m_producerMarks[ref.producer] = mark;
+            }
+            const auto point = PointOf(ref);
+            AppendWait(incoming[batchIndex], point, consumerTimeline);
+            if (!capture || !point.timeline || !point.value || point.timeline == consumerTimeline) return;
             auto& sources = capture->waits[batchIndex];
-            if (std::ranges::find(sources, ref) != sources.end()) return;
-            if (sources.size() >= 64) keep = false;
-            else sources.push_back(ref);
+            if (!ref.producer && std::ranges::find(sources, ref) != sources.end()) return;
+            sources.push_back(ref);
         };
         for (const auto& access : graph.incomingBoundaryAccessesByBatch[batchIndex]) {
             const auto resourceIndex = access.resource;
@@ -1207,28 +1466,31 @@ void BackingAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,
             if (!ordered[resourceIndex].resource.valid()) continue;
             auto*& grid = resolved[resourceIndex];
             if (!grid) grid = const_cast<AccessGrid*>(m_accesses.Find(Key(ordered[resourceIndex].resource)));
-            if (capture && !taken[resourceIndex]) {
-                taken[resourceIndex] = 1;
-                capture->entries.push_back({resourceIndex, grid != nullptr, grid ? grid->fingerprint : 0});
+            if (capture) {
+                if (!taken[resourceIndex]) capture->entries.push_back({resourceIndex, grid != nullptr, false});
+                taken[resourceIndex] |= write ? 3 : 1;
             }
             if (!grid) continue;
             if (grid->shape != ordered[resourceIndex].shape)
                 throw std::invalid_argument("Backing access shape changed without identity change");
             Visit(grid->shape, access.range, [&](uint32_t mip, uint32_t slice) {
                 const auto& cell = grid->cells[CellIndex(grid->shape, mip, slice)];
-                add(cell.writer);
+                for (const auto& writer : cell.writers) add(writer);
                 if (write) for (const auto& reader : cell.readers) add(reader);
             });
         }
         waitsAdded += incoming[batchIndex].size() - before;
     }
-    if (capture) capture->valid = keep;
+    if (capture) {
+        for (auto& entry : capture->entries) entry.readers = taken[entry.resource] == 3;
+        capture->valid = true;
+    }
     BT_PLOT("ORG.Execution.CrossFrameHazardWaits", static_cast<int64_t>(waitsAdded));
     if (waitsAdded) basic_telemetry::AddCounter(
         "ORG.Execution.CrossFrameHazardWaits", static_cast<int64_t>(waitsAdded));
 }
 
-bool BackingAccessAdmissionLedger::PredictedWaits(const AccessPrediction& prediction, const Schedule& graph,
+bool BackingAccessAdmissionLedger::PredictedWaits(AccessPrediction& prediction, const Schedule& graph,
     std::span<const PreparedBackingState> resources,
     std::span<const ExecutionTimelinePoint> queues,
     std::vector<std::vector<ExecutionTimelinePoint>>& incoming, uint64_t backingSet) const {
@@ -1236,16 +1498,22 @@ bool BackingAccessAdmissionLedger::PredictedWaits(const AccessPrediction& predic
     if (!prediction.valid || prediction.waits.size() != graph.batches.size() || incoming.size() != graph.batches.size()
         || queues.size() != graph.structure->queues.size())
         return false;
-    auto& resolved = m_accesses.Resolve(resources, backingSet);
-    for (const auto& entry : prediction.entries) {
-        if (entry.resource >= resolved.size()) return false;
-        auto*& grid = resolved[entry.resource];
-        if (!grid) grid = const_cast<AccessGrid*>(m_accesses.Find(Key(resources[entry.resource].resource)));
-        if (!grid) {
-            if (entry.present) return false;
-            continue;
+    for (uint32_t batchIndex = 0; batchIndex < graph.batches.size(); ++batchIndex)
+        if (prediction.consumers[batchIndex] != queues[graph.batches[batchIndex].queue].timeline) return false;
+    // Something changed since the capture was last checked: it holds while none of its grids did (a grid made or gone counts).
+    if (prediction.generation != m_changes) {
+        auto& resolved = m_accesses.Resolve(resources, backingSet);
+        for (const auto& entry : prediction.entries) {
+            if (entry.resource >= resolved.size()) return false;
+            auto*& grid = resolved[entry.resource];
+            if (!grid) grid = const_cast<AccessGrid*>(m_accesses.Find(Key(resources[entry.resource].resource)));
+            if (!grid) {
+                if (entry.present) return false;
+                continue;
+            }
+            if (!entry.present || (entry.readers ? grid->changedIn : grid->writersChangedIn) > prediction.generation) return false;
         }
-        if (!entry.present || grid->fingerprint != entry.fingerprint) return false;
+        prediction.generation = m_changes;
     }
     uint64_t waitsAdded = 0;
     for (uint32_t batchIndex = 0; batchIndex < graph.batches.size(); ++batchIndex) {
@@ -1268,6 +1536,7 @@ void BackingAccessAdmissionLedger::AppendBoundaryAccessWaits(const Schedule& gra
         || selected.size() != ordered.size())
         throw std::invalid_argument("Invalid boundary access wait dimensions");
     auto& resolved = m_accesses.Resolve(resources, backingSet);
+    if (m_producerMarks.size() < m_producers.size()) m_producerMarks.resize(m_producers.size(), 0);
     for (uint32_t batchIndex = 0; batchIndex < graph.batches.size(); ++batchIndex) {
         auto& waits = out[batchIndex];
         for (const auto& access : graph.incomingBoundaryAccessesByBatch[batchIndex]) {
@@ -1279,7 +1548,13 @@ void BackingAccessAdmissionLedger::AppendBoundaryAccessWaits(const Schedule& gra
             // One entry per timeline among this access's own: another access of the resource may add the same timeline again, which
             // the reader merges (the latest value per timeline). Searching every earlier entry would cost the batch's accesses squared.
             const size_t first = waits.size();
-            const auto append = [&](ExecutionTimelinePoint point) {
+            const uint64_t mark = ++m_mark;
+            const auto append = [&](const AccessRef& ref) {
+                if (ref.producer) {
+                    if (m_producerMarks[ref.producer] == mark) return;
+                    m_producerMarks[ref.producer] = mark;
+                }
+                const auto point = PointOf(ref);
                 if (!point.timeline || !point.value) return;
                 for (size_t i = first; i < waits.size(); ++i)
                     if (waits[i].second.timeline == point.timeline) {
@@ -1290,8 +1565,8 @@ void BackingAccessAdmissionLedger::AppendBoundaryAccessWaits(const Schedule& gra
             };
             Visit(grid->shape, access.range, [&](uint32_t mip, uint32_t slice) {
                 const auto& cell = grid->cells[CellIndex(grid->shape, mip, slice)];
-                append(PointOf(cell.writer));
-                for (const auto& reader : cell.readers) append(PointOf(reader));
+                for (const auto& writer : cell.writers) append(writer);
+                for (const auto& reader : cell.readers) append(reader);
             });
         }
     }
@@ -1306,81 +1581,82 @@ void BackingAccessAdmissionLedger::Commit(const Schedule& graph,
     const auto ordered = OrderBackings(graph, resources);
     if (graph.boundaryAccessesByBatch.size() != graph.batches.size())
         throw std::invalid_argument("Compiled graph has no boundary access stream");
-    const std::vector<uint32_t>* producers = nullptr;
+    Stream* open = nullptr;
     // A stream closed since the admission (its executable admitted again with other backings first) commits fixed points.
     if (const auto found = stream ? m_streams.find(stream) : m_streams.end(); found != m_streams.end()) {
-        if (found->second.size() != graph.batches.size()) throw std::invalid_argument("Commit to an access stream of other batches");
-        producers = &found->second;
+        if (found->second.producers.size() != graph.batches.size())
+            throw std::invalid_argument("Commit to an access stream of other batches");
+        open = &found->second;
     }
     batchCount = (std::min)(batchCount, static_cast<uint32_t>(graph.batches.size()));
-    auto& resolved = m_accesses.Resolve(resources, backingSet);
-    // The grids this commit changes, each hashed once at the end: a grid's fingerprint covers all its cells, and a resource
-    // has several accesses a frame.
-    const uint64_t commit = ++m_commits;
-    thread_local std::vector<AccessGrid*> changedGrids;
-    changedGrids.clear();
-    for (uint32_t batchIndex = 0; batchIndex < batchCount; ++batchIndex) {
+    // A stream's batch moves its producer's latest signal, which every cell the stream touched names.
+    const auto moveProducer = [&](uint32_t batchIndex) {
         const auto signal = execution.batches[batchIndex].signal;
         if (!signal.timeline || !signal.value) throw std::invalid_argument("Unsubmitted hazard point");
-        // A stream's batch: its producer's latest signal, which every cell the stream touched names (the same stream touches the
-        // same cells every time, so none is left naming a later signal than its own).
-        AccessRef ref{0, signal};
-        if (producers) {
-            ref = {(*producers)[batchIndex], {}};
-            auto& producer = m_producers[ref.producer];
-            if (producer.signal.timeline && producer.signal.timeline != signal.timeline)
-                throw std::logic_error("A stream's batch signalled another timeline");
-            producer.signal = signal;
+        if (!open) return AccessRef{0, signal};
+        const AccessRef ref{open->producers[batchIndex], {}};
+        auto& producer = m_producers[ref.producer];
+        if (producer.signal.timeline && producer.signal.timeline != signal.timeline)
+            throw std::logic_error("A stream's batch signalled another timeline");
+        producer.signal = signal;
+        return ref;
+    };
+    // The stream's last walk covers this commit (Stream): its cells name its producers already, so only their signals move.
+    const bool sameWalk = open && backingSet && open->graph == &graph && open->backingSet == backingSet
+        && open->tableGeneration == m_accesses.Generation();
+    if (sameWalk && batchCount <= open->batchCount) {
+        for (uint32_t batchIndex = 0; batchIndex < batchCount; ++batchIndex) moveProducer(batchIndex);
+        return;
+    }
+    // The walk: each access's cells take the commit's references.
+    {
+        BT_ZONE_SCOPE("ORG.Execution.CommitCrossFrameWalk");
+        basic_telemetry::AddCounter("ORG.Execution.CrossFrameCommitWalks");
+        auto& resolved = m_accesses.Resolve(resources, backingSet);
+        uint64_t change = 0;  // this commit's change count, taken at its first change
+        const auto changed = [&](AccessGrid& grid, bool writers) {
+            if (!change) change = ++m_changes;
+            grid.changedIn = change;
+            if (writers) grid.writersChangedIn = change;
+        };
+        for (uint32_t batchIndex = 0; batchIndex < batchCount; ++batchIndex) {
+            const auto ref = moveProducer(batchIndex);
+            for (const auto& access : graph.boundaryAccessesByBatch[batchIndex]) {
+                const auto resourceIndex = access.resource;
+                const bool write = access.state.write;
+                const auto& backing = ordered[resourceIndex];
+                if (!backing.resource.valid()) continue;
+                bool inserted = false;
+                auto*& entry = resolved[resourceIndex];
+                if (!entry) entry = &m_accesses.Emplace(Key(backing.resource), &inserted);
+                auto& grid = *entry;
+                if (inserted) {
+                    grid.shape = backing.shape;
+                    grid.cells.resize(size_t{grid.shape.mips} * grid.shape.slices);
+                    changed(grid, true);
+                } else if (grid.shape != backing.shape) {
+                    throw std::invalid_argument("Backing access shape changed without identity change");
+                }
+                bool grew = false;
+                Visit(grid.shape, access.range, [&](uint32_t mip, uint32_t slice) {
+                    auto& cell = grid.cells[CellIndex(grid.shape, mip, slice)];
+                    auto& refs = write ? cell.writers : cell.readers;
+                    if (!AddAccess(refs, ref)) return;
+                    // A new reference (a stream's first walk, after a rebuild): closed producers' references become points, so
+                    // a cell holds the open producers and a point per timeline, however many streams came and went.
+                    FoldClosed(refs);
+                    grew = true;
+                });
+                if (grew) changed(grid, write);
+            }
         }
-        for (const auto& access : graph.boundaryAccessesByBatch[batchIndex]) {
-            const auto resourceIndex = access.resource;
-            const bool write = access.state.write;
-            const auto& backing = ordered[resourceIndex];
-            if (!backing.resource.valid()) continue;
-            bool inserted = false;
-            auto*& entry = resolved[resourceIndex];
-            if (!entry) entry = &m_accesses.Emplace(Key(backing.resource), &inserted);
-            auto& grid = *entry;
-            if (inserted) {
-                grid.shape = backing.shape;
-                grid.cells.resize(size_t{grid.shape.mips} * grid.shape.slices);
-            } else if (grid.shape != backing.shape) {
-                throw std::invalid_argument("Backing access shape changed without identity change");
-            }
-            // A cell is written only when who touched it changes, so a frame that repeats leaves it (and the grid's fingerprint) as it
-            // was. Its readers are those since its writer last changed, one per producer (a stream's batch) and one per timeline
-            // among fixed points (the latest): the same writer again keeps them. A read from before that write is complete when the
-            // write is, so the next writer's wait on it is redundant, never wrong.
-            bool changed = inserted;
-            Visit(grid.shape, access.range, [&](uint32_t mip, uint32_t slice) {
-                auto& cell = grid.cells[CellIndex(grid.shape, mip, slice)];
-                if (write) {
-                    if (cell.writer == ref) return;
-                    cell.writer = ref;
-                    cell.readers.clear();
-                    changed = true;
-                    return;
-                }
-                if (std::ranges::find(cell.readers, ref) != cell.readers.end()) return;
-                if (ref.producer) {
-                    cell.readers.push_back(ref);
-                    changed = true;
-                    return;
-                }
-                auto reader = std::ranges::find_if(cell.readers,
-                    [&](const AccessRef& other) { return !other.producer && other.point.timeline == signal.timeline; });
-                if (reader == cell.readers.end()) cell.readers.push_back(ref);
-                else if (reader->point.value < signal.value) *reader = ref;
-                else return;
-                changed = true;
-            });
-            if (changed && grid.changedIn != commit) {
-                grid.changedIn = commit;
-                changedGrids.push_back(&grid);
-            }
+        if (open) {
+            open->batchCount = sameWalk ? (std::max)(open->batchCount, batchCount) : batchCount;
+            open->graph = &graph;
+            open->backingSet = backingSet;
+            open->tableGeneration = m_accesses.Generation();
         }
     }
-    for (auto* grid : changedGrids) grid->fingerprint = Fingerprint(*grid);
 }
 
 namespace {
@@ -1389,55 +1665,39 @@ bool Overlaps(uint64_t lhsBegin, uint64_t lhsEnd, uint64_t rhsBegin, uint64_t rh
 }
 }
 
-uint64_t AliasAccessAdmissionLedger::OwnSequence(const Heap& heap, const PreparedBackingState& resource) {
+const AliasAccessAdmissionLedger::OccupantRange* AliasAccessAdmissionLedger::OwnRange(
+    const Heap& heap, const PreparedBackingState& resource) {
     const auto found = heap.occupantByHandle.find(Key(resource.resource));
-    if (found == heap.occupantByHandle.end()) return 0;
+    if (found == heap.occupantByHandle.end()) return nullptr;
     const uint64_t end = resource.aliasOffset + resource.aliasSize;
     for (const auto& range : heap.occupants[found->second].ranges)
-        if (range.begin == resource.aliasOffset && range.end == end) return range.sequence;
-    return 0;
+        if (range.begin == resource.aliasOffset && range.end == end) return &range;
+    return nullptr;
 }
 
 template<class Fn>
-void AliasAccessAdmissionLedger::ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const {
-    if (!resource.aliasHeapIdentity || !resource.aliasSize) return;
+bool AliasAccessAdmissionLedger::ForEachConflict(const PreparedBackingState& resource, Fn&& fn) const {
+    if (!resource.aliasHeapIdentity || !resource.aliasSize) return false;
     const auto found = m_heaps.find(resource.aliasHeapIdentity);
-    if (found == m_heaps.end()) return;
+    if (found == m_heaps.end()) return false;
     const auto& heap = found->second;
-    const uint64_t own = OwnSequence(heap, resource);
+    const auto* range = OwnRange(heap, resource);
+    const uint64_t own = range ? range->sequence : 0;
+    bool conflicts = range && range->overwritten;
     const uint64_t end = resource.aliasOffset + resource.aliasSize;
     for (const auto& occupant : heap.occupants) {
         if (SameHandle(occupant.handle, resource.resource)) continue;
         for (const auto& range : occupant.ranges) {
             if (range.sequence <= own || !Overlaps(resource.aliasOffset, end, range.begin, range.end)) continue;
+            conflicts = true;
             fn(occupant);
             break;
         }
     }
+    return conflicts;
 }
 
-std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::ApplyInitialStates(
-    const Schedule& graph,
-    std::span<const PreparedBackingState> resources) const {
-    BT_ZONE_SCOPE("ORG.Execution.ResolveAliasActivations");
-    const auto ordered = OrderBackings(graph, resources);
-    if (graph.aliasFinalResourcesByBatch.size() != graph.batches.size())
-        throw std::invalid_argument("Compiled graph has no alias final-use stream");
-    std::vector<rhi::ResourceHandle> activated;
-    for (const auto& resource : ordered) {
-        if (!resource.aliasHeapIdentity || !resource.aliasSize) continue;
-        bool replacesOccupant = false;
-        ForEachConflict(resource, [&](const Occupant&) { replacesOccupant = true; });
-        if (!replacesOccupant) continue;
-        activated.push_back(resource.resource);
-    }
-    BT_PLOT("ORG.Execution.AliasActivations", static_cast<int64_t>(activated.size()));
-    if (!activated.empty()) basic_telemetry::AddCounter(
-        "ORG.Execution.AliasActivations", static_cast<int64_t>(activated.size()));
-    return activated;
-}
-
-void AliasAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,
+std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::Resolve(const Schedule& graph,
     std::span<const PreparedBackingState> resources,
     std::span<const ExecutionTimelinePoint> queues,
     std::vector<std::vector<ExecutionTimelinePoint>>& incoming) const {
@@ -1445,27 +1705,42 @@ void AliasAccessAdmissionLedger::AppendIncomingWaits(const Schedule& graph,
     if (incoming.size() != graph.batches.size() || queues.size() != graph.structure->queues.size())
         throw std::invalid_argument("Invalid alias hazard dimensions");
     const auto ordered = OrderBackings(graph, resources);
-    if (graph.aliasFirstResourcesByBatch.size() != graph.batches.size())
-        throw std::invalid_argument("Compiled graph has no alias entry stream");
+    if (graph.aliasFirstResourcesByBatch.size() != graph.batches.size()
+        || graph.aliasFinalResourcesByBatch.size() != graph.batches.size())
+        throw std::invalid_argument("Compiled graph has no alias use streams");
+    // One conflict scan per resource gives both its waits and its activation.
+    enum : uint8_t { kUnseen, kClear, kConflicts };
+    std::vector<uint8_t> seen(ordered.size(), kUnseen);
     uint64_t waitsAdded = 0, overlapsFound = 0;
     for (uint32_t batchIndex = 0; batchIndex < graph.batches.size(); ++batchIndex) {
-        const auto& batch = graph.batches[batchIndex];
-        const auto consumerTimeline = queues[batch.queue].timeline;
+        const auto consumerTimeline = queues[graph.batches[batchIndex].queue].timeline;
         const auto before = incoming[batchIndex].size();
         for (const auto resourceIndex : graph.aliasFirstResourcesByBatch[batchIndex]) {
-            const auto& resource = ordered[resourceIndex];
-            ForEachConflict(resource, [&](const Occupant& occupant) {
+            const bool conflicts = ForEachConflict(ordered[resourceIndex], [&](const Occupant& occupant) {
                 ++overlapsFound;
                 for (const auto point : occupant.accesses)
                     AppendWait(incoming[batchIndex], point, consumerTimeline);
             });
+            seen[resourceIndex] = conflicts ? kConflicts : kClear;
         }
         waitsAdded += incoming[batchIndex].size() - before;
     }
+    std::vector<rhi::ResourceHandle> activated;
+    for (size_t index = 0; index < ordered.size(); ++index) {
+        const auto& resource = ordered[index];
+        if (!resource.aliasHeapIdentity || !resource.aliasSize) continue;
+        // A resource no batch uses first still activates when it replaces an occupant.
+        if (seen[index] == kUnseen && ForEachConflict(resource, [](const Occupant&) {})) seen[index] = kConflicts;
+        if (seen[index] == kConflicts) activated.push_back(resource.resource);
+    }
     BT_PLOT("ORG.Execution.AliasHazardWaits", static_cast<int64_t>(waitsAdded));
     BT_PLOT("ORG.Execution.AliasOverlaps", static_cast<int64_t>(overlapsFound));
+    BT_PLOT("ORG.Execution.AliasActivations", static_cast<int64_t>(activated.size()));
     if (waitsAdded) basic_telemetry::AddCounter(
         "ORG.Execution.AliasHazardWaits", static_cast<int64_t>(waitsAdded));
+    if (!activated.empty()) basic_telemetry::AddCounter(
+        "ORG.Execution.AliasActivations", static_cast<int64_t>(activated.size()));
+    return activated;
 }
 
 void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
@@ -1491,6 +1766,7 @@ void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
             if (slot == heap.occupantByHandle.end()) {
                 slot = heap.occupantByHandle.emplace(key, static_cast<uint32_t>(heap.occupants.size())).first;
                 heap.occupants.push_back({resource.resource, {}, {}});
+                m_heapOf[key] = resource.aliasHeapIdentity;
             }
             auto& occupant = heap.occupants[slot->second];
             const uint64_t end = resource.aliasOffset + resource.aliasSize;
@@ -1499,35 +1775,13 @@ void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
                 return existing.begin == resource.aliasOffset && existing.end == end;
             });
             if (range == occupant.ranges.end()) occupant.ranges.push_back({resource.aliasOffset, end, sequence});
-            else range->sequence = sequence;
+            else *range = {resource.aliasOffset, end, sequence};
             auto point = std::find_if(occupant.accesses.begin(), occupant.accesses.end(),
                 [&](const auto& existing) { return existing.timeline == signal.timeline; });
             if (point == occupant.accesses.end()) occupant.accesses.push_back(signal);
             else if (point->value < signal.value) *point = signal;
         }
     }
-}
-
-void BackingAccessAdmissionLedger::ResolvePlannedPoints(
-    const std::unordered_map<uint64_t, ExecutionTimelinePoint>& points) {
-    auto resolve = [&](ExecutionTimelinePoint& point) {
-        if (const auto found = points.find(point.value); found != points.end()) point = found->second;
-    };
-    for (auto& producer : m_producers) resolve(producer.signal);
-    m_accesses.ForEach([&](uint64_t, AccessGrid& grid) {
-        for (auto& cell : grid.cells) {
-            if (!cell.writer.producer) resolve(cell.writer.point);
-            for (auto& reader : cell.readers) if (!reader.producer) resolve(reader.point);
-        }
-        grid.fingerprint = Fingerprint(grid);
-    });
-}
-
-void AliasAccessAdmissionLedger::ResolvePlannedPoints(
-    const std::unordered_map<uint64_t, ExecutionTimelinePoint>& points) {
-    for (auto& [_, heap] : m_heaps) for (auto& occupant : heap.occupants)
-        for (auto& point : occupant.accesses)
-            if (const auto found = points.find(point.value); found != points.end()) point = found->second;
 }
 
 } // namespace org::compiler

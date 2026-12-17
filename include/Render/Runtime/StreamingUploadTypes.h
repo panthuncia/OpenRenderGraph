@@ -43,10 +43,25 @@ struct TrackedUploadTicket {
     uint64_t timelineValue = 0;
     std::function<bool(uint64_t)> isTimelineComplete;
     std::vector<std::function<void()>> changeCallbacks;
+    // Set by the service that completes the ticket: a subscriber now waits for the completion, so the service must look for it
+    // (the copy-queue uploader completes batches only when something needs them). Under timelineMutex.
+    std::function<void()> onWatched;
 
     void SetChangeCallback(std::function<void()> callback) {
+        std::function<void()> watched;
+        {
+            std::lock_guard lock(timelineMutex);
+            if (!callback) return;
+            changeCallbacks.push_back(std::move(callback));
+            watched = onWatched;
+        }
+        if (watched) watched();
+    }
+
+    // Whether a subscriber waits for the ticket's changes.
+    bool Watched() const {
         std::lock_guard lock(timelineMutex);
-        if (callback) changeCallbacks.push_back(std::move(callback));
+        return !changeCallbacks.empty();
     }
 
     void NotifyChanged() const noexcept {

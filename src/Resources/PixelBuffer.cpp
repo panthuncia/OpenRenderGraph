@@ -4,13 +4,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <format>
 #include <stdexcept>
 #include <string>
 
 #include <spdlog/spdlog.h>
 
 #include "Managers/Singletons/DescriptorHeapManager.h"
-#include "Render/PublicationBindingBundle.h"
 #include "Resources/GPUBacking/GPUTextureBacking.h"
 #include "Utilities/ORGUtilities.h"
 
@@ -83,6 +83,12 @@ PixelBuffer::PixelBuffer(const TextureDescription& desc, bool materialize)
     m_mipLevels = ResolveTextureMipLevels(BackingDescription());
     m_arraySize = desc.isCubemap ? 6u * desc.arraySize : (desc.isArray ? desc.arraySize : 1u);
     RequireValidMultisampling(desc, m_mipLevels);
+    // Every texture states how long its contents live; BasicRHI would refuse its backing later, far from here.
+    if (desc.contentLifetime == rhi::ContentLifetime::Unspecified)
+        throw std::invalid_argument(std::format("A {}x{} texture of format {} was described without a content lifetime "
+            "(TextureDescription::contentLifetime)", desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].width,
+            desc.imageDimensions.empty() ? 0u : desc.imageDimensions[0].height, static_cast<uint32_t>(desc.format)));
+    SetContentLifetime(desc.contentLifetime);
     if (materialize) {
         Materialize();
     }
@@ -177,6 +183,7 @@ bool PixelBuffer::TryGetRHIResourceDesc(rhi::ResourceDesc& outDesc) const {
 	}
 	outDesc = {};
 	outDesc.type = rhi::ResourceType::Texture2D;
+	outDesc.contentLifetime = m_desc.contentLifetime;
 	outDesc.heapType = rhi::HeapType::DeviceLocal;
 	outDesc.texture.format = m_desc.format;
 	outDesc.texture.width = width;
@@ -257,6 +264,7 @@ void PixelBuffer::Materialize(const MaterializeOptions* options) {
 
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
+    TakeBacking(GetGlobalResourceID());
 }
 
 TextureDescription PixelBuffer::BackingDescription() const {
@@ -270,125 +278,34 @@ TextureDescription PixelBuffer::BackingDescription() const {
     return newDesc;
 }
 
-std::unique_ptr<GpuTextureBacking> PixelBuffer::MakeRelocationBacking() {
-    std::scoped_lock lock(m_materializationMutex);
+std::unique_ptr<GpuTextureBacking> PixelBuffer::MakeRelocationBacking(bool compaction) {
+    // Allocated outside the lock, as BufferBase::MakeRelocationBacking.
+    std::unique_lock lock(m_materializationMutex);
     if (!m_backing) return {};
-    return GpuTextureBacking::CreateUnique(BackingDescription(), GetGlobalResourceID(), name.empty() ? nullptr : name.c_str());
+    const auto description = BackingDescription();
+    const auto named = name;
+    lock.unlock();
+    return GpuTextureBacking::CreateUnique(description, GetGlobalResourceID(), named.empty() ? nullptr : named.c_str(), compaction);
 }
 
-bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration, bool rewriteInPlace) {
+bool PixelBuffer::AdoptRelocatedBacking(std::unique_ptr<GpuTextureBacking>& next, uint64_t fromGeneration) {
     std::scoped_lock lock(m_materializationMutex);
-    if (!m_backing || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
+    if (!next || !m_backing || m_backingGeneration != fromGeneration || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
         return false;
-    if (!rewriteInPlace) RotateDescriptorSlotsForPublication();
-    if (next) std::swap(m_backing, next);
-    // Fresh slots after a rotation, or the same slots when they are rewritten in place.
+    RotateDescriptorSlotsForPublication();
+    std::swap(m_backing, next);
     EnsureVirtualDescriptorSlotsAllocatedLocked();
     DescriptorHeapManager::ViewRequirements views;
     views.views = BuildTextureViewRequirements(m_desc, m_mipLevels, m_arraySize);
     auto resource = m_backing->GetAPIResource();
     DescriptorHeapManager::GetInstance().UpdateDescriptorContents(*this, resource, views);
-    if (next) {
-        // A new backing object: it gets the resource's metadata and name, as Materialize gives them.
-        for (const auto& bundle : m_metadataBundles) m_backing->ApplyMetadataComponentBundle(bundle);
-        if (!name.empty()) m_backing->SetName(name.c_str());
-    }
-    ApplyRelocationClass(GetGlobalResourceID());
-    ++m_backingGeneration;
-    ForgetPublishedAllocation();
-    return true;
-}
-
-namespace {
-class PreparedTextureBacking final : public PreparedPlacedBacking {
-public:
-    SymbolicTracker* StateTracker() override { return backing ? backing->GetStateTracker() : nullptr; }
-    std::unique_ptr<GpuTextureBacking> backing;
-    std::shared_ptr<PreparedDescriptorSlots> slots;
-    std::shared_ptr<const BackingAllocationSnapshot> allocation;
-};
-}
-
-std::shared_ptr<PreparedPlacedBacking> PixelBuffer::PreparePlacedBacking(std::shared_ptr<const AliasHeapGeneration> heap, uint64_t offset,
-    uint64_t poolID, std::string* why) {
-    const auto refuse = [&](const char* reason) -> std::shared_ptr<PreparedPlacedBacking> {
-        if (why) *why = reason;
-        return {};
-    };
-    if (!heap) return refuse("no heap");
-    uint64_t fromGeneration = 0;
-    {
-        std::scoped_lock lock(m_materializationMutex);
-        if (!m_backing) return refuse("no backing of its own");
-        if (GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid()) return refuse("an API representation is attached");
-        fromGeneration = m_backingGeneration;
-    }
-    // The description and views do not change with the backing, so they are read without the lock.
-    auto prepared = std::make_shared<PreparedTextureBacking>();
-    prepared->resourceID = GetGlobalResourceID();
-    prepared->fromGeneration = fromGeneration;
-    prepared->heap = heap;
-    prepared->offset = offset;
-    prepared->poolID = poolID;
-    prepared->backing = GpuTextureBacking::CreateUnique(BackingDescription(), GetGlobalResourceID(), TextureAliasPlacement{heap, offset, poolID},
-        name.empty() ? nullptr : name.c_str());
-    auto native = prepared->backing->GetAPIResource();
-    rhi::ResourceDesc description{};
-    const bool hasDescription = TryGetRHIResourceDesc(description);
-    prepared->slots = PreparedDescriptorSlots::Create(native, hasDescription ? &description : nullptr, &m_clearValue);
-    // The slots as EnsureVirtualDescriptorSlotsAllocatedLocked reserves them, and their contents as Materialize writes them.
-    auto& rm = DescriptorHeapManager::GetInstance();
-    {
-        const uint16_t mipLevels = ResolveTextureMipLevels(BackingDescription());
-        const uint32_t arraySize = m_desc.isCubemap ? 6u * m_desc.arraySize : (m_desc.isArray ? m_desc.arraySize : 1u);
-        DescriptorHeapManager::ViewRequirements views;
-        views.views = BuildTextureViewRequirements(m_desc, mipLevels, arraySize);
-        rm.ReserveDescriptorSlots(*prepared->slots, views);
-    }
-    {
-        DescriptorHeapManager::ViewRequirements views;
-        views.views = BuildTextureViewRequirements(m_desc, prepared->backing->GetMipLevels(), prepared->backing->GetArraySize());
-        rm.UpdateDescriptorContents(*prepared->slots, native, views);
-    }
-    BackingAllocationSnapshot allocation{GetGlobalResourceID(), fromGeneration + 1, native, prepared->backing->CaptureAllocationLease()};
-    allocation.aliasHeap = prepared->backing->GetAliasHeap();
-    allocation.aliasPoolID = prepared->backing->GetAliasPoolID();
-    allocation.aliasOffset = prepared->backing->GetAliasOffset();
-    allocation.aliasSize = prepared->backing->GetAliasSize();
-    if (!allocation) return refuse("the new backing has no allocation lease");
-    prepared->allocation = std::make_shared<const BackingAllocationSnapshot>(std::move(allocation));
-    prepared->snapshot = PublicationBindingBundle::CapturePrepared(*this, prepared->allocation, *prepared->slots);
-    if (!prepared->snapshot) return refuse("the new backing could not be captured");
-    return prepared;
-}
-
-bool PixelBuffer::AdoptPreparedBacking(PreparedPlacedBacking& base) {
-    auto* prepared = dynamic_cast<PreparedTextureBacking*>(&base);
-    if (!prepared || !prepared->backing || prepared->adopted.load(std::memory_order_acquire)) return false;
-    ClearAPIRepresentations();
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_backing || m_backingGeneration != prepared->fromGeneration) return false;
-    // As Dematerialize then Materialize: the old slots retire behind the frames that bound them, and the old backing goes with
-    // the publications that hold its allocation.
-    TakeDescriptorSlotsFrom(*prepared->slots);
-    m_backing = std::move(prepared->backing);
-    m_mipLevels = m_backing->GetMipLevels();
-    m_arraySize = m_backing->GetArraySize();
-    if (m_desc.aliasingPoolID.has_value())
-        m_backing->ApplyMetadataComponentBundle(EntityComponentBundle().Set<MemoryStatisticsComponents::AliasingPool>({m_desc.aliasingPoolID}));
+    // A new backing object: it gets the resource's metadata and name, as Materialize gives them.
     for (const auto& bundle : m_metadataBundles) m_backing->ApplyMetadataComponentBundle(bundle);
+    if (!name.empty()) m_backing->SetName(name.c_str());
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;
-    SeedPublishedAllocation(prepared->allocation, m_backingGeneration);
-    prepared->adopted.store(true, std::memory_order_release);
+    MoveBackingVersion(fromGeneration);
     return true;
-}
-
-rhi::Result PixelBuffer::MakeDefragmentationResource(const rhi::ma::Allocation& source, rhi::ma::Allocation& destination, rhi::ResourcePtr& out) {
-    std::scoped_lock lock(m_materializationMutex);
-    if (!m_backing || m_backing->GetAllocation() != &source || GetAttachedAPIRepresentation(BackendInstanceId::Primary).IsValid())
-        return rhi::Result::InvalidCall;
-    return m_backing->CreateResourceAt(destination, name.empty() ? nullptr : name.c_str(), out);
 }
 
 rhi::ma::Allocation* PixelBuffer::RelocationAllocation() noexcept {
@@ -425,7 +342,7 @@ void PixelBuffer::Dematerialize() {
 	RotateDescriptorSlotsForPublication();
     m_backing.reset();
     ++m_backingGeneration;
-    ForgetPublishedAllocation();
+    LeaveBacking();
 }
 
 void PixelBuffer::EnsureVirtualDescriptorSlotsAllocated() {

@@ -222,6 +222,15 @@ void UploadManager::UploadTextureSubresources(
 		line);
 }
 
+void UploadManager::UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+	std::shared_ptr<const org::runtime::StagedOwner> owner)
+{
+	if (!m_uploadInstance) {
+		Initialize();
+	}
+	m_uploadInstance->UploadOwned(data, size, paddedSize, std::move(target), dstOffset, std::move(owner));
+}
+
 // The instance is created on first use, like UploadData's: a frame whose uploads are all staged makes no
 // other call that would create it. The direct mode is the manager's, so an instance created later has it too.
 void UploadManager::SubmitStagedUploads(std::shared_ptr<org::runtime::StagedUploadBatch> batch)

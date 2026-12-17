@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -16,13 +17,15 @@
 #include "Render/ResourceRequirements.h"
 
 namespace org::persistent { class GraphProgram; class SynchronousAdmission; }
-namespace org::compiler { class CompileWorkspace; }
+namespace org::compiler { class CompileWorkspace; struct ExecutionTimelinePoint; }
+namespace org::relocation { class KeeperListing; }
 
 namespace org {
 
 class Runtime;
 class Resource;
 class CommandListPool;
+struct BackingVersion;
 
 // Where an external client's submissions go while a host submits its executions on a thread of its own
 // (GraphHost::Desc::executeOnSubmissionThread). A submission made on another thread must not reach the queue ahead of an
@@ -58,6 +61,11 @@ public:
 // submissions behind the submission thread".
 class ExternalClient {
 public:
+	// Thrown by Record and Submit, with nothing recorded, when a commit is moving one of the resources at that moment. Only on a thread
+	// other than the one that runs the commits. Try again later: the move is short.
+	struct ResourceMoving : std::runtime_error {
+		using std::runtime_error::runtime_error;
+	};
 	struct Queue {
 		rhi::Queue queue;
 		rhi::QueueKind kind = rhi::QueueKind::Graphics;
@@ -72,7 +80,7 @@ public:
 		// How many submissions can be in flight. When it is reached, Submit waits for the oldest one to finish.
 		size_t capacity = 64;
 		// Start each submission with a full memory barrier. Set this when the queue is shared with another API whose
-		// earlier work the ledgers don't know about (for example DXVK's).
+		// earlier work the ledgers don't know about.
 		bool entryFullBarrier = false;
 		// A host's submission thread (ExternalSubmitRouter). Null: every submission is made on the calling thread.
 		std::shared_ptr<ExternalSubmitRouter> router;
@@ -81,13 +89,16 @@ public:
 		Resource* resource = nullptr;
 		RangeSpec range{};
 		ResourceState state{};
+		// The access ledger counts it as a write whatever the state says: the submission waits for every earlier reader and
+		// writer on every queue, and every later access on any queue waits for it. A relocation copy reads its source this way,
+		// so no other queue overlaps it.
+		bool exclusive = false;
 	};
 	// The timeline value a submission signals when it finishes. Wait on it or poll it.
 	// A queued submission (Desc::router) returns a value reserved at Submit on a timeline of the client's for queued
 	// submissions (one per slot): it is signalled by that submission, once the thread has submitted it. If the queued
 	// submission fails, the value and the caller's `signals` are signalled on the queue without the work, so no wait hangs,
-	// and the failure is logged. The caller learns of it from `failed`, which is set before the values are signalled, or from
-	// the `onQueuedFailure` callback it gave Submit.
+	// and the failure is logged. The caller learns of it from `failed`, which is set before the values are signalled.
 	struct Signal {
 		rhi::Timeline timeline;
 		uint64_t value = 0;
@@ -112,26 +123,54 @@ public:
 	// `keepAlive` is held until the submission finishes (for example the staging memory its commands read).
 	// `waits` are extra timeline points on this queue's device that the submission waits for before it runs.
 	// `cachePublication`: keep what was built from these accesses for a later submission with the same ones. The cache holds
-	// the backings it names. A one-off submission whose backings should go once its GPU work is done (a relocation copy)
+	// the backings it names. A one-off submission whose backings should go once its GPU work is done
 	// passes false.
-	// `onQueuedFailure` is called when the submission was queued behind the submission thread (Desc::router) and then failed
-	// there. It is called before the submission's values are signalled. It runs on the submission thread, so it must be safe
-	// there: take a lock, or set a flag. A caller that retries a submission that throws uses it to retry a queued one too.
-	// A submission made at once throws instead and never calls it.
 	Signal Submit(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
 		std::span<const rhi::TimelinePoint> signals = {}, std::shared_ptr<const void> keepAlive = {},
-		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true, std::function<void()> onQueuedFailure = {});
+		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true);
+
+	// Submits work that takes every resource it lists whole and exclusively (Access::exclusive), and leaves them all in Common. The
+	// barriers and waits come straight from the runtime's ledgers, cell by cell, and no publication is built: its cost is per
+	// resource. For the relocation batch, whose resources are new ones every time.
+	// Each access's state is the one `record` finds the resource in. `record` ends with a full memory barrier, and takes every texture
+	// from there to Common. Before `record` runs, buffers get one full memory barrier between them, and each texture its own.
+	// List each resource once, with the whole range. Throws, with nothing submitted or recorded, for an aliased, externally immutable
+	// or multi-device resource.
+	// The resources and their current backings are held until the submission finishes. keepAlive and waits: as for Submit.
+	// It submits at once, with a router too: first drain what the submission thread holds (GraphHost::DrainSubmissions).
+	Signal SubmitExclusive(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
+		std::shared_ptr<const void> keepAlive = {}, std::span<const rhi::TimelinePoint> waits = {});
+
+	// The same in two steps, for a caller that chooses the resources on one thread and submits on another. Take reads all that the
+	// submission needs of the resources' current backings, so the submission doesn't touch the resources. It takes no lock of a client.
+	struct Exclusive;
+	static std::shared_ptr<Exclusive> Take(std::span<const Access> accesses);
+	// The backing taken for access `index`. Null for a resource that makes no versions.
+	static const std::shared_ptr<const BackingVersion>& TakenVersion(const Exclusive& taken, size_t index);
+	// Leaves access `index` out of the submission. `record` must not use it.
+	static void LeaveOut(Exclusive& taken, size_t index) noexcept;
+	// Holds nothing but keepAlive: the caller keeps the backings until the GPU is done with them.
+	Signal SubmitExclusive(uint32_t slot, const Exclusive& taken, const std::function<void(rhi::CommandList&)>& record,
+		std::shared_ptr<const void> keepAlive = {}, std::span<const rhi::TimelinePoint> waits = {});
 
 	// Work recorded by Record and not yet submitted. Dropping it unsubmitted drops its commands.
 	struct Recorded;
 	// Submit in two steps, for a caller that records on one thread and submits on another. Record runs `record` now, as Submit
 	// does, and takes what the submission needs. SubmitRecorded admits and submits it later, in its place among the runtime's
-	// submissions then. The accesses' backings are the ones current at Record. Takes the same arguments as Submit.
+	// submissions then. The accesses' backings are the ones current at Record. The resources stay where they are from Record until
+	// SubmitRecorded, or until the work is dropped. Takes the same arguments as Submit.
 	std::shared_ptr<Recorded> Record(uint32_t slot, std::span<const Access> accesses, const std::function<void(rhi::CommandList&)>& record,
 		std::span<const rhi::TimelinePoint> signals = {}, std::shared_ptr<const void> keepAlive = {},
-		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true, std::function<void()> onQueuedFailure = {});
-	// Throws if the submission fails, as Submit does.
+		std::span<const rhi::TimelinePoint> waits = {}, bool cachePublication = true);
+	// Throws if the submission fails, as Submit does. It submits at once, with a router too, as SubmitExclusive does.
 	Signal SubmitRecorded(std::shared_ptr<Recorded> recorded);
+
+	// The exclusive-access check (relocation's overlap check, ORG_RELOCATION_OVERLAP_CHECK). While it is on, a submission with
+	// exclusive accesses checks, holding the sequencer, that its waits cover every earlier access the access ledger holds of each
+	// such backing on another queue. A miss is logged as an error and counted. Any thread.
+	static void SetExclusiveCheck(bool on) noexcept;
+	// Misses the check found since the process started. Any thread.
+	static uint64_t ExclusiveCheckMisses() noexcept;
 
 	// Frees what finished submissions held. Submit also does this.
 	void Retire();
@@ -148,7 +187,7 @@ public:
 	uint64_t QueuedSubmissions() const noexcept { return m_queuedTotal.load(std::memory_order_relaxed); }
 	uint32_t PendingQueuedSubmissions() const noexcept { return m_queuedPending.load(std::memory_order_acquire); }
 	// Queued submissions that failed on the submission thread so far. Each is also logged, and reported through its
-	// Signal::failed and its onQueuedFailure.
+	// Signal::failed.
 	uint64_t FailedQueuedSubmissions() const noexcept { return m_queuedFailed.load(std::memory_order_relaxed); }
 
 private:
@@ -159,6 +198,13 @@ private:
 	std::shared_ptr<ExternalSubmitRouter> Router();
 	// The submission thread's part of a queued submission.
 	void SubmitQueued(const std::shared_ptr<Recorded>& recorded);
+	// Submits a list of a texture's releases on `queue` with a signal of its own, which is added to `waits`.
+	void SubmitReleaseLocked(uint32_t queue, std::span<const rhi::TextureBarrier> textures, std::vector<compiler::ExecutionTimelinePoint>& waits);
+	// The points a submission on `slot` gives its queue to wait for: those on another device relayed, those on its own timeline left out.
+	std::vector<rhi::TimelinePoint> WaitPointsLocked(SlotState& slot, const std::vector<compiler::ExecutionTimelinePoint>& waits);
+	// The exclusive-access check (SetExclusiveCheck). Caller holds the sequencer.
+	void CheckExclusiveLocked(uint32_t slot, const std::vector<std::pair<rhi::ResourceHandle, std::string>>& exclusive,
+		const std::vector<compiler::ExecutionTimelinePoint>& waits);
 
 	Desc m_desc;
 	std::mutex m_mutex;
@@ -183,6 +229,7 @@ private:
 	std::atomic<uint64_t> m_queuedFailed{0};
 	std::mutex m_queuedDoneMutex;
 	std::condition_variable m_queuedDone;
+	std::unique_ptr<relocation::KeeperListing> m_kept;  // for block reports: the publications above
 };
 
 } // namespace org

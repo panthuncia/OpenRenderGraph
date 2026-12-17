@@ -62,6 +62,8 @@ struct PassParameters {
 	bool mayNotWrite = false;
 	// Recorded at execution (ExternalPassDesc::recordAtExecution, RenderPassBuilder::RecordAtExecution).
 	bool recordAtExecution = false;
+	// The pass keeps its place among those that do (ExternalPassDesc::keepOrder, RenderPassBuilder::KeepOrder).
+	bool keepOrder = false;
 	QueueKind preferredQueueKind = QueueKind::Graphics;
 	QueueAssignmentPolicy queueAssignmentPolicy = QueueAssignmentPolicy::ForcePreferred;
 	// A named queue of preferredQueueKind the pass is pinned to (ExternalPassDesc::queueName); empty: none.

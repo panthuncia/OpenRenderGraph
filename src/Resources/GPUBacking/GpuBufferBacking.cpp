@@ -9,11 +9,13 @@
 #include <BasicTelemetry/Tracy.h>
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/RelocationRecord.h"
 
 
 namespace org {
 
 GpuBufferBacking::GpuBufferBacking(
+	const rhi::ContentLifetime lifetime,
 	const rhi::HeapType accessType,
 	const uint64_t bufferSize,
 	uint64_t owningResourceID,
@@ -22,11 +24,13 @@ GpuBufferBacking::GpuBufferBacking(
     const BufferAliasPlacement* aliasPlacement,
     const bool shared,
     const rhi::ResourceFlags extraFlags,
-    const MemoryGroup group) {
+    const MemoryGroup group,
+    const bool compaction,
+    const bool ownMemory) {
     m_accessType = accessType;
     if (aliasPlacement && !aliasPlacement->heap) throw std::invalid_argument("Missing alias heap owner");
 
-    rhi::ResourceDesc desc = rhi::helpers::ResourceDesc::Buffer(bufferSize);
+    rhi::ResourceDesc desc = rhi::helpers::ResourceDesc::Buffer(lifetime, bufferSize);
     // Buffers are often used from more than one queue, for example by frame
     // uploads, copy-queue streaming and readbacks. They carry no compression
     // metadata that concurrent sharing could cost. So every graph buffer is
@@ -86,9 +90,10 @@ GpuBufferBacking::GpuBufferBacking(
     else {
         rhi::ma::AllocationDesc allocationDesc;
         allocationDesc.heapType = accessType;
-        // A group of its own: the group's pool, and an owner label that names the group in the allocator's owner report.
+        // A group of its own: the group's pool, and an owner label that names the group in the allocator's owner report. A buffer
+        // larger than the pool's blocks takes the allocator's own blocks; its owner still pins it by its group.
         std::string groupOwner;
-        if (group != MemoryGroup::Default && !shared) {
+        if (group != MemoryGroup::Default && !shared && DeviceManager::MemoryGroupTakes(group, bufferSize)) {
             if (auto* pool = DeviceManager::GetInstance().MemoryGroupPool(group, accessType)) {
                 allocationDesc.customPool = pool;
                 const char* scope = rhi::ma::CurrentAllocationOwner();
@@ -104,6 +109,8 @@ GpuBufferBacking::GpuBufferBacking(
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 			allocationDesc.extraHeapFlags = rhi::HeapFlags::Shared;
 		}
+        if (ownMemory) allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+        if (compaction) allocationDesc.flags |= rhi::ma::AllocationFlagCompaction;
         BT_ZONE_SCOPE("GpuBufferBacking::CreateResource");
         BT_ZONE_VALUE(static_cast<int64_t>(bufferSize));
         if (allocationDesc.customPool) {
@@ -116,6 +123,7 @@ GpuBufferBacking::GpuBufferBacking(
             nullptr,
             m_bufferAllocation,
             trackDesc);
+        if (!rhi::IsOk(result) && compaction) throw relocation::NoRoom("no hole for the buffer");
         if (!rhi::IsOk(result) && allocationDesc.customPool) {
             // The group's pool refused it (a heap the device lacks, or no memory for a new block). The allocator's own blocks
             // take it, as a Default allocation.
@@ -134,16 +142,9 @@ GpuBufferBacking::GpuBufferBacking(
     }
 
     m_size = bufferSize;
-    m_resourceDesc = desc;
 
     RegisterLiveAlloc();
     UpdateLiveAllocName(name);
-}
-
-rhi::Result GpuBufferBacking::CreateResourceAt(rhi::ma::Allocation& destination, const char* name, rhi::ResourcePtr& out) const {
-    const auto result = DeviceManager::GetInstance().CreateResourceAt(destination, m_resourceDesc, 0, nullptr, out);
-    if (rhi::IsOk(result) && out && name) out->SetName(name);
-    return result;
 }
 
 GpuBufferBacking::~GpuBufferBacking() {
@@ -157,6 +158,7 @@ void GpuBufferBacking::SetName(const char* name)
 {
 	m_bufferAllocation.ApplyComponentBundle(EntityComponentBundle().Set<MemoryStatisticsComponents::ResourceName>({ name }));
 	m_bufferAllocation.GetResource().SetName(name);
+	m_nameHash = std::hash<std::string_view>{}(name);
     UpdateLiveAllocName(name);
 }
 

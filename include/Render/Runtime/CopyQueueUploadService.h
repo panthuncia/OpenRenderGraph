@@ -18,6 +18,7 @@
 
 #include "Render/Runtime/EventQueue.h"
 #include "Render/Runtime/StreamingUploadTypes.h"
+#include "Resources/RelocationHold.h"
 
 namespace org { class Resource; }
 
@@ -29,7 +30,12 @@ namespace org::runtime {
 //   the producer pushes a copy descriptor onto a lock-free MPSC queue.
 // - One submitter thread batches the descriptors into copy lists. It submits
 //   them on the copy queue with its own timeline, keeps several batches in
-//   flight, and completes tickets by polling the timeline.
+//   flight, and completes tickets as the timeline passes them when it next
+//   wakes. It sleeps on a wake the producers give (rhi::CompletionWait), and on
+//   the oldest batch's value only when it needs a completion: every batch slot
+//   is taken while work waits, a producer needs a page that a batch in flight
+//   holds, a ticket in flight has a subscriber, WaitIdle waits, or Cleanup
+//   stops it.
 // - A page is recycled when every region it carried has completed on the GPU.
 // Every backend records the same barriers: Common -> CopyDest -> Common, and
 // Common -> CopySource -> Common for buffer copy sources. Correctness across
@@ -186,10 +192,14 @@ private:
         // A wait entry (QueueWait): no copy, the batch waits for these.
         std::vector<std::pair<std::shared_ptr<rhi::TimelinePtr>, uint64_t>> waits;
         // A texture zero fill (QueueTextureZeroFill): `destination` is a texture, and these copies read `zeroSource`.
+        // They name no texture: the worker records them into the memory `destination` has then.
         std::vector<rhi::BufferTextureCopyFootprint> textureCopies;
         std::shared_ptr<const ZeroSource> zeroSource;
         uint32_t textureMips = 0;
         uint32_t textureSlices = 0;
+        // The relocation lock-out: neither resource moves from the queueing until the batch finishes (FinishBatch drops the
+        // entry). Enqueue takes them.
+        relocation::Hold destinationHold, sourceHold;
     };
 
     // allocator is set only where lists cannot share one (D3D12). Otherwise the list records from m_listAllocator.
@@ -217,12 +227,17 @@ private:
     void ClosePage(std::shared_ptr<StagingPage> page);
     bool StageChunk(std::span<const StreamingUploadSegment> segments, size_t& segmentIndex, size_t& segmentOffset,
         size_t chunkBytes, std::shared_ptr<StagingPage>& outPage, size_t& outOffset);
+    void Wake() noexcept;
+    // Takes the entry's relocation holds (PendingCopy::destinationHold, sourceHold) and pushes it onto the intake.
+    void Enqueue(PendingCopy&& copy);
+    void NotifyIdle();
     void SubmitterMain(std::stop_token stopToken);
     bool CollectBatch(Batch& batch);
     bool RecordAndSubmit(Batch& batch);
     void CompleteFinishedBatches(uint64_t completedValue);
     void FinishBatch(Batch& batch, bool cancelled);
-    void RetirePages();
+    // Recycles closed pages the GPU is done with. Returns whether closed pages still wait for it.
+    bool RetirePages();
     CommandPair AcquireCommandPair();
     void RecycleCommandPair(CommandPair&& pair);
     ThreadSlot& Slot();
@@ -240,9 +255,11 @@ private:
     // Lock-free MPSC intake: producers push, the submitter pops.
     EventQueue<PendingCopy, 1024> m_intake;
     // Owned by the submitter. The entry that ended the last batch because of a read/write hazard. It goes first in the
-    // next batch. The flag mirrors it for WaitIdle.
+    // next batch.
     std::optional<PendingCopy> m_carried;
-    std::atomic<bool> m_hasCarried{ false };
+    // For WaitIdle: set before the submitter takes an entry from the intake, cleared once it holds none, carried or in flight.
+    // One flag, because an entry moves between those places and a reader of several could miss it on the way.
+    std::atomic<bool> m_holdsEntries{ false };
 
     // Page lists are touched once per page (16 MB), never per upload.
     mutable std::mutex m_pageMutex;
@@ -250,15 +267,29 @@ private:
     std::vector<std::shared_ptr<StagingPage>> m_closedPages;
     std::vector<std::weak_ptr<StagingPage>> m_allPages;
     std::atomic<uint64_t> m_nextPageIndex{ 0 };
+    // A producer found no free page while closed pages waited for the GPU: the submitter waits on the GPU until one comes back.
+    std::atomic<bool> m_pageWanted{ false };
+    // WaitIdle callers waiting: the submitter waits on the GPU while there are any.
+    std::atomic<uint32_t> m_idleWaiters{ 0 };
+    // What a ticket's subscriber wakes: the submitter, while the service lives (a ticket can outlive it).
+    struct WakeHandle {
+        std::mutex mutex;
+        CopyQueueUploadService* service = nullptr;
+    };
+    std::shared_ptr<WakeHandle> m_wakeHandle = std::make_shared<WakeHandle>();
+    // Submitter-owned: whether a batch in flight has a ticket someone subscribed to.
+    bool AnyWatched() const;
 
     // Made on the first texture zero fill, released by Cleanup.
     std::mutex m_zeroMutex;
     std::shared_ptr<const ZeroSource> m_zeroSource;
 
+    // Ends the submitter's sleep: producers and Cleanup notify it, and the oldest batch's completion ends it too.
+    std::unique_ptr<rhi::CompletionWait> m_wake;
     std::jthread m_submitter;
-    std::mutex m_wakeMutex;
-    std::condition_variable_any m_wake;
-    std::condition_variable_any m_idle;
+    // WaitIdle sleeps here until the submitter finds nothing queued or in flight.
+    std::mutex m_idleMutex;
+    std::condition_variable m_idle;
     // Submitter-owned. The allocator every list shares, where the backend allows it. Only the submitter thread resets,
     // records and frees the lists, so no further synchronization is needed. Declared before the lists so that the lists
     // are freed first.

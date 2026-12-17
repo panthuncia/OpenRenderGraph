@@ -19,11 +19,13 @@
 #include <rhi_helpers.h>
 
 #include "Render/Runtime/UploadTypes.h"
+#include "Resources/RelocationHold.h"
 #include "Render/Runtime/ITaskService.h"
 #include "Render/Runtime/EventQueue.h"
+#include "Render/Runtime/PushStack.h"
 
 namespace org::imm { class ImmediateCommandList; }
-namespace org::runtime { class StagedUploadBatch; }
+namespace org::runtime { class StagedUploadBatch; class StagedOwner; }
 
 namespace org {
 
@@ -67,6 +69,10 @@ class Buffer;
 // ticket host) takes texture uploads only into textures no queue has used yet.
 class UploadInstance {
 public:
+	// What other threads post for the owner. A thread may publish something that reads the target as soon as its post returns, so the
+	// owner's next drain has to find the post.
+	template <class T>
+	using PostQueue = org::runtime::PushStack<T>;
 	using UploadTarget        = org::runtime::UploadTarget;
 	using UploadResolveContext = org::runtime::UploadResolveContext;
 
@@ -99,6 +105,9 @@ public:
 		uint8_t stackSize{};
 		uint64_t targetGlobalResourceId = 0;
 		std::string targetDebugName;
+		// From the call until the copy is recorded: a move whose copy is submitted in between would miss the bytes. A staged batch
+		// holds its own targets.
+		relocation::Hold hold;
 	};
 
 	struct TextureUpdate {
@@ -117,6 +126,7 @@ public:
 		int line{};
 		uint64_t targetGlobalResourceId = 0;
 		std::string targetDebugName;
+		relocation::Hold hold;  // as ResourceUpdate's
 	};
 
 	using PendingWorkChangedCallback = std::function<void()>;
@@ -174,6 +184,9 @@ public:
 	// Call once per frame after the GPU has finished with the retiring frame.
 	void ProcessDeferredReleases(uint32_t frameIndex);
 
+	// IUploadService::UploadOwned.
+	void UploadOwned(const void* data, size_t size, size_t paddedSize, UploadTarget target, size_t dstOffset,
+		std::shared_ptr<const org::runtime::StagedOwner> owner);
 	// Owner thread: queues a producer's staged batch (IUploadService::SubmitStagedUploads).
 	void SubmitStagedUploads(std::shared_ptr<org::runtime::StagedUploadBatch> batch);
 	void SetStagedUploadsRecordedDirectly(bool direct);
@@ -361,7 +374,7 @@ private:
 		const char* file = nullptr;
 		int line = 0;
 	};
-	org::runtime::EventQueue<PostedTextureUpload, 1024> m_postedTextureUploads;
+	PostQueue<PostedTextureUpload> m_postedTextureUploads;
 	// Producer staging for buffer uploads to pointer targets. The open batch takes every producer's uploads until the owner
 	// drains it. The pool keeps the batches for reuse; one is free again once the service released it (use_count() == 1).
 	std::mutex m_producerMutex;
@@ -369,10 +382,12 @@ private:
 	std::vector<std::shared_ptr<org::runtime::StagedUploadBatch>> m_producerPool;
 	std::atomic<bool> m_producerPending{ false };
 	// Any thread: runs `stage` on the open batch, under the producer lock.
+	// Holds what a registry handle names now. Empty for another target, or a handle that names nothing yet.
+	relocation::Hold HoldRegistryTarget(const UploadTarget& target) const;
 	void StageProducer(const std::function<void(org::runtime::StagedUploadBatch&)>& stage);
 	// Owner thread: submits the open batch, if it holds anything.
 	void DrainProducerBatch();
-	org::runtime::EventQueue<PostedBufferUpload, 1024> m_postedBufferUploads;
+	PostQueue<PostedBufferUpload> m_postedBufferUploads;
 	org::runtime::EventQueue<UploadPagePtr, 256> m_readyPageInbox;
 
 	std::mutex m_workerMutex; // page-preparation task lifetime only (start/stop)

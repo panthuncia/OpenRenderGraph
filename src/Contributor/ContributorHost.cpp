@@ -475,11 +475,13 @@ private:
 namespace {
 
 std::shared_ptr<Resource> CreateContributorResource(const std::string& id, const ORGResourceDesc& desc) {
+	// A transient contributor resource is rewritten before it is read each frame; a persistent one keeps its contents.
+	const auto lifetime = desc.lifetime == ORG_RG_RESOURCE_TRANSIENT ? rhi::ContentLifetime::Transient : rhi::ContentLifetime::Persistent;
 	const bool unordered = (desc.allowedUsages & ORG_RG_USAGE_UNORDERED_ACCESS) != 0;
 	if (desc.dimension == ORG_RG_RESOURCE_BUFFER) {
 		const auto heap = desc.heapClass == ORG_RG_HEAP_UPLOAD ? rhi::HeapType::Upload
 			: desc.heapClass == ORG_RG_HEAP_READBACK ? rhi::HeapType::Readback : rhi::HeapType::DeviceLocal;
-		auto buffer = Buffer::CreateSharedUnmaterialized(heap, desc.byteSize, unordered);
+		auto buffer = Buffer::CreateSharedUnmaterialized(lifetime, heap, desc.byteSize, unordered);
 		// Only whole-buffer views exist, because the registry admits no others. A buffer without a structure stride gets a
 		// raw view. A buffer with one gets a structured view.
 		const bool structured = desc.structureByteStride != 0;
@@ -503,6 +505,7 @@ std::shared_ptr<Resource> CreateContributorResource(const std::string& id, const
 	if (desc.dimension != ORG_RG_RESOURCE_TEXTURE_2D)
 		throw std::invalid_argument("Contributor resource kind is not supported (2D textures and buffers): " + id);
 	TextureDescription texture;
+	texture.contentLifetime = lifetime;
 	texture.format = static_cast<rhi::Format>(desc.format);
 	texture.channels = 4;
 	texture.arraySize = (std::max)(1u, desc.depthOrArraySize);

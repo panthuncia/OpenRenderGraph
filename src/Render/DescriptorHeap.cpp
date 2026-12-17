@@ -1,4 +1,6 @@
 #include "Render/DescriptorHeap.h"
+
+#include <spdlog/spdlog.h>
 #include <mutex>
 #include <algorithm>
 
@@ -24,6 +26,47 @@ DescriptorHeap::DescriptorHeap(rhi::Device& device, rhi::DescriptorHeapType type
 }
 
 DescriptorHeap::~DescriptorHeap() {
+    // The device would call back into this heap until its deferred destruction of m_heap drops the pairs.
+    if (m_viewRefDevice) (void)m_viewRefDevice.SetBufferViewRefSlots({}, {});
+}
+
+void DescriptorHeap::ServeBufferViewRefs(rhi::Device device) {
+    rhi::BufferViewRefSlotSource source{};
+    source.user = this;
+    source.allocatePair = [](void* user) noexcept { return static_cast<DescriptorHeap*>(user)->AllocateDescriptorPair(); };
+    source.releasePair = [](void* user, uint32_t first) noexcept { static_cast<DescriptorHeap*>(user)->ReleaseDescriptorPair(first); };
+    const rhi::Result result = device.SetBufferViewRefSlots(m_heap->GetHandle(), source);
+    if (result == rhi::Result::Ok) {
+        m_viewRefDevice = device;
+        spdlog::info("DescriptorHeap: buffer view ref pairs come from this heap's slots ({} descriptors)", m_totalSize);
+    } else if (result != rhi::Result::Unsupported) {
+        spdlog::error("DescriptorHeap: the device refused this heap for buffer view refs ({}); no buffer has a view ref", rhi::ResultName(result));
+    }
+}
+
+UINT DescriptorHeap::AllocateDescriptorPair() noexcept {
+    std::lock_guard lock(m_allocationMutex);
+    if (!m_freePairs.empty()) {
+        const UINT first = m_freePairs.back();
+        m_freePairs.pop_back();
+        return first;
+    }
+    if (m_totalSize - m_numDescriptorsAllocated < 2) return 0;
+    const UINT first = m_numDescriptorsAllocated;
+    m_numDescriptorsAllocated += 2;
+    m_slots.resize(m_numDescriptorsAllocated);
+    m_slots[first].allocated = true;
+    m_slots[first + 1].allocated = true;
+    return first;
+}
+
+void DescriptorHeap::ReleaseDescriptorPair(UINT first) noexcept {
+    std::lock_guard lock(m_allocationMutex);
+    if (first == 0 || first + 1 >= m_slots.size() || !m_slots[first].allocated || !m_slots[first + 1].allocated) {
+        spdlog::error("DescriptorHeap: released a descriptor pair at slot {} that is not allocated", first);
+        return;
+    }
+    m_freePairs.push_back(first);
 }
 
 rhi::DescriptorHeap DescriptorHeap::GetHeap() {

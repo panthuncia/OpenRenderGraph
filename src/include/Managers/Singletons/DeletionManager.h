@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <source_location>
 #include <string>
@@ -30,6 +31,7 @@ public:
 		uint64_t objectCount = 0;
 		uint64_t allocationCount = 0;
 		uint64_t trackedAllocationCount = 0;
+		uint64_t ownerCount = 0;
 	};
 
 	// A place in the code: where an object was marked, where its batch was sealed, where it was retired.
@@ -54,17 +56,18 @@ public:
 	};
 
 	// The objects that one Retire retired. They are safe to destroy, and they are destroyed wherever the owner drops this
-	// struct, or by DestroyTimed. The objects go first, then the allocations, then the tracked allocations. Each vector
-	// has a label per entry.
+	// struct, or by DestroyTimed. The owners go first, then the objects, the allocations and the tracked allocations. Each
+	// vector has a label per entry, but for the owners.
 	struct Retired {
 		std::vector<TrackedHandle> trackedAllocations;
 		std::vector<rhi::ma::AllocationPtr> allocations;
 		std::vector<rhi::helpers::AnyObjectPtr> objects;
+		std::vector<std::shared_ptr<const void>> owners;  // MarkForRelease
 		std::vector<Label> trackedLabels, allocationLabels, objectLabels;
 		std::vector<Batch> batches;
 		Origin retiredBy;
 
-		bool Empty() const noexcept { return objects.empty() && allocations.empty() && trackedAllocations.empty(); }
+		bool Empty() const noexcept { return objects.empty() && allocations.empty() && trackedAllocations.empty() && owners.empty(); }
 
 		// One free that took at least DestroyTimed's threshold.
 		struct SlowFree {
@@ -80,7 +83,8 @@ public:
 				for (size_t i = 0; i < entries.size(); ++i) {
 					const char* kind = kindOf(entries[i]);
 					const auto begin = std::chrono::steady_clock::now();
-					entries[i].Reset();
+					if constexpr (requires { entries[i].Reset(); }) entries[i].Reset();
+					else entries[i].reset();
 					const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 					if (ms < slowMs || !slow) continue;
 					const Label* label = i < labels.size() ? &labels[i] : nullptr;
@@ -89,6 +93,7 @@ public:
 				}
 				entries.clear();
 			};
+			timed(owners, {}, [](const std::shared_ptr<const void>&) { return "owner"; });
 			timed(objects, objectLabels, [](const rhi::helpers::AnyObjectPtr& object) { return KindOf(object); });
 			timed(allocations, allocationLabels, [](const rhi::ma::AllocationPtr&) { return "allocation"; });
 			timed(trackedAllocations, trackedLabels, [](const TrackedHandle&) { return "tracked allocation"; });
@@ -163,6 +168,7 @@ public:
 
 	void MarkForDelete(TrackedHandle&& alloc, std::string name = {},
 		const std::source_location& where = std::source_location::current()) {
+		TrackedHandle refused;  // destroyed after the lock is released
 		Label label{std::move(name), 0, Origin::Of(where)};
 		if (auto* allocation = alloc.GetAllocation()) {
 			label.bytes = allocation->GetSize();
@@ -170,11 +176,19 @@ public:
 		}
 		std::scoped_lock lock(m_mutex);
 		if (!m_initialized) {
-			alloc.Reset();
+			refused = std::move(alloc);
 			return;
 		}
 		m_open.trackedAllocations.push_back(std::move(alloc));
 		m_open.trackedLabels.push_back(std::move(label));
+	}
+
+	// Keeps an owner until the GPU is past everything submitted so far, and lets go of it then, on the thread that destroys what is
+	// retired. Its destructor may mark or release more.
+	void MarkForRelease(std::shared_ptr<const void> owner) {
+		if (!owner) return;
+		std::scoped_lock lock(m_mutex);
+		if (m_initialized) m_open.owners.push_back(std::move(owner));
 	}
 
 	// Takes every sealed batch whose frontier is reached. Then seals everything marked since the last call with the
@@ -197,6 +211,7 @@ public:
 			for (auto* labels : {&sealed.contents.objectLabels, &sealed.contents.allocationLabels, &sealed.contents.trackedLabels})
 				for (auto& label : *labels) label.batch = index;
 			retired.batches.push_back(std::move(sealed.batch));
+			Append(retired.owners, sealed.contents.owners);
 			Append(retired.objects, sealed.contents.objects);
 			Append(retired.allocations, sealed.contents.allocations);
 			Append(retired.trackedAllocations, sealed.contents.trackedAllocations);
@@ -231,6 +246,7 @@ public:
 			stats.objectCount += batch.objects.size();
 			stats.allocationCount += batch.allocations.size();
 			stats.trackedAllocationCount += batch.trackedAllocations.size();
+			stats.ownerCount += batch.owners.size();
 		};
 		count(m_open);
 		for (const auto& batch : m_waiting) count(batch.contents);
@@ -238,23 +254,14 @@ public:
 		return stats;
 	}
 
-	// The device is idle: everything goes.
+	// The device is idle: everything goes, and what that marks in turn. An owner's end can drop a buffer, which marks its memory.
 	void DrainAll() {
-		std::scoped_lock lock(m_mutex);
-		m_sealed.clear();
-		m_waiting.clear();
-		m_open = {};
+		while (!TakeAll().Empty()) {
+		}
 	}
 
 	void Cleanup() {
-		std::scoped_lock lock(m_mutex);
-		m_sealed.clear();
-		m_waiting.clear();
-		m_open = {};
-		m_frontier = {};
-		m_reached = {};
-		m_gate = {};
-		m_initialized = false;
+		const auto rest = TakeAll(true);
 	}
 
 private:
@@ -262,6 +269,32 @@ private:
 		Batch batch;
 		Retired contents;
 	};
+
+	struct Waiting {
+		uint64_t mark = 0;
+		Retired contents;
+	};
+	// Everything there is, for the caller to destroy without the lock: a destructor may mark something.
+	struct All {
+		std::deque<Sealed> sealed;
+		std::deque<Waiting> waiting;
+		Retired open;
+		bool Empty() const noexcept { return sealed.empty() && waiting.empty() && open.Empty(); }
+	};
+	All TakeAll(bool end = false) {
+		All all;
+		std::scoped_lock lock(m_mutex);
+		all.sealed.swap(m_sealed);
+		all.waiting.swap(m_waiting);
+		std::swap(all.open, m_open);
+		if (end) {
+			m_frontier = {};
+			m_reached = {};
+			m_gate = {};
+			m_initialized = false;
+		}
+		return all;
+	}
 
 	DeletionManager() = default;
 
@@ -279,10 +312,6 @@ private:
 	runtime::AssignmentGate m_gate;
 	Retired m_open;
 	// Batches waiting for the scopes open at their mark to close, oldest first; marks only grow.
-	struct Waiting {
-		uint64_t mark = 0;
-		Retired contents;
-	};
 	std::deque<Waiting> m_waiting;
 	std::deque<Sealed> m_sealed;
 };

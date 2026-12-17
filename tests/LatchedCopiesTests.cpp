@@ -62,17 +62,17 @@ int TestRegionsHeld() {
     org::LatchRegionsHeld held;
     const auto latch = std::make_shared<int>(1), source = std::make_shared<int>(2);
     const org::RunRef run{3, 1};
-    auto& slot = held.Of(run, latch, source, 7);
+    auto& slot = held.OfKey(run, latch, source, 7, 0);
     CHECK(held.slots.size() == 4);
     CHECK(!org::LatchRegionsHeld::Hold(slot, 2));
     CHECK(org::LatchRegionsHeld::Hold(slot, 2));
     // Same run and key: the part stays held.
-    CHECK(org::LatchRegionsHeld::Hold(held.Of(run, latch, source, 7), 2));
+    CHECK(org::LatchRegionsHeld::Hold(held.OfKey(run, latch, source, 7, 0), 2));
     // A change of the extra word, the source, or the run clears it.
-    CHECK(!org::LatchRegionsHeld::Hold(held.Of(run, latch, source, 8), 2));
+    CHECK(!org::LatchRegionsHeld::Hold(held.OfKey(run, latch, source, 8, 0), 2));
     const auto other = std::make_shared<int>(2);
-    CHECK(!org::LatchRegionsHeld::Hold(held.Of(run, latch, other, 8), 2));
-    CHECK(!org::LatchRegionsHeld::Hold(held.Of(org::RunRef{3, 2}, latch, other, 8), 2));
+    CHECK(!org::LatchRegionsHeld::Hold(held.OfKey(run, latch, other, 8, 0), 2));
+    CHECK(!org::LatchRegionsHeld::Hold(held.OfKey(org::RunRef{3, 2}, latch, other, 8, 0), 2));
     // No owner never matches.
     CHECK(!org::LatchRegionsHeld::Same(std::weak_ptr<const void>{}, nullptr));
     return 0;
