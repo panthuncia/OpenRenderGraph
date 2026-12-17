@@ -68,6 +68,8 @@ struct NoPassBindings {};
 // `static constexpr bool kRecordOnWorker = true;` (optional, with RecordAtExecution): in an inline late batch, the pass may be
 // recorded on a late recording worker rather than the thread that committed its run (PreparedPass::RecordsOnWorker). Record
 // may then read only Run(), its bindings and frame data, and state that stays unchanged until the next frame begins.
+// `static bool RecordOnWorker();` (optional, instead of kRecordOnWorker): the same, decided when the pass is prepared, for a
+// pass whose application chooses at run time.
 // `static std::shared_ptr<const PassSkipGroup> SkipGroup(const FrameData&);` (optional, with SkipsAtExecution): the group the
 // pass skips with (PassSkipGroup), or null.
 template<class Derived, OwnedPassFrameData FrameData = EmptyPassFrameData, class Bindings = NoPassBindings>
@@ -200,11 +202,13 @@ private:
         std::shared_ptr<const FramePreparationContext::ResourceSlots> slots;
         std::shared_ptr<const DeclaredRecordingScope> scope;
     };
-    // Whether the pass declares kRecordKeyedBySkip (see the contract above).
-    static consteval bool RecordsOnWorkerOf() {
-        if constexpr (requires { Derived::kRecordOnWorker; }) return Derived::kRecordOnWorker;
+    // Whether the pass may be recorded on a late recording worker (kRecordOnWorker or RecordOnWorker(), see the contract above).
+    static bool RecordsOnWorkerOf() {
+        if constexpr (requires { { Derived::RecordOnWorker() } -> std::convertible_to<bool>; }) return Derived::RecordOnWorker();
+        else if constexpr (requires { Derived::kRecordOnWorker; }) return Derived::kRecordOnWorker;
         else return false;
     }
+    // Whether the pass declares kRecordKeyedBySkip (see the contract above).
     static consteval bool KeyedBySkipOf() {
         if constexpr (requires { Derived::kRecordKeyedBySkip; }) return Derived::kRecordKeyedBySkip;
         else return false;
@@ -241,7 +245,7 @@ private:
             else return 0;
         }
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
-        static constexpr bool kRecordsOnWorker = RecordsOnWorkerOf();
+        static bool RecordsOnWorker() { return RecordsOnWorkerOf(); }
         static std::shared_ptr<const PassSkipGroup> SkipGroup(const DeclaredFrame& frame) { return SkipGroupOf(frame.data); }
         // The kept-recording audit compares the author's frame data only: the recording's key covers the bindings.
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const DeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
@@ -278,7 +282,7 @@ private:
             else return 0;
         }
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
-        static constexpr bool kRecordsOnWorker = RecordsOnWorkerOf();
+        static bool RecordsOnWorker() { return RecordsOnWorkerOf(); }
         static std::shared_ptr<const PassSkipGroup> SkipGroup(const UndeclaredFrame& frame) { return SkipGroupOf(frame.data); }
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const UndeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
     };

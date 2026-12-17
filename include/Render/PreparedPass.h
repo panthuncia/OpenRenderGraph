@@ -868,7 +868,7 @@ public:
     // kRecordKeyedBySkip). Then a list recorded for one answer can be submitted again for a run with the same answer.
     bool KeyedBySkip() const noexcept { return m_storage && m_storage->KeyedBySkip(); }
     // Whether the pass, recorded at execution in an inline late batch, may be recorded on a thread other than the one that
-    // committed its run (a typed pass's kRecordOnWorker). Its Record then reads only the run (RecordingContext::Run()) and
+    // committed its run (a typed pass's kRecordOnWorker or RecordOnWorker()). Its Record then reads only the run (RecordingContext::Run()) and
     // what the commit left unchanged until the next frame.
     bool RecordsOnWorker() const noexcept { return m_storage && m_storage->RecordsOnWorker(); }
     // With KeyedBySkip: what else the pass's commands for a run depend on, as a key (a typed pass's static RecordKeyAtExecution;
@@ -999,7 +999,8 @@ private:
             else return false;
         }
         bool RecordsOnWorker() const noexcept override {
-            if constexpr (requires { Derived::kRecordsOnWorker; }) return Derived::kRecordsOnWorker;
+            if constexpr (requires { { Derived::RecordsOnWorker() } -> std::convertible_to<bool>; }) return Derived::RecordsOnWorker();
+            else if constexpr (requires { Derived::kRecordsOnWorker; }) return Derived::kRecordsOnWorker;
             else return false;
         }
         uint64_t RecordKey(const RecordingContext& context) const override {
