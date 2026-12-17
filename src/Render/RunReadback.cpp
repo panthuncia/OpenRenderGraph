@@ -31,6 +31,25 @@ void Report(const RunReadback::ErrorHandler& onError, const std::string& why) {
 }
 
 enum class Scheme : uint8_t { Parts, List, Regions };
+
+// A readback buffer stays mapped once mapped: mapping per read is a driver call, and on Vulkan it takes the device's memory
+// lock, which resource creation and destruction on other threads hold for long. The handle notes which API resource the
+// pointer belongs to.
+struct KeptMapping {
+	rhi::ResourceHandle handle{};
+	const std::byte* data = nullptr;
+};
+
+// The buffer's mapped bytes, mapping it on first use. Null when it cannot be mapped. Callers serialize per mapping.
+const std::byte* MappedOf(Buffer& buffer, KeptMapping& kept) {
+	auto resource = buffer.GetAPIResource();
+	const auto handle = resource.GetHandle();
+	if (kept.data && kept.handle.index == handle.index && kept.handle.generation == handle.generation) return kept.data;
+	void* mapped = nullptr;
+	resource.Map(&mapped);
+	kept = {.handle = handle, .data = static_cast<const std::byte*>(mapped)};
+	return kept.data;
+}
 } // namespace
 
 static_assert(sizeof(RunReadback::Stamp) == 16);
@@ -39,6 +58,7 @@ struct RunReadback::ListSet {
 	uint32_t items = 0;
 	uint64_t bytes = 0;              // one region: the header and every item
 	std::shared_ptr<Buffer> buffer;  // Regions() regions
+	KeptMapping mapping;             // under the state's mutex
 	ListSet* next = nullptr;
 };
 
@@ -53,6 +73,7 @@ struct RunReadback::State {
 	ErrorHandler onError;
 	Scheme scheme = Scheme::Parts;
 	std::shared_ptr<Buffer> buffer;  // parts and regions
+	mutable KeptMapping mapping;     // a part readback's, under the mutex
 	std::vector<uint32_t> sizes;     // by part
 	std::vector<uint32_t> bases;     // by part, the stamp's offset in a region. The data follows at kAlign.
 	uint32_t stride = 0;             // one lease's region, or one stable run's
@@ -145,13 +166,12 @@ struct RunReadback::State {
 		const auto run = std::exchange(runs[lease], Run{});
 		// A run that was committed but not submitted copied nothing of its own.
 		if (!run.committed || !run.submitted) return;
-		void* mapped = nullptr;
-		buffer->GetAPIResource().Map(&mapped);
+		const auto* mapped = MappedOf(*buffer, mapping);
 		if (!mapped) {
 			Fail(std::format("{} could not be mapped", name));
 			return;
 		}
-		const auto* region = static_cast<const std::byte*>(mapped) + uint64_t(lease) * stride;
+		const auto* region = mapped + uint64_t(lease) * stride;
 		for (size_t part = 0; part < sizes.size(); ++part) {
 			uint32_t written = 0;
 			std::memcpy(&written, region + bases[part], sizeof(written));
@@ -161,7 +181,6 @@ struct RunReadback::State {
 			latest[part].assign(data, data + sizes[part]);
 			latestStamps[part] = run.stamp;
 		}
-		buffer->GetAPIResource().Unmap(0, 0);
 	}
 
 	// Under the mutex. A stable run's region, given on first use.
@@ -175,16 +194,11 @@ struct RunReadback::State {
 
 	// Under the mutex. Reads a list region's run of stamp from whichever set's copy holds it.
 	void HarvestList(uint32_t region, uint32_t stamp, const std::function<void(const ListRead&)>& read) {
-		for (const ListSet* set = sets.load(std::memory_order_acquire); set; set = set->next) {
-			auto resource = set->buffer->GetAPIResource();
-			void* mapped = nullptr;
-			resource.Map(&mapped);
+		for (ListSet* set = sets.load(std::memory_order_acquire); set; set = set->next) {
+			const auto* mapped = MappedOf(*set->buffer, set->mapping);
 			if (!mapped) continue;
-			const auto* words = reinterpret_cast<const uint32_t*>(static_cast<const std::byte*>(mapped) + uint64_t(region) * set->bytes);
-			if (words[list.stampOffset / sizeof(uint32_t)] != stamp) {
-				resource.Unmap(0, 0);
-				continue;
-			}
+			const auto* words = reinterpret_cast<const uint32_t*>(mapped + uint64_t(region) * set->bytes);
+			if (words[list.stampOffset / sizeof(uint32_t)] != stamp) continue;
 			const uint32_t count = words[0];
 			if (count > set->items) {
 				uint32_t asked = wanted.load(std::memory_order_relaxed);
@@ -192,7 +206,6 @@ struct RunReadback::State {
 				overflowed.fetch_add(1, std::memory_order_relaxed);
 			}
 			read({.region = region, .stamp = stamp, .words = words, .count = count, .capacity = set->items});
-			resource.Unmap(0, 0);
 			return;
 		}
 		missed.fetch_add(1, std::memory_order_relaxed);
