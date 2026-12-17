@@ -120,8 +120,9 @@ public:
 	// never retires. Any thread, without the arena's lock.
 	bool Retired(const RunRef& run) const noexcept;
 
-	// Frees chunks that stayed empty for more than idleCalls calls, keeping one spare. The host calls it once a frame.
-	void Trim(uint32_t idleCalls = 240);
+	// Frees empty chunks past what the arena keeps: per kind, one spare and empty bytes up to what the kind has in use (or a small
+	// floor). The host calls it once a frame.
+	void Trim();
 
 	Stats TakeStats();
 

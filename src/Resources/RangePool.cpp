@@ -104,8 +104,9 @@ PageHost::Storage PageHost::MakeStorage(uint32_t index) {
         return storage;
     }
     storage.buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, core.desc.pageBytes);
-    // An allocation of its own, so the memory goes back with the page. And pinned: every range has the page's address.
-    storage.buffer->SetOwnMemory(true);
+    // In the pinned buffers' pool: a page made or dropped is a placement in a block, not a driver allocation or free, and no
+    // shared block holds a page the mover can't move. Pinned: every range has the page's address.
+    storage.buffer->SetMemoryGroup(MemoryGroup::PinnedBuffers);
     storage.buffer->SetRelocationClass(relocation::Class::Pinned);
     storage.buffer->SetName(std::format("{} page {}", core.desc.name, index));
     storage.buffer->Materialize();
@@ -193,6 +194,8 @@ std::shared_ptr<const Range> Core::AllocateOwn(uint64_t bytes, const char* kind)
     if (closed.load(std::memory_order_acquire)) throw std::logic_error(std::format("{}: the pool is closed", desc.name));
     std::unique_ptr<Range> range(new Range());
     auto buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, bytes);
+    // Pinned, so in the pinned buffers' pool, with the pages (a buffer over its block size takes the shared blocks).
+    buffer->SetMemoryGroup(MemoryGroup::PinnedBuffers);
     buffer->SetRelocationClass(relocation::Class::Pinned);
     buffer->SetName(std::format("{} {}", desc.name, kind));
     buffer->Materialize();

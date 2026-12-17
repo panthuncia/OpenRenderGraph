@@ -79,6 +79,10 @@ bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedB
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept;
 
+// Any thread. A memory group's block pool for a heap type, for rhi::ma::AllocationDesc::customPool: made on first use. Null for
+// MemoryGroup::Default, a heap type the group has no pool for, before the allocator exists, or when the pool could not be made.
+rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept;
+
 // Any thread. The blocks and allocations of a memory group's own pools, all heap types together (MemoryGroup::PerFrame). False
 // for MemoryGroup::Default, whose memory is the allocator's own blocks, and while the group has no pool yet.
 bool MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept;

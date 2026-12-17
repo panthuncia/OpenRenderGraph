@@ -106,6 +106,11 @@ bool AllocatorBudget(rhi::ma::Budget& local, rhi::ma::Budget& nonLocal) noexcept
     return true;
 }
 
+rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexcept
+{
+    return DeviceManager::GetInstance().MemoryGroupPool(group, heapType);
+}
+
 bool MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept
 {
     return DeviceManager::GetInstance().MemoryGroupStatistics(group, out);

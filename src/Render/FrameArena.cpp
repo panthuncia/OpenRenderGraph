@@ -36,7 +36,6 @@ struct FrameArena::Chunk {
 	uint32_t capacity = 0;
 	uint32_t used = 0;   // the bump cursor
 	uint32_t live = 0;   // live regions in it
-	uint32_t idle = 0;   // Trim calls it has been empty for
 	bool pinned = false;    // pinned regions, or an oversize one
 	bool oversize = false;  // one oversize region, at offset 0
 	OversizeMemory memory = OversizeMemory::Arena;  // an oversize chunk's memory
@@ -138,7 +137,6 @@ FrameArena::Region FrameArena::TakeLocked(bool pinned, uint32_t bytes, Chunk** t
 	region.size = bytes;
 	chunk.used += bytes;
 	chunk.live += 1;
-	chunk.idle = 0;
 	std::memset(region.mapped, 0, bytes);
 	m_stats.liveBytes += bytes;
 	m_stats.liveRegions += 1;
@@ -254,7 +252,7 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		std::scoped_lock lock(m_mutex);
 		RetirePendingLocked(false);
 		dropped.swap(m_dropped);
-		// At most twice the capacity a new chunk would have: a large chunk taken by small regions never goes idle, so Trim never
+		// At most twice the capacity a new chunk would have: a large chunk taken by small regions never empties, so Trim never
 		// frees it.
 		const uint64_t largest = 2ull * OversizeCapacity(size);
 		Chunk* best = nullptr;
@@ -270,7 +268,6 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		region.size = size;
 		chunk.used = size;
 		chunk.live = 1;
-		chunk.idle = 0;
 		m_stats.liveBytes += size;
 		m_stats.liveRegions += 1;
 		m_stats.pinnedBytes += size;
@@ -320,22 +317,35 @@ void FrameArena::RetirePendingLocked(bool all) {
 	});
 }
 
-void FrameArena::Trim(uint32_t idleCalls) {
+void FrameArena::Trim() {
 	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	RetirePendingLocked(false);
 	dropped.swap(m_dropped);
-	// The current chunks stay, and so does the first other empty chunk of each kind (and oversize memory): the next runs take it
-	// at once.
+	// Empty chunks are kept by bytes, never by time: per kind (run, pinned, oversize in arena memory, oversize in host memory),
+	// at most as many bytes as the kind has in use, or kKeptFloorBytes when it uses less. The working set can change by that much
+	// without new chunks, and a kind no longer used shrinks to the floor at once. The current chunks always stay, and so does the
+	// first other empty chunk of each kind: the next runs take it at once. What goes is freed through the GPU-done path.
+	constexpr uint64_t kKeptFloorBytes[4] = {4ull << 20, 4ull << 20, 64ull << 20, 64ull << 20};
+	const auto kindOf = [](const Chunk& chunk) -> size_t {
+		return chunk.oversize ? (chunk.memory == OversizeMemory::Host ? 3 : 2) : chunk.pinned ? 1 : 0;
+	};
+	uint64_t inUse[4] = {};
+	for (const auto& chunk : m_chunks)
+		if (chunk->live != 0) inUse[kindOf(*chunk)] += chunk->capacity;
+	uint64_t kept[4] = {};
 	bool spareKept[4] = {false, false, false, false};
 	std::erase_if(m_chunks, [&](std::unique_ptr<Chunk>& chunk) {
 		if (chunk->live != 0 || chunk.get() == m_current || chunk.get() == m_currentPinned) return false;
-		const size_t kind = chunk->oversize ? (chunk->memory == OversizeMemory::Host ? 3 : 2) : chunk->pinned ? 1 : 0;
+		const size_t kind = kindOf(*chunk);
 		if (auto& spare = spareKept[kind]; !spare) {
 			spare = true;
 			return false;
 		}
-		if (++chunk->idle <= idleCalls) return false;
+		if (kept[kind] + chunk->capacity <= (std::max)(inUse[kind], kKeptFloorBytes[kind])) {
+			kept[kind] += chunk->capacity;
+			return false;
+		}
 		m_stats.chunks -= 1;
 		m_stats.chunkBytes -= chunk->capacity;
 		if (chunk->oversize) m_stats.oversizeChunks -= 1;
