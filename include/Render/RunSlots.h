@@ -127,6 +127,20 @@ public:
 		return m_entries[run.lease].value;
 	}
 
+	// Calls `test` with the run's value, or null when it has none, under the lock and without taking a reference. For a pass's
+	// skip check, which runs for every pass of a recording and only looks at the value.
+	template<class F>
+	bool Test(const RunRef& run, F&& test) const {
+		std::scoped_lock lock(m_mutex);
+		const T* value = run.lease < m_entries.size() && m_entries[run.lease].run == run ? m_entries[run.lease].value.get() : nullptr;
+		return test(value);
+	}
+
+	// Whether the run has a value.
+	bool Holds(const RunRef& run) const {
+		return Test(run, [](const T* value) { return value != nullptr; });
+	}
+
 	// The run's value, taken out.
 	std::shared_ptr<const T> Take(const RunRef& run) const {
 		std::scoped_lock lock(m_mutex);
