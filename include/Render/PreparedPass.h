@@ -499,6 +499,17 @@ struct DeclaredRecordingScope {
 // undeclared. Their slots read UINT32_MAX.
 struct PipelineBindOptions { std::span<const std::string_view> absentPrefixes{}; };
 
+// Passes that skip a run together. A host asks the group once, and when it answers true, every pass that names it skips that run
+// without being asked (PreparedRhiExecutionBatch::AskSkips). Skips may read only the run, as SkipsAtExecution does. Its true must
+// be exact: each member's own SkipsAtExecution would answer true. False asks each member. A typed pass names its group with a
+// static SkipGroup(const Frame&). Members of a group are best kept next to each other in their batch: a host asks the group once
+// per run of consecutive members.
+class PassSkipGroup {
+public:
+    virtual ~PassSkipGroup() = default;
+    virtual bool Skips(const RunRef& run) const = 0;
+};
+
 class RecordingContext {
 public:
     static RecordingContext FromPersistentBindings(rhi::CommandList commands,
@@ -860,6 +871,8 @@ public:
     // 0 without one). A kept list is submitted again only for a run with the same answers and the same keys. Asked with the skip
     // questions' context, so it may read only Run().
     uint64_t RecordKey(const RecordingContext& context) const { return m_storage ? m_storage->RecordKey(context) : 0; }
+    // The group the pass skips with (PassSkipGroup), or null.
+    std::shared_ptr<const PassSkipGroup> SkipGroup() const { return m_storage ? m_storage->SkipGroup() : nullptr; }
     // A copy of a typed pass's frame data for the kept-recording audit (MakeFrameDataAudit), taken before the pass is recorded.
     // Null for other passes and frame data that cannot be compared.
     std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData() const { return m_storage ? m_storage->AuditFrameData() : nullptr; }
@@ -930,6 +943,7 @@ private:
         virtual bool SkipsAtExecution(const RecordingContext&) const { return false; }
         virtual bool KeyedBySkip() const noexcept { return false; }
         virtual uint64_t RecordKey(const RecordingContext&) const { return 0; }
+        virtual std::shared_ptr<const PassSkipGroup> SkipGroup() const { return nullptr; }
         virtual std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData() const { return nullptr; }
         mutable std::atomic<LifecycleState> state{LifecycleState::Prepared};
         mutable std::shared_ptr<const PreparedDependencySnapshot> dependencies;
@@ -984,6 +998,12 @@ private:
                 { Derived::RecordKeyAtExecution(value, recording) } -> std::convertible_to<uint64_t>;
             }) return data ? static_cast<uint64_t>(Derived::RecordKeyAtExecution(*data, context)) : 0;
             else return 0;
+        }
+        std::shared_ptr<const PassSkipGroup> SkipGroup() const override {
+            if constexpr (requires(const Data& value) {
+                { Derived::SkipGroup(value) } -> std::convertible_to<std::shared_ptr<const PassSkipGroup>>;
+            }) return data ? Derived::SkipGroup(*data) : nullptr;
+            else return nullptr;
         }
         std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData() const override {
             if constexpr (requires(const Data& value) {

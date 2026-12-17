@@ -694,6 +694,13 @@ private:
     };
     bool m_keyedBySkips = false;
     std::vector<uint32_t> m_unkeyedPasses;  // the passes that are not keyed by their skip answer
+    // Consecutive passes that name the same skip group (PassSkipGroup), asked once by AskSkips.
+    struct SkipGroupRun {
+        std::shared_ptr<const PassSkipGroup> group;
+        uint32_t first = 0;
+        uint32_t count = 0;
+    };
+    std::vector<SkipGroupRun> m_skipGroupRuns;
     mutable std::vector<KeptList> m_kept;   // [0] is the recording's own allocation and retention
     mutable uint64_t m_keptClock = 0;
     // RecordAhead's list for the next Gather.
@@ -1490,8 +1497,15 @@ inline PreparedRhiExecutionBatch::PreparedRhiExecutionBatch(uint32_t queueSlot, 
     if (!m_replayable) m_submissionEffects = m_deferred->passes;
     // Only on a stable run, whose latch regions are pinned: a pass keyed by its skips may record a latch region's address.
     m_keyedBySkips = m_inline && m_replayable && m_deferred->run.Stable();
-    for (uint32_t pass = 0; pass < m_deferred->passes.size(); ++pass)
+    for (uint32_t pass = 0; pass < m_deferred->passes.size(); ++pass) {
         if (!m_deferred->passes[pass].KeyedBySkip()) m_unkeyedPasses.push_back(pass);
+        auto group = m_deferred->passes[pass].SkipGroup();
+        if (!group) continue;
+        if (!m_skipGroupRuns.empty() && m_skipGroupRuns.back().group == group && m_skipGroupRuns.back().first + m_skipGroupRuns.back().count == pass)
+            ++m_skipGroupRuns.back().count;
+        else
+            m_skipGroupRuns.push_back({std::move(group), pass, 1});
+    }
 }
 
 inline void PreparedRhiExecutionBatch::AskSkips(std::vector<uint8_t>& a_out) const {
@@ -1499,9 +1513,25 @@ inline void PreparedRhiExecutionBatch::AskSkips(std::vector<uint8_t>& a_out) con
     if (!m_deferred) return;
     const auto context = RecordingContext::ForSkipQuestions(m_deferred->run);
     const bool again = m_deferredRecorded.load(std::memory_order_relaxed);
-    a_out.reserve(m_deferred->passes.size());
-    for (const auto& pass : m_deferred->passes)
-        a_out.push_back(static_cast<uint8_t>(pass.SkippedAhead() || (again ? pass.SkipsAgain(context) : pass.SkipsAtExecution(context))));
+    const auto& passes = m_deferred->passes;
+    a_out.resize(passes.size());
+    const auto ask = [&](uint32_t a_first, uint32_t a_end) {
+        for (uint32_t i = a_first; i < a_end; ++i) {
+            const auto& pass = passes[i];
+            a_out[i] = static_cast<uint8_t>(pass.SkippedAhead() || (again ? pass.SkipsAgain(context) : pass.SkipsAtExecution(context)));
+        }
+    };
+    // A group that skips answers for its members, which are not asked.
+    uint32_t next = 0;
+    for (const auto& run : m_skipGroupRuns) {
+        ask(next, run.first);
+        if (run.group->Skips(m_deferred->run))
+            std::fill_n(a_out.begin() + run.first, run.count, uint8_t{1});
+        else
+            ask(run.first, run.first + run.count);
+        next = run.first + run.count;
+    }
+    ask(next, static_cast<uint32_t>(passes.size()));
 }
 
 inline size_t PreparedRhiExecutionBatch::RecordDeferredCommands(rhi::CommandList a_list, std::span<const uint8_t> a_skips,

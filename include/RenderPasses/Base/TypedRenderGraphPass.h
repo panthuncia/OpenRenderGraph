@@ -65,6 +65,8 @@ struct NoPassBindings {};
 // `static uint64_t RecordKeyAtExecution(const Bindings&, const FrameData&, const PassRecordContext&);` (optional, with
 // kRecordKeyedBySkip): what else Record's commands depend on, as a key, such as a hash of a run's draw list whose values a latch
 // carries. The kept list is reused only while the keys stay the same too. It may read only Run().
+// `static std::shared_ptr<const PassSkipGroup> SkipGroup(const FrameData&);` (optional, with SkipsAtExecution): the group the
+// pass skips with (PassSkipGroup), or null.
 template<class Derived, OwnedPassFrameData FrameData = EmptyPassFrameData, class Bindings = NoPassBindings>
 class TypedRenderGraphPass : public RenderPass {
 public:
@@ -200,6 +202,12 @@ private:
         if constexpr (requires { Derived::kRecordKeyedBySkip; }) return Derived::kRecordKeyedBySkip;
         else return false;
     }
+    // The pass's skip group (see the contract above), or null.
+    static std::shared_ptr<const PassSkipGroup> SkipGroupOf(const FrameData& data) {
+        if constexpr (requires { { Derived::SkipGroup(data) } -> std::convertible_to<std::shared_ptr<const PassSkipGroup>>; })
+            return Derived::SkipGroup(data);
+        else return nullptr;
+    }
     struct DeclaredRecorder {
         static void Record(const DeclaredFrame& frame, PassRecordContext& context) {
             auto scoped = Scoped(context, frame.resources, frame.slots, frame.scope);
@@ -226,6 +234,7 @@ private:
             else return 0;
         }
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
+        static std::shared_ptr<const PassSkipGroup> SkipGroup(const DeclaredFrame& frame) { return SkipGroupOf(frame.data); }
         // The kept-recording audit compares the author's frame data only: the recording's key covers the bindings.
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const DeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
     };
@@ -261,6 +270,7 @@ private:
             else return 0;
         }
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
+        static std::shared_ptr<const PassSkipGroup> SkipGroup(const UndeclaredFrame& frame) { return SkipGroupOf(frame.data); }
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const UndeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
     };
 
