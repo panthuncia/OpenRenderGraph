@@ -553,6 +553,9 @@ void ExternalClient::SubmitReleaseLocked(uint32_t queue, std::span<const rhi::Te
 	auto& from = Slot(queue);
 	auto pair = from.pool->Request();
 	auto list = pair.list.Get();
+#if ORG_ENABLE_MEMCHECK
+	memcheck::Annotate(list, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::EntryBarriers, "ExternalClient release", {}));
+#endif
 	rhi::BarrierBatch barriers{};
 	barriers.textures = {textures.data(), static_cast<uint32_t>(textures.size())};
 	list.Barriers(barriers);
@@ -679,6 +682,21 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 	CommandListPair entry;
 	try {
 		auto bodyList = body.list.Get();
+#if ORG_ENABLE_MEMCHECK
+		// An exclusive access may write all of each resource taken.
+		if (rhi::memcheck::Active()) {
+			std::vector<rhi::memcheck::DeclaredUse> declared;
+			declared.reserve(taken.entries.size());
+			for (const auto& resource : taken.entries) {
+				if (resource.leftOut) continue;
+				rhi::memcheck::DeclaredUse use;
+				use.resource = resource.handle;
+				use.write = true;
+				declared.push_back(use);
+			}
+			memcheck::Annotate(bodyList, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::ExternalClient, "ExternalClient " + m_desc.name, std::move(declared)));
+		}
+#endif
 		{ BT_ZONE_SCOPE("ORG.ExternalClient.Record"); if (record) record(bodyList); }
 		if (bodyList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient command list close failed");
 		body.EndRecording();
@@ -711,6 +729,9 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 
 		entry = slot.pool->Request();
 		auto entryList = entry.list.Get();
+#if ORG_ENABLE_MEMCHECK
+		memcheck::Annotate(entryList, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::EntryBarriers, "ExternalClient exclusive entry", {}));
+#endif
 		// Another API's earlier work on a shared queue comes first: the transitions below are ordered after it.
 		if (m_desc.entryFullBarrier || buffers) {
 			const auto full = rhi::FullMemoryBarrier();

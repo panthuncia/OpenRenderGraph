@@ -19,6 +19,7 @@
 #include "Resources/Resource.h"
 #include "Resources/ResourceStateTracker.h"
 #include "OpenRenderGraph/ThreadIdentity.h"
+#include "Render/Validation/Memcheck.h"
 
 namespace org::runtime {
 
@@ -781,6 +782,7 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 		return false;
 	}
 	auto& list = batch.pair.list.Get();
+	memcheck::Annotate(list, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::Upload, "ORG copy-queue uploads", {}));
 
 	// The relocation lock-out. Each entry holds its resources from its queueing (Enqueue), so no commit starts moving them now.
 	// A commit that started before the entry was queued is waited out here, before any native resource is taken: the switch is

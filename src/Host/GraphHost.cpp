@@ -52,6 +52,7 @@
 #include "../Render/RenderGraph/RenderGraphPersistentState.h"
 #include "Render/RenderGraph/RhiExecution.h"
 #include "Render/Runtime/LateRecordingThread.h"
+#include "Render/Validation/Memcheck.h"
 
 #include <unordered_map>
 
@@ -5711,6 +5712,11 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 			? queueUploadLists[queue].list.Get() : rhi::CommandList{};
 	size_t queueCopies = 0;
 	uploadLists.clear();
+	if (hasUploads && rhi::memcheck::Active()) {
+		const auto uploads = memcheck::AnnotateAccesses(rhi::memcheck::ListKind::Upload, "ORG ticket uploads", {});
+		memcheck::Annotate(commands, uploads);
+		for (const auto& queueList : async.queueLists) if (queueList) memcheck::Annotate(queueList, uploads);
+	}
 	// BasicRHI's command census names the upload lists (diagnostics).
 	if (rhi::census::Enabled()) rhi::census::SetLabel("upload");
 	const bool supported = !hasUploads || graph.Internals().RecordTakenUploads(commit.uploads, commands, keepAlive, recorded,
