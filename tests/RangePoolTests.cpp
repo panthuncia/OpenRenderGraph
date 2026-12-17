@@ -301,7 +301,10 @@ int RunSizes(rhi::Device device) {
         }
     };
     constexpr uint64_t kFour = 1ull << 32;
-    for (const uint64_t bytes : {uint64_t{0}, kFour - 64, kFour - 63, kFour - 1, kFour, kFour + 64, UINT64_MAX, world.pool->Largest() + 1}) CHECK(refused(bytes));
+    for (const uint64_t bytes : {uint64_t{0}, kFour - 64, kFour - 63, kFour - 1, kFour, kFour + 64, UINT64_MAX, world.pool->Largest() + 1}) {
+        if (bytes && bytes <= world.pool->Largest()) continue;  // a device that takes buffers this large
+        CHECK(refused(bytes));
+    }
     items.clear();
     CHECK(world.Until([&] { return world.Empty(); }));
     CHECK(!world.pool->Misses());
