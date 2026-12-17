@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -99,23 +100,27 @@ public:
 		Slot replaced;  // let go after the lock
 		std::scoped_lock lock(m_mutex);
 		Slot moved;
-		if (from.lease < m_entries.size() && m_entries[from.lease].run == from) moved = {to, std::exchange(m_entries[from.lease].value, nullptr)};
+		if (from.lease < m_entries.size() && m_entries[from.lease].run == from) {
+			moved = Exchange(m_entries[from.lease], {from, nullptr});
+			moved.run = to;
+		}
 		if (m_entries.size() <= to.lease) m_entries.resize(static_cast<std::size_t>(to.lease) + 1);
-		replaced = std::exchange(m_entries[to.lease], std::move(moved));
+		replaced = Exchange(m_entries[to.lease], std::move(moved));
 	}
 
 	// Drops whatever value is stored at the run's lease index.
 	void DropRun(const RunRef& run) const override {
 		Slot dropped;  // let go after the lock
 		std::scoped_lock lock(m_mutex);
-		if (run.lease < m_entries.size()) dropped = std::exchange(m_entries[run.lease], Slot{});
+		if (run.lease < m_entries.size()) dropped = Exchange(m_entries[run.lease], Slot{});
 	}
 
 	void Store(const RunRef& run, std::shared_ptr<const T> value) const {
+		Slot replaced;  // let go after the lock
 		{
 			std::scoped_lock lock(m_mutex);
 			if (m_entries.size() <= run.lease) m_entries.resize(static_cast<std::size_t>(run.lease) + 1);
-			m_entries[run.lease] = {run, std::move(value)};
+			replaced = Exchange(m_entries[run.lease], {run, std::move(value)});
 		}
 		RunSlotsRegistry::NoteStored(this, run.lease);
 	}
@@ -131,6 +136,9 @@ public:
 	// skip check, which runs for every pass of a recording and only looks at the value.
 	template<class F>
 	bool Test(const RunRef& run, F&& test) const {
+		// A store for this run happens before the run is recorded, so a count of zero means the run has no value. Most passes of a
+		// fixed-instance stage hold nothing, and this skips their lock.
+		if (m_held.load(std::memory_order_acquire) == 0) return test(static_cast<const T*>(nullptr));
 		std::scoped_lock lock(m_mutex);
 		const T* value = run.lease < m_entries.size() && m_entries[run.lease].run == run ? m_entries[run.lease].value.get() : nullptr;
 		return test(value);
@@ -145,12 +153,14 @@ public:
 	std::shared_ptr<const T> Take(const RunRef& run) const {
 		std::scoped_lock lock(m_mutex);
 		if (run.lease >= m_entries.size() || !(m_entries[run.lease].run == run)) return nullptr;
-		return std::exchange(m_entries[run.lease].value, nullptr);
+		return Exchange(m_entries[run.lease], {run, nullptr}).value;
 	}
 
 	void Clear() const {
+		std::vector<Slot> cleared;  // let go after the lock
 		std::scoped_lock lock(m_mutex);
-		m_entries.clear();
+		cleared.swap(m_entries);
+		m_held.store(0, std::memory_order_release);
 	}
 
 private:
@@ -158,8 +168,17 @@ private:
 		RunRef run{};
 		std::shared_ptr<const T> value;
 	};
+	// Replaces a slot under the lock and keeps m_held in step.
+	Slot Exchange(Slot& slot, Slot next) const {
+		const int delta = (next.value ? 1 : 0) - (slot.value ? 1 : 0);
+		if (delta > 0) m_held.fetch_add(1, std::memory_order_release);
+		else if (delta < 0) m_held.fetch_sub(1, std::memory_order_release);
+		return std::exchange(slot, std::move(next));
+	}
+
 	mutable std::mutex m_mutex;
 	mutable std::vector<Slot> m_entries;  // by lease index
+	mutable std::atomic<uint32_t> m_held{0};  // slots with a value, stale generations included
 };
 
 } // namespace org
