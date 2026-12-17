@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 std::uint32_t Word(const org::RunGate& gate, const org::RunRef& run, std::uint32_t entry, std::uint32_t word) {
@@ -61,6 +62,24 @@ int TestRunGates() {
 	CHECK(!gate->IsOpen(run, 0) && Word(*gate, run, 0, 0) == 0 && Word(*gate, run, 0, 1) == 0);
 	gate->Close(other);
 	CHECK(!gate->IsOpen(other, 0));
+
+	// A gate that dies while a lease lists it is skipped by the walks, even when a new gate takes its registry slot.
+	{
+		auto dying = org::RunGate::Create("test.gate.dying", 1);
+		dying->OpenDispatch(run, 0, 1);
+		std::thread([&] { dying.reset(); }).join();
+		auto replacement = org::RunGate::Create("test.gate.replacement", 1);
+		org::RunGate::CopyOpenAll(run, other);
+		CHECK(!replacement->IsOpen(other, 0));
+		replacement->OpenDispatch(run, 0, 1);
+		org::RunGate::CopyOpenAll(run, other);
+		CHECK(replacement->IsOpen(other, 0));
+		org::RunGate::ClearOpenAll(run);
+		org::RunGate::ClearOpenAll(other);
+		CHECK(!replacement->IsOpen(run, 0) && !replacement->IsOpen(other, 0));
+		replacement->Close(run);
+		replacement->Close(other);
+	}
 
 	// First-run work opens its entry until a run that opened it executes.
 	org::FirstRun first;
