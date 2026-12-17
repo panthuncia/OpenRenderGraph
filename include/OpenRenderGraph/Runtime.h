@@ -11,6 +11,7 @@
 #include <source_location>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <rhi.h>
@@ -127,13 +128,28 @@ public:
 	// scopes open at it to close before it takes its frontier (Gate). Any thread.
 	class AssignmentScope {
 	public:
+		// Closed: holds no assignment open.
+		AssignmentScope() noexcept = default;
 		explicit AssignmentScope(Runtime& runtime) : m_runtime(&runtime), m_id(runtime.OpenAssignment()) {}
-		~AssignmentScope() { m_runtime->CloseAssignment(m_id); }
+		~AssignmentScope() { Close(); }
 		AssignmentScope(const AssignmentScope&) = delete;
 		AssignmentScope& operator=(const AssignmentScope&) = delete;
+		AssignmentScope(AssignmentScope&& other) noexcept : m_runtime(std::exchange(other.m_runtime, nullptr)), m_id(other.m_id) {}
+		AssignmentScope& operator=(AssignmentScope&& other) noexcept {
+			if (this != &other) {
+				Close();
+				m_runtime = std::exchange(other.m_runtime, nullptr);
+				m_id = other.m_id;
+			}
+			return *this;
+		}
+		// Closes the assignment now, if it holds one open.
+		void Close() noexcept {
+			if (auto* runtime = std::exchange(m_runtime, nullptr)) runtime->CloseAssignment(m_id);
+		}
 	private:
-		Runtime* m_runtime;
-		uint64_t m_id;
+		Runtime* m_runtime = nullptr;
+		uint64_t m_id = 0;
 	};
 
 	// The assignment gate the runtime's deferred releases use: a release notes Mark() and takes its frontier once every

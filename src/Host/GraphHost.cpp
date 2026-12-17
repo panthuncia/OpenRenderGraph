@@ -490,7 +490,7 @@ struct GraphHost::Impl::TicketCommit {
 	// Open from the commit until FinishTicket publishes the ticket's queue values. Meanwhile the frontier misses the ticket's work,
 	// so deferred deletions, descriptor releases and freed pinned regions made on the render thread wait for a settled frontier
 	// (Runtime::AssignmentScope).
-	std::unique_ptr<Runtime::AssignmentScope> assigned;
+	Runtime::AssignmentScope assigned;
 	// An external ticket's: the execution FinishTicket adds its segments to, handed out at the commit (TakeExternalExecution).
 	std::shared_ptr<ExternalEpochExecution> execution;
 	std::shared_ptr<void> context;  // SetSubmissionContext's, as it was at the commit
@@ -5531,7 +5531,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	commit.frameWait = m_frameWaitValue;
 	// What the commit queued goes with this ticket, wherever it is finished.
 	commit.uploads = graph.Internals().TakePendingUploads(m_device, slot);
-	commit.assigned = std::make_unique<Runtime::AssignmentScope>(*m_desc.runtime);
+	commit.assigned = Runtime::AssignmentScope(*m_desc.runtime);
 	if (commit.external) {
 		// The execution the caller takes now. FinishTicket adds this ticket's segments to it.
 		if (!m_externalExecution) {
@@ -5759,7 +5759,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	publishQueueValues.Publish();
 	assigning.reset();
 	// Published: the frontier covers this ticket's work from here on.
-	commit.assigned.reset();
+	commit.assigned.Close();
 	sequencer.unlock();
 	lap(timings.submitUs);
 	// The handoff and release lists the submission recorded: kept until the run completes, with the uploads' staging.
