@@ -137,7 +137,9 @@ GpuBufferBacking::GpuBufferBacking(
             m_memoryGroup = group;
         }
         if (!rhi::IsOk(result)) {
-            throw std::runtime_error("Failed to create committed buffer resource backing");
+            throw std::runtime_error(std::string("Failed to create committed buffer resource backing '") + (name ? name : "") + "' (" +
+                std::to_string(bufferSize) + " bytes, heap " + std::to_string(static_cast<int>(accessType)) +
+                (unorderedAccess ? ", unordered access" : "") + "): " + rhi::ResultName(result));
         }
     }
 
