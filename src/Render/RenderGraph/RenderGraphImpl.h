@@ -357,7 +357,14 @@ struct RenderGraph::Impl {
 	// resources from the ticket's own backings (its publication's and its frame rebindings: no ledger), keeps both for
 	// SubmitPersistentTicket, and records each inline batch's list (PreparedRhiExecutionBatch::RecordAhead). So the submitting
 	// thread admits, records the handoff barriers and submits, and records no pass. Not for an external epoch's ticket.
+	// ResolvePersistentTicketLate, then RecordResolvedLate on this thread.
 	void RecordPersistentTicketLate(PersistentTicket& ticket);
+	// RecordPersistentTicketLate's first half, on the thread that committed the ticket: the answers and untouched resources, and
+	// for each inline batch the kept list it takes or the list it records into (PreparedRhiExecutionBatch::ResolveAhead).
+	// Appends the batches that are to be recorded, in graph order, to a_toRecord. They are pending until recorded.
+	void ResolvePersistentTicketLate(PersistentTicket& ticket, std::vector<const compiler::PreparedRhiExecutionBatch*>& a_toRecord);
+	// RecordPersistentTicketLate's second half: records resolved batches, in order (PreparedRhiExecutionBatch::RecordResolved).
+	static void RecordResolvedLate(std::span<const compiler::PreparedRhiExecutionBatch* const> a_batches) noexcept;
 	bool SubmitPersistentTicket(PersistentTicket& ticket, std::span<uint64_t> nextQueueValues, PersistentTicketSubmission& out,
 		std::pair<uint32_t, uint64_t> uploadsDone = {UINT32_MAX, 0}, uint64_t frameWait = 0, bool streamUploads = false,
 		SubmitCarry* carry = nullptr, bool carryOut = false, TicketUploads* uploads = nullptr);

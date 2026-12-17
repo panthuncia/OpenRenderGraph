@@ -535,18 +535,36 @@ void ResetInner(std::vector<std::vector<T>>& outer, size_t count) {
 }
 }
 
+namespace {
+// Marks this thread as recording late batches for as long as it lives (FlushRecordingSubmitCarry's check).
+struct RecordingLate {
+	bool previous = std::exchange(t_recordingLate, true);
+	~RecordingLate() { t_recordingLate = previous; }
+};
+}
+
 void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
+	std::vector<const compiler::PreparedRhiExecutionBatch*> toRecord;
+	ResolvePersistentTicketLate(ticket, toRecord);
+	RecordResolvedLate(toRecord);
+}
+
+void RenderGraph::Impl::RecordResolvedLate(std::span<const compiler::PreparedRhiExecutionBatch* const> a_batches) noexcept {
+	if (a_batches.empty()) return;
+	BT_ZONE_SCOPE("ORG.Persistent.RecordTicketLate");
+	RecordingLate recordingLate;
+	for (const auto* packet : a_batches) packet->RecordResolved();
+}
+
+void RenderGraph::Impl::ResolvePersistentTicketLate(PersistentTicket& ticket, std::vector<const compiler::PreparedRhiExecutionBatch*>& a_toRecord) {
 	if (ticket.external) return;
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
 		if (!segment.recording || !segment.admission.publication) continue;
 		const auto& packets = segment.recording->packets;
 		if (!std::ranges::any_of(packets, [](const auto& packet) { const auto* rhi = RhiOf(packet); return rhi && rhi->Inline(); })) continue;
-		BT_ZONE_SCOPE("ORG.Persistent.RecordTicketLate");
-		struct Recording {
-			Recording() { t_recordingLate = true; }
-			~Recording() { t_recordingLate = false; }
-		} recordingLate;
+		BT_ZONE_SCOPE("ORG.Persistent.ResolveTicketLate");
+		RecordingLate recordingLate;
 		const auto& publication = *segment.admission.publication;
 		const auto& graph = *publication.executable->graph;
 		const auto batchCount = static_cast<uint32_t>(graph.batches.size());
@@ -623,7 +641,7 @@ void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
 		// A failed recording leaves the batch for its submission to abandon (Gather).
 		for (uint32_t batch = 0; batch < batchCount && batch < packets.size(); ++batch)
 			if (const auto* packet = RhiOf(packets[batch]); packet && packet->Inline())
-				(void)packet->RecordAhead(late.skips[batch], late.untouched.Empty() ? nullptr : &late.untouched);
+				if (packet->ResolveAhead(late.skips[batch], late.untouched.Empty() ? nullptr : &late.untouched)) a_toRecord.push_back(packet);
 	}
 }
 
