@@ -734,6 +734,8 @@ private:
 // Runs frames until the host proposes a layout, then builds every epoch it changes for it and attaches them together. `versions`
 // makes and adopts the versions the layout places, just before. placeAtBuild: the graphs place their transients at their build
 // (GraphHost::PlaceEpochGraphs).
+// The epochs the last AdoptProposal built for its layout, for a failure's report.
+std::vector<uint32_t> g_lastProposalEpochs;
 std::shared_ptr<const org::FramePlacementVersion> AdoptProposal(org::GraphHost& host, const std::function<bool()>& frame,
 	const std::function<void(const org::FramePlacementVersion&)>& versions = {}, bool placeAtBuild = false) {
 	for (int wait = 0; wait < 400; ++wait) {
@@ -744,6 +746,7 @@ std::shared_ptr<const org::FramePlacementVersion> AdoptProposal(org::GraphHost& 
 			continue;
 		}
 		const auto epochs = host.BuildForPlacement(proposed, "test: a proposal");
+		g_lastProposalEpochs = epochs;
 		if (versions) versions(*proposed);
 		std::vector<std::unique_ptr<org::EpochGraph>> graphs;
 		std::vector<org::EpochGraph*> placing;
@@ -2763,6 +2766,16 @@ static int Run(int argc, char** argv) {
 					const auto next = AdoptProposal(host, settledFrame, {}, true);
 					REQUIRE(next, "set of every epoch: a layout for it");
 					if (const int failed = frames(4, "set of every epoch: after its layout")) return failed;
+					if (host.FramePlacementInUse(0).placed != 1 || host.FramePlacementInUse(1).placed != 1) {
+						for (const uint32_t epoch : {0u, 1u}) {
+							const auto use = host.FramePlacementInUse(epoch);
+							std::printf("set of every epoch (%llu MB): epoch %u planned=%d version=%llu placed=%llu; the layout is %llu\n",
+								static_cast<unsigned long long>(size), epoch, use.planned ? 1 : 0, static_cast<unsigned long long>(use.version),
+								static_cast<unsigned long long>(use.placed), static_cast<unsigned long long>(next->Id()));
+						}
+						std::printf("set of every epoch: the layout's builds were for %zu epoch(s)\n", g_lastProposalEpochs.size());
+						host.LogFramePlacement(true);
+					}
 					REQUIRE(host.FramePlacementInUse(0).placed == 1 && host.FramePlacementInUse(1).placed == 1, "set of every epoch: placed from its layout");
 				}
 				keptPhase("5. sets of every epoch");

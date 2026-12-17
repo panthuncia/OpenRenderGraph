@@ -576,34 +576,62 @@ namespace {
 // planner counts them as ORG transients, not as materialized by someone else: a later build of the same epoch (a staged graph) places
 // them again rather than keep the placement of the graph it replaces, whose pools go with it.
 std::mutex g_aliasPlacedMutex;
-// By resource: the epoch whose graph placed it last (RenderGraph pass epoch filter).
-std::unordered_map<const void*, uint32_t> g_aliasPlaced;
+// By resource: the epoch whose graph placed it last (RenderGraph pass epoch filter), and the resource itself.
+// The map is keyed by address. A resource can be destroyed while it is still recorded here, for example a transient replaced
+// by a larger one on a resize. A new resource made at the same address must not inherit that record: it would count as placed
+// by another epoch's graph, and so as shared by two epochs, and it would get memory of its own instead of its frame placement.
+// So each record keeps a weak owner, and a record whose owner is gone, or is another object, counts as absent.
+struct AliasPlacedRecord {
+	uint32_t epoch = UINT32_MAX;
+	std::weak_ptr<const void> owner;
+	bool unowned = false;  // the resource had no shared owner when it was recorded, so liveness cannot be checked
+};
+std::unordered_map<const void*, AliasPlacedRecord> g_aliasPlaced;
+
+// Under g_aliasPlacedMutex. The record of this live resource, or null. A stale record is dropped.
+const AliasPlacedRecord* FindAliasPlacedLocked(const void* resource) {
+	const auto found = g_aliasPlaced.find(resource);
+	if (found == g_aliasPlaced.end()) return nullptr;
+	if (!found->second.unowned && found->second.owner.lock().get() != resource) {
+		g_aliasPlaced.erase(found);
+		return nullptr;
+	}
+	return &found->second;
+}
 
 bool AliasPlacedAnywhere(const void* resource) {
 	std::lock_guard lock(g_aliasPlacedMutex);
-	return g_aliasPlaced.contains(resource);
+	return FindAliasPlacedLocked(resource) != nullptr;
 }
 
 // Whether a graph of another epoch placed it: then it is that graph's too, and a plan of this epoch must not move it.
 bool AliasPlacedByOtherEpoch(const void* resource, uint32_t epoch) {
 	std::lock_guard lock(g_aliasPlacedMutex);
-	const auto found = g_aliasPlaced.find(resource);
-	return found != g_aliasPlaced.end() && found->second != epoch;
+	const auto* found = FindAliasPlacedLocked(resource);
+	return found && found->epoch != epoch;
 }
 
 // The epoch whose graph placed it last, if one did.
 std::optional<uint32_t> AliasPlacedEpoch(const void* resource) {
 	std::lock_guard lock(g_aliasPlacedMutex);
-	const auto found = g_aliasPlaced.find(resource);
-	if (found == g_aliasPlaced.end()) return std::nullopt;
-	return found->second;
+	const auto* found = FindAliasPlacedLocked(resource);
+	if (!found) return std::nullopt;
+	return found->epoch;
 }
 
-// Placed: recorded, with the epoch that placed it. Not placed: forgotten; returns whether it was recorded.
-bool NoteAliasPlaced(const void* resource, bool placed, uint32_t epoch = UINT32_MAX) {
+// Placed: recorded, with the epoch that placed it. Not placed: forgotten. Returns whether a live record was added (placed) or
+// removed (not placed).
+bool NoteAliasPlaced(const Resource* resource, bool placed, uint32_t epoch = UINT32_MAX) {
 	std::lock_guard lock(g_aliasPlacedMutex);
-	if (placed) return g_aliasPlaced.insert_or_assign(resource, epoch).second;
-	return g_aliasPlaced.erase(resource) != 0;
+	const bool had = FindAliasPlacedLocked(resource) != nullptr;
+	if (!placed) {
+		g_aliasPlaced.erase(resource);
+		return had;
+	}
+	AliasPlacedRecord record{epoch, resource->weak_from_this(), false};
+	record.unowned = record.owner.expired();
+	g_aliasPlaced.insert_or_assign(resource, std::move(record));
+	return !had;
 }
 
 // Transients that graphs of more than one epoch placed. Each graph packs only its own uses, so two graphs that place one such

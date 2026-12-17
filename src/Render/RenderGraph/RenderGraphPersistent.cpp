@@ -120,8 +120,13 @@ bool BindEntryOnly(State& state, persistent::GraphEditTransaction& edit, uint32_
 	}
 	if (apply) {
 		BT_ZONE_SCOPE("ORG.Persistent.BindEntry.Edit");
-		if (entry.isBound) edit.ReplaceBinding(entry.slot, std::move(*binding));
-		else edit.BindReserved(entry.slot, std::move(*binding));
+		try {
+			if (entry.isBound) edit.ReplaceBinding(entry.slot, std::move(*binding));
+			else edit.BindReserved(entry.slot, std::move(*binding));
+		} catch (const std::invalid_argument& error) {
+			// The transaction names slots by index only. Name the resource too, so a failed build says what it bound.
+			throw std::invalid_argument(std::string(error.what()) + " [binding '" + entry.resource->GetName() + "']");
+		}
 	}
 	entry.isBound = true;
 	if (!keepLiveKey) entry.bound = RotationKeyOf(entry);
