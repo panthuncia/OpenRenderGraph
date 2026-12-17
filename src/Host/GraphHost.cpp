@@ -3699,13 +3699,23 @@ void GraphHost::SetEpochCopy(uint32_t epoch, uint32_t copy) {
 		}
 	}
 	if (!ticket) return;
+	BT_ZONE_SCOPE("ORG.Host.EarlyRepin");
 	++m_impl->m_asyncStats.copyRepins;
 	Impl::Async::Message discard;
 	discard.kind = Impl::Async::Message::Kind::Discard;
 	discard.epochIndex = index;
 	discard.ticket = std::move(ticket);
-	// No wake of its own: the host's thread takes it at its next GPU wake-up, well before a frame's commit.
+	// No wake of its own: the host's thread takes it at its next GPU wake-up, or at HurryEpoch once the caller knows the epoch runs.
 	if (!async.Post(discard, true)) async.ThrowIfFailed();
+}
+
+void GraphHost::HurryEpoch(uint32_t epoch) {
+	if (!m_impl->m_async) return;
+	auto& async = *m_impl->m_async;
+	const auto index = async.IndexOf(epoch);
+	if (async.queues[index].count.load(std::memory_order_acquire) != 0) return;
+	BT_ZONE_SCOPE("ORG.Host.HurryEpoch");
+	(void)async.completionWake->Notify();
 }
 
 RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {

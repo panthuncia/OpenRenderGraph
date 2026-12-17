@@ -548,6 +548,12 @@ public:
 	 */
 	void SetEpochCopy(uint32_t epoch, uint32_t copy);
 	/**
+	 * @brief Submitting thread, for an async epoch it is about to submit: wakes the host's thread when the epoch has no ticket ready,
+	 * so the ticket is prepared now and not at the thread's next GPU wake-up. A caller whose epoch does not run every frame calls it
+	 * once it knows the epoch runs this frame (its first input), ahead of SubmitEpoch. Costs a wake only while no ticket is ready.
+	 */
+	void HurryEpoch(uint32_t epoch);
+	/**
 	 * @brief Any thread, after SetAsyncEpochs listed the epoch as revision-driven: the run of its published copy `copy`
 	 * (RunRef::Copy of the copy's lease). Every submission of that copy names this run, so what a host writes for it
 	 * (LatchBlock::Write, run gates) is what the copy's recording reads at its next submission. Before each submission's
