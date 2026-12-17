@@ -209,10 +209,6 @@ public:
 	LatchBlock(DedicatedTag, std::string name, uint32_t bytes);
 
 private:
-	struct RunEntry {
-		uint32_t generation = 0;
-		Region region;
-	};
 	using Owners = std::vector<std::shared_ptr<const void>>;
 	static constexpr uint32_t kStableChunk = 64;
 	// What a write or a walk reads of a stable run's region. 32 bytes, so two share a cache line and a chunk's hot parts are packed
@@ -273,7 +269,21 @@ private:
 	uint32_t m_slotGeneration = 0;
 	// Taken to make a region and its chunk, which a writer and a recorder on another thread may do at once. Writes take no lock.
 	mutable std::mutex m_mutex;
-	mutable std::vector<RunEntry> m_runs;       // by lease index: the leased run that last asked
+	// A leased run's region at a lease index. `state` holds the run's generation and a phase: empty, being made, or ready. A thread
+	// that finds it ready for its run reads the region without a lock. Otherwise it claims the entry with a compare-and-swap, makes
+	// the region and marks it ready. Threads that ask for the same run meanwhile wait for that. Late recording workers locate
+	// regions this way while the render thread writes other runs.
+	struct RunEntry {
+		std::atomic<uint64_t> state{0};
+		Region region;  // the run's while `state` says ready for its generation
+	};
+	using RunChunk = std::array<RunEntry, kStableChunk>;
+	// By lease index, the leased run that last asked. Chunks are made on first use and never move.
+	mutable std::array<std::atomic<RunChunk*>, kMaxStableLeases / kStableChunk> m_runChunks{};
+	// The entry of lease index `lease`, its chunk made if needed. Any thread, no lock.
+	RunEntry& RunSlot(uint32_t lease) const;
+	// At's slow path for a leased run: waits for, or makes, the run's region. `state` is the entry's state as At read it.
+	Region MakeRun(RunEntry& entry, const RunRef& run, uint64_t state) const;
 	// Stable entries by lease index, pinned for the block's life.
 	mutable std::array<std::atomic<StableChunk*>, kMaxStableLeases / kStableChunk> m_stableChunks{};
 	// The stable run's entry at lease index `lease` if its region was made, else empty. Any thread, no lock.

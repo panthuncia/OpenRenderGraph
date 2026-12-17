@@ -7,6 +7,7 @@
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -49,6 +50,13 @@ std::array<std::atomic<bool>, LatchBlock::kMaxStableLeases>& HostOnly() {
 }
 bool IsHostOnly(uint32_t lease) {
 	return lease < LatchBlock::kMaxStableLeases && HostOnly()[lease].load(std::memory_order_relaxed);
+}
+// A leased run entry's state: the run's generation above a two-bit phase.
+constexpr uint64_t kRunMaking = 1;
+constexpr uint64_t kRunReady = 2;
+constexpr uint64_t kRunPhaseMask = 3;
+constexpr uint64_t RunState(uint32_t generation, uint64_t phase) {
+	return (uint64_t{generation} << 2) | phase;
 }
 // The next value of a stamp. 0 is skipped: an entry starts with 0, which means it was never stamped.
 uint32_t NextStamp(uint32_t& stamp) {
@@ -524,6 +532,7 @@ LatchBlock::~LatchBlock() {
 	if (m_buffer && m_mapped) m_buffer->GetAPIResource().Unmap(0, m_stride);
 	// A leased run's region belongs to its lease, which frees it when the run retires. The pinned ones are the block's: they
 	// are reused once the GPU is past what was submitted so far, and the owners their values name go then too.
+	for (auto& slot : m_runChunks) delete slot.exchange(nullptr);
 	for (auto& slot : m_stableChunks) {
 		std::unique_ptr<StableChunk> chunk(slot.exchange(nullptr));
 		if (!chunk) continue;
@@ -600,14 +609,54 @@ LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 			spdlog::error("[ORG] latch block '{}': run {}/{} asked for its region after its lease retired; that memory may hold another run's values (logged 32 times)",
 				m_name, run.lease, run.generation);
 	}
-	std::scoped_lock lock(m_mutex);
-	if (m_runs.size() <= run.lease) m_runs.resize(size_t{run.lease} + 1);
-	auto& entry = m_runs[run.lease];
-	if (entry.generation != run.generation || !entry.region) {
-		entry.region = m_arena->Allocate(run, m_stride);
-		entry.generation = run.generation;
+	auto& entry = RunSlot(run.lease);
+	const uint64_t state = entry.state.load(std::memory_order_acquire);
+	if (state == RunState(run.generation, kRunReady)) return entry.region;
+	return MakeRun(entry, run, state);
+}
+
+LatchBlock::RunEntry& LatchBlock::RunSlot(uint32_t lease) const {
+	if (lease >= kMaxStableLeases)
+		throw std::out_of_range("Latch block '" + m_name + "': run lease " + std::to_string(lease) + " is past the runtime's slots");
+	auto& slot = m_runChunks[lease / kStableChunk];
+	auto* chunk = slot.load(std::memory_order_acquire);
+	if (!chunk) {
+		// Two threads may make the chunk at once. The one that loses deletes its own.
+		auto made = std::make_unique<RunChunk>();
+		if (slot.compare_exchange_strong(chunk, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) chunk = made.release();
 	}
-	return entry.region;
+	return (*chunk)[lease % kStableChunk];
+}
+
+LatchBlock::Region LatchBlock::MakeRun(RunEntry& entry, const RunRef& run, uint64_t state) const {
+	const uint64_t ready = RunState(run.generation, kRunReady);
+	const uint64_t making = RunState(run.generation, kRunMaking);
+	for (;;) {
+		if (state == ready) return entry.region;
+		if ((state & kRunPhaseMask) == kRunMaking) {
+			// Another thread is making a region here. It takes one arena allocation.
+			std::this_thread::yield();
+			state = entry.state.load(std::memory_order_acquire);
+			continue;
+		}
+		// Empty, or ready for an earlier run of the index: that run's lease retired, and its region went with it.
+		if (entry.state.compare_exchange_weak(state, making, std::memory_order_acq_rel, std::memory_order_acquire)) break;
+	}
+	// Claimed. `state` still holds what the entry was, which it goes back to if no region is made.
+	Region region;
+	try {
+		region = m_arena->Allocate(run, m_stride);
+	} catch (...) {
+		entry.state.store(state, std::memory_order_release);
+		throw;
+	}
+	if (!region) {
+		entry.state.store(state, std::memory_order_release);
+		return region;
+	}
+	entry.region = region;
+	entry.state.store(ready, std::memory_order_release);
+	return region;
 }
 
 std::span<std::byte> LatchBlock::Bytes(const RunRef& run, uint32_t offset, uint32_t size) const {
