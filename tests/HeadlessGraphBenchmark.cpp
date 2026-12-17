@@ -52,9 +52,12 @@ int RunHolds(uint32_t frames, uint32_t runs) {
 // however many backings came and went. keep: nothing names the backings that went, for comparison.
 int RunShortLived(uint32_t frames, uint32_t perFrame, bool keep) {
     constexpr uint32_t kSteady = 650, kPasses = 176, kUploadsAlive = 3;
+    // Before everything that holds a binding: the owners of the bindings write to them when they go.
+    // A freed index is the next one given out, with a new generation.
+    std::vector<uint32_t> freed, generations(kSteady, 1);
+    org::GoneBackings gone;
     CompileWorkspace workspace;
     std::atomic_bool cancelled{false};
-    org::GoneBackings gone;
     auto sequencer = std::make_shared<ResourceSequencer>();
     if (!keep) sequencer->gone = &gone;
     GraphProgram program, empty;
@@ -80,8 +83,6 @@ int RunShortLived(uint32_t frames, uint32_t perFrame, bool keep) {
     SynchronousAdmission graphs(4, {}, sequencer), uploads(8, {}, sequencer);
     const std::vector<CompileQueue> uploadQueues{{}};
     const CompileResourceState copied{static_cast<uint64_t>(rhi::ResourceAccessType::CopyDest),0,static_cast<uint64_t>(rhi::ResourceSyncState::Copy),true};
-    // A freed index is the next one given out, with a new generation.
-    std::vector<uint32_t> freed, generations(kSteady, 1);
     std::deque<std::shared_ptr<const SelectedPublication>> alive;
     std::vector<ExecutionTimelinePoint> queues(steady->executable->graph->structure->queues.size());
     for (uint32_t i = 0; i < queues.size(); ++i) queues[i] = {i + 1,0};

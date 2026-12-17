@@ -358,6 +358,29 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphSubmitHoldTests tests/SubmitHoldTests.cpp)
     target_compile_features(OpenRenderGraphSubmitHoldTests PRIVATE cxx_std_23)
     add_test(NAME OpenRenderGraphSubmitHoldTests COMMAND OpenRenderGraphSubmitHoldTests)
+    # The PIX runtime beside the tests that need it, copied by one target: the tests share a directory, and several copying the
+    # file after their links, at once, fail.
+    function(_org_copy_pix_runtime target)
+        set(_dll "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll")
+        if(NOT EXISTS "${_dll}")
+            return()
+        endif()
+        if(NOT TARGET OpenRenderGraphPixRuntime)
+            set(_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+            if(NOT _dir)
+                set(_dir "${CMAKE_CURRENT_BINARY_DIR}")
+            endif()
+            get_property(_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+            if(_multi)
+                string(APPEND _dir "/$<CONFIG>")
+            endif()
+            add_custom_target(OpenRenderGraphPixRuntime
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_dir}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "${_dir}"
+                VERBATIM)
+        endif()
+        add_dependencies(${target} OpenRenderGraphPixRuntime)
+    endfunction()
     # Epoch recording outcome rules and the recording cache (no device).
     add_executable(OpenRenderGraphEpochRecordingsTests tests/EpochRecordingsTests.cpp)
     target_compile_features(OpenRenderGraphEpochRecordingsTests PRIVATE cxx_std_23)
@@ -371,10 +394,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
             HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
         target_link_libraries(OpenRenderGraphEpochRecordingsTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
-        add_custom_command(TARGET OpenRenderGraphEpochRecordingsTests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
-                "$<TARGET_FILE_DIR:OpenRenderGraphEpochRecordingsTests>")
+        _org_copy_pix_runtime(OpenRenderGraphEpochRecordingsTests)
     endif()
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
     # A test that pulls the D3D12 backend in: the Streamline API and the PIX runtime it calls, as the recording tests get them.
@@ -386,10 +406,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
                 HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
             target_link_libraries(${target} PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
-                    "$<TARGET_FILE_DIR:${target}>")
+            _org_copy_pix_runtime(${target})
         endif()
     endfunction()
     # What a block report says would be released (no device).
@@ -506,10 +523,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
             HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
         target_link_libraries(OpenRenderGraphRecordingTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
-        add_custom_command(TARGET OpenRenderGraphRecordingTests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
-                "$<TARGET_FILE_DIR:OpenRenderGraphRecordingTests>")
+        _org_copy_pix_runtime(OpenRenderGraphRecordingTests)
     endif()
     add_test(NAME OpenRenderGraphRecordingTests COMMAND OpenRenderGraphRecordingTests)
     # Offscreen suites that create D3D12 (WARP) devices exist only when the D3D12 backend is built.
@@ -612,8 +626,8 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     if(WIN32)
         # Keep the offscreen suite runnable from its build directory without a
         # deployed renderer or MO2 runtime directory on PATH.
+        _org_copy_pix_runtime(OpenRenderGraphExternalResourceTests)
         foreach(runtime_dll
-            "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
             "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/dxcompiler.dll"
             "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/dxil.dll"
             "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/hlsl.dll")
@@ -715,12 +729,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
                     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
                 target_link_libraries(OpenRenderGraphPersistentVulkanHostTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
-                if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll")
-                    add_custom_command(TARGET OpenRenderGraphPersistentVulkanHostTests POST_BUILD
-                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                            "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
-                            "$<TARGET_FILE_DIR:OpenRenderGraphPersistentVulkanHostTests>")
-                endif()
+                _org_copy_pix_runtime(OpenRenderGraphPersistentVulkanHostTests)
             endif()
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests COMMAND OpenRenderGraphPersistentVulkanHostTests)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Async COMMAND OpenRenderGraphPersistentVulkanHostTests async)
