@@ -359,6 +359,8 @@ public:
     void SetShuffleSeed(uint64_t seed);
     // GraphCompileStructure::orderByLevel and transients (one per slot; the slots past the end have none).
     void SetOrderByLevel(bool enabled);
+    // GraphCompileStructure::onePassPerBatch.
+    void SetOnePassPerBatch(bool enabled);
     void SetTransients(std::vector<compiler::CompileTransient> transients);
     void ReplaceBinding(ResourceSlotId slot, BindingVersion binding);
     ResourceSlotId AddSnapshot(std::shared_ptr<const ResourceBindingSnapshot> snapshot,

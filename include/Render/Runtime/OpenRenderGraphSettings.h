@@ -49,6 +49,9 @@ struct OpenRenderGraphSettings {
     // The order of passes that nothing orders. Either way passes that conflict on a resource keep their authored order. Read when a
     // graph is built.
     PassOrder passOrder = PassOrder::Authored;
+    // Every pass in a command list of its own, in the same order. Memory write validation (rhi_memcheck.h) needs it to check
+    // between passes. It costs a submission per pass. Read when a graph is built.
+    bool onePassPerBatch = false;
     bool renderGraphCompileDumpEnabled = false;
     bool renderGraphVramDumpEnabled = false;
     bool renderGraphBatchTraceEnabled = false;

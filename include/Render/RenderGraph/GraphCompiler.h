@@ -133,6 +133,9 @@ struct GraphCompileStructure {
     // for. The barriers of a level are made once, so the GPU runs what nothing orders at the same time
     // (OpenRenderGraphSettings::passOrder).
     bool orderByLevel = false;
+    // Every pass gets a batch, and so a command list, of its own. The order does not change (OpenRenderGraphSettings::
+    // onePassPerBatch).
+    bool onePassPerBatch = false;
     // The memory each resource takes from the first pass that uses it to the last. One per ID, or empty when nothing is transient.
     // The order by level runs a pass early only where its resources fit: it may take a twentieth more memory than the authored order.
     // That much is in the noise of how transients are packed, and more would have to be paid for by the work it lets overlap.

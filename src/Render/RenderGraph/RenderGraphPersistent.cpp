@@ -1007,6 +1007,7 @@ void RenderGraph::Impl::BootstrapPersistentGraph() {
 		edit.SetQueues(RegistryQueues(m_queueRegistry, m_runtime->Backend()));
 		edit.SetShuffleSeed(org::runtime::GetOpenRenderGraphSettings().passShuffleSeed);
 		edit.SetOrderByLevel(org::runtime::GetOpenRenderGraphSettings().passOrder == org::runtime::PassOrder::ByLevel);
+		edit.SetOnePassPerBatch(org::runtime::GetOpenRenderGraphSettings().onePassPerBatch);
 		edit.SetEpochOrder(m_persistentEpochOrder);
 		for (uint32_t mainIndex = 0; mainIndex < state.mainPasses.size(); ++mainIndex) {
 			auto& main = state.mainPasses[mainIndex];

@@ -1277,7 +1277,7 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
             for (size_t q = 0; q < passWaits.size(); ++q)
                 if (passWaits[q] != UINT32_MAX && (openWaits[q] == UINT32_MAX || passWaits[q] > openWaits[q])) newWait = true;
             // A batch is recorded either ahead or at execution (recordAtExecution), so the two kinds never share one.
-            const bool extendPrevious = !pass.forceBatchIsolation && !result->batches.empty()
+            const bool extendPrevious = !structure.onePassPerBatch && !pass.forceBatchIsolation && !result->batches.empty()
                 && result->batches.back().queue == queue
                 && !structure.passes[result->batches.back().passes.back()].forceBatchIsolation
                 && structure.passes[result->batches.back().passes.back()].recordAtExecution == pass.recordAtExecution
@@ -1505,6 +1505,7 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     mixEdges(s.placementEdges);
     mix(s.shuffleSeed);
     mix(s.orderByLevel);
+    mix(s.onePassPerBatch);
     mix(s.transients.size());
     for (const auto& transient : s.transients) { mix(transient.bytes); mix(transient.heap); }
     mix(s.queues.size());
@@ -1516,6 +1517,7 @@ bool SameCacheStructure(const GraphCompileStructure& a, const GraphCompileStruct
         && a.passes == b.passes && a.diagnosticPassNames == b.diagnosticPassNames
         && a.diagnosticResourceNames == b.diagnosticResourceNames && a.explicitEdges == b.explicitEdges
         && a.placementEdges == b.placementEdges && a.shuffleSeed == b.shuffleSeed && a.orderByLevel == b.orderByLevel
+        && a.onePassPerBatch == b.onePassPerBatch
         && a.transients == b.transients && a.queues == b.queues && a.resourceShapes == b.resourceShapes;
 }
 bool SameAnalyzedDependencies(const std::shared_ptr<const DependencyEdges>& a, const std::shared_ptr<const DependencyEdges>& b) {
