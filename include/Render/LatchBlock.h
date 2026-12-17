@@ -51,6 +51,24 @@ class Buffer;
 // which happens only once the run's last submission is done. An owner still held when the block dies goes once the GPU
 // reached what was submitted (FrameArena::ReleaseAfterGpu).
 //
+// One writer per lease. A lease index has at most one writer at a time: the thread that holds the lease's write window.
+//  - The host opens a window on the thread that writes a run:
+//    - CommitTicket, from the reset of a published copy to the end of beforeSubmit (the render owner),
+//    - PrepareTicket, while it clears a live epoch's kept copy (the host's thread),
+//    - ExecuteFrame, from the clear of a kept copy to the end of beforePrepare (the owner thread),
+//    - UseRun until EndHeldRun, and BeginExternalRun until EndExternalRun.
+//    A client that gathers a run's values over a longer span, such as a staging run filled during a frame, opens its own
+//    window (OpenWrites, CloseWrites).
+//  - Every write to the lease happens inside its window, on the window's thread. That covers Write, WriteValue, Bytes, Zero,
+//    RunGate's opens and closes, and the walks ZeroStableRun, ResetStableRun and CopyStableRun. CopyStableRun needs the
+//    windows of both its leases.
+//  - A window moves to another thread only at a hand-off that already orders the two threads: a ticket passed through the
+//    host's mailbox, the start of a task, or a park when render ownership changes (TransferWrites).
+//  - Reading a run's values on the CPU (RunGate::IsOpen, Clears) is for the writer while its window is open. Any thread may
+//    read them after the window closes and before the next one opens.
+//  - Locating a region (At, Offset, SrvIndex) is allowed on any thread at any time. Recorders on other threads do that.
+//  ORG_LATCH_OWNER_CHECK reports a write from a thread that does not hold the lease's window.
+//
 // Contract:
 //  - The host writes a run's region only from the run's start (GraphHost::CurrentRun inside its beforeSubmit or
 //    ExecuteFrame's beforePrepare, or an external run) until the run is submitted.

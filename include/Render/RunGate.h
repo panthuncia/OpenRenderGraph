@@ -24,7 +24,10 @@ namespace org {
 // Beside the latch words, the gate keeps a bit per entry and lease index: whether the run opened the entry with work.
 // A pass recorded at execution reads it (IsOpen) to skip runs that left it closed.
 //
-// Open and Close run on the host's writing thread (inside the run's commit), IsOpen on the recording thread.
+// Open, Close, CopyOpenAll and ClearOpenAll write the run's lease. They run on the thread that holds the lease's write window
+// (see LatchBlock's class comment), usually inside the run's commit. IsOpen reads the bits. The writer may call it inside its
+// window. A recorder on another thread may call it once the window closed, for example a late recording worker that started
+// after the commit.
 class RunGate {
 public:
 	// Three group counts and a pad, or four draw words.
