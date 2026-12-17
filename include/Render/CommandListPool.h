@@ -293,6 +293,8 @@ private:
     size_t m_capacityTargetCount = 0;
     // Whether the device's allocators share lists. Unknown (-1) until the first shard is made.
     int m_sharedLists = -1;
+    // Shards a move (Rehome) left without lists since the last shed: the background reset drops them.
+    size_t m_emptiedShards = 0;
     std::exception_ptr m_backgroundFailure;
 
     std::string m_telemetryPrefix;

@@ -375,14 +375,28 @@ void CommandListPool::Begin(CommandListPair& pair) {
 
 bool CommandListPool::Rehome(CommandListPair& pair) {
     if (m_secondary) return false;
-    // The list to move, with the claim on its shard: the pair's own list, else an idle one. The move resets the list onto
-    // another allocator, which also touches the old one (rhi::CommandList::Recycle).
+    // The list to move, with the claim on its shard: the one whose shard has the fewest lists, of the pair's own list and the
+    // idle ones. Moving lists out of the emptiest shards empties them, so the background reset can drop them; moving out of
+    // full ones would spread the lists over every shard and keep them all. The move resets the list onto another allocator,
+    // which also touches the old one (rhi::CommandList::Recycle).
     CommandListPair moving;
     bool own = false;
     {
         std::lock_guard lock(m_mutex);
         if (m_sharedLists != 0) return false;
-        if (pair.list && pair.shard && pair.shard->TryClaim()) {
+        const auto listsIn = [](const CommandAllocatorShard& shard) { return shard.lists.load(std::memory_order_relaxed); };
+        const bool ownMovable = pair.list && pair.shard;
+        uint32_t fewest = ownMovable ? listsIn(*pair.shard) : UINT32_MAX;
+        auto best = m_available.end();
+        for (auto it = m_available.begin(); it != m_available.end(); ++it) {
+            if (!it->list || !it->shard || listsIn(*it->shard) >= fewest) continue;
+            fewest = listsIn(*it->shard);
+            best = it;
+        }
+        if (best != m_available.end() && best->shard->TryClaim()) {
+            moving = std::move(*best);
+            m_available.erase(best);
+        } else if (ownMovable && pair.shard->TryClaim()) {
             moving.list = std::move(pair.list);
             moving.shard = std::move(pair.shard);
             own = true;
@@ -413,11 +427,12 @@ bool CommandListPool::Rehome(CommandListPair& pair) {
     }
     BT_ZONE_SCOPE("CommandListPool::Rehome");
     shard->lists.fetch_add(1, std::memory_order_relaxed);
-    moving.shard->lists.fetch_sub(1, std::memory_order_relaxed);
+    const bool emptied = moving.shard->lists.fetch_sub(1, std::memory_order_relaxed) == 1;
     const auto from = std::move(moving.shard);
     moving.m_claimed = false;
     {
         std::lock_guard lock(m_mutex);
+        if (emptied) ++m_emptiedShards;
         // A pair whose own shard was held gives its list back to the idle ones.
         if (pair.list) {
             CommandListPair old;
@@ -440,6 +455,7 @@ bool CommandListPool::Rehome(CommandListPair& pair) {
     }
     from->Release();
     basic_telemetry::AddCounter(m_telemetryPrefix + "Rehomed");
+    if (emptied) ScheduleBackgroundReset();
     return true;
 }
 
@@ -784,7 +800,7 @@ bool CommandListPool::ScheduleBackgroundReset() {
                 std::string("ORG.CommandListReset.") + QueueKindDebugName(m_type));
         }
         const bool grow = TotalOwnedLocked() < m_capacityTargetCount;
-        if (!grow && !SheddableLocked()) return false;
+        if (!grow && !SheddableLocked() && m_emptiedShards == 0) return false;
         const size_t readyOrPreparing = m_available.size() + m_backgroundCreateActiveCount;
         if (grow && readyOrPreparing < m_readyTargetCount)
             priority = org::runtime::TaskPriority::FrameCritical;
@@ -845,6 +861,7 @@ void CommandListPool::ShedIdle() {
     std::vector<std::shared_ptr<CommandAllocatorShard>> dropped;
     {
         std::lock_guard lock(m_mutex);
+        m_emptiedShards = 0;
         for (auto it = m_shards.begin(); it != m_shards.end() && m_shards.size() > 1;) {
             auto& shard = *it;
             // Claimed here so that no thread takes it between the check and the erase. The pool's lock covers every
