@@ -155,7 +155,7 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 namespace {
 
 // The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
-// StaticTextures and EngineTextures are video memory only. Others keep the allocator's own blocks.
+// StaticTextures, EngineTextures and PinnedBuffers are video memory only. Others keep the allocator's own blocks.
 const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     if (group == MemoryGroup::PerFrame) {
         switch (heapType) {
@@ -184,6 +184,7 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     }
     if (group == MemoryGroup::StaticTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG StaticTextures (DeviceLocal)" : nullptr;
     if (group == MemoryGroup::EngineTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG EngineTextures (DeviceLocal)" : nullptr;
+    if (group == MemoryGroup::PinnedBuffers) return heapType == rhi::HeapType::DeviceLocal ? "ORG PinnedBuffers (DeviceLocal)" : nullptr;
     return nullptr;
 }
 
@@ -195,6 +196,7 @@ int PoolRow(MemoryGroup group) noexcept {
     case MemoryGroup::MappedLarge: return 2;
     case MemoryGroup::StaticTextures: return 3;
     case MemoryGroup::EngineTextures: return 4;
+    case MemoryGroup::PinnedBuffers: return 5;
     default: return -1;
     }
 }

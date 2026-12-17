@@ -20,6 +20,10 @@ namespace org {
 //   are written whole by a copy before any read and come and go all the time (streamed textures). A placed texture there frees no
 //   driver memory, and among Default allocations each one without a relocation record would keep its block from being drained. The
 //   mover never plans these blocks.
+// - PinnedBuffers: a block pool of its own (64 MB blocks, video memory, buffers only), for pinned buffers that come and go with what
+//   the application loads: range pool pages and the range pool's own objects. Each page hands out its address, so it can't move;
+//   among Default allocations it would keep its block from being drained. A dropped page frees no driver memory unless its block
+//   empties. The mover never plans these blocks. Placed memory is not zeroed: the range pool writes a range before handing it out.
 // Many small objects that are written once, such as meshes, go in a RangePool (Resources/RangePool.h) and not in buffers of their own.
 enum class MemoryGroup : uint8_t {
     Default,
@@ -28,6 +32,7 @@ enum class MemoryGroup : uint8_t {
     MappedLarge,
     StaticTextures,
     EngineTextures,
+    PinnedBuffers,
 };
 
 // The group's name for logs and memory reports.
@@ -39,6 +44,7 @@ inline const char* MemoryGroupName(MemoryGroup group) noexcept {
     case MemoryGroup::MappedLarge: return "MappedLarge";
     case MemoryGroup::StaticTextures: return "StaticTextures";
     case MemoryGroup::EngineTextures: return "EngineTextures";
+    case MemoryGroup::PinnedBuffers: return "PinnedBuffers";
     }
     return "Unknown";
 }
