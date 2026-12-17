@@ -363,6 +363,7 @@ void Core::Close() noexcept {
         std::scoped_lock lock(poisonMutex);
         if (closed.exchange(true, std::memory_order_acq_rel)) return;
     }
+    ReleaseParked();
     if (worker.joinable()) {
         worker.request_stop();
         Wake();
