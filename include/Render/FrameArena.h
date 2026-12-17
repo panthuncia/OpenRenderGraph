@@ -120,6 +120,13 @@ public:
 	// never retires. Any thread, without the arena's lock.
 	bool Retired(const RunRef& run) const noexcept;
 
+	// Makes empty oversize chunks ahead of a client's next, larger region size, so the thread that later takes them does not make
+	// them: chunks for regions of `bytes` in `memory`, as many as the arena has chunks there for regions of `likeBytes` (the count
+	// the client's current size needed). It runs the driver allocations on the calling thread, without the arena's lock. Its chunks,
+	// and empty ones of that size already there, stay until a region takes them or the next Prewarm names another size: Trim
+	// leaves them alone. One call at a time; a call while another runs does nothing. Returns how many chunks it made. Any thread.
+	uint32_t Prewarm(uint64_t bytes, uint64_t likeBytes, OversizeMemory memory = OversizeMemory::Arena);
+
 	// Frees empty chunks past what the arena keeps: per kind, one spare and empty bytes up to what the kind has in use (or a small
 	// floor), the most recently used first. The host calls it once a frame.
 	void Trim();
@@ -144,6 +151,9 @@ private:
 	using Owners = std::vector<std::shared_ptr<const void>>;
 
 	enum class Kind : uint8_t { Run, Pinned, Oversize };
+	// A new chunk, not in the arena yet. Takes no lock. number names it.
+	std::unique_ptr<Chunk> MakeChunk(uint32_t bytes, Kind kind, OversizeMemory memory, size_t number);
+	Chunk* AddChunkLocked(std::unique_ptr<Chunk> chunk);
 	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory = OversizeMemory::Arena);
 	Region TakeLocked(bool pinned, uint32_t bytes, Chunk** taken = nullptr);
 	void FreeLocked(Chunk& chunk, uint32_t size);
@@ -167,6 +177,7 @@ private:
 	runtime::AssignmentGate m_gate;
 	Stats m_stats{};
 	uint64_t m_takes = 0;  // counts regions put into chunks, for Chunk::lastTaken
+	std::atomic<bool> m_prewarming{false};  // a Prewarm runs
 };
 
 } // namespace org

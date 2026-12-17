@@ -40,6 +40,7 @@ struct FrameArena::Chunk {
 	bool oversize = false;  // one oversize region, at offset 0
 	OversizeMemory memory = OversizeMemory::Arena;  // an oversize chunk's memory
 	uint64_t lastTaken = 0;  // m_takes when a region last went into the chunk, so Trim keeps the recently used empty ones
+	bool prewarmed = false;  // made or kept by Prewarm and not taken since: Trim leaves it alone
 
 	~Chunk() {
 		if (buffer && mapped) buffer->GetAPIResource().Unmap(0, capacity);
@@ -72,7 +73,7 @@ void FrameArena::SetFrontier(std::function<runtime::SubmissionFrontier()> fronti
 	dropped.swap(m_dropped);
 }
 
-FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory) {
+std::unique_ptr<FrameArena::Chunk> FrameArena::MakeChunk(uint32_t bytes, Kind kind, OversizeMemory memory, size_t number) {
 	auto chunk = std::make_unique<Chunk>();
 	const bool pinned = kind != Kind::Run;
 	chunk->oversize = kind == Kind::Oversize;
@@ -87,7 +88,7 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	const bool host = chunk->memory == OversizeMemory::Host;
 	chunk->buffer = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Transient, chunk->capacity / 4, 4, false, false, false, host ? rhi::HeapType::Upload : DeviceUploadHeap());
 	const char* name = chunk->oversize ? (host ? "ORG frame arena (oversize, host) " : "ORG frame arena (oversize) ") : pinned ? "ORG frame arena (pinned) " : "ORG frame arena ";
-	chunk->buffer->SetName(std::string(name) + std::to_string(m_chunks.size()));
+	chunk->buffer->SetName(std::string(name) + std::to_string(number));
 	if (chunk->oversize && chunk->capacity >= kOwnMemoryBytes) chunk->buffer->SetMemoryGroup(MemoryGroup::MappedLarge);
 	chunk->buffer->Materialize();
 	void* mapped = nullptr;
@@ -95,13 +96,21 @@ FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, Oversi
 	if (!mapped) throw std::runtime_error("A frame arena chunk could not be mapped");
 	chunk->mapped = static_cast<std::byte*>(mapped);
 	chunk->srvIndex = chunk->buffer->GetSRVInfo(0).slot.index;
+	return chunk;
+}
+
+FrameArena::Chunk* FrameArena::AddChunkLocked(std::unique_ptr<Chunk> chunk) {
 	chunk->lastTaken = ++m_takes;
 	m_stats.chunks += 1;
 	m_stats.chunkBytes += chunk->capacity;
 	if (chunk->oversize) m_stats.oversizeChunks += 1;
-	else if (pinned) m_stats.pinnedChunks += 1;
+	else if (chunk->pinned) m_stats.pinnedChunks += 1;
 	m_chunks.push_back(std::move(chunk));
 	return m_chunks.back().get();
+}
+
+FrameArena::Chunk* FrameArena::MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory) {
+	return AddChunkLocked(MakeChunk(bytes, kind, memory, m_chunks.size()));
 }
 
 rhi::HeapType FrameArena::DeviceUploadHeap() {
@@ -272,6 +281,7 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		chunk.used = size;
 		chunk.live = 1;
 		chunk.lastTaken = ++m_takes;
+		chunk.prewarmed = false;
 		m_stats.liveBytes += size;
 		m_stats.liveRegions += 1;
 		m_stats.pinnedBytes += size;
@@ -283,6 +293,55 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		arena->FreePinned(*freed);
 		delete freed;
 	});
+}
+
+uint32_t FrameArena::Prewarm(uint64_t bytes, uint64_t likeBytes, OversizeMemory memory) {
+	if (!bytes || bytes > (1ull << 31) || !likeBytes || likeBytes > (1ull << 31)) return 0;
+	// One Prewarm at a time; a second one meanwhile has nothing to add.
+	if (m_prewarming.exchange(true, std::memory_order_acquire)) return 0;
+	struct Done {
+		std::atomic<bool>& flag;
+		~Done() { flag.store(false, std::memory_order_release); }
+	} done{m_prewarming};
+	const auto size = AlignUp(static_cast<uint32_t>(bytes));
+	const auto like = AlignUp(static_cast<uint32_t>(likeBytes));
+	// The chunks AcquireOversize would take for a region of `wanted` bytes: empty or not, in `memory`.
+	const auto serves = [&](const Chunk& chunk, uint32_t wanted) {
+		return chunk.oversize && chunk.memory == memory && chunk.capacity >= wanted && chunk.capacity <= 2ull * OversizeCapacity(wanted);
+	};
+	uint32_t missing = 0;
+	size_t number = 0;
+	{
+		std::scoped_lock lock(m_mutex);
+		uint32_t needed = 0, have = 0;
+		for (const auto& chunk : m_chunks) {
+			// A reservation for another size is not wanted any more: Trim treats those chunks as it treats any empty chunk.
+			if (chunk->prewarmed && !serves(*chunk, size)) chunk->prewarmed = false;
+			if (serves(*chunk, size)) {
+				++have;
+				if (chunk->live == 0) chunk->prewarmed = true;
+			} else if (serves(*chunk, like)) {
+				++needed;
+			}
+		}
+		missing = needed > have ? needed - have : 0;
+		number = m_chunks.size();
+	}
+	uint32_t made = 0;
+	for (; made < missing; ++made) {
+		std::unique_ptr<Chunk> chunk;
+		try {
+			// The driver allocation runs here, without the arena's lock, so the threads that take regions meanwhile don't wait for it.
+			chunk = MakeChunk(size, Kind::Oversize, memory, number + made);
+		} catch (const std::exception& e) {
+			spdlog::warn("[ORG] frame arena: a chunk of {} bytes made ahead could not be made: {}", OversizeCapacity(size), e.what());
+			break;
+		}
+		chunk->prewarmed = true;
+		std::scoped_lock lock(m_mutex);
+		AddChunkLocked(std::move(chunk));
+	}
+	return made;
 }
 
 void FrameArena::ReleaseRunLocked(RunRegions& run) {
@@ -331,7 +390,8 @@ void FrameArena::Trim() {
 	// without new chunks, and a kind no longer used shrinks to the floor at once. The current chunks always stay, and so does the
 	// most recently used other empty chunk of each kind: the next runs take it at once. The rest are kept most recently used
 	// first, so a client that takes a large region every frame keeps its chunk, and chunks of sizes no longer asked for go before
-	// it. What goes is freed through the GPU-done path.
+	// it. What goes is freed through the GPU-done path. Chunks Prewarm made or kept for a client's next size are neither counted nor
+	// freed: they wait for that size, and the next Prewarm of another size gives them back to these rules.
 	constexpr uint64_t kKeptFloorBytes[4] = {4ull << 20, 4ull << 20, 64ull << 20, 64ull << 20};
 	const auto kindOf = [](const Chunk& chunk) -> size_t {
 		return chunk.oversize ? (chunk.memory == OversizeMemory::Host ? 3 : 2) : chunk.pinned ? 1 : 0;
@@ -340,7 +400,7 @@ void FrameArena::Trim() {
 	std::vector<Chunk*> empty;
 	for (const auto& chunk : m_chunks) {
 		if (chunk->live != 0) inUse[kindOf(*chunk)] += chunk->capacity;
-		else if (chunk.get() != m_current && chunk.get() != m_currentPinned) empty.push_back(chunk.get());
+		else if (chunk.get() != m_current && chunk.get() != m_currentPinned && !chunk->prewarmed) empty.push_back(chunk.get());
 	}
 	std::sort(empty.begin(), empty.end(), [](const Chunk* a, const Chunk* b) { return a->lastTaken > b->lastTaken; });
 	uint64_t kept[4] = {};
