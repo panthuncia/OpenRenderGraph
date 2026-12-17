@@ -768,12 +768,19 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
         CHECK(fixed && fixed.resident->stays == Stays::NoWay);
         return 0;
     };
+    // The report foretells what the mover would do with its settings, and the blocks here are all buffers. The mover leaves the
+    // shared blocks' buffers unless its settings move them, so set that first. Off, it moves nothing.
+    auto& mover = org::relocation::Mover::Get();
+    mover.Start({.periodMilliseconds = 10, .shared = {.on = false, .startFreeFraction = 0, .moveBuffers = true}});
     const auto report = scene.host.ReportBlocks();
     const int line = check(report);
     if (line) Print(report);
     std::printf("block report: the host held still %.2f ms, frees waited %.2f ms, planned in %.2f ms\n", report.stillMilliseconds, report.readMilliseconds,
         report.planMilliseconds);
-    if (line) return line;
+    if (line) {
+        mover.Stop();
+        return line;
+    }
 
     // The upload ends, the pool lets its storage go, and the window moves.
     upload.Reset();
@@ -789,8 +796,6 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     const auto before = poolBytes(report);
     buffers[Cache].clear();
     const auto generation = Backed(buffers[Window][0]).GetBackingGeneration();
-    auto& mover = org::relocation::Mover::Get();
-    mover.Start({.periodMilliseconds = 10, .shared = {.on = false, .startFreeFraction = 0, .moveBuffers = true}});
     // Off, it looks and reports the blocks, and moves nothing. SetSharedOn turns it on while it runs.
     for (int i = 0; i < 200 && mover.Figures().looks < 4; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

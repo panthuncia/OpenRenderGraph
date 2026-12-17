@@ -77,6 +77,10 @@ std::atomic<uint32_t> g_unrevisedInput{0};
 std::atomic<uint32_t> g_writePrepares{0};
 // "sync-submit": the copy pass's next Record throws (a failing pass on the submission thread).
 std::atomic<uint32_t> g_failCopyRecord{0};
+// "several sync-submit": while set, the copy pass compares the source it resolves through its bindings with the object's backing
+// at that moment, and counts the recordings where they differ (the object was placed anew after the run was prepared).
+std::atomic<org::Buffer*> g_copySourceProbe{nullptr};
+std::atomic<uint32_t> g_copySourceMoved{0}, g_copySourceProbed{0};
 // "sync-submit" (alone, or after "placement" or "shared-rebuild"): synchronous executions on the submission thread
 // (GraphHost::Desc::executeOnSubmissionThread), with queued seals.
 bool g_syncSubmit = false;
@@ -414,8 +418,13 @@ public:
 	static void Record(const CopyBindings& bindings, org::PassRecordContext& recording) {
 		if (g_failCopyRecord.exchange(0, std::memory_order_acq_rel)) throw std::runtime_error("test: the copy pass fails to record");
 		g_copyRecords.fetch_add(1, std::memory_order_relaxed);
-		recording.Commands().CopyBufferRegion(recording.Resolve(bindings.destination).GetHandle(), 0,
-			recording.Resolve(bindings.source).GetHandle(), 0, kBytes);
+		const auto source = recording.Resolve(bindings.source).GetHandle();
+		if (auto* probe = g_copySourceProbe.load(std::memory_order_acquire)) {
+			const auto now = probe->IsMaterialized() ? probe->GetAPIResource().GetHandle() : rhi::ResourceHandle{};
+			g_copySourceProbed.fetch_add(1, std::memory_order_relaxed);
+			if (now.index != source.index || now.generation != source.generation) g_copySourceMoved.fetch_add(1, std::memory_order_relaxed);
+		}
+		recording.Commands().CopyBufferRegion(recording.Resolve(bindings.destination).GetHandle(), 0, source, 0, kBytes);
 	}
 private:
 	std::shared_ptr<org::Buffer> m_source;
@@ -725,6 +734,8 @@ private:
 // Runs frames until the host proposes a layout, then builds every epoch it changes for it and attaches them together. `versions`
 // makes and adopts the versions the layout places, just before. placeAtBuild: the graphs place their transients at their build
 // (GraphHost::PlaceEpochGraphs).
+// The epochs the last AdoptProposal built for its layout, for a failure's report.
+std::vector<uint32_t> g_lastProposalEpochs;
 std::shared_ptr<const org::FramePlacementVersion> AdoptProposal(org::GraphHost& host, const std::function<bool()>& frame,
 	const std::function<void(const org::FramePlacementVersion&)>& versions = {}, bool placeAtBuild = false) {
 	for (int wait = 0; wait < 400; ++wait) {
@@ -735,6 +746,7 @@ std::shared_ptr<const org::FramePlacementVersion> AdoptProposal(org::GraphHost& 
 			continue;
 		}
 		const auto epochs = host.BuildForPlacement(proposed, "test: a proposal");
+		g_lastProposalEpochs = epochs;
 		if (versions) versions(*proposed);
 		std::vector<std::unique_ptr<org::EpochGraph>> graphs;
 		std::vector<org::EpochGraph*> placing;
@@ -2309,8 +2321,8 @@ static int Run(int argc, char** argv) {
 			// The second time, a graph of epoch 1 is built off the host while epoch 0's has the transient in its pool, and another one
 			// moves it out of there before the attach: the graph must not keep the place it was built with.
 			for (const bool builtOffHost : {false, true}) {
-				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1},
-					.sharedAliasArena = true});
+				org::GraphHost host(WithSyncSubmit({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2,
+					.epochOrder = {0, 1}, .sharedAliasArena = true}));
 				std::string failures;
 				host.SetEpochFailedCallback([&](const org::GraphHost::EpochFailure& failure) {
 					failures += "epoch " + std::to_string(failure.epoch) + ": " + failure.error + "\n";
@@ -2360,16 +2372,42 @@ static int Run(int argc, char** argv) {
 					const auto epoch0 = [&](uint32_t frame) {
 						values[0] = 90000u + 10u * frame;
 						host.ExecuteFrame(nullptr, upload(0), 0);
+						const bool idle = WaitHostIdle(host, device.Get()) == rhi::Result::Ok;
 						host.PollEpochFailures();
-						return failures.empty() && device->WaitIdle() == rhi::Result::Ok && Matches(first, values[0]);
+						return failures.empty() && idle && Matches(first, values[0]);
 					};
 					REQUIRE(epoch0(0) && epoch0(1) && !host.Graph(1), "several: epoch 0 alone");
 					const auto placed = resources.shared->GetBackingGeneration();
 					auto earlier = host.BuildEpochGraph(1, "test: built off the host");
 					auto graph = host.BuildEpochGraph(1, "test: built off the host, to replace it");
 					REQUIRE(earlier && earlier->Built() && graph && graph->Built(), "several: epoch 1 built off the host, twice");
+					// With the executions on the submission thread, epoch 0's run is still queued there when the attach places the
+					// transient anew (D115 in BasicRenderer): the run records afterwards, and reaches the transient through its bindings,
+					// which keep the backing it was prepared with. The object itself is elsewhere by then.
+					std::shared_ptr<std::atomic<bool>> gate;
+					if (g_syncSubmit) {
+						outputRevision->fetch_add(1, std::memory_order_release); // So the copy records, not a kept recording's reuse.
+						g_copySourceMoved = 0;
+						g_copySourceProbed = 0;
+						g_copySourceProbe = resources.shared.get();
+						gate = HoldSubmissionThread(host);
+						values[0] = 90005u;
+						host.ExecuteFrame(nullptr, upload(0), 0);
+					}
 					REQUIRE(host.AttachEpochGraph(earlier).attached && resources.shared->GetBackingGeneration() != placed,
 						"several: the first one gives the transient memory of its own");
+					if (gate) {
+						OpenGate(gate);
+						const bool idle = WaitHostIdle(host, device.Get()) == rhi::Result::Ok;
+						g_copySourceProbe = nullptr;
+						host.PollEpochFailures();
+						std::printf("several: a run queued across the attach recorded %u copies, %u of them with the object placed elsewhere\n",
+							g_copySourceProbed.load(), g_copySourceMoved.load());
+						REQUIRE(idle && failures.empty() && Matches(first, values[0]),
+							"several: the run queued across the attach copies what it wrote, through its bindings");
+						REQUIRE(g_copySourceProbed.load() == 1 && g_copySourceMoved.load() == 1,
+							"several: the queued run recorded after the attach had placed the object elsewhere");
+					}
 					REQUIRE(epoch0(2), "several: epoch 0 follows");
 					REQUIRE(host.AttachEpochGraph(graph).attached, "several: the second one attaches");
 				}
@@ -2393,7 +2431,7 @@ static int Run(int argc, char** argv) {
 						std::printf("several: frame %u: %s", frame, failures.c_str());
 						return 1;
 					}
-					REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, values[0]) && Matches(second, values[1]),
+					REQUIRE(WaitHostIdle(host, device.Get()) == rhi::Result::Ok && Matches(first, values[0]) && Matches(second, values[1]),
 						"several: each epoch copies what it wrote into the shared transient");
 					return 0;
 				};
@@ -2405,10 +2443,13 @@ static int Run(int argc, char** argv) {
 					for (uint32_t frame = 4 + 2 * epoch; frame < 6 + 2 * epoch; ++frame)
 						if (const int failed = run(frame, false)) return failed;
 				}
-				host.SetAsyncEpochs({0, 1});
-				for (uint32_t frame = 8; frame < 16; ++frame)
-					if (const int failed = run(frame, true)) return failed;
-				host.SetAsyncEpochs({});
+				// Async epochs are not combined with executions on the submission thread here.
+				if (!g_syncSubmit) {
+					host.SetAsyncEpochs({0, 1});
+					for (uint32_t frame = 8; frame < 16; ++frame)
+						if (const int failed = run(frame, true)) return failed;
+					host.SetAsyncEpochs({});
+				}
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
 				std::puts(builtOffHost ? "several: ... and one moved between a graph's build off the host and its attach"
@@ -2725,6 +2766,16 @@ static int Run(int argc, char** argv) {
 					const auto next = AdoptProposal(host, settledFrame, {}, true);
 					REQUIRE(next, "set of every epoch: a layout for it");
 					if (const int failed = frames(4, "set of every epoch: after its layout")) return failed;
+					if (host.FramePlacementInUse(0).placed != 1 || host.FramePlacementInUse(1).placed != 1) {
+						for (const uint32_t epoch : {0u, 1u}) {
+							const auto use = host.FramePlacementInUse(epoch);
+							std::printf("set of every epoch (%llu MB): epoch %u planned=%d version=%llu placed=%llu; the layout is %llu\n",
+								static_cast<unsigned long long>(size), epoch, use.planned ? 1 : 0, static_cast<unsigned long long>(use.version),
+								static_cast<unsigned long long>(use.placed), static_cast<unsigned long long>(next->Id()));
+						}
+						std::printf("set of every epoch: the layout's builds were for %zu epoch(s)\n", g_lastProposalEpochs.size());
+						host.LogFramePlacement(true);
+					}
 					REQUIRE(host.FramePlacementInUse(0).placed == 1 && host.FramePlacementInUse(1).placed == 1, "set of every epoch: placed from its layout");
 				}
 				keptPhase("5. sets of every epoch");
