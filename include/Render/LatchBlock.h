@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -59,9 +61,14 @@ class Buffer;
 //  - Shaders read a region as a ByteAddressBuffer through its view (Region::srvIndex) at its offset. A region is also
 //    valid as an indirect-argument buffer and as a copy source (Region::buffer).
 //  - A run reference is valid until its lease retires. Never ask for the region of a run whose lease retired.
+//  - The stable-run walks (ZeroStableRun, ResetStableRun, CopyStableRun) run while nothing writes the leases they name, as their
+//    comments require. They take no block's lock: a stable region, once made, never moves, so writes to other leases of the same
+//    block and recorders locating regions (At) on other threads don't conflict with them.
+//  - Stable lease indices are below kMaxStableLeases (Runtime::kMaxSlots).
 class LatchBlock {
 public:
 	using Region = FrameArena::Region;
+	static constexpr uint32_t kMaxStableLeases = 4096;
 
 	// What a stable run reads in a block that nothing wrote for its submission. See the class comment.
 	enum class Unwritten : uint8_t {
@@ -160,6 +167,8 @@ private:
 	using Owners = std::vector<std::shared_ptr<const void>>;
 	// A stable run's region and what the host knows of it, by lease index.
 	struct StableEntry {
+		// Set once the region is made (under m_mutex); the region never changes after.
+		std::atomic<bool> made{false};
 		Region region;
 		// How many bytes from the region's start may be non-zero. Raised by Write, Bytes and CopyStableRun; reset by the clears.
 		uint32_t high = 0;
@@ -173,12 +182,21 @@ private:
 	std::shared_ptr<FrameArena> m_arena;
 	mutable std::mutex m_mutex;
 	mutable std::vector<RunEntry> m_runs;       // by lease index: the leased run that last asked
-	mutable std::vector<StableEntry> m_stable;  // by lease index: pinned for the block's life
-	// The stable run's entry at lease index `lease`, its region made (zeroed) if needed. Under m_mutex.
-	StableEntry& Stable(uint32_t lease) const;
+	// Stable entries by lease index, pinned for the block's life, in chunks that are made on first use and never move, so an
+	// entry is found without the lock.
+	static constexpr uint32_t kStableChunk = 64;
+	using StableChunk = std::array<StableEntry, kStableChunk>;
+	mutable std::array<std::atomic<StableChunk*>, kMaxStableLeases / kStableChunk> m_stableChunks{};
+	// The stable run's entry at lease index `lease` if its region was made, else null. Any thread, no lock.
+	StableEntry* FindStable(uint32_t lease) const noexcept;
+	// The stable run's entry at lease index `lease`, its region made (zeroed) if needed. Takes m_mutex to make it unless `locked`
+	// says the caller holds it.
+	StableEntry& Stable(uint32_t lease, bool locked = false) const;
+	// Under m_mutex.
+	StableEntry& MakeStable(uint32_t lease) const;
 	// Raises the stable entry's written mark to `end`, noting the block live at the lease. Under m_mutex.
 	void MarkWritten(StableEntry& entry, uint32_t lease, uint32_t end) const;
-	// Clears the stable entry's written bytes and moves its owners to `released`. Under m_mutex.
+	// Clears the stable entry's written bytes and moves its owners to `released`. Under m_mutex, or in a stable-run walk.
 	void ClearStable(StableEntry& entry, uint32_t lease, const char* what, Owners& released) const;
 	// ORG_LATCH_WRITE_CHECK: asks the probe before a host write into the stable run's region at lease (see SetStableRunProbe).
 	void CheckStableWrite(uint32_t lease, const Region& region, uint32_t offset, uint32_t bytes, const char* what) const;
