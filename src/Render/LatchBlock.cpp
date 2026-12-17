@@ -80,6 +80,7 @@ int ReadWriteCheckLevel() {
 	const DWORD n = GetEnvironmentVariableA("ORG_LATCH_WRITE_CHECK", value, sizeof(value));
 	return n && n < sizeof(value) ? std::atoi(value) : 0;
 }
+// Tested before each call of CheckStableWrite, which runs on every stable write.
 const int g_writeCheckLevel = ReadWriteCheckLevel();
 int WriteCheckLevel() noexcept { return g_writeCheckLevel; }
 std::mutex& ProbeMutex() {
@@ -139,7 +140,7 @@ void LatchBlock::MarkWritten(StableEntry& entry, uint32_t lease, uint32_t end) c
 void LatchBlock::ClearStable(StableEntry& entry, uint32_t lease, const char* what, Owners& released) const {
 	const uint32_t bytes = (std::min)(entry.high, entry.region.size);
 	if (bytes) {
-		CheckStableWrite(lease, entry.region, 0, bytes, what);
+		if (g_writeCheckLevel) CheckStableWrite(lease, entry.region, 0, bytes, what);
 		std::memset(entry.region.mapped, 0, bytes);
 	}
 	entry.high = 0;
@@ -237,7 +238,7 @@ void LatchBlock::CopyStableRun(uint32_t from, uint32_t to) {
 		auto& target = existing ? *existing : block->Stable(to);
 		const uint32_t copied = (std::min)(written, target.region.size);
 		const uint32_t dirty = (std::min)(left, target.region.size);
-		block->CheckStableWrite(to, target.region, 0, (std::max)(copied, dirty), "CopyStableRun");
+		if (g_writeCheckLevel) block->CheckStableWrite(to, target.region, 0, (std::max)(copied, dirty), "CopyStableRun");
 		if (copied) std::memcpy(target.region.mapped, source->region.mapped, copied);
 		if (dirty > copied) std::memset(target.region.mapped + copied, 0, dirty - copied);
 		target.high = copied;
@@ -392,7 +393,7 @@ std::span<std::byte> LatchBlock::Bytes(const RunRef& run, uint32_t offset, uint3
 	}
 	std::scoped_lock lock(m_mutex);
 	auto& entry = Stable(run.lease, true);
-	CheckStableWrite(run.lease, entry.region, offset, size, "Bytes");
+	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.region, offset, size, "Bytes");
 	MarkWritten(entry, run.lease, offset + size);
 	return {entry.region.mapped + offset, size};
 }
@@ -430,7 +431,7 @@ void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::
 	std::shared_ptr<const void> released;
 	std::scoped_lock lock(m_mutex);
 	auto& entry = Stable(run.lease, true);
-	CheckStableWrite(run.lease, entry.region, offset, static_cast<uint32_t>(bytes.size()), "Write");
+	if (g_writeCheckLevel) CheckStableWrite(run.lease, entry.region, offset, static_cast<uint32_t>(bytes.size()), "Write");
 	std::memcpy(entry.region.mapped + offset, bytes.data(), bytes.size());
 	MarkWritten(entry, run.lease, offset + static_cast<uint32_t>(bytes.size()));
 	// The values at this offset are this write's now: an owner an earlier write named there is no longer read.
