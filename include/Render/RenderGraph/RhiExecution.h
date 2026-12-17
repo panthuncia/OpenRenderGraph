@@ -3,6 +3,7 @@
 #include <atomic>
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
+#include "Render/RenderGraph/LateRecording.h"
 #include "Render/PreparedPass.h"
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/BufferBarrierHelpers.h"
@@ -441,9 +442,29 @@ public:
     // run (AskSkips), a_untouched the execution's untouched resources (null: none). False when the recording failed; Gather then
     // abandons the batch.
     bool RecordAhead(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept {
-        m_ahead = RecordInline(a_skips, a_untouched);
-        m_aheadState = m_ahead ? AheadState::Recorded : AheadState::Failed;
-        return static_cast<bool>(m_ahead);
+        if (ResolveAhead(a_skips, a_untouched)) RecordResolved();
+        return m_aheadState.load(std::memory_order_relaxed) == AheadState::Recorded;
+    }
+    // RecordAhead's first half, on the thread that committed the run: asks the passes' record keys, takes the kept list they
+    // match, or picks the list to record into. True when a list is to be recorded (RecordResolved, on any thread, once); the
+    // batch is then pending until it is. False when the batch has its list (a kept one) or failed. A_untouched must stay
+    // unchanged until RecordResolved returns.
+    bool ResolveAhead(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept;
+    // RecordAhead's second half: records the list ResolveAhead picked and ends it. Any thread, one at a time per batch. Its
+    // last store makes the batch's list visible to a thread that sees the batch no longer pending (AwaitAhead).
+    void RecordResolved() const noexcept;
+    // Whether every pass of this inline late batch may be recorded on a thread other than the one that committed its run
+    // (PreparedPass::RecordsOnWorker).
+    bool WorkerRecordable() const noexcept { return m_workerRecordable; }
+    // A pending batch's recording job (ResolveAhead returned true and another thread records it): the job that records it.
+    // Set before the job is handed out; cleared by Gather.
+    void SetAheadJob(LateRecordingJob* a_job) const noexcept { m_aheadJob.store(a_job, std::memory_order_release); }
+    // Waits while the batch is pending: joins its job (JoinLateRecording) if it has one.
+    void AwaitAhead() const noexcept {
+        if (m_aheadState.load(std::memory_order_acquire) != AheadState::Pending) return;
+        if (auto* job = m_aheadJob.load(std::memory_order_acquire)) JoinLateRecording(*job);
+        for (auto state = m_aheadState.load(std::memory_order_acquire); state == AheadState::Pending; state = m_aheadState.load(std::memory_order_acquire))
+            m_aheadState.wait(state, std::memory_order_acquire);
     }
     // An inline late batch: its passes' answers to SkipsAtExecution for this run (SkipsAgain once recorded; 1 for a pass skipped
     // ahead), asked before its list is begun. Its submission asks them once and passes them on (ExecutionBatchTimeline::skips).
@@ -558,9 +579,11 @@ public:
         // does not record ahead) records it now; ORG.Execution.InlineRecordedAtSubmission counts those.
         rhi::CommandList recorded{};
         if (m_inline) {
-            if (m_aheadState != AheadState::None) {
+            AwaitAhead();
+            m_aheadJob.store(nullptr, std::memory_order_relaxed);
+            if (m_aheadState.load(std::memory_order_acquire) != AheadState::None) {
                 recorded = std::exchange(m_ahead, rhi::CommandList{});
-                m_aheadState = AheadState::None;
+                m_aheadState.store(AheadState::None, std::memory_order_relaxed);
             } else {
                 basic_telemetry::AddCounter("ORG.Execution.InlineRecordedAtSubmission");
                 recorded = RecordInline(batch.skips, batch.untouched);
@@ -632,6 +655,7 @@ public:
         }
     }
     void Abandon() const noexcept override {
+        if (m_inline) AwaitAhead();
         if (m_replayable || m_consumed.exchange(true)) return;
         AbandonEffects();
     }
@@ -657,6 +681,8 @@ private:
         return !lifecycleFailed;
     }
     void AbandonEffects() const noexcept {
+        // A worker may still record the passes: their data goes with the abandon.
+        if (m_inline) AwaitAhead();
         for (const auto& pass : m_submissionEffects) {
             try { pass.Abandon(AbandonReason::AdmissionFailed); }
             catch (...) { basic_telemetry::AddCounter("ORG.Execution.AbandonLifecycleFailures"); }
@@ -680,7 +706,8 @@ private:
     // again (a cubemap face, a ping-pong step, each has its own). Each pass must be keyed by its skip answer
     // (PreparedPass::KeyedBySkip) or skipped: a skipped pass records nothing, and its answer is in the key. Every list belongs to
     // the run's copy, whose runs follow each other's completion, so each is idle when the copy's next run records or submits it.
-    // The thread that records the batch only (RecordAhead), one run at a time.
+    // The thread that commits the run picks the list (ResolveAhead); one thread then records it (RecordResolved). One run at a
+    // time: the copy's next run is resolved only after the last one's list was submitted.
     static constexpr size_t kKeptLists = 6;
     struct KeptList {
         std::shared_ptr<FrameCommandAllocation> allocation;
@@ -703,10 +730,17 @@ private:
     std::vector<SkipGroupRun> m_skipGroupRuns;
     mutable std::vector<KeptList> m_kept;   // [0] is the recording's own allocation and retention
     mutable uint64_t m_keptClock = 0;
-    // RecordAhead's list for the next Gather.
-    enum class AheadState : uint8_t { None, Recorded, Failed };
-    mutable AheadState m_aheadState = AheadState::None;
+    // RecordAhead's list for the next Gather. Pending from ResolveAhead's pick of a list to RecordResolved's end of it.
+    enum class AheadState : uint8_t { None, Recorded, Failed, Pending };
+    mutable std::atomic<AheadState> m_aheadState{AheadState::None};
     mutable rhi::CommandList m_ahead{};
+    // What ResolveAhead picked for RecordResolved: the list (an index into m_kept), whether the run is keyed, the untouched
+    // resources. The skips and keys are in the list's KeptList.
+    mutable uint32_t m_aheadTarget = 0;
+    mutable bool m_aheadKeyed = false;
+    mutable const UntouchedResources* m_aheadUntouched = nullptr;
+    mutable std::atomic<LateRecordingJob*> m_aheadJob{nullptr};
+    bool m_workerRecordable = false;
     mutable std::atomic_bool m_deferredRecorded{false};
     mutable uint64_t m_deferredSignal = 0;  // set by CommitExternal. RecordDeferred commits its passes with it.
     // An inline late batch: the signal of the submission that last held its list (Gather). BASICRHI_LIST_LIFETIME checks it
@@ -1497,6 +1531,8 @@ inline PreparedRhiExecutionBatch::PreparedRhiExecutionBatch(uint32_t queueSlot, 
     if (!m_replayable) m_submissionEffects = m_deferred->passes;
     // Only on a stable run, whose latch regions are pinned: a pass keyed by its skips may record a latch region's address.
     m_keyedBySkips = m_inline && m_replayable && m_deferred->run.Stable();
+    m_workerRecordable = m_inline
+        && std::all_of(m_deferred->passes.begin(), m_deferred->passes.end(), [](const PreparedPass& pass) { return pass.RecordsOnWorker(); });
     for (uint32_t pass = 0; pass < m_deferred->passes.size(); ++pass) {
         if (!m_deferred->passes[pass].KeyedBySkip()) m_unkeyedPasses.push_back(pass);
         auto group = m_deferred->passes[pass].SkipGroup();
@@ -1564,27 +1600,23 @@ inline void PreparedRhiExecutionBatch::RecordDeferred(rhi::CommandList a_list) c
 }
 
 inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept {
-    BT_ZONE_SCOPE("ORG.Execution.RecordInline");
-    const bool timed = diagnostics::InlineRecordTimingEnabled();
-    const auto timedStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (timed) diagnostics::InlineRecordPassTimes().assign(m_deferred->passes.size(), 0.0);
-    struct TimedReport {
-        bool timed;
-        std::chrono::steady_clock::time_point start;
-        const OwnedRecordingList& deferred;
-        ~TimedReport() {
-            if (!timed) return;
-            std::string key;
-            std::vector<std::string_view> names;
-            for (const auto& pass : deferred.passes) {
-                names.push_back(pass.DebugName());
-                key.append(pass.DebugName()).push_back('|');
-            }
-            diagnostics::NoteInlineRecordTiming(key, names,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                diagnostics::InlineRecordPassTimes());
-        }
-    } timedReport{timed, timedStart, *m_deferred};
+    if (ResolveAhead(a_skips, a_untouched)) RecordResolved();
+    m_aheadState.store(AheadState::None, std::memory_order_relaxed);
+    return std::exchange(m_ahead, rhi::CommandList{});
+}
+
+inline bool PreparedRhiExecutionBatch::ResolveAhead(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept {
+    BT_ZONE_SCOPE("ORG.Execution.ResolveInline");
+    // The packet's last recording is done: its run's copy is committed again only after its last submission completed, and
+    // that submission waited for the recording (Gather).
+    if (m_aheadState.load(std::memory_order_acquire) == AheadState::Pending) {
+        basic_telemetry::AddCounter("ORG.Execution.ResolvedWhilePending");
+        AwaitAhead();
+    }
+    // A job of an earlier run that never reached Gather (an abandoned ticket) is done; this run names its own, if any.
+    m_aheadJob.store(nullptr, std::memory_order_relaxed);
+    m_ahead = {};
+    m_aheadUntouched = a_untouched;
     try {
         // A batch keyed by its passes' skip answers: a list recorded for the same key is submitted again as it is. Its last
         // submission is done (see m_kept), and nothing else in it depends on the run.
@@ -1592,7 +1624,8 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         // SkipsAgain after it.
         // The answers the caller asked, or asked here once. A kept list also depends on the untouched resources, whose
         // barriers it leaves out.
-        std::vector<uint8_t> skips(a_skips.begin(), a_skips.end());
+        thread_local std::vector<uint8_t> skips;
+        skips.assign(a_skips.begin(), a_skips.end());
         if (skips.size() != m_deferred->passes.size()) AskSkips(skips);
         if (auto* observer = PassNotes::Observer().load(std::memory_order_acquire); observer && observer->WantsRuns())
             for (size_t i = 0; i < skips.size(); ++i)
@@ -1627,7 +1660,9 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
                 // are its own or there are none.
                 if (auto* statistics = m_deferred->statistics.get(); statistics && statistics->queries.owned)
                     statistics->recorded.store(true, std::memory_order_release);
-                return kept.allocation->pair.list.Get();
+                m_ahead = kept.allocation->pair.list.Get();
+                m_aheadState.store(AheadState::Recorded, std::memory_order_release);
+                return false;
             }
         }
         // The list to record: an unkeyed run records into the recording's own list. A keyed one takes a list no key holds, then a
@@ -1647,7 +1682,54 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
             if (!target) target = &*std::ranges::min_element(m_kept, {}, &KeptList::lastUse);
         }
         CheckInlineListIdle(target->kept ? "kept list recorded again" : "list recorded again");
+        // The list holds no recording for a key until RecordResolved ends it. The run's answers and keys go with it, for the
+        // recording and, once it is kept, for the next run's match.
         target->kept = false;
+        target->skips = skips;
+        target->keys = keys;
+        target->untouched = untouched;
+        target->lastUse = ++m_keptClock;
+        m_aheadTarget = static_cast<uint32_t>(target - m_kept.data());
+        m_aheadKeyed = keyed;
+        m_aheadState.store(AheadState::Pending, std::memory_order_release);
+        return true;
+    } catch (...) {
+        basic_telemetry::AddCounter("ORG.Execution.InlineRecordingFailures");
+        m_aheadState.store(AheadState::Failed, std::memory_order_release);
+        return false;
+    }
+}
+
+inline void PreparedRhiExecutionBatch::RecordResolved() const noexcept {
+    BT_ZONE_SCOPE("ORG.Execution.RecordInline");
+    const bool timed = diagnostics::InlineRecordTimingEnabled();
+    const auto timedStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (timed) diagnostics::InlineRecordPassTimes().assign(m_deferred->passes.size(), 0.0);
+    struct TimedReport {
+        bool timed;
+        std::chrono::steady_clock::time_point start;
+        const OwnedRecordingList& deferred;
+        ~TimedReport() {
+            if (!timed) return;
+            std::string key;
+            std::vector<std::string_view> names;
+            for (const auto& pass : deferred.passes) {
+                names.push_back(pass.DebugName());
+                key.append(pass.DebugName()).push_back('|');
+            }
+            diagnostics::NoteInlineRecordTiming(key, names,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                diagnostics::InlineRecordPassTimes());
+        }
+    } timedReport{timed, timedStart, *m_deferred};
+    const auto finish = [&](rhi::CommandList a_list) {
+        m_ahead = a_list;
+        m_aheadState.store(a_list ? AheadState::Recorded : AheadState::Failed, std::memory_order_release);
+        m_aheadState.notify_all();
+    };
+    try {
+        auto* target = &m_kept.at(m_aheadTarget);
+        const bool keyed = m_aheadKeyed;
         auto& allocation = *target->allocation;
         // A new list at the first submission. A replayable packet records again at each one, into one of its lists: that list's last
         // submission is done by then (a list is never pending twice; GraphHost submits a kept recording's copy only once that copy's
@@ -1663,7 +1745,7 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         if (target->recorded && target->retention) target->retention->Release();
         m_deferred->retention = target->retention;
         auto list = allocation.pair.list.Get();
-        (void)RecordDeferredCommands(list, skips, a_untouched, keyed);
+        (void)RecordDeferredCommands(list, target->skips, m_aheadUntouched, keyed);
         target->recorded = true;
         const auto closed = [&] {
             BT_ZONE_SCOPE("ORG.Execution.RecordInline.End");
@@ -1671,20 +1753,15 @@ inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const 
         }();
         if (closed != rhi::Result::Ok) {
             basic_telemetry::AddCounter("ORG.Execution.RecordingCloseFailures");
-            return {};
+            finish({});
+            return;
         }
         allocation.Close();
-        target->lastUse = ++m_keptClock;
-        if (keyed) {
-            target->skips = std::move(skips);
-            target->keys = keys;
-            target->untouched = untouched;
-            target->kept = true;
-        }
-        return list;
+        target->kept = keyed;
+        finish(list);
     } catch (...) {
         basic_telemetry::AddCounter("ORG.Execution.InlineRecordingFailures");
-        return {};
+        finish({});
     }
 }
 

@@ -50,6 +50,8 @@
 #include "../Render/RenderGraph/AliasPacking.h"
 #include "../Render/RenderGraph/PlacementUseCheck.h"
 #include "../Render/RenderGraph/RenderGraphPersistentState.h"
+#include "Render/RenderGraph/RhiExecution.h"
+#include "Render/Runtime/LateRecordingThread.h"
 
 #include <unordered_map>
 
@@ -488,7 +490,7 @@ struct GraphHost::Impl::TicketCommit {
 	// Open from the commit until FinishTicket publishes the ticket's queue values. Meanwhile the frontier misses the ticket's work,
 	// so deferred deletions, descriptor releases and freed pinned regions made on the render thread wait for a settled frontier
 	// (Runtime::AssignmentScope).
-	std::unique_ptr<Runtime::AssignmentScope> assigned;
+	Runtime::AssignmentScope assigned;
 	// An external ticket's: the execution FinishTicket adds its segments to, handed out at the commit (TakeExternalExecution).
 	std::shared_ptr<ExternalEpochExecution> execution;
 	std::shared_ptr<void> context;  // SetSubmissionContext's, as it was at the commit
@@ -571,10 +573,14 @@ struct GraphHost::Impl::SubmitQueue {
 		if (!a_keeping) work.notify_one();
 		else if (a_ends) (void)holdWake->Notify();
 	}
-	// For as long as it lives, the thread keeps no group open: the caller waits for something it does.
+	// The host's late recorder (SetLateRecording), or null. Set by the owner thread before it hands out a job.
+	std::atomic<LateRecorder*> lateRecorder{nullptr};
+	// For as long as it lives, the thread keeps no group open: the caller waits for something it does. The waiting thread first
+	// records the late recording jobs nobody took: the submission it waits for may wait for them.
 	struct Waiting {
 		SubmitQueue* queue;
 		explicit Waiting(SubmitQueue* a_queue) : queue(a_queue && a_queue->holdWake ? a_queue : nullptr) {
+			if (auto* recorder = a_queue ? a_queue->lateRecorder.load(std::memory_order_acquire) : nullptr) recorder->Help();
 			if (!queue) return;
 			bool wake = false;
 			{
@@ -755,6 +761,8 @@ GraphHost::~GraphHost() {
 	m_impl->m_ending = true;
 	if (LatchBlock::WriteCheckEnabled()) LatchBlock::SetStableRunProbe({});
 	m_impl->m_recordingQueue->accepting.store(false, std::memory_order_release);
+	// Late recordings handed out are done before anything they record into goes.
+	JoinLateRecording();
 	// What the submission thread still holds is finished first: it submits on the async state that StopAsync ends.
 	m_impl->StopSubmitThread();
 	m_impl->StopAsync();
@@ -841,6 +849,8 @@ rhi::Device GraphHost::Device() const noexcept { return m_impl->m_device; }
 Runtime& GraphHost::GetRuntime() const noexcept { return *m_impl->m_desc.runtime; }
 std::shared_ptr<PersistentAliasArena> GraphHost::AliasArena() const noexcept { return m_impl->m_aliasArena; }
 RunRef GraphHost::CurrentRun() const noexcept {
+	// The host's runs are the committing thread's. A pass recorded on a worker reads its own (RecordingContext::Run()).
+	if (runtime::OnLateRecordingWorker()) runtime::NoteOnLateRecordingWorker("GraphHost::CurrentRun()");
 	const RunRef run = [&] {
 		if (m_impl->m_heldRun && !m_impl->m_submittingTicket) return *m_impl->m_heldRun;
 		if (m_impl->m_externalRun && !m_impl->m_submittingTicket) return *m_impl->m_externalRun;
@@ -3876,6 +3886,38 @@ bool GraphHost::InlineAtExecution() const {
 	return m_impl->m_inlineAtExecution;
 }
 
+void GraphHost::SetLateRecording(LateRecording mode) {
+	// A worker needs a submission thread to wait for its lists: without one, the committing thread submits right away.
+	if (mode != LateRecording::Inline && !m_impl->m_submitQueue) {
+		spdlog::warn("GraphHost: late recording on workers needs the submission thread; inline late batches stay on the committing thread");
+		mode = LateRecording::Inline;
+	}
+	if (mode != LateRecording::Inline && !m_impl->m_lateRecorder) {
+		m_impl->m_lateRecorder = std::make_unique<LateRecorder>(m_impl->m_desc.runtime->Tasks());
+		m_impl->m_submitQueue->lateRecorder.store(m_impl->m_lateRecorder.get(), std::memory_order_release);
+	}
+	m_impl->m_lateRecording = mode;
+}
+
+GraphHost::LateRecording GraphHost::GetLateRecording() const noexcept { return m_impl->m_lateRecording; }
+
+void GraphHost::SetLateRecordingConcurrency(uint32_t workers) {
+	if (!m_impl->m_lateRecorder) {
+		if (!m_impl->m_submitQueue) return;
+		m_impl->m_lateRecorder = std::make_unique<LateRecorder>(m_impl->m_desc.runtime->Tasks());
+		m_impl->m_submitQueue->lateRecorder.store(m_impl->m_lateRecorder.get(), std::memory_order_release);
+	}
+	m_impl->m_lateRecorder->SetConcurrency(workers);
+}
+
+void GraphHost::HelpLateRecording() noexcept {
+	if (m_impl->m_lateRecorder) m_impl->m_lateRecorder->Help();
+}
+
+void GraphHost::JoinLateRecording() noexcept {
+	if (m_impl->m_lateRecorder) m_impl->m_lateRecorder->Join();
+}
+
 namespace {
 using SegmentPoints = ExternalEpochExecution::SegmentPoints;
 
@@ -5301,6 +5343,8 @@ bool GraphHost::TryEnqueueOnSubmitThread(std::function<void()> a_closure) {
 bool GraphHost::DrainSubmissions(const char* why) {
 	auto* queue = m_impl->m_submitQueue.get();
 	if (!queue) return false;
+	// The submissions drained may wait for late recordings nobody took yet.
+	if (std::this_thread::get_id() != queue->threadId) HelpLateRecording();
 	std::unique_lock lock(queue->mutex);
 	// The thread's own work (a pass recorded there that reaches a drain) is already in order.
 	if (std::this_thread::get_id() == queue->threadId) return false;
@@ -5507,7 +5551,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	commit.frameWait = m_frameWaitValue;
 	// What the commit queued goes with this ticket, wherever it is finished.
 	commit.uploads = graph.Internals().TakePendingUploads(m_device, slot);
-	commit.assigned = std::make_unique<Runtime::AssignmentScope>(*m_desc.runtime);
+	commit.assigned = Runtime::AssignmentScope(*m_desc.runtime);
 	if (commit.external) {
 		// The execution the caller takes now. FinishTicket adds this ticket's segments to it.
 		if (!m_externalExecution) {
@@ -5526,7 +5570,24 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// thread then admits and submits finished lists.
 	if (!commit.external) {
 		BT_ZONE_SCOPE("ORG.Host.RecordLate");
-		graph.Internals().RecordPersistentTicketLate(*commit.ticket);
+		const auto mode = m_lateRecorder ? m_lateRecording : GraphHost::LateRecording::Inline;
+		if (mode == GraphHost::LateRecording::Inline) graph.Internals().RecordPersistentTicketLate(*commit.ticket);
+		else {
+			// The batches whose passes all may be recorded elsewhere go to a worker; the others are recorded here, as inline.
+			std::vector<const compiler::PreparedRhiExecutionBatch*> resolved;
+			graph.Internals().ResolvePersistentTicketLate(*commit.ticket, resolved);
+			std::vector<const compiler::PreparedRhiExecutionBatch*> here, worker;
+			for (const auto* batch : resolved) (batch->WorkerRecordable() ? worker : here).push_back(batch);
+			RenderGraph::Impl::RecordResolvedLate(here);
+			if (!worker.empty()) {
+				auto job = graph.Internals().MakeLateRecordingJob(commit.ticket, std::move(worker));
+				if (!m_lateRecorder->Post(job)) m_lateRecorder->Help();
+				if (mode == GraphHost::LateRecording::WorkerJoin) {
+					BT_ZONE_SCOPE("ORG.LateRecord.WorkerJoinWait");
+					job->Wait();
+				}
+			}
+		}
 	}
 	return commit;
 }
@@ -5538,6 +5599,12 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	BT_ZONE_VALUE(async.epochs[commit.index]);
 	const auto index = commit.index;
 	auto& ticket = commit.ticket;
+	// The ticket's late recording is done when the finish ends, whichever way: a failure before the admission drops the ticket
+	// without waiting for it otherwise.
+	struct JoinLate {
+		std::shared_ptr<LateRecordingJob> job;
+		~JoinLate() { if (job) org::JoinLateRecording(*job); }
+	} joinLate{ticket ? ticket->lateJob : nullptr};
 	// The ticket's context for the hooks its submission calls. Its execution's reader is told once the segments are added, or
 	// the finish failed.
 	struct Finishing {
@@ -5712,7 +5779,7 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	publishQueueValues.Publish();
 	assigning.reset();
 	// Published: the frontier covers this ticket's work from here on.
-	commit.assigned.reset();
+	commit.assigned.Close();
 	sequencer.unlock();
 	lap(timings.submitUs);
 	// The handoff and release lists the submission recorded: kept until the run completes, with the uploads' staging.

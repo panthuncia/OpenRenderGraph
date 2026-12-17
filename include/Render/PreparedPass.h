@@ -867,6 +867,10 @@ public:
     // Whether the pass's commands for a run depend on the run only through SkipsAtExecution's answer (a typed pass's
     // kRecordKeyedBySkip). Then a list recorded for one answer can be submitted again for a run with the same answer.
     bool KeyedBySkip() const noexcept { return m_storage && m_storage->KeyedBySkip(); }
+    // Whether the pass, recorded at execution in an inline late batch, may be recorded on a thread other than the one that
+    // committed its run (a typed pass's kRecordOnWorker). Its Record then reads only the run (RecordingContext::Run()) and
+    // what the commit left unchanged until the next frame.
+    bool RecordsOnWorker() const noexcept { return m_storage && m_storage->RecordsOnWorker(); }
     // With KeyedBySkip: what else the pass's commands for a run depend on, as a key (a typed pass's static RecordKeyAtExecution;
     // 0 without one). A kept list is submitted again only for a run with the same answers and the same keys. Asked with the skip
     // questions' context, so it may read only Run().
@@ -942,6 +946,7 @@ private:
         virtual bool HasCallbacks() const noexcept { return false; }
         virtual bool SkipsAtExecution(const RecordingContext&) const { return false; }
         virtual bool KeyedBySkip() const noexcept { return false; }
+        virtual bool RecordsOnWorker() const noexcept { return false; }
         virtual uint64_t RecordKey(const RecordingContext&) const { return 0; }
         virtual std::shared_ptr<const PassSkipGroup> SkipGroup() const { return nullptr; }
         virtual std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData() const { return nullptr; }
@@ -991,6 +996,10 @@ private:
         }
         bool KeyedBySkip() const noexcept override {
             if constexpr (requires { Derived::kKeyedBySkip; }) return Derived::kKeyedBySkip;
+            else return false;
+        }
+        bool RecordsOnWorker() const noexcept override {
+            if constexpr (requires { Derived::kRecordsOnWorker; }) return Derived::kRecordsOnWorker;
             else return false;
         }
         uint64_t RecordKey(const RecordingContext& context) const override {

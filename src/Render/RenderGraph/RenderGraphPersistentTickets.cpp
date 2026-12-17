@@ -4,6 +4,9 @@
 #include "Render/Runtime/StagedUploadBatch.h"
 #include "PlacementUseCheck.h"
 #include "Resources/Relocation.h"
+#include "Render/RenderGraph/LateRecording.h"
+#include "Render/Runtime/LateRecordingThread.h"
+#include "Render/Runtime/ScopedActiveGraphServices.h"
 
 namespace org {
 
@@ -456,6 +459,8 @@ void RenderGraph::Impl::AdmitPersistentTicket(PersistentTicket& ticket, std::spa
 }
 
 void RenderGraph::Impl::AbandonPersistentTicketAdmission(PersistentTicket& ticket) {
+	// A worker may still record the ticket's late batches: they read what the admission and the passes hold.
+	if (ticket.lateJob) JoinLateRecording(*ticket.lateJob);
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
 		if (segment.admitted && !segment.committed) state.admission->Abandon(segment.admission);
@@ -498,6 +503,7 @@ thread_local bool t_recordingLate = false;
 bool RenderGraph::FlushRecordingSubmitCarry() {
 	// A pass recorded after the commit that submits work of its own would reach the queue ahead of the tickets the submitting
 	// thread still holds, and ahead of its own ticket's earlier batches. No pass does; one that starts to is an error.
+	if (runtime::OnLateRecordingWorker()) runtime::NoteOnLateRecordingWorker("a submission flush (FlushRecordingSubmitCarry)");
 	if (t_recordingLate) {
 		basic_telemetry::AddCounter("ORG.Persistent.SubmitWhileRecordingLate");
 		static std::atomic_bool logged{false};
@@ -535,18 +541,75 @@ void ResetInner(std::vector<std::vector<T>>& outer, size_t count) {
 }
 }
 
+namespace {
+// Marks this thread as recording late batches for as long as it lives (FlushRecordingSubmitCarry's check).
+struct RecordingLate {
+	bool previous = std::exchange(t_recordingLate, true);
+	~RecordingLate() { t_recordingLate = previous; }
+};
+}
+
 void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
+	std::vector<const compiler::PreparedRhiExecutionBatch*> toRecord;
+	ResolvePersistentTicketLate(ticket, toRecord);
+	RecordResolvedLate(toRecord);
+}
+
+void RenderGraph::Impl::RecordResolvedLate(std::span<const compiler::PreparedRhiExecutionBatch* const> a_batches) noexcept {
+	if (a_batches.empty()) return;
+	BT_ZONE_SCOPE("ORG.Persistent.RecordTicketLate");
+	RecordingLate recordingLate;
+	for (const auto* packet : a_batches) packet->RecordResolved();
+}
+
+namespace {
+// A ticket's resolved late batches, recorded by whichever thread claims the job first.
+class TicketLateJob final : public LateRecordingJob {
+public:
+	TicketLateJob(std::shared_ptr<RenderGraph::Impl::PersistentTicket> a_ticket, std::vector<const compiler::PreparedRhiExecutionBatch*> a_batches,
+		runtime::IUploadService* a_uploads, runtime::IDescriptorService* a_descriptors) :
+		m_ticket(std::move(a_ticket)), m_batches(std::move(a_batches)), m_uploads(a_uploads), m_descriptors(a_descriptors) {
+		for (const auto* batch : m_batches) batch->SetAheadJob(this);
+	}
+
+protected:
+	void Record() noexcept override {
+		BT_ZONE_SCOPE("ORG.LateRecord.Job");
+		BT_ZONE_VALUE(m_batches.size());
+		{
+			runtime::ScopedActiveGraphServices services(m_uploads, m_descriptors);
+			RenderGraph::Impl::RecordResolvedLate(m_batches);
+		}
+		basic_telemetry::AddCounter("ORG.LateRecord.Jobs");
+		if (runtime::OnLateRecordingWorker()) basic_telemetry::AddCounter("ORG.LateRecord.ByWorker");
+		// Whoever waits for the job holds the ticket too (Gather, the abandon), so this is never its last owner.
+		m_ticket.reset();
+	}
+
+private:
+	std::shared_ptr<RenderGraph::Impl::PersistentTicket> m_ticket;
+	std::vector<const compiler::PreparedRhiExecutionBatch*> m_batches;
+	runtime::IUploadService* m_uploads;
+	runtime::IDescriptorService* m_descriptors;
+};
+}
+
+std::shared_ptr<LateRecordingJob> RenderGraph::Impl::MakeLateRecordingJob(const std::shared_ptr<PersistentTicket>& ticket,
+	std::vector<const compiler::PreparedRhiExecutionBatch*> batches) {
+	auto job = std::make_shared<TicketLateJob>(ticket, std::move(batches), m_uploadService.get(), m_descriptorService.get());
+	ticket->lateJob = job;
+	return job;
+}
+
+void RenderGraph::Impl::ResolvePersistentTicketLate(PersistentTicket& ticket, std::vector<const compiler::PreparedRhiExecutionBatch*>& a_toRecord) {
 	if (ticket.external) return;
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
 		if (!segment.recording || !segment.admission.publication) continue;
 		const auto& packets = segment.recording->packets;
 		if (!std::ranges::any_of(packets, [](const auto& packet) { const auto* rhi = RhiOf(packet); return rhi && rhi->Inline(); })) continue;
-		BT_ZONE_SCOPE("ORG.Persistent.RecordTicketLate");
-		struct Recording {
-			Recording() { t_recordingLate = true; }
-			~Recording() { t_recordingLate = false; }
-		} recordingLate;
+		BT_ZONE_SCOPE("ORG.Persistent.ResolveTicketLate");
+		RecordingLate recordingLate;
 		const auto& publication = *segment.admission.publication;
 		const auto& graph = *publication.executable->graph;
 		const auto batchCount = static_cast<uint32_t>(graph.batches.size());
@@ -623,7 +686,7 @@ void RenderGraph::Impl::RecordPersistentTicketLate(PersistentTicket& ticket) {
 		// A failed recording leaves the batch for its submission to abandon (Gather).
 		for (uint32_t batch = 0; batch < batchCount && batch < packets.size(); ++batch)
 			if (const auto* packet = RhiOf(packets[batch]); packet && packet->Inline())
-				(void)packet->RecordAhead(late.skips[batch], late.untouched.Empty() ? nullptr : &late.untouched);
+				if (packet->ResolveAhead(late.skips[batch], late.untouched.Empty() ? nullptr : &late.untouched)) a_toRecord.push_back(packet);
 	}
 }
 
