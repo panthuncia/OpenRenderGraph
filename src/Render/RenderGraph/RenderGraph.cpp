@@ -1724,6 +1724,14 @@ std::shared_ptr<Resource> RenderGraph::RequestResourcePtr(ResourceIdentifier con
 	return m_impl->RequestHostResourcePtr(m_impl->ToHostIdentifier(rid), allowFailure);
 }
 
+std::shared_ptr<Resource> RenderGraph::RequestCurrentResource(ResourceIdentifier const& rid, bool allowFailure) {
+	if (const auto resolver = RequestResolver(rid, true)) {
+		auto resources = resolver->Resolve();
+		if (!resources.empty() && resources.front()) return std::move(resources.front());
+	}
+	return RequestResourcePtr(rid, allowFailure);
+}
+
 std::shared_ptr<Resource> RenderGraph::Impl::RequestHostResourcePtr(ResourceIdentifier const& rid, bool allowFailure) {
 	NoteLookup(rid);
 	// If it's already in our registry, return it

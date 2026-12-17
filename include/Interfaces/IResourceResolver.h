@@ -14,6 +14,7 @@
 namespace org {
 
 struct ResolverRequirementBlock;
+struct IResourceVersions;
 
 using ResolverResourceList = std::vector<std::shared_ptr<Resource>>;
 
@@ -26,6 +27,10 @@ public:
         std::shared_ptr<const PublicationBindingBundle> bindings = {})
         : m_type(typeid(T)), m_publication(std::move(publication)), m_bindings(std::move(bindings)) {}
     const std::shared_ptr<const PublicationBindingBundle>& BindingBundle() const noexcept { return m_bindings; }
+    // Versions that what captures with this context binds instead of the current ones, whatever its publication is: for graphs
+    // built and recorded ahead of the versions' adoption (a new frame placement's). Set before it is shared. Null: none.
+    void SetVersions(std::shared_ptr<const IResourceVersions> versions) noexcept { m_versions = std::move(versions); }
+    const std::shared_ptr<const IResourceVersions>& Versions() const noexcept { return m_versions; }
     template<class T> std::shared_ptr<const T> Get() const noexcept {
         return m_type == std::type_index(typeid(T))
             ? std::static_pointer_cast<const T>(m_publication) : nullptr;
@@ -35,6 +40,7 @@ private:
     std::type_index m_type;
     std::shared_ptr<const void> m_publication;
     std::shared_ptr<const PublicationBindingBundle> m_bindings;
+    std::shared_ptr<const IResourceVersions> m_versions;
 };
 
 struct ResolverResourceSetIdentity {

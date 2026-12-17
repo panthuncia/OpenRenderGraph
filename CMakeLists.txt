@@ -377,10 +377,26 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 "$<TARGET_FILE_DIR:OpenRenderGraphEpochRecordingsTests>")
     endif()
     add_test(NAME OpenRenderGraphEpochRecordingsTests COMMAND OpenRenderGraphEpochRecordingsTests)
+    # A test that pulls the D3D12 backend in: the Streamline API and the PIX runtime it calls, as the recording tests get them.
+    function(_org_provide_backend_runtime target)
+        if(WIN32 AND TARGET BasicRHI::StreamlineStubs)
+            target_link_libraries(${target} PRIVATE BasicRHI::StreamlineStubs)
+        endif()
+        if(WIN32 AND TARGET Pix::headers)
+            find_library(OPENRENDERGRAPH_PIX_RUNTIME NAMES WinPixEventRuntime
+                HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer" REQUIRED)
+            target_link_libraries(${target} PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer/WinPixEventRuntime.dll"
+                    "$<TARGET_FILE_DIR:${target}>")
+        endif()
+    endfunction()
     # What a block report says would be released (no device).
     add_executable(OpenRenderGraphBlockReportTests tests/BlockReportTests.cpp)
     target_compile_features(OpenRenderGraphBlockReportTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphBlockReportTests)
     add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
     # How a range pool's pages are filled and used again (no device).
     add_executable(OpenRenderGraphRangeAppendTests tests/RangeAppendTests.cpp)
@@ -464,6 +480,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphHeadlessBenchmark tests/HeadlessGraphBenchmark.cpp tests/GraphReplayRunner.h)
     target_compile_features(OpenRenderGraphHeadlessBenchmark PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphHeadlessBenchmark PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphHeadlessBenchmark)
     # A short run: the full benchmark (5 runs of 10000 frames) takes about five minutes in a Debug build.
     add_test(NAME OpenRenderGraphHeadlessBenchmark COMMAND OpenRenderGraphHeadlessBenchmark --runs 1 --frames 1000)
     add_test(NAME OpenRenderGraphHeadlessBenchmark.Sequence COMMAND OpenRenderGraphHeadlessBenchmark
@@ -510,6 +527,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         OpenRenderGraph BasicTelemetry::Core BasicTelemetry::Tracy
         BasicRHI::BasicRHI ${OPENRENDERGRAPH_SPDLOG_TARGET})
     target_compile_definitions(OpenRenderGraphAsyncCompileTests PRIVATE NOMINMAX)
+    _org_provide_backend_runtime(OpenRenderGraphAsyncCompileTests)
     add_test(NAME OpenRenderGraphAsyncCompileTests COMMAND OpenRenderGraphAsyncCompileTests)
     if(_org_d3d12_tests)
     add_executable(OpenRenderGraphExternalResourceTests tests/ExternalResourceTests.cpp tests/RuntimeTests.cpp tests/ExternalClientTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp tests/ProgramVersionTests.cpp tests/RebindingGpuTests.cpp tests/RelocationTests.cpp tests/RunGateTests.cpp)

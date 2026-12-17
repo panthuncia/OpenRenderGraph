@@ -631,6 +631,11 @@ public:
         return std::dynamic_pointer_cast<T>(RequestShared(id));
     }
 
+    // The resolver behind a declared name, or null when the name is a resource's.
+    std::shared_ptr<IResourceResolver> FindResolver(ResourceIdentifier const& id) const {
+        return _global.GetResolver(HostIdentifier(id));
+    }
+
     std::shared_ptr<IResourceResolver> RequestResolver(ResourceIdentifier const& id) const {
         // Prefix check (same as resources)
         bool ok = false;

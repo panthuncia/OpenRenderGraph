@@ -412,6 +412,11 @@ public:
 	// service at the registry of the graph it prepares (GraphHost::ExecuteFrame).
 	ResourceRegistry& GetResourceRegistry() noexcept;
 	std::shared_ptr<Resource> RequestResourcePtr(ResourceIdentifier const& rid, bool allowFailure = false);
+	/**
+	 * @brief The resource rid names now: a resolver's first resource (a versioned resource's current version), or else
+	 * RequestResourcePtr's. For a host that looks at a resource once, such as a capture. A pass declares the name instead.
+	 */
+	std::shared_ptr<Resource> RequestCurrentResource(ResourceIdentifier const& rid, bool allowFailure = false);
 	ResourceRegistry::RegistryHandle RequestResourceHandle(ResourceIdentifier const& rid, bool allowFailure = false);
 	ResourceRegistry::RegistryHandle RequestResourceHandle(Resource* const& pResource, bool allowFailure = false);
 	/**

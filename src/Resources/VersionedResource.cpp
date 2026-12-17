@@ -51,6 +51,8 @@ void VersionedResource::NoteMade(const std::shared_ptr<const ResourceVersion>& v
 }
 
 std::shared_ptr<const ResourceVersion> VersionedResource::SelectVersion(const ResolverCaptureContext* context) const {
+    if (!LateBound() && context && context->Versions())
+        if (auto version = Named(*context->Versions())) return version;
     if (!LateBound() && context)
         if (const auto data = context->Get<IHostExecutionData>())
             if (const auto* versions = data->Get<IResourceVersions>())
