@@ -333,6 +333,7 @@ struct GraphHost::Impl {
 	std::vector<std::shared_ptr<void>> m_externalRetired;
 	std::vector<uint32_t> m_asyncEpochs;  // restarted with these after a rebuild
 	std::vector<uint32_t> m_revisionEpochs;
+	std::vector<uint32_t> m_stagedEpochs;  // SetStagedEpochs
 	std::vector<std::pair<uint32_t, uint32_t>> m_ticketsAhead;  // SetEpochTicketsAhead: (epoch, most)
 	std::vector<uint32_t> m_privateAliasEpochs;  // SetPrivateAliasEpochs, under m_configMutex
 	std::vector<FramePosition> m_framePositions;         // SetFramePositions, under m_configMutex

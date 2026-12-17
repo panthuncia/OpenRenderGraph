@@ -210,6 +210,7 @@ struct GraphHost::Impl::Async {
 	std::vector<uint32_t> epochs;
 	std::vector<size_t> instanceOf;       // per epoch index: its instance (GraphHost::m_instances)
 	std::vector<uint8_t> revisionDriven;  // per epoch index: recorded ahead for revisions, its tickets admission-only
+	std::vector<uint8_t> staged;          // per epoch index: SetStagedEpochs listed it
 	// Host thread, per epoch index: let go of (Detach) until its instance is attached again; and its instance's build generation.
 	std::vector<uint8_t> paused;
 	std::vector<uint64_t> generation;
@@ -3482,6 +3483,11 @@ GraphHost::Impl::RunLease& GraphHost::Impl::TakeSyncCopy(size_t index) {
 // ---- async epochs ----
 
 
+void GraphHost::SetStagedEpochs(std::vector<uint32_t> epochs) {
+	m_impl->CheckOwner("SetStagedEpochs");
+	m_impl->m_stagedEpochs = std::move(epochs);
+}
+
 void GraphHost::SetAsyncEpochs(std::vector<uint32_t> epochs, std::vector<uint32_t> revisionEpochs) {
 	m_impl->StopAsync();
 	for (const auto epoch : epochs)
@@ -3926,8 +3932,10 @@ void GraphHost::Impl::StartAsync() {
 	async->completionWake = m_completionWake.get();
 	async->epochs = m_asyncEpochs;
 	async->revisionDriven.assign(async->epochs.size(), 0);
+	async->staged.assign(async->epochs.size(), 0);
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) {
 		async->revisionDriven[index] = std::ranges::find(m_revisionEpochs, async->epochs[index]) != m_revisionEpochs.end();
+		async->staged[index] = async->revisionDriven[index] && std::ranges::find(m_stagedEpochs, async->epochs[index]) != m_stagedEpochs.end();
 		const auto instance = InstanceOf(async->epochs[index]);
 		async->instanceOf.push_back(instance);
 		async->generation.push_back(m_instances[instance].buildGeneration);
@@ -5364,8 +5372,9 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// A published copy's run is the same at every submission, and its regions still hold the last one's values. Blocks whose policy
 	// is Zero are cleared, with the run gates' open bits, so a writer that skips them this time leaves zeros. Keep blocks hold
 	// their values. The copy's last run is done: it was taken only then (TakeCopyLease). A stage's staging copy
-	// (LatchBlock::CopyStableRun) comes after, inside beforeSubmit, and makes the run exactly what was staged.
-	if (async.revisionDriven[index] && run.Published()) {
+	// (LatchBlock::CopyStableRun) comes after, inside beforeSubmit, and makes the run exactly what was staged. A staged epoch's
+	// (SetStagedEpochs) copy replaces every region and gate bit of the run, so clearing them first would only write them twice.
+	if (async.revisionDriven[index] && run.Published() && !async.staged[index]) {
 		BT_ZONE_SCOPE("ORG.Host.ResetCopyLatches");
 		LatchBlock::ResetStableRun(run.lease);
 		RunGate::ClearOpenAll(run);

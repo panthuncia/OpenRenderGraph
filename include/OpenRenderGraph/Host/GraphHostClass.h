@@ -438,6 +438,13 @@ public:
 	// recording (SubmitEpoch's recording). Their tickets carry the admission alone; nothing about them is recorded or prepared
 	// again at submission. They need Desc::reuseRecordings' replayable recordings.
 	void SetAsyncEpochs(std::vector<uint32_t> epochs, std::vector<uint32_t> revisionEpochs = {});
+	/**
+	 * @brief Owner thread, before SetAsyncEpochs (it takes effect when the host's thread starts, and is kept across rebuilds):
+	 * revision-driven epochs whose every submission's beforeSubmit makes the copy's run an exact copy of its staging run
+	 * (LatchBlock::CopyStableRun and RunGate::CopyOpenAll, see EpochStagingRun) before anything reads the run. The host does not
+	 * clear such a run's latch regions and gate bits before beforeSubmit: the copy replaces them all.
+	 */
+	void SetStagedEpochs(std::vector<uint32_t> epochs);
 	bool AsyncEpochs() const noexcept;
 	/**
 	 * @brief Owner thread, before SetAsyncEpochs (it takes effect when the host's thread starts, and is kept across rebuilds): a live
