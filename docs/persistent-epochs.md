@@ -910,6 +910,15 @@ recorded inline: at its place in the graph's order, in a primary list of the gra
     submitted only once its last run completed, so the list is never pending twice.
 -   **Not here.** Tracy GPU zones (the submitting thread records while workers record other lists for the queue). Statistics
     are published at the frame slot's completion, as for an external epoch's late batch.
+-   **Workers.** `GraphHost::SetLateRecording` moves the recording off the committing thread. The commit resolves each late
+    batch (`ResolveAhead`: skip answers, untouched resources, the kept list it takes or the list it records into). A batch
+    whose passes all set `kRecordOnWorker` (`PreparedPass::RecordsOnWorker`) is then recorded by a `LateRecordingJob` on the
+    host's late recorder (runner tasks on the runtime's task service). The others are recorded on the committing thread.
+    `Gather` waits for the job (`JoinLateRecording`); a job no worker claims within a millisecond is recorded by the waiter.
+    The committing thread records queued jobs before it blocks (`SubmitQueue::Waiting`, `DrainSubmissions`,
+    `HelpLateRecording`) and waits for all of them at the frame's start and before another thread drives the host
+    (`JoinLateRecording`). Abandoning a ticket's admission waits for its job first. `WorkerJoin` waits for each job at once,
+    to find code that reads the committing thread's state.
 -   **External epochs** keep their behaviour: their late batches are their host's to record.
 -   **Extensions** ask `RenderGraph::PassEpochRecordsAtExecution()` (in the stream, or inline) before they set
     `RecordAtExecution`. Without either the graph refuses the pass.

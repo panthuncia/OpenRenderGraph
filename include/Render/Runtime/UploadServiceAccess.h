@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "Render/Runtime/IUploadService.h"
+#include "Render/Runtime/LateRecordingThread.h"
 
 namespace org::runtime {
 
@@ -28,6 +29,8 @@ inline void UploadBufferDataDispatch(
     size_t dataBufferOffset,
     [[maybe_unused]] const char* file,
     [[maybe_unused]] int line) {
+    // An upload queued while a worker records a late batch races the committing thread's uploads into the same lists.
+    if (OnLateRecordingWorker()) NoteOnLateRecordingWorker("an upload (BUFFER_UPLOAD)");
     if (auto* service = GetActiveUploadService()) {
         service->UploadData(data, size, std::move(resourceToUpdate), dataBufferOffset, file, line);
         return;
@@ -48,6 +51,7 @@ inline void UploadTextureSubresourcesDispatch(
     uint32_t srcCount,
     [[maybe_unused]] const char* file,
     [[maybe_unused]] int line) {
+    if (OnLateRecordingWorker()) NoteOnLateRecordingWorker("an upload (TEXTURE_UPLOAD_SUBRESOURCES)");
     if (auto* service = GetActiveUploadService()) {
         service->UploadTextureSubresources(
             std::move(target),

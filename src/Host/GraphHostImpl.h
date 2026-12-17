@@ -4,6 +4,7 @@
 
 #include "OpenRenderGraph/GraphHost.h"
 #include "../Render/RenderGraph/RenderGraphImpl.h"
+#include "LateRecorder.h"
 
 namespace org {
 
@@ -355,6 +356,9 @@ struct GraphHost::Impl {
 	std::shared_ptr<FramePlacement> m_framePlacement;
 	std::vector<uint32_t> m_externalEpochs;  // SetExternalEpochs; set on every build's graph
 	bool m_inlineAtExecution = false;        // SetInlineAtExecution; set on every build's graph
+	// SetLateRecording; read by the committing thread. The recorder is made at the first switch away from Inline.
+	GraphHost::LateRecording m_lateRecording = GraphHost::LateRecording::Inline;
+	std::unique_ptr<LateRecorder> m_lateRecorder;
 	std::shared_ptr<ExternalEpochExecution> m_externalExecution;  // submitting thread: the last external SubmitEpoch's
 	// Submitting thread: the external executions issued and not yet settled (every segment executed or signalled unexecuted).
 	// One its caller dropped unsettled is signalled unexecuted when the next one is made, and at StopAsync: the graphs' timelines

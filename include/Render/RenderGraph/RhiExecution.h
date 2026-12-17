@@ -1613,6 +1613,8 @@ inline bool PreparedRhiExecutionBatch::ResolveAhead(std::span<const uint8_t> a_s
         basic_telemetry::AddCounter("ORG.Execution.ResolvedWhilePending");
         AwaitAhead();
     }
+    // A job of an earlier run that never reached Gather (an abandoned ticket) is done; this run names its own, if any.
+    m_aheadJob.store(nullptr, std::memory_order_relaxed);
     m_ahead = {};
     m_aheadUntouched = a_untouched;
     try {

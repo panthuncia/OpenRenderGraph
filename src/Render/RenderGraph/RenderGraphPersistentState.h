@@ -327,6 +327,9 @@ struct RenderGraph::Impl::PersistentTicket {
 	uint32_t slot = 0;  // the run's lease index (its frame index)
 	RunRef run{};
 	uint64_t hostFrame = 0;
+	// The recording of its resolved inline late batches that another thread does (MakeLateRecordingJob), or null. It holds the
+	// ticket until it is done; whoever drops the ticket without submitting it joins it first (AbandonPersistentTicketAdmission).
+	std::shared_ptr<LateRecordingJob> lateJob;
 	struct Segment {
 		// Until the ticket is admitted (AdmitPersistentTicket): the plan its body was recorded from (PreparePlan; for a
 		// candidate, only its publication). Then: the admission made at submission, which SubmitPersistentTicket commits.

@@ -597,6 +597,31 @@ public:
 	void SetInlineAtExecution(bool enabled);
 	/** @brief Whether SetInlineAtExecution is on. */
 	bool InlineAtExecution() const;
+	/** @brief Where inline late batches (SetInlineAtExecution) are recorded. */
+	enum class LateRecording : uint8_t {
+		Inline,      // on the thread that committed the run, before the ticket goes to the submission thread
+		WorkerJoin,  // on a late recording worker, while the committing thread waits for it (finds code bound to that thread)
+		Worker,      // on a late recording worker while the committing thread goes on; the submission waits for it
+	};
+	/**
+	 * @brief Selects where inline late batches are recorded. Only batches whose passes all opt in (PreparedPass::RecordsOnWorker)
+	 * leave the committing thread; the others are recorded there as with Inline. Workers need the submission thread; without
+	 * one every batch is recorded inline. Owner thread, between frames.
+	 */
+	void SetLateRecording(LateRecording mode);
+	LateRecording GetLateRecording() const noexcept;
+	/** @brief How many late recording workers may record at once (at least 1). */
+	void SetLateRecordingConcurrency(uint32_t workers);
+	/**
+	 * @brief Owner thread, before it blocks: records the late recording jobs no worker took yet, on this thread. Cheap when none
+	 * is queued.
+	 */
+	void HelpLateRecording() noexcept;
+	/**
+	 * @brief Owner thread: waits until every late recording job handed out so far is done, recording the queued ones here. For the
+	 * frame's start and before another thread drives the host (a park, device loss, shutdown).
+	 */
+	void JoinLateRecording() noexcept;
 	/**
 	 * @brief Submitting thread, after SubmitEpoch of an external epoch: its execution (null: none since the last call). The caller
 	 * must execute its segments (ExternalEpochExecution::Execute), or signal the ones it did not unexecuted: the graphs' later
