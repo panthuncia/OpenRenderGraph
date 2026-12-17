@@ -155,7 +155,7 @@ void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::Residen
 namespace {
 
 // The heap types a memory group gets a pool for: the allocator's standard heaps for PerFrame, the host-visible ones for Mapped and MappedLarge.
-// StaticTextures is video memory only. Others keep the allocator's own blocks.
+// StaticTextures and EngineTextures are video memory only. Others keep the allocator's own blocks.
 const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
     if (group == MemoryGroup::PerFrame) {
         switch (heapType) {
@@ -183,6 +183,7 @@ const char* GroupPoolName(MemoryGroup group, rhi::HeapType heapType) noexcept {
         }
     }
     if (group == MemoryGroup::StaticTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG StaticTextures (DeviceLocal)" : nullptr;
+    if (group == MemoryGroup::EngineTextures) return heapType == rhi::HeapType::DeviceLocal ? "ORG EngineTextures (DeviceLocal)" : nullptr;
     return nullptr;
 }
 
@@ -193,6 +194,7 @@ int PoolRow(MemoryGroup group) noexcept {
     case MemoryGroup::Mapped: return 1;
     case MemoryGroup::MappedLarge: return 2;
     case MemoryGroup::StaticTextures: return 3;
+    case MemoryGroup::EngineTextures: return 4;
     default: return -1;
     }
 }
@@ -213,8 +215,9 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     desc.blockSize = MemoryGroupBlockBytes(group);
     if (group == MemoryGroup::MappedLarge) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
     // One kind of resource only, which D3D12 resource heap tier 1 needs and tier 2 allows.
-    desc.heapFlags = group == MemoryGroup::StaticTextures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures :
-                                                           rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+    const bool textures = group == MemoryGroup::StaticTextures || group == MemoryGroup::EngineTextures;
+    desc.heapFlags = textures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures :
+                                rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
     desc.debugName = name;
     rhi::ma::Pool* pool = nullptr;
     const auto result = m_allocator->CreatePool(&desc, &pool);

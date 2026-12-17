@@ -16,6 +16,10 @@ namespace org {
 // - StaticTextures: a block pool of its own, for textures that are written once and sealed, and come and go with what the application
 //   loads. Among Default allocations each would keep its block from emptying for as long as something there stays. The mover compacts
 //   these blocks with the Default ones' settings. Textures only (TextureDescription::memoryGroup).
+// - EngineTextures: a block pool of its own (64 MB blocks, video memory, sampled textures only), for an application's textures that
+//   are written whole by a copy before any read and come and go all the time (streamed textures). A placed texture there frees no
+//   driver memory, and among Default allocations each one without a relocation record would keep its block from being drained. The
+//   mover never plans these blocks.
 // Many small objects that are written once, such as meshes, go in a RangePool (Resources/RangePool.h) and not in buffers of their own.
 enum class MemoryGroup : uint8_t {
     Default,
@@ -23,6 +27,7 @@ enum class MemoryGroup : uint8_t {
     Mapped,
     MappedLarge,
     StaticTextures,
+    EngineTextures,
 };
 
 // The group's name for logs and memory reports.
@@ -33,6 +38,7 @@ inline const char* MemoryGroupName(MemoryGroup group) noexcept {
     case MemoryGroup::Mapped: return "Mapped";
     case MemoryGroup::MappedLarge: return "MappedLarge";
     case MemoryGroup::StaticTextures: return "StaticTextures";
+    case MemoryGroup::EngineTextures: return "EngineTextures";
     }
     return "Unknown";
 }
