@@ -8,7 +8,6 @@
 #include <chrono>
 #include <mutex>
 #include <set>
-#include <thread>
 
 namespace org {
 
@@ -16,20 +15,13 @@ void JoinLateRecording(LateRecordingJob& a_job) noexcept {
 	if (a_job.Done()) return;
 	BT_ZONE_SCOPE("ORG.LateRecord.JoinWait");
 	const auto start = std::chrono::steady_clock::now();
-	// A queued job normally has a worker on its way. One that nobody claims soon is recorded here: the waiter may be the only
-	// thread left that can (every worker busy, or the committing thread blocked on this one).
-	constexpr auto kClaimWait = std::chrono::milliseconds(1);
-	while (a_job.Queued()) {
-		if (std::chrono::steady_clock::now() - start >= kClaimWait) {
-			if (a_job.TryClaim()) {
-				basic_telemetry::AddCounter("ORG.LateRecord.ByWaiter");
-				// Off the committing thread, as a worker's recording.
-				runtime::LateRecordingWorkerScope worker;
-				a_job.RunClaimed();
-			}
-			break;
-		}
-		std::this_thread::yield();
+	// The waiter needs the result now. A job no worker has claimed yet is recorded here rather than waited for: the waiter may
+	// be the only thread left that can (every worker busy, or the committing thread blocked on this one).
+	if (a_job.TryClaim()) {
+		basic_telemetry::AddCounter("ORG.LateRecord.ByWaiter");
+		// Off the committing thread, as a worker's recording.
+		runtime::LateRecordingWorkerScope worker;
+		a_job.RunClaimed();
 	}
 	a_job.Wait();
 	basic_telemetry::AddCounter("ORG.LateRecord.JoinWaits");
