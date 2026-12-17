@@ -4,7 +4,6 @@
 #include <cstring>
 #include <mutex>
 #include <span>
-#include <unordered_set>
 #include <vector>
 
 #include "OpenRenderGraph/Runtime.h"
@@ -21,16 +20,11 @@ std::vector<const RunGate*>& Gates() {
 	static auto* gates = new std::vector<const RunGate*>;
 	return *gates;
 }
-// Per lease index, the gates opened since the last ClearOpenAll, so a copy moves only those. Under GatesMutex.
-std::vector<std::unordered_set<const RunGate*>>& Touched() {
-	static auto* touched = new std::vector<std::unordered_set<const RunGate*>>;
+// Per lease index, the gates opened since the last ClearOpenAll, so a copy moves only those. A gate is listed once (its
+// m_listed flag). Under GatesMutex.
+std::vector<std::vector<const RunGate*>>& Touched() {
+	static auto* touched = new std::vector<std::vector<const RunGate*>>;
 	return *touched;
-}
-void NoteTouched(const RunGate* gate, uint32_t lease) {
-	const std::lock_guard lock(GatesMutex());
-	auto& touched = Touched();
-	if (touched.size() <= lease) touched.resize(static_cast<size_t>(lease) + 1);
-	touched[lease].insert(gate);
 }
 }
 
@@ -49,6 +43,7 @@ std::shared_ptr<LatchBlock> RunGate::CreateLatch(std::string_view name, uint32_t
 RunGate::RunGate(std::shared_ptr<LatchBlock> latch, uint32_t entries)
 	: m_latch(std::move(latch)), m_entries(entries), m_words((entries + 63) / 64) {
 	m_open = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(Runtime::kMaxSlots) * m_words);
+	m_listed = std::make_unique<std::atomic<bool>[]>(Runtime::kMaxSlots);
 	const std::lock_guard lock(GatesMutex());
 	Gates().push_back(this);
 }
@@ -56,7 +51,7 @@ RunGate::RunGate(std::shared_ptr<LatchBlock> latch, uint32_t entries)
 RunGate::~RunGate() {
 	const std::lock_guard lock(GatesMutex());
 	std::erase(Gates(), this);
-	for (auto& touched : Touched()) touched.erase(this);
+	for (auto& touched : Touched()) std::erase(touched, this);
 }
 
 void RunGate::CopyOpenAll(const RunRef& from, const RunRef& to) {
@@ -66,9 +61,14 @@ void RunGate::CopyOpenAll(const RunRef& from, const RunRef& to) {
 	const auto size = static_cast<size_t>((std::max)(from.lease, to.lease)) + 1;
 	if (touched.size() < size) touched.resize(size);
 	// A gate open in the target's last run but not in the source is copied closed.
-	for (const auto* gate : touched[to.lease])
-		if (!touched[from.lease].contains(gate)) gate->CopyOpen(from, to);
-	for (const auto* gate : touched[from.lease]) gate->CopyOpen(from, to);
+	for (const auto* gate : touched[to.lease]) {
+		if (!gate->m_listed[from.lease].load(std::memory_order_relaxed)) gate->CopyOpen(from, to);
+		gate->m_listed[to.lease].store(false, std::memory_order_relaxed);
+	}
+	for (const auto* gate : touched[from.lease]) {
+		gate->CopyOpen(from, to);
+		gate->m_listed[to.lease].store(true, std::memory_order_relaxed);
+	}
 	touched[to.lease] = touched[from.lease];
 }
 
@@ -77,9 +77,11 @@ void RunGate::ClearOpenAll(const RunRef& run) {
 	const std::lock_guard lock(GatesMutex());
 	auto& touched = Touched();
 	if (run.lease >= touched.size()) return;
-	for (const auto* gate : touched[run.lease])
+	for (const auto* gate : touched[run.lease]) {
 		for (uint32_t i = 0; i < gate->m_words; ++i)
 			gate->m_open[static_cast<size_t>(run.lease) * gate->m_words + i].store(0, std::memory_order_release);
+		gate->m_listed[run.lease].store(false, std::memory_order_relaxed);
+	}
 	touched[run.lease].clear();
 }
 
@@ -90,7 +92,16 @@ void RunGate::Write(const RunRef& run, uint32_t entry, const std::array<uint32_t
 	auto& word = m_open[static_cast<size_t>(run.lease) * m_words + entry / 64];
 	const uint64_t bit = uint64_t{1} << (entry % 64);
 	if (work) {
-		if ((word.fetch_or(bit, std::memory_order_release) & bit) == 0) NoteTouched(this, run.lease);
+		// Listed already: only the gate's first opening at the lease since its clear takes the lock.
+		if ((word.fetch_or(bit, std::memory_order_release) & bit) == 0 && !m_listed[run.lease].load(std::memory_order_relaxed)) {
+			const std::lock_guard lock(GatesMutex());
+			if (!m_listed[run.lease].load(std::memory_order_relaxed)) {
+				auto& touched = Touched();
+				if (touched.size() <= run.lease) touched.resize(static_cast<size_t>(run.lease) + 1);
+				touched[run.lease].push_back(this);
+				m_listed[run.lease].store(true, std::memory_order_relaxed);
+			}
+		}
 	} else {
 		word.fetch_and(~bit, std::memory_order_release);
 	}

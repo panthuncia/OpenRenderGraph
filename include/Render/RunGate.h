@@ -87,6 +87,8 @@ private:
 	// Close clears a row at each run's start, and the run is over before the lease index is reused.
 	uint32_t m_words = 0;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_open;
+	// By lease index: the gate is in that lease's list of gates opened since the last ClearOpenAll. Under the gates' mutex.
+	std::unique_ptr<std::atomic<bool>[]> m_listed;
 };
 
 // Work that runs until one run with it submits, such as a first fill or clear, through a RunGate entry.
