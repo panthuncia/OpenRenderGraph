@@ -402,7 +402,7 @@ void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::
 		return;
 	}
 	// The owner a same-offset write replaces goes after the lock: its deleter may take other locks.
-	Owners released;
+	std::shared_ptr<const void> released;
 	std::scoped_lock lock(m_mutex);
 	auto& entry = Stable(run.lease);
 	CheckStableWrite(run.lease, entry.region, offset, static_cast<uint32_t>(bytes.size()), "Write");
@@ -412,7 +412,7 @@ void LatchBlock::Write(const RunRef& run, uint32_t offset, std::span<const std::
 	auto& owners = entry.owners;
 	const auto found = std::find_if(owners.begin(), owners.end(), [&](const auto& held) { return held.first == offset; });
 	if (found != owners.end()) {
-		released.push_back(std::move(found->second));
+		released = std::move(found->second);
 		if (owner) found->second = std::move(owner);
 		else owners.erase(found);
 	} else if (owner) {
