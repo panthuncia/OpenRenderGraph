@@ -1367,9 +1367,8 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         // A pass its host turned off for this execution (PreparedPass::SkippedAhead) is skipped the same way, recorded ahead or not.
         const auto& pass = recording.passes[passIndex];
         if (a_atExecution ? skips[passIndex] != 0 : pass.SkippedAhead()) {
-            BT_ZONE_SCOPE("ORG.Execution.RecordOwned.Skipped");
+            // No zone: most passes of a late batch skip (every UI instance is declared), and a zone each would cost more than the pass.
             const auto passLabel = pass.DebugName();
-            BT_ZONE_TEXT(passLabel.data(), passLabel.size());
             recordPassBarriers(*beforeBatches, passIndex, "before", passLabel);
             if (!a_again) pass.RecordNothing();
             recordPassBarriers(*afterBatches, passIndex, "after", passLabel);
