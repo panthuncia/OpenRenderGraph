@@ -1,5 +1,6 @@
 // External clients: GPU work recorded outside any graph and ordered through the runtime's sequencer. See ExternalClient.h.
 #include "OpenRenderGraph/ExternalClient.h"
+#include "Render/Validation/Memcheck.h"
 #include "RenderGraphPersistentState.h"
 #include "Render/CommandListPool.h"
 
@@ -363,6 +364,22 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	CommandListPair body;
 	{ BT_ZONE_SCOPE("ORG.ExternalClient.RequestList"); body = slot.pool->Request(); }
 	auto bodyList = body.list.Get();
+#if ORG_ENABLE_MEMCHECK
+	// The caller's commands may write what its accesses declare written, whole resources.
+	if (rhi::memcheck::Active()) {
+		std::vector<rhi::memcheck::DeclaredUse> declared;
+		declared.reserve(accesses.size());
+		for (const auto& access : accesses) {
+			if (!access.resource) continue;
+			rhi::memcheck::DeclaredUse use;
+			use.resource = access.resource->GetAPIResource().GetHandle();
+			use.write = LowerState(access.state).write || access.exclusive;
+			use.how = memcheck::WriteKindOf(LowerState(access.state).access);
+			declared.push_back(use);
+		}
+		memcheck::Annotate(bodyList, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::ExternalClient, "ExternalClient", std::move(declared)));
+	}
+#endif
 	{ BT_ZONE_SCOPE("ORG.ExternalClient.Record"); if (record) record(bodyList); }
 	if (bodyList.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient command list close failed");
 	body.EndRecording();
@@ -442,6 +459,9 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		if (entryWork) {
 			entryPair = slot.pool->Request();
 			auto list = entryPair.list.Get();
+#if ORG_ENABLE_MEMCHECK
+			memcheck::Annotate(list, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::EntryBarriers, "ExternalClient entry", {}));
+#endif
 			barriersOf(list, entry.textures, entry.buffers);
 			barriersOf(list, entry.acquired, {});
 			if (fullBarrier) {
@@ -459,6 +479,9 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		if (after && (!after->textures.empty() || !after->buffers.empty())) {
 			exitPair = slot.pool->Request();
 			auto list = exitPair.list.Get();
+#if ORG_ENABLE_MEMCHECK
+			memcheck::Annotate(list, memcheck::AnnotateAccesses(rhi::memcheck::ListKind::EntryBarriers, "ExternalClient exit", {}));
+#endif
 			barriersOf(list, after->textures, after->buffers);
 			if (list.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient exit list close failed");
 			exitPair.EndRecording();

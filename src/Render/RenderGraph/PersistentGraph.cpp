@@ -780,6 +780,10 @@ void GraphEditTransaction::SetOrderByLevel(bool enabled) {
     MutationGuard mutation{m_failed};
     if (m_logical->declarations.orderByLevel != enabled) EditStructure().orderByLevel = enabled;
 }
+void GraphEditTransaction::SetOnePassPerBatch(bool enabled) {
+    MutationGuard mutation{m_failed};
+    if (m_logical->declarations.onePassPerBatch != enabled) EditStructure().onePassPerBatch = enabled;
+}
 void GraphEditTransaction::SetTransients(std::vector<compiler::CompileTransient> transients) {
     MutationGuard mutation{m_failed};
     const auto& structure = m_logical ? m_logical->declarations : m_base->logical->declarations;

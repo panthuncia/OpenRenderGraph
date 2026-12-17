@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 #include <flecs.h>
 #include <rhi_interop_dx12.h>
+#include <rhi_memcheck.h>
 
 #include "Resources/MemoryStatisticsComponents.h"
 #include "Managers/Singletons/ECSManager.h"
@@ -369,6 +370,11 @@ void DeviceManager::Initialize(rhi::Device device) {
 
     rhi::ma::AllocatorDesc desc;
     desc.device = m_device.Get();
+    // Memory write validation pads every allocation in a block and is told where each one goes.
+    if (const auto* memcheck = rhi::memcheck::Active()) {
+        desc.guard.margin = memcheck->allocatorMargin;
+        desc.guard.observer = memcheck->allocatorObserver;
+    }
     rhi::ma::CreateAllocator(&desc, &m_allocator);
 }
 

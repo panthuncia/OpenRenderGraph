@@ -10,6 +10,7 @@
 #include "Render/CommandListPool.h"
 #include "Render/PassNotes.h"
 #include "Render/Runtime/IStatisticsService.h"
+#include "Render/Validation/Memcheck.h"
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -888,6 +889,8 @@ struct OwnedRecordingList {
     std::shared_ptr<RecordingRetention> retention = std::make_shared<RecordingRetention>();
     // The last fold of barriersBeforePass and barriersAfterPass for skipped passes (FoldedBarriersOf).
     std::shared_ptr<FoldedPassBarriersCache> foldedBarriers = std::make_shared<FoldedPassBarriersCache>();
+    // What the list's passes declare, for memory write validation (rhi_memcheck.h). Null when it is off.
+    std::shared_ptr<const rhi::memcheck::ListAnnotation> memcheck;
     // RecordingContext::Run for the passes of this list.
     RunRef run{};
     // RecordingContext::Tag for the passes of this list: the graph's tags (RenderGraph::RecordingTagSet). Held as long as
@@ -1226,6 +1229,9 @@ inline OwnedRecordingList BuildPersistentRecordingList(std::shared_ptr<const Ren
             throw std::invalid_argument("Persistent recording list requires fresh worker-safe invocations");
         result.passes.push_back(invocation);
     }
+#if ORG_ENABLE_MEMCHECK
+    if (rhi::memcheck::Active()) result.memcheck = org::memcheck::AnnotateBatch(*result.frame, batch);
+#endif
     if (!diagnostics::DiagnosticKeepSkippedPassBarriers().load(std::memory_order_relaxed)) {
         const auto folded = FoldSkippedPassBarriers(result, ahead);
         if (folded) basic_telemetry::AddCounter("ORG.Execution.FoldedSkippedBarriers", static_cast<int64_t>(folded));
@@ -1285,6 +1291,10 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         }
     };
     size_t recordedPasses = 0;
+#if ORG_ENABLE_MEMCHECK
+    const auto* const memcheck = recording.memcheck ? rhi::memcheck::Active() : nullptr;
+    if (memcheck) memcheck->annotate(context.Commands(), recording.memcheck);
+#endif
     auto* statistics = recording.statistics.get();
     if (statistics) statistics->cpuMilliseconds.resize(recording.passes.size());
     const bool skipQueries = diagnostics::DiagnosticSkipPassQueries().load(std::memory_order_relaxed);
@@ -1410,9 +1420,15 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         if (a_atExecution ? skips[passIndex] != 0 : pass.SkippedAhead()) {
             // No zone: most passes of a late batch skip (every UI instance is declared), and a zone each would cost more than the pass.
             const auto passLabel = pass.DebugName();
+#if ORG_ENABLE_MEMCHECK
+            if (memcheck) memcheck->passBegin(context.Commands(), static_cast<uint32_t>(passIndex), true);
+#endif
             recordPassBarriers(*beforeBatches, passIndex, "before", passLabel);
             if (!a_again) pass.RecordNothing();
             recordPassBarriers(*afterBatches, passIndex, "after", passLabel);
+#if ORG_ENABLE_MEMCHECK
+            if (memcheck) memcheck->passEnd(context.Commands(), static_cast<uint32_t>(passIndex));
+#endif
             continue;
         }
         BT_ZONE_SCOPE("ORG.Execution.RecordOwned.Pass");
@@ -1423,6 +1439,9 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         const auto passLabel = recording.passes[passIndex].DebugName();
         BT_ZONE_TEXT(passLabel.data(), passLabel.size());
         rhi::debug::Scope captureScope(context.Commands(), rhi::colors::Mint, passLabel.empty() ? "<unnamed>" : passLabel.data());
+#if ORG_ENABLE_MEMCHECK
+        if (memcheck) memcheck->passBegin(context.Commands(), static_cast<uint32_t>(passIndex), false);
+#endif
         if (!beforeBatches->empty()) {
             BT_ZONE_SCOPE("ORG.Execution.RecordOwned.BeforeBarriers");
             const auto& before = (*beforeBatches)[passIndex];
@@ -1501,6 +1520,9 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
                 recordBarriers("after", passLabel, barriers);
             }
         }
+#if ORG_ENABLE_MEMCHECK
+        if (memcheck) memcheck->passEnd(context.Commands(), static_cast<uint32_t>(passIndex));
+#endif
         tracyGpuZone.Close();
     }
     if (recording.externalExitBarrier) {

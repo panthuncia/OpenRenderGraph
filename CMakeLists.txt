@@ -9,6 +9,12 @@ option(OPENRENDERGRAPH_FORWARD_BASICRHI_DEP_OPTIONS "Forward BasicRHI PIX/Stream
 option(OPENRENDERGRAPH_ENABLE_SCHEDULE_UI "Build the persistent schedule inspector (DebugUI/ScheduleInspector.h), Dear ImGui only" OFF)
 option(OPENRENDERGRAPH_ENABLE_MEMORY_UI "Build the memory introspection widget (DebugUI/MemoryIntrospectionWidget.h), Dear ImGui and ImPlot only" OFF)
 option(OPENRENDERGRAPH_BUILD_TESTS "Build OpenRenderGraph tests" OFF)
+# Memory write validation (rhi_memcheck.h): ORG's annotations of its command lists, pass isolation and pads. Turns on BasicRHI's
+# layer too. Off builds none of it.
+option(OPENRENDERGRAPH_ENABLE_MEMCHECK "Build ORG's side of BasicRHI's memory write validation layer" OFF)
+if(OPENRENDERGRAPH_ENABLE_MEMCHECK)
+    set(BASICRHI_ENABLE_MEMCHECK ON CACHE BOOL "" FORCE)
+endif()
 option(ORG_ENABLE_NVPERF "Build Telemetry/NvPerfCapture against NVIDIA's Nsight Perf SDK (otherwise it reports itself unavailable)" OFF)
 set(ORG_NVPERF_ROOT "" CACHE PATH "Nsight Perf SDK root: include/ and bin/x64/nvperf_grfx_host.lib (ORG_ENABLE_NVPERF)")
 
@@ -220,6 +226,14 @@ add_library(OpenRenderGraph STATIC
 )
 
 add_library(OpenRenderGraph::OpenRenderGraph ALIAS OpenRenderGraph)
+
+target_sources(OpenRenderGraph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Validation/Memcheck.h")
+if(OPENRENDERGRAPH_ENABLE_MEMCHECK)
+    target_sources(OpenRenderGraph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/Validation/Memcheck.cpp")
+    target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_MEMCHECK=1)
+else()
+    target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_MEMCHECK=0)
+endif()
 
 target_precompile_headers(OpenRenderGraph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
 

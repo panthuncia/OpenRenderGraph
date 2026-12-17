@@ -779,6 +779,18 @@ int main() {
     ENSURE(packedStateGraph->batches.size() == 1);
     ENSURE(packedStateGraph->states.complete && packedStateGraph->stateValidationError.empty());
     ENSURE(ValidateSymbolicStates(packedStateInput, *packedStateGraph).empty());
+    // One pass per batch: the passes that would share a batch get one each, in the same order.
+    auto isolatedStateInput = packedStateInput;
+    isolatedStateInput.structure.onePassPerBatch = true;
+    auto isolatedStateGraph = workspace.Compile(
+        std::make_shared<const GraphCompileInput>(isolatedStateInput), cancelled);
+    ENSURE(isolatedStateGraph->batches.size() == packedStateInput.structure.passes.size());
+    for (uint32_t batch = 0; batch < isolatedStateGraph->batches.size(); ++batch) {
+        ENSURE(isolatedStateGraph->batches[batch].passes.size() == 1);
+        ENSURE(isolatedStateGraph->batches[batch].passes.front() == packedStateGraph->batches.front().passes[batch]);
+    }
+    ENSURE(isolatedStateGraph->states.complete && isolatedStateGraph->stateValidationError.empty());
+    ENSURE(ValidateSymbolicStates(isolatedStateInput, *isolatedStateGraph).empty());
     auto crossQueueStateInput = stateInput;
     crossQueueStateInput.structure.queues = {{0, true}, {0, true}};
     crossQueueStateInput.structure.passes[0].compatibleQueueSlots = {0};
