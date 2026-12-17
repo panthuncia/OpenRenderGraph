@@ -3,6 +3,7 @@
 // GraphHost's state and what works on it. Private to GraphHost.cpp.
 
 #include "OpenRenderGraph/GraphHost.h"
+#include "Render/LatchBlock.h"
 #include "../Render/RenderGraph/RenderGraphImpl.h"
 
 namespace org {
@@ -328,6 +329,12 @@ struct GraphHost::Impl {
 	const UpdateExecutionContext* m_frameContext = nullptr;
 	std::optional<RunRef> m_externalRun;
 	std::optional<RunRef> m_heldRun;  // UseRun's, until EndHeldRun
+	// m_heldRun changes: the calling thread's latch write window moves with it (LatchBlock::OpenWrites).
+	void HoldRun(std::optional<RunRef> run) noexcept {
+		if (m_heldRun) LatchBlock::CloseWrites(m_heldRun->lease);
+		m_heldRun = run;
+		if (m_heldRun) LatchBlock::OpenWrites(m_heldRun->lease);
+	}
 	// Submitting thread, with async epochs: what releases at an external run's start retired, handed to the host's thread with the
 	// next submission (its driver frees take the device's memory locks).
 	std::vector<std::shared_ptr<void>> m_externalRetired;

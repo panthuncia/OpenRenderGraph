@@ -826,8 +826,8 @@ void GraphHost::SetCompletedFrameCallback(CompletedFrameCallback callback) { m_i
 void GraphHost::SetRetiredCallback(RetiredCallback callback) { m_impl->m_retired = std::move(callback); }
 bool GraphHost::AsyncEpochs() const noexcept { return static_cast<bool>(m_impl->m_async); }
 std::shared_ptr<ExternalEpochExecution> GraphHost::TakeExternalExecution() noexcept { return std::move(m_impl->m_externalExecution); }
-void GraphHost::UseRun(const RunRef& run) noexcept { m_impl->m_heldRun = run; }
-void GraphHost::EndHeldRun() noexcept { m_impl->m_heldRun.reset(); }
+void GraphHost::UseRun(const RunRef& run) noexcept { m_impl->HoldRun(run); }
+void GraphHost::EndHeldRun() noexcept { m_impl->HoldRun(std::nullopt); }
 void GraphHost::UseEpochRecording(std::shared_ptr<const EpochRecording> recording) noexcept { m_impl->m_chosenRecording = std::move(recording); }
 uint64_t GraphHost::BuildGeneration() const noexcept {
 	m_impl->CheckOwner("BuildGeneration");
@@ -841,12 +841,20 @@ rhi::Device GraphHost::Device() const noexcept { return m_impl->m_device; }
 Runtime& GraphHost::GetRuntime() const noexcept { return *m_impl->m_desc.runtime; }
 std::shared_ptr<PersistentAliasArena> GraphHost::AliasArena() const noexcept { return m_impl->m_aliasArena; }
 RunRef GraphHost::CurrentRun() const noexcept {
-	if (m_impl->m_heldRun && !m_impl->m_submittingTicket) return *m_impl->m_heldRun;
-	if (m_impl->m_externalRun && !m_impl->m_submittingTicket) return *m_impl->m_externalRun;
-	if (!m_impl->m_submittingTicket && !m_impl->m_inBeforePrepare) m_impl->NoteCurrentRunFallback();
-	return m_impl->m_async ? m_impl->m_asyncRun : m_impl->m_syncRun;
+	const RunRef run = [&] {
+		if (m_impl->m_heldRun && !m_impl->m_submittingTicket) return *m_impl->m_heldRun;
+		if (m_impl->m_externalRun && !m_impl->m_submittingTicket) return *m_impl->m_externalRun;
+		if (!m_impl->m_submittingTicket && !m_impl->m_inBeforePrepare) m_impl->NoteCurrentRunFallback();
+		return m_impl->m_async ? m_impl->m_asyncRun : m_impl->m_syncRun;
+	}();
+	// The run is the host's, not the calling thread's: a caller without the run's write window would write another thread's run.
+	if (LatchBlock::OwnerCheckLevel()) LatchBlock::CheckOwner(run.lease, "GraphHost::CurrentRun", nullptr);
+	return run;
 }
-void GraphHost::EndExternalRun() noexcept { m_impl->m_externalRun.reset(); }
+void GraphHost::EndExternalRun() noexcept {
+	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
+	m_impl->m_externalRun.reset();
+}
 uint64_t GraphHost::LastHostFrame() const noexcept { return m_impl->m_lastHostFrame; }
 uint64_t GraphHost::SubmissionsMade() const noexcept { return m_impl->m_submissions; }
 uint64_t GraphHost::Seals() const noexcept { return m_impl->m_sealsPushed.load(std::memory_order_acquire); }
@@ -1056,7 +1064,9 @@ RunRef GraphHost::BeginExternalRun(std::shared_ptr<rhi::TimelinePtr> timeline, u
 		lease->state = Impl::RunLease::State::Submitted;
 		m_impl->m_submittedLeases.push_back(lease);
 	}
+	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
 	m_impl->m_externalRun = lease->Ref();
+	LatchBlock::OpenWrites(lease->index);
 	// The client's own work may use ORG objects too (draws in its stream that read a graph's buffers). No ORG queue sees that
 	// work, so deferred deletions and descriptor releases wait for its value.
 	DescriptorHeapManager::GetInstance().PublishQueueFenceSnapshot({ DescriptorHeapManager::QueueFenceSnapshotPoint{ .timeline = timeline->Get(), .value = value } });
@@ -2979,15 +2989,18 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		if (auto* uploads = graph.GetUploadService()) uploads->SetUploadResolveContext({&graph.GetResourceRegistry(), 0});
 	// The copy's regions still hold its last run's values. A new lease's would be zeros, and a client whose commit does not
 	// write its block this run relies on that.
-	if (keptEpoch) LatchBlock::ZeroStableRun(lease.index);
-	if (beforePrepare) {
-		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
-		struct Preparing {
-			Impl& host;
-			~Preparing() { host.m_inBeforePrepare = false; }
-		} preparing{*m_impl};
-		m_impl->m_inBeforePrepare = true;
-		beforePrepare(graph);
+	{
+		LatchBlock::WriteScope window(lease.index);
+		if (keptEpoch) LatchBlock::ZeroStableRun(lease.index);
+		if (beforePrepare) {
+			BT_ZONE_SCOPE("ORG.Host.CommitInputs");
+			struct Preparing {
+				Impl& host;
+				~Preparing() { host.m_inBeforePrepare = false; }
+			} preparing{*m_impl};
+			m_impl->m_inBeforePrepare = true;
+			beforePrepare(graph);
+		}
 	}
 	lap(m_impl->m_lastTimings.beforePrepareUs);
 	UpdateExecutionContext update{};
@@ -4324,7 +4337,7 @@ void GraphHost::Impl::HoldAsync(std::span<const size_t> detach, const std::funct
 			async.released.notify_all();
 		}
 	} release{async, hold};
-	m_heldRun.reset();
+	HoldRun(std::nullopt);
 	Async::Message message;
 	message.kind = Async::Message::Kind::Detach;
 	message.hold = hold;
@@ -4663,8 +4676,11 @@ void GraphHost::Impl::PrepareTicket(Async& state, uint32_t epochIndex, RunLease*
 			if (liveCopy && !reprepare) {
 				// The copy's regions still hold its last run's values. A new lease's would be zeros, and a client whose commit does
 				// not write its block this run relies on that. Its gates' open bits go with the words.
-				LatchBlock::ZeroStableRun(lease->index);
-				RunGate::ClearOpenAll(lease->Ref());
+				{
+					LatchBlock::WriteScope window(lease->index);
+					LatchBlock::ZeroStableRun(lease->index);
+					RunGate::ClearOpenAll(lease->Ref());
+				}
 				auto& kept = state.liveKept[epochIndex];
 				if (lease->copy < kept.size() && kept[lease->copy].recording) {
 					auto& entry = kept[lease->copy];
@@ -4875,7 +4891,7 @@ void GraphHost::Impl::StopAsync() {
 			MarkRebuild(m_instances[index], "its staged graph was dropped with the host's thread");
 		}
 	// Unsubmitted tickets are abandoned, and their leases given back.
-	m_heldRun.reset();
+	HoldRun(std::nullopt);
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) {
 		auto tickets = async->TakeAll(index);
 		for (const auto& ticket : tickets) {
@@ -4978,7 +4994,7 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 	if (!m_impl->m_instances[instance].graph || m_impl->m_instances[instance].failed)
 		throw EpochFailedError(epoch, m_impl->m_instances[instance].failure);
 	if (async.epochFailed[index].load(std::memory_order_acquire)) throw EpochFailedError(epoch, async.epochErrors[index]);
-	m_impl->m_heldRun.reset();
+	m_impl->HoldRun(std::nullopt);
 	auto ticket = async.TakeReady(index);
 	if (!ticket) {
 		++m_impl->m_asyncStats.waited;
@@ -5374,19 +5390,23 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// their values. The copy's last run is done: it was taken only then (TakeCopyLease). A stage's staging copy
 	// (LatchBlock::CopyStableRun) comes after, inside beforeSubmit, and makes the run exactly what was staged. A staged epoch's
 	// (SetStagedEpochs) copy replaces every region and gate bit of the run, so clearing them first would only write them twice.
-	if (async.revisionDriven[index] && run.Published() && !async.staged[index]) {
-		BT_ZONE_SCOPE("ORG.Host.ResetCopyLatches");
-		LatchBlock::ResetStableRun(run.lease);
-		RunGate::ClearOpenAll(run);
-	}
-	if (beforeSubmit) {
-		BT_ZONE_SCOPE("ORG.Host.CommitInputs");
-		struct Submitting {
-			Impl& host;
-			~Submitting() { host.m_submittingTicket = nullptr; }
-		} submitting{*this};
-		m_submittingTicket = ticket.get();
-		beforeSubmit(graph);
+	{
+		// The run's writes, from the reset to the end of beforeSubmit, belong to this thread.
+		LatchBlock::WriteScope window(run.lease);
+		if (async.revisionDriven[index] && run.Published() && !async.staged[index]) {
+			BT_ZONE_SCOPE("ORG.Host.ResetCopyLatches");
+			LatchBlock::ResetStableRun(run.lease);
+			RunGate::ClearOpenAll(run);
+		}
+		if (beforeSubmit) {
+			BT_ZONE_SCOPE("ORG.Host.CommitInputs");
+			struct Submitting {
+				Impl& host;
+				~Submitting() { host.m_submittingTicket = nullptr; }
+			} submitting{*this};
+			m_submittingTicket = ticket.get();
+			beforeSubmit(graph);
+		}
 	}
 	lap(m_lastTimings.beforePrepareUs);
 	// A revision-driven epoch: the revision's copy for this run, recorded ahead. Never prepared again: a recording that does not

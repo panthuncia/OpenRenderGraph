@@ -146,6 +146,34 @@ public:
 	using StableRunProbe = std::function<bool(uint32_t lease, std::string& detail)>;
 	static void SetStableRunProbe(StableRunProbe probe);
 	static bool WriteCheckEnabled() noexcept;
+	// Diagnostic, ORG_LATCH_OWNER_CHECK: 0 off, 1 logs the first events, 2 logs every distinct event with its stack, 3 also ends
+	// the process at the first. Default 1 in builds without NDEBUG, else 0. A lease index has at most one writer at a time: the
+	// thread that opened a write window on it (OpenWrites, WriteScope). Write, Bytes and Zero on an arena block, and the
+	// stable-run walks, report a write from a thread that does not hold the lease's window.
+	static int OwnerCheckLevel() noexcept;
+	// Opens the calling thread's write window on lease index `lease`. Nests on one thread. Reports a window another thread holds,
+	// and takes it over. No-op when the check is off.
+	static void OpenWrites(uint32_t lease) noexcept;
+	// Closes one level of the calling thread's window on `lease`.
+	static void CloseWrites(uint32_t lease) noexcept;
+	// A hand-off the caller orders (a render ownership change: the old owner is parked): the calling thread takes the window on
+	// `lease` from whichever thread holds it, without a report. Its depth becomes 1.
+	static void TransferWrites(uint32_t lease) noexcept;
+	// A write window for one scope.
+	class WriteScope {
+	public:
+		explicit WriteScope(uint32_t lease) noexcept : m_lease(lease) { OpenWrites(lease); }
+		~WriteScope() { CloseWrites(m_lease); }
+		WriteScope(const WriteScope&) = delete;
+		WriteScope& operator=(const WriteScope&) = delete;
+
+	private:
+		uint32_t m_lease;
+	};
+	// Reports `what` on lease index `lease` from a thread that does not hold its window. A caller that hands out a run to write
+	// (GraphHost::CurrentRun) asks it too. `block` names the block, or null.
+	static void CheckOwner(uint32_t lease, const char* what, const char* block) noexcept;
+
 	// Diagnostic. The written bytes of every arena block's stable regions, whose values hold until the region is next cleared. Host-only
 	// regions (staging) are plain memory; others are GPU-visible and slow to read, and are visited only with all. Host's writing thread,
 	// between runs. visit must not use the blocks.
