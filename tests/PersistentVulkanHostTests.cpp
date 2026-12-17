@@ -2306,7 +2306,9 @@ static int Run(int argc, char** argv) {
 			org::runtime::SetOpenRenderGraphSettings(aliasing);
 			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
 				.tasks = std::make_shared<org::test::TestTaskService>(2)});
-			{
+			// The second time, a graph of epoch 1 is built off the host while epoch 0's has the transient in its pool, and another one
+			// moves it out of there before the attach: the graph must not keep the place it was built with.
+			for (const bool builtOffHost : {false, true}) {
 				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0, 1},
 					.sharedAliasArena = true});
 				std::string failures;
@@ -2354,6 +2356,23 @@ static int Run(int argc, char** argv) {
 				};
 				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
 				host.AddExtension("test.several", [&] { return std::make_unique<SeveralEpochsExtension>(resources, program, outputRevision); });
+				if (builtOffHost) {
+					const auto epoch0 = [&](uint32_t frame) {
+						values[0] = 90000u + 10u * frame;
+						host.ExecuteFrame(nullptr, upload(0), 0);
+						host.PollEpochFailures();
+						return failures.empty() && device->WaitIdle() == rhi::Result::Ok && Matches(first, values[0]);
+					};
+					REQUIRE(epoch0(0) && epoch0(1) && !host.Graph(1), "several: epoch 0 alone");
+					const auto placed = resources.shared->GetBackingGeneration();
+					auto earlier = host.BuildEpochGraph(1, "test: built off the host");
+					auto graph = host.BuildEpochGraph(1, "test: built off the host, to replace it");
+					REQUIRE(earlier && earlier->Built() && graph && graph->Built(), "several: epoch 1 built off the host, twice");
+					REQUIRE(host.AttachEpochGraph(earlier).attached && resources.shared->GetBackingGeneration() != placed,
+						"several: the first one gives the transient memory of its own");
+					REQUIRE(epoch0(2), "several: epoch 0 follows");
+					REQUIRE(host.AttachEpochGraph(graph).attached, "several: the second one attaches");
+				}
 				const auto run = [&](uint32_t frame, bool async) -> int {
 					values = {90000u + 10u * frame, 95000u + 10u * frame};
 					try {
@@ -2392,7 +2411,8 @@ static int Run(int argc, char** argv) {
 				host.SetAsyncEpochs({});
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
-				std::puts("several: one transient the graphs of two epochs use keeps a backing both admit");
+				std::puts(builtOffHost ? "several: ... and one moved between a graph's build off the host and its attach"
+					: "several: one transient the graphs of two epochs use keeps a backing both admit");
 			}
 			runtime.reset();
 		} else if (hold) {

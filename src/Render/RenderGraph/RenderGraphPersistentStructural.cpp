@@ -1938,10 +1938,15 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 				rebind(c.concrete);
 			} else {
 				// Moved away: its bindings name the backing this graph placed. The current one is bound here, in this structural edit:
-				// as a plain binding change the executable refuses it. Unbound (a first build): bound here too.
-				bool unbound = false;
-				for (const auto entryIndex : entriesByConcrete[c.concrete]) unbound = unbound || !state.entries[entryIndex].isBound;
-				if (movedAway || unbound) rebind(c.concrete);
+				// as a plain binding change the executable refuses it. Unbound (a first build): bound here too. So is one bound to a
+				// backing it had before: a graph built off the host binds a resource at another graph's placement, and that graph may
+				// have moved it by the attach. The executable would still admit the old placement, whose bytes this plan gives away.
+				bool stale = false;
+				for (const auto entryIndex : entriesByConcrete[c.concrete]) {
+					auto& entry = state.entries[entryIndex];
+					stale = stale || !entry.isBound || !(entry.bound == RotationKeyOf(entry));
+				}
+				if (movedAway || stale) rebind(c.concrete);
 			}
 		}
 	}
