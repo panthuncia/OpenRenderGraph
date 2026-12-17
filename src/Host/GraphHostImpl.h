@@ -3,6 +3,7 @@
 // GraphHost's state and what works on it. Private to GraphHost.cpp.
 
 #include "OpenRenderGraph/GraphHost.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 #include "Render/LatchBlock.h"
 #include "../Render/RenderGraph/RenderGraphImpl.h"
 #include "LateRecorder.h"
@@ -334,8 +335,16 @@ struct GraphHost::Impl {
 	void HoldRun(std::optional<RunRef> run) noexcept {
 		if (m_heldRun) LatchBlock::CloseWrites(m_heldRun->lease);
 		m_heldRun = run;
+		m_heldRunThread.store(run ? ThisThread() : 0, std::memory_order_relaxed);
 		if (m_heldRun) LatchBlock::OpenWrites(m_heldRun->lease);
 	}
+	// The threads that set CurrentRun's sources, 0 when unset. CurrentRun answers with the calling thread's own run, and reads a
+	// source only when the calling thread set it, so a call from another thread never takes a run that thread is writing.
+	std::atomic<uint32_t> m_heldRunThread{0};      // HoldRun
+	std::atomic<uint32_t> m_externalRunThread{0};  // BeginExternalRun, until EndExternalRun
+	std::atomic<uint32_t> m_submittingThread{0};   // CommitTicket, during beforeSubmit
+	std::atomic<uint32_t> m_preparingThread{0};    // ExecuteFrame, during beforePrepare
+	static uint32_t ThisThread() noexcept { return CurrentThreadNumber(); }
 	// Submitting thread, with async epochs: what releases at an external run's start retired, handed to the host's thread with the
 	// next submission (its driver frees take the device's memory locks).
 	std::vector<std::shared_ptr<void>> m_externalRetired;
@@ -385,8 +394,8 @@ struct GraphHost::Impl {
 	const RenderGraph::Impl::PersistentTicket* m_submittingTicket = nullptr;
 	// Submitting thread, during ExecuteFrame's beforePrepare.
 	bool m_inBeforePrepare = false;
-	// CurrentRun() outside every run window: logs it (rate-limited).
-	void NoteCurrentRunFallback() const noexcept;
+	// CurrentRun() outside every run window: logs it (rate-limited). `elsewhere`: another thread has a run window open.
+	void NoteCurrentRunFallback(bool elsewhere = false) const noexcept;
 	std::shared_ptr<void> m_submissionContext;  // submitting thread: SetSubmissionContext's
 	void* m_finishingContext = nullptr;         // the finishing thread, during FinishTicket: its ticket's context
 	AsyncStats m_asyncStats{};

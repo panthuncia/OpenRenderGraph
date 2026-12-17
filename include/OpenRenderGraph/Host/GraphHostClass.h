@@ -742,6 +742,8 @@ public:
 	 * SubmitEpoch's beforeSubmit, the ticket's run; inside ExecuteFrame's beforePrepare, the execution's run; otherwise the run
 	 * UseRun named; otherwise the external run (BeginExternalRun) when one is active; otherwise the last run submitted, which is
 	 * logged: that run's values may already be on the GPU, so a write there is late. RecordingContext::Run names the same run.
+	 * Each source counts only on the thread that set it, so the answer is the calling thread's own run. A thread without a run
+	 * window gets the logged fallback, never a run another thread is writing through its window.
 	 */
 	RunRef CurrentRun() const noexcept;
 	/**
