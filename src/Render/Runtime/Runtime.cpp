@@ -428,7 +428,10 @@ void Runtime::Retire(const std::source_location& where) {
 }
 
 std::shared_ptr<void> Runtime::RetireElsewhere(const std::source_location& where) {
-	auto retired = DeletionManager::GetInstance().Retire(where);
+	// The host calls this for every ticket. With nothing marked there is nothing to seal or retire, and no lock to take.
+	auto& deletions = DeletionManager::GetInstance();
+	if (deletions.Empty()) return {};
+	auto retired = deletions.Retire(where);
 	if (retired.Empty()) return {};
 	return std::make_shared<TimedRetired>(std::move(retired));
 }

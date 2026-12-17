@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <source_location>
 #include <string>
@@ -149,6 +150,7 @@ public:
 		}
 		m_open.objects.push_back(std::move(ptr));
 		m_open.objectLabels.push_back(std::move(label));
+		m_items.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void MarkForDelete(rhi::ma::AllocationPtr ptr, std::string name = {},
@@ -164,6 +166,7 @@ public:
 		}
 		m_open.allocations.push_back(std::move(ptr));
 		m_open.allocationLabels.push_back(std::move(label));
+		m_items.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void MarkForDelete(TrackedHandle&& alloc, std::string name = {},
@@ -181,6 +184,7 @@ public:
 		}
 		m_open.trackedAllocations.push_back(std::move(alloc));
 		m_open.trackedLabels.push_back(std::move(label));
+		m_items.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// Keeps an owner until the GPU is past everything submitted so far, and lets go of it then, on the thread that destroys what is
@@ -188,7 +192,9 @@ public:
 	void MarkForRelease(std::shared_ptr<const void> owner) {
 		if (!owner) return;
 		std::scoped_lock lock(m_mutex);
-		if (m_initialized) m_open.owners.push_back(std::move(owner));
+		if (!m_initialized) return;
+		m_open.owners.push_back(std::move(owner));
+		m_items.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// Takes every sealed batch whose frontier is reached. Then seals everything marked since the last call with the
@@ -207,6 +213,8 @@ public:
 		// Frontiers only move forward, so batches retire in order. Stop at the first batch whose work is still running.
 		while (!m_sealed.empty() && runtime::Reached(m_sealed.front().batch.frontier, m_reached)) {
 			auto& sealed = m_sealed.front();
+			m_items.fetch_sub(sealed.contents.owners.size() + sealed.contents.objects.size() + sealed.contents.allocations.size() +
+				sealed.contents.trackedAllocations.size(), std::memory_order_relaxed);
 			const auto index = static_cast<uint32_t>(retired.batches.size());
 			for (auto* labels : {&sealed.contents.objectLabels, &sealed.contents.allocationLabels, &sealed.contents.trackedLabels})
 				for (auto& label : *labels) label.batch = index;
@@ -233,6 +241,10 @@ public:
 		}
 		return retired;
 	}
+
+	// Whether nothing is marked and not yet retired: a Retire now would retire and seal nothing. Without the lock. A mark made on
+	// another thread meanwhile may not be seen yet; the next Retire takes it.
+	bool Empty() const noexcept { return m_items.load(std::memory_order_relaxed) == 0; }
 
 	// Runs one Retire and destroys what it retired on the calling thread.
 	void ProcessDeletions() {
@@ -287,6 +299,7 @@ private:
 		all.sealed.swap(m_sealed);
 		all.waiting.swap(m_waiting);
 		std::swap(all.open, m_open);
+		m_items.store(0, std::memory_order_relaxed);
 		if (end) {
 			m_frontier = {};
 			m_reached = {};
@@ -306,6 +319,8 @@ private:
 	}
 
 	mutable std::mutex m_mutex;
+	// Everything marked and not yet retired (open, waiting and sealed), for Empty. Changed under m_mutex.
+	std::atomic<size_t> m_items{0};
 	bool m_initialized = false;
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;
