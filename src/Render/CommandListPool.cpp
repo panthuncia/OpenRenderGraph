@@ -342,6 +342,7 @@ void CommandListPool::Begin(CommandListPair& pair) {
         ResetClaimed(pair);
         return;
     }
+    if (Rehome(pair)) return;
     // No free shard has an idle list. Make a list in a free or new shard. The old list goes back to the idle ones.
     auto shard = ClaimAnyShard(pair.lifetime, pair.group);
     rhi::CommandListPtr list;
@@ -362,11 +363,84 @@ void CommandListPool::Begin(CommandListPair& pair) {
         pair.list = std::move(list);
         pair.shard = std::move(shard);
         CheckOutLocked(pair);
+        // The pool owns one list more for this demand. Without a higher target the idle one would be shed, and the next
+        // Begin would make a list again.
+        m_capacityTargetCount = (std::max)(m_capacityTargetCount, TotalOwnedLocked());
         UpdateDiagnosticsCountsLocked();
     }
     pair.m_claimed = true;
     basic_telemetry::AddCounter(m_telemetryPrefix + "BeginCreated");
     ResetClaimed(pair);
+}
+
+bool CommandListPool::Rehome(CommandListPair& pair) {
+    if (m_secondary) return false;
+    // The list to move, with the claim on its shard: the pair's own list, else an idle one. The move resets the list onto
+    // another allocator, which also touches the old one (rhi::CommandList::Recycle).
+    CommandListPair moving;
+    bool own = false;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_sharedLists != 0) return false;
+        if (pair.list && pair.shard && pair.shard->TryClaim()) {
+            moving.list = std::move(pair.list);
+            moving.shard = std::move(pair.shard);
+            own = true;
+        } else {
+            for (auto it = m_available.rbegin(); it != m_available.rend(); ++it) {
+                if (!it->list || !it->shard || !it->shard->TryClaim()) continue;
+                moving = std::move(*it);
+                m_available.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    if (!moving.list) return false;
+    moving.m_claimed = true;
+    std::shared_ptr<CommandAllocatorShard> shard;
+    try {
+        shard = ClaimAnyShard(pair.lifetime, pair.group);
+    } catch (...) {
+        std::lock_guard lock(m_mutex);
+        moving.EndRecording();
+        if (own) {
+            pair.list = std::move(moving.list);
+            pair.shard = std::move(moving.shard);
+        } else {
+            PushAvailableLocked(std::move(moving));
+        }
+        throw;
+    }
+    BT_ZONE_SCOPE("CommandListPool::Rehome");
+    shard->lists.fetch_add(1, std::memory_order_relaxed);
+    moving.shard->lists.fetch_sub(1, std::memory_order_relaxed);
+    const auto from = std::move(moving.shard);
+    moving.m_claimed = false;
+    {
+        std::lock_guard lock(m_mutex);
+        // A pair whose own shard was held gives its list back to the idle ones.
+        if (pair.list) {
+            CommandListPair old;
+            old.list = std::move(pair.list);
+            old.shard = std::move(pair.shard);
+            PushAvailableLocked(std::move(old));
+        }
+        pair.list = std::move(moving.list);
+        pair.shard = std::move(shard);
+        CheckOutLocked(pair);
+        UpdateDiagnosticsCountsLocked();
+    }
+    pair.m_claimed = true;
+    // Reset onto the new allocator while the old shard is still claimed.
+    try {
+        ResetClaimed(pair);
+    } catch (...) {
+        from->Release();
+        throw;
+    }
+    from->Release();
+    basic_telemetry::AddCounter(m_telemetryPrefix + "Rehomed");
+    return true;
 }
 
 void CommandListPool::BeginGroup(std::span<CommandListPair* const> pairs) {

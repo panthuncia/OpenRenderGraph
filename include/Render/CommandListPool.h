@@ -256,6 +256,10 @@ private:
     rhi::CommandListPtr CreateList(CommandAllocatorShard& shard);
     // Resets the pair's list under the claim the pair holds.
     void ResetClaimed(CommandListPair& pair);
+    // D3D12: begins the pair's own list, or an idle one, in a free shard that can record it, when the list's own shard
+    // cannot. A D3D12 list can be reset onto any allocator, so the list moves instead of a new one being made. False when
+    // no list's shard is free, or on Vulkan.
+    bool Rehome(CommandListPair& pair);
     // Makes idle lists, for the background worker or the inline fallback.
     // mayCreateShard false: only a free shard is used, and fewer pairs (or none) are made when there is none.
     std::vector<CommandListPair> CreateIdlePairs(size_t count, bool mayCreateShard = true);
