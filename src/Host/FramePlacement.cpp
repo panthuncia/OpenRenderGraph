@@ -1,4 +1,5 @@
 #include "FramePlacement.h"
+#include "OpenRenderGraph/Host/HostFramePlacement.h"
 #include "OpenRenderGraph/Switches.h"
 
 #include <algorithm>
