@@ -925,8 +925,11 @@ recorded inline: at its place in the graph's order, in a primary list of the gra
     whose passes all set `kRecordOnWorker` (`PreparedPass::RecordsOnWorker`) is then recorded by a `LateRecordingJob` on the
     host's late recorder (runner tasks on the runtime's task service). The others are recorded on the committing thread, a
     fallback that `SetLateRecordingStrict` makes fatal, as it does a batch that reaches `Gather` unrecorded.
-    `Gather` waits for the job (`JoinLateRecording`); a job no worker has claimed yet is claimed and recorded by the waiter,
-    so a submission never waits on a job no thread will run. The committing thread records no job while it blocks. A job owns
+    A pass whose recording needs inputs the commit started but may not have finished, such as culls on a pool, says when
+    they are in (a typed pass's `WhenRecordable`). Each such pass adds a gate to its job, and the recorder queues the job
+    only once every gate is open, so a runner never waits inside a recording, and never holds a pool lane that the work it
+    waits for needs. `Gather` waits for the job (`JoinLateRecording`): for its gates first, then for the worker; a ready job
+    no worker has claimed yet is claimed and recorded by the waiter, so a submission never waits on a job no thread will run. The committing thread records no job while it blocks. A job owns
     what it reads beyond its run (its ticket and the graph's services), so it may finish after the committing thread started
     its next frame. The committing thread waits for all of them only before another thread drives the host
     (`JoinLateRecording`). Abandoning a ticket's admission waits for its job first. `WorkerJoin` waits for each job at once,

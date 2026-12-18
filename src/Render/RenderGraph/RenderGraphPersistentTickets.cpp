@@ -598,7 +598,9 @@ private:
 
 std::shared_ptr<LateRecordingJob> RenderGraph::Impl::MakeLateRecordingJob(const std::shared_ptr<PersistentTicket>& ticket,
 	std::vector<const compiler::PreparedRhiExecutionBatch*> batches) {
-	auto job = std::make_shared<TicketLateJob>(ticket, std::move(batches), m_uploadService, m_descriptorService);
+	auto job = std::make_shared<TicketLateJob>(ticket, batches, m_uploadService, m_descriptorService);
+	std::shared_ptr<LateRecordingJob> base = job;
+	for (const auto* batch : batches) batch->AddRecordGates(base);
 	ticket->lateJob = job;
 	return job;
 }

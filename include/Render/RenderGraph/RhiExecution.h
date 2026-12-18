@@ -460,6 +460,9 @@ public:
     bool WorkerRecordable() const noexcept { return m_workerRecordable; }
     // a_what, then the batch's first pass and, for a batch that is not worker recordable, its first pass that does not opt in.
     std::string InlineFallbackText(std::string_view a_what) const;
+    // On the committing thread, before a_job is armed: a gate on a_job for each of the batch's passes whose recording needs
+    // inputs the commit started (PreparedPass::WhenRecordable), opened when they are in.
+    void AddRecordGates(const std::shared_ptr<LateRecordingJob>& a_job) const;
     // A pending batch's recording job (ResolveAhead returned true and another thread records it): the job that records it.
     // Set before the job is handed out; cleared by Gather.
     void SetAheadJob(LateRecordingJob* a_job) const noexcept { m_aheadJob.store(a_job, std::memory_order_release); }
@@ -1635,6 +1638,16 @@ inline void PreparedRhiExecutionBatch::RecordDeferred(rhi::CommandList a_list) c
     if (m_deferredRecorded.load(std::memory_order_relaxed) && m_deferred->retention) m_deferred->retention->Release();
     RecordDeferredCommands(a_list);
     if (!m_replayable && !CommitEffectsSubmitted(m_deferredSignal)) throw std::logic_error("A deferred packet's passes could not be committed as submitted");
+}
+
+inline void PreparedRhiExecutionBatch::AddRecordGates(const std::shared_ptr<LateRecordingJob>& a_job) const {
+    if (!m_deferred) return;
+    const auto context = RecordingContext::ForSkipQuestions(m_deferred->run);
+    for (const auto& pass : m_deferred->passes) {
+        if (pass.SkippedAhead() || !pass.HasRecordGate()) continue;
+        a_job->AddGate();
+        pass.WhenRecordable(context, [a_job] { a_job->OpenGate(); });
+    }
 }
 
 inline std::string PreparedRhiExecutionBatch::InlineFallbackText(std::string_view a_what) const {

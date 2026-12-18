@@ -5607,12 +5607,12 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 			RenderGraph::Impl::RecordResolvedLate(here);
 			if (!worker.empty()) {
 				auto job = graph.Internals().MakeLateRecordingJob(commit.ticket, std::move(worker));
-				// Without a runner the job stays queued: the submission's Gather claims it (JoinLateRecording). This thread does not.
-				const bool posted = m_lateRecorder->Post(job);
+				// A worker records it once its inputs are in (its passes' gates). Without a runner it stays queued: the submission's
+				// Gather claims it (JoinLateRecording). This thread does not.
+				m_lateRecorder->Post(job);
 				if (mode == GraphHost::LateRecording::WorkerJoin) {
 					BT_ZONE_SCOPE("ORG.LateRecord.WorkerJoinWait");
-					if (posted) job->Wait();
-					else org::JoinLateRecording(*job);
+					org::JoinLateRecording(*job);
 				}
 			}
 		}

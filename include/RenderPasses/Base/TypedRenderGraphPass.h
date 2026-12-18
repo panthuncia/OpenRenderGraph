@@ -1,6 +1,7 @@
 #pragma once
 #include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -72,6 +73,11 @@ struct NoPassBindings {};
 // pass whose application chooses at run time.
 // `static std::shared_ptr<const PassSkipGroup> SkipGroup(const FrameData&);` (optional, with SkipsAtExecution): the group the
 // pass skips with (PassSkipGroup), or null.
+// `static void WhenRecordable(const Bindings&, const FrameData&, const PassRecordContext&, std::function<void()> open);`
+// (optional, with kRecordOnWorker; undeclared: without the bindings): for a pass whose Record needs inputs its run's commit
+// started but may not have finished, such as culls on a pool. It calls open once, when they are in for Run(): at once, or on
+// the thread that brings the last. A late recording job goes to a worker only then (PreparedPass::WhenRecordable). It may read
+// only Run().
 template<class Derived, OwnedPassFrameData FrameData = EmptyPassFrameData, class Bindings = NoPassBindings>
 class TypedRenderGraphPass : public RenderPass {
 public:
@@ -247,6 +253,13 @@ private:
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
         static bool RecordsOnWorker() { return RecordsOnWorkerOf(); }
         static std::shared_ptr<const PassSkipGroup> SkipGroup(const DeclaredFrame& frame) { return SkipGroupOf(frame.data); }
+        static void WhenRecordable(const DeclaredFrame& frame, const PassRecordContext& context, std::function<void()> open)
+            requires requires(const Bindings& bindings, const FrameData& data, const PassRecordContext& record, std::function<void()> ready) {
+                Derived::WhenRecordable(bindings, data, record, std::move(ready));
+            }
+        {
+            Derived::WhenRecordable(frame.bindings, frame.data, context, std::move(open));
+        }
         // The kept-recording audit compares the author's frame data only: the recording's key covers the bindings.
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const DeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
     };
@@ -284,6 +297,13 @@ private:
         static constexpr bool kKeyedBySkip = KeyedBySkipOf();
         static bool RecordsOnWorker() { return RecordsOnWorkerOf(); }
         static std::shared_ptr<const PassSkipGroup> SkipGroup(const UndeclaredFrame& frame) { return SkipGroupOf(frame.data); }
+        static void WhenRecordable(const UndeclaredFrame& frame, const PassRecordContext& context, std::function<void()> open)
+            requires requires(const FrameData& data, const PassRecordContext& record, std::function<void()> ready) {
+                Derived::WhenRecordable(data, record, std::move(ready));
+            }
+        {
+            Derived::WhenRecordable(frame.data, context, std::move(open));
+        }
         static std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData(const UndeclaredFrame& frame) { return MakeFrameDataAudit(frame.data); }
     };
 

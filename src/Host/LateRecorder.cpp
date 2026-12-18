@@ -17,8 +17,14 @@ void JoinLateRecording(LateRecordingJob& a_job) noexcept {
 	if (a_job.Done()) return;
 	BT_ZONE_SCOPE("ORG.LateRecord.JoinWait");
 	const auto start = std::chrono::steady_clock::now();
-	// The waiter needs the result now. A job no worker has claimed yet is recorded here rather than waited for: the waiter may
-	// be the only thread left that can (every worker busy, or the committing thread blocked on this one).
+	// Its inputs come first: the job is recorded only once they are in, by whoever claims it.
+	if (!a_job.Ready()) {
+		BT_ZONE_SCOPE("ORG.LateRecord.ReadyWait");
+		basic_telemetry::AddCounter("ORG.LateRecord.ReadyWaits");
+		a_job.WaitReady();
+	}
+	// The waiter needs the result now. A ready job no worker has claimed yet is recorded here rather than waited for: the waiter
+	// may be the only thread left that can (every worker busy, or no runner could be started).
 	if (a_job.TryClaim()) {
 		basic_telemetry::AddCounter("ORG.LateRecord.ByWaiter");
 		// Off the committing thread, as a worker's recording.
@@ -88,13 +94,23 @@ void LateRecorder::SetConcurrency(uint32_t a_runners) noexcept {
 	m_concurrency = a_runners ? a_runners : 1;
 }
 
-bool LateRecorder::Post(std::shared_ptr<LateRecordingJob> a_job) {
+void LateRecorder::Post(std::shared_ptr<LateRecordingJob> a_job) {
 	BT_ZONE_SCOPE("ORG.LateRecord.Post");
-	bool start = false;
 	{
 		std::scoped_lock lock(m_mutex);
 		std::erase_if(m_posted, [](const auto& job) { return job->Done(); });
 		m_posted.push_back(a_job);
+	}
+	if (!a_job->Ready()) basic_telemetry::AddCounter("ORG.LateRecord.PostedUnready");
+	// Queued on the thread that opens its last gate: here when it has none open.
+	auto* job = a_job.get();
+	job->Arm([this, ready = std::move(a_job)]() mutable { Queue(std::move(ready)); });
+}
+
+void LateRecorder::Queue(std::shared_ptr<LateRecordingJob> a_job) noexcept {
+	bool start = false;
+	{
+		std::scoped_lock lock(m_mutex);
 		m_queue.push_back(std::move(a_job));
 		m_anyQueued.store(true, std::memory_order_release);
 		if (m_runners < m_concurrency) {
@@ -102,14 +118,17 @@ bool LateRecorder::Post(std::shared_ptr<LateRecordingJob> a_job) {
 			start = true;
 		}
 	}
-	if (!start) return true;
-	const bool submitted = m_tasks && m_scope
-		&& m_tasks->Submit(m_scope, runtime::TaskPriority::FrameCritical, "ORG late recording", [this] { RunRunner(); });
-	if (submitted) return true;
+	if (!start) return;
+	bool submitted = false;
+	try {
+		submitted = m_tasks && m_scope
+			&& m_tasks->Submit(m_scope, runtime::TaskPriority::FrameCritical, "ORG late recording", [this] { RunRunner(); });
+	} catch (...) {
+	}
+	if (submitted) return;
 	std::scoped_lock lock(m_mutex);
 	--m_runners;
-	// Without a runner the job stays queued: the caller's Help, a Join or the submission's wait records it.
-	return m_runners > 0;
+	// Without a runner the job stays queued: a Join or the submission's wait (JoinLateRecording) records it.
 }
 
 std::shared_ptr<LateRecordingJob> LateRecorder::Pop() noexcept {
@@ -169,9 +188,11 @@ void LateRecorder::Join() noexcept {
 	}
 	BT_ZONE_SCOPE("ORG.LateRecord.FrameJoinWait");
 	const auto start = std::chrono::steady_clock::now();
-	// A job a runner popped but has not claimed yet is claimed here or by the runner, whichever comes first.
+	// A job a runner popped but has not claimed yet is claimed here or by the runner, whichever comes first. One not ready yet
+	// is waited for first.
 	diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::Helped);
 	for (const auto& job : posted) {
+		job->WaitReady();
 		if (job->TryClaim()) job->RunClaimed();
 		else job->Wait();
 	}

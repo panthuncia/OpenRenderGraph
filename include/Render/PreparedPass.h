@@ -875,6 +875,16 @@ public:
     // 0 without one). A kept list is submitted again only for a run with the same answers and the same keys. Asked with the skip
     // questions' context, so it may read only Run().
     uint64_t RecordKey(const RecordingContext& context) const { return m_storage ? m_storage->RecordKey(context) : 0; }
+    // Whether the pass's recording needs inputs its run's commit started but may not have finished, such as CPU work on a pool
+    // (a typed pass's static WhenRecordable). A late recording job is handed to a worker only once they are in, so no worker
+    // waits on them.
+    bool HasRecordGate() const noexcept { return m_storage && m_storage->HasRecordGate(); }
+    // Calls a_open once, when the pass's inputs for the context's run are in: at once when they are, otherwise on the thread
+    // that brings the last of them. Asked with the skip questions' context, so it may read only Run().
+    void WhenRecordable(const RecordingContext& context, std::function<void()> a_open) const {
+        if (m_storage) m_storage->WhenRecordable(context, std::move(a_open));
+        else a_open();
+    }
     // The group the pass skips with (PassSkipGroup), or null.
     std::shared_ptr<const PassSkipGroup> SkipGroup() const { return m_storage ? m_storage->SkipGroup() : nullptr; }
     // A copy of a typed pass's frame data for the kept-recording audit (MakeFrameDataAudit), taken before the pass is recorded.
@@ -948,6 +958,8 @@ private:
         virtual bool KeyedBySkip() const noexcept { return false; }
         virtual bool RecordsOnWorker() const noexcept { return false; }
         virtual uint64_t RecordKey(const RecordingContext&) const { return 0; }
+        virtual bool HasRecordGate() const noexcept { return false; }
+        virtual void WhenRecordable(const RecordingContext&, std::function<void()> a_open) const { a_open(); }
         virtual std::shared_ptr<const PassSkipGroup> SkipGroup() const { return nullptr; }
         virtual std::shared_ptr<const PreparedFrameDataAudit> AuditFrameData() const { return nullptr; }
         mutable std::atomic<LifecycleState> state{LifecycleState::Prepared};
@@ -1008,6 +1020,19 @@ private:
                 { Derived::RecordKeyAtExecution(value, recording) } -> std::convertible_to<uint64_t>;
             }) return data ? static_cast<uint64_t>(Derived::RecordKeyAtExecution(*data, context)) : 0;
             else return 0;
+        }
+        static constexpr bool kHasRecordGate = requires(const Data& value, const RecordingContext& recording, std::function<void()> open) {
+            Derived::WhenRecordable(value, recording, std::move(open));
+        };
+        bool HasRecordGate() const noexcept override { return kHasRecordGate; }
+        void WhenRecordable(const RecordingContext& context, std::function<void()> a_open) const override {
+            if constexpr (kHasRecordGate) {
+                if (data) {
+                    Derived::WhenRecordable(*data, context, std::move(a_open));
+                    return;
+                }
+            }
+            a_open();
         }
         std::shared_ptr<const PassSkipGroup> SkipGroup() const override {
             if constexpr (requires(const Data& value) {
