@@ -8,6 +8,7 @@
 #include <chrono>
 #include <mutex>
 #include <set>
+#include <string>
 
 namespace org {
 
@@ -27,6 +28,29 @@ void JoinLateRecording(LateRecordingJob& a_job) noexcept {
 	basic_telemetry::AddCounter("ORG.LateRecord.JoinWaits");
 	basic_telemetry::AddCounter("ORG.LateRecord.JoinWaitUs",
 		std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+namespace {
+std::atomic<LateRecordingFallbackHandler> g_fallbackHandler{nullptr};
+}
+
+void SetLateRecordingStrict(LateRecordingFallbackHandler a_handler) noexcept { g_fallbackHandler.store(a_handler, std::memory_order_release); }
+
+void NoteLateRecordingFallback(std::string_view a_what) noexcept {
+	basic_telemetry::AddCounter("ORG.LateRecord.Fallbacks");
+	if (auto* handler = g_fallbackHandler.load(std::memory_order_acquire)) {
+		spdlog::critical("ORG: {}; strict late recording stops here", a_what);
+		spdlog::default_logger()->flush();
+		handler(a_what);
+		return;
+	}
+	try {
+		static std::mutex mutex;
+		static std::set<std::string, std::less<>> logged;
+		std::scoped_lock lock(mutex);
+		if (logged.size() < 64 && logged.emplace(a_what).second) spdlog::error("ORG: {}", a_what);
+	} catch (...) {
+	}
 }
 
 namespace runtime {

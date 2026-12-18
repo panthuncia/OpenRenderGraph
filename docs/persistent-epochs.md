@@ -923,10 +923,12 @@ recorded inline: at its place in the graph's order, in a primary list of the gra
 -   **Workers.** `GraphHost::SetLateRecording` moves the recording off the committing thread. The commit resolves each late
     batch (`ResolveAhead`: skip answers, untouched resources, the kept list it takes or the list it records into). A batch
     whose passes all set `kRecordOnWorker` (`PreparedPass::RecordsOnWorker`) is then recorded by a `LateRecordingJob` on the
-    host's late recorder (runner tasks on the runtime's task service). The others are recorded on the committing thread.
-    `Gather` waits for the job (`JoinLateRecording`); a job no worker claims within a millisecond is recorded by the waiter.
-    The committing thread records queued jobs before it blocks (`SubmitQueue::Waiting`, `DrainSubmissions`,
-    `HelpLateRecording`) and waits for all of them at the frame's start and before another thread drives the host
+    host's late recorder (runner tasks on the runtime's task service). The others are recorded on the committing thread, a
+    fallback that `SetLateRecordingStrict` makes fatal, as it does a batch that reaches `Gather` unrecorded.
+    `Gather` waits for the job (`JoinLateRecording`); a job no worker has claimed yet is claimed and recorded by the waiter,
+    so a submission never waits on a job no thread will run. The committing thread records no job while it blocks. A job owns
+    what it reads beyond its run (its ticket and the graph's services), so it may finish after the committing thread started
+    its next frame. The committing thread waits for all of them only before another thread drives the host
     (`JoinLateRecording`). Abandoning a ticket's admission waits for its job first. `WorkerJoin` waits for each job at once,
     to find code that reads the committing thread's state.
 -   **External epochs** keep their behaviour: their late batches are their host's to record.

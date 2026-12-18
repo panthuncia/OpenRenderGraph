@@ -457,6 +457,18 @@ public:
     // Whether every pass of this inline late batch may be recorded on a thread other than the one that committed its run
     // (PreparedPass::RecordsOnWorker).
     bool WorkerRecordable() const noexcept { return m_workerRecordable; }
+    // a_what, then the batch's first pass and, for a batch that is not worker recordable, its first pass that does not opt in.
+    std::string InlineFallbackText(std::string_view a_what) const {
+        std::string text(a_what);
+        if (!m_deferred || m_deferred->passes.empty()) return text;
+        text.append(" (first pass ").append(m_deferred->passes.front().DebugName()).append(")");
+        for (const auto& pass : m_deferred->passes)
+            if (!pass.RecordsOnWorker()) {
+                text.append("; not on workers: ").append(pass.DebugName());
+                break;
+            }
+        return text;
+    }
     // A pending batch's recording job (ResolveAhead returned true and another thread records it): the job that records it.
     // Set before the job is handed out; cleared by Gather.
     void SetAheadJob(LateRecordingJob* a_job) const noexcept { m_aheadJob.store(a_job, std::memory_order_release); }
@@ -575,9 +587,10 @@ public:
                 signals.push_back({external.timeline.GetHandle(), external.value});
             }
         signals.push_back({signal->handle, batch.signal.value});
-        // An inline late batch's list was recorded after its run's commit (RecordAhead). Its barriers are the admission's, as any
-        // batch's, and it is submitted where a batch recorded ahead would be. A ticket that reaches here without one (a host that
-        // does not record ahead) records it now; ORG.Execution.InlineRecordedAtSubmission counts those.
+        // An inline late batch's list was recorded after its run's commit (RecordAhead), usually by a late recording job, which this
+        // waits for. Its barriers are the admission's, as any batch's, and it is submitted where a batch recorded ahead would be. A
+        // ticket that reaches here without one was never resolved after its commit: a logic error, fatal under strict late recording
+        // (SetLateRecordingStrict). Otherwise it is recorded now; ORG.Execution.InlineRecordedAtSubmission counts those.
         rhi::CommandList recorded{};
         if (m_inline) {
             AwaitAhead();
@@ -587,6 +600,7 @@ public:
                 m_aheadState.store(AheadState::None, std::memory_order_relaxed);
             } else {
                 basic_telemetry::AddCounter("ORG.Execution.InlineRecordedAtSubmission");
+                NoteLateRecordingFallback(InlineFallbackText("an inline late batch reached its submission unrecorded and was recorded there"));
                 recorded = RecordInline(batch.skips, batch.untouched);
             }
             if (!recorded) {

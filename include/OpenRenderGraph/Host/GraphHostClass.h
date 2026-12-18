@@ -605,21 +605,23 @@ public:
 	};
 	/**
 	 * @brief Selects where inline late batches are recorded. Only batches whose passes all opt in (PreparedPass::RecordsOnWorker)
-	 * leave the committing thread; the others are recorded there as with Inline. Workers need the submission thread; without
-	 * one every batch is recorded inline. Owner thread, between frames.
+	 * leave the committing thread; the others are recorded there as with Inline, a fallback that strict late recording makes
+	 * fatal (SetLateRecordingStrict). Workers need the submission thread; without one every batch is recorded inline. Owner
+	 * thread, between frames.
 	 */
 	void SetLateRecording(LateRecording mode);
 	LateRecording GetLateRecording() const noexcept;
 	/** @brief How many late recording workers may record at once (at least 1). */
 	void SetLateRecordingConcurrency(uint32_t workers);
 	/**
-	 * @brief Owner thread, before it blocks: records the late recording jobs no worker took yet, on this thread. Cheap when none
-	 * is queued.
+	 * @brief Owner thread: records the late recording jobs no worker took yet, on this thread. Cheap when none is queued. Nothing
+	 * needs it to make progress: a submission that needs a job's lists claims the job itself.
 	 */
 	void HelpLateRecording() noexcept;
 	/**
-	 * @brief Owner thread: waits until every late recording job handed out so far is done, recording the queued ones here. For the
-	 * frame's start and before another thread drives the host (a park, device loss, shutdown).
+	 * @brief Owner thread: waits until every late recording job handed out so far is done, recording the queued ones here. Before
+	 * another thread drives the host (a park, device loss, shutdown). A job reads only its ticket and its run, so a frame's start
+	 * does not need it.
 	 */
 	void JoinLateRecording() noexcept;
 	/**

@@ -563,12 +563,14 @@ void RenderGraph::Impl::RecordResolvedLate(std::span<const compiler::PreparedRhi
 }
 
 namespace {
-// A ticket's resolved late batches, recorded by whichever thread claims the job first.
+// A ticket's resolved late batches, recorded by whichever thread claims the job first. It owns what the recording reads beyond
+// its run: the ticket (segments, packets, recording copies) and the graph's services. So it may still run while the committing
+// thread starts its next frame.
 class TicketLateJob final : public LateRecordingJob {
 public:
 	TicketLateJob(std::shared_ptr<RenderGraph::Impl::PersistentTicket> a_ticket, std::vector<const compiler::PreparedRhiExecutionBatch*> a_batches,
-		runtime::IUploadService* a_uploads, runtime::IDescriptorService* a_descriptors) :
-		m_ticket(std::move(a_ticket)), m_batches(std::move(a_batches)), m_uploads(a_uploads), m_descriptors(a_descriptors) {
+		std::shared_ptr<runtime::IUploadService> a_uploads, std::shared_ptr<runtime::IDescriptorService> a_descriptors) :
+		m_ticket(std::move(a_ticket)), m_batches(std::move(a_batches)), m_uploads(std::move(a_uploads)), m_descriptors(std::move(a_descriptors)) {
 		for (const auto* batch : m_batches) batch->SetAheadJob(this);
 	}
 
@@ -577,7 +579,7 @@ protected:
 		BT_ZONE_SCOPE("ORG.LateRecord.Job");
 		BT_ZONE_VALUE(m_batches.size());
 		{
-			runtime::ScopedActiveGraphServices services(m_uploads, m_descriptors);
+			runtime::ScopedActiveGraphServices services(m_uploads.get(), m_descriptors.get());
 			RenderGraph::Impl::RecordResolvedLate(m_batches);
 		}
 		basic_telemetry::AddCounter("ORG.LateRecord.Jobs");
@@ -589,14 +591,14 @@ protected:
 private:
 	std::shared_ptr<RenderGraph::Impl::PersistentTicket> m_ticket;
 	std::vector<const compiler::PreparedRhiExecutionBatch*> m_batches;
-	runtime::IUploadService* m_uploads;
-	runtime::IDescriptorService* m_descriptors;
+	std::shared_ptr<runtime::IUploadService> m_uploads;
+	std::shared_ptr<runtime::IDescriptorService> m_descriptors;
 };
 }
 
 std::shared_ptr<LateRecordingJob> RenderGraph::Impl::MakeLateRecordingJob(const std::shared_ptr<PersistentTicket>& ticket,
 	std::vector<const compiler::PreparedRhiExecutionBatch*> batches) {
-	auto job = std::make_shared<TicketLateJob>(ticket, std::move(batches), m_uploadService.get(), m_descriptorService.get());
+	auto job = std::make_shared<TicketLateJob>(ticket, std::move(batches), m_uploadService, m_descriptorService);
 	ticket->lateJob = job;
 	return job;
 }

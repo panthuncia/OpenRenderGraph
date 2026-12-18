@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string_view>
 
 namespace org {
 
@@ -39,9 +40,18 @@ private:
     std::atomic<uint8_t> m_state{kQueued};
 };
 
-// For a thread that needs the job's lists (the submission's Gather, an abandon): waits for it to be done. A job nobody claims
-// within a short while is recorded here, so a thread never waits on a job that no thread will run
-// (ORG.LateRecord.ByWaiter). Counts the wait (ORG.LateRecord.JoinWaits, ORG.LateRecord.JoinWaitUs).
+// For a thread that needs the job's lists (the submission's Gather, an abandon): waits for it to be done. A job no thread has
+// claimed yet is claimed and recorded here at once (ORG.LateRecord.ByWaiter), so a thread never waits on a job that no thread
+// will run. Counts the wait (ORG.LateRecord.JoinWaits, ORG.LateRecord.JoinWaitUs).
 void JoinLateRecording(LateRecordingJob& a_job) noexcept;
+
+// Called with a description of the fallback when strict late recording is on (SetLateRecordingStrict). It should end the process.
+using LateRecordingFallbackHandler = void (*)(std::string_view a_what);
+// Strict late recording: an inline late batch must be recorded by a late recording job. A batch recorded at its submission, or on
+// the committing thread because one of its passes does not opt in to workers, is a logic error and a_handler is called with what
+// happened. Null turns it off; a fallback is then only counted and logged once. Any thread, at setup.
+void SetLateRecordingStrict(LateRecordingFallbackHandler a_handler) noexcept;
+// A late batch recorded outside a late recording job (see SetLateRecordingStrict). Counts ORG.LateRecord.Fallbacks.
+void NoteLateRecordingFallback(std::string_view a_what) noexcept;
 
 } // namespace org

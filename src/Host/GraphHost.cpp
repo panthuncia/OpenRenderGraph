@@ -574,14 +574,11 @@ struct GraphHost::Impl::SubmitQueue {
 		if (!a_keeping) work.notify_one();
 		else if (a_ends) (void)holdWake->Notify();
 	}
-	// The host's late recorder (SetLateRecording), or null. Set by the owner thread before it hands out a job.
-	std::atomic<LateRecorder*> lateRecorder{nullptr};
-	// For as long as it lives, the thread keeps no group open: the caller waits for something it does. The waiting thread first
-	// records the late recording jobs nobody took: the submission it waits for may wait for them.
+	// For as long as it lives, the thread keeps no group open: the caller waits for something it does. The waiting thread records
+	// no late recording job: a submission that needs one claims it itself (JoinLateRecording), so the wait always ends.
 	struct Waiting {
 		SubmitQueue* queue;
 		explicit Waiting(SubmitQueue* a_queue) : queue(a_queue && a_queue->holdWake ? a_queue : nullptr) {
-			if (auto* recorder = a_queue ? a_queue->lateRecorder.load(std::memory_order_acquire) : nullptr) recorder->Help();
 			if (!queue) return;
 			bool wake = false;
 			{
@@ -3913,7 +3910,6 @@ void GraphHost::SetLateRecording(LateRecording mode) {
 	}
 	if (mode != LateRecording::Inline && !m_impl->m_lateRecorder) {
 		m_impl->m_lateRecorder = std::make_unique<LateRecorder>(m_impl->m_desc.runtime->Tasks());
-		m_impl->m_submitQueue->lateRecorder.store(m_impl->m_lateRecorder.get(), std::memory_order_release);
 	}
 	m_impl->m_lateRecording = mode;
 }
@@ -3924,7 +3920,6 @@ void GraphHost::SetLateRecordingConcurrency(uint32_t workers) {
 	if (!m_impl->m_lateRecorder) {
 		if (!m_impl->m_submitQueue) return;
 		m_impl->m_lateRecorder = std::make_unique<LateRecorder>(m_impl->m_desc.runtime->Tasks());
-		m_impl->m_submitQueue->lateRecorder.store(m_impl->m_lateRecorder.get(), std::memory_order_release);
 	}
 	m_impl->m_lateRecorder->SetConcurrency(workers);
 }
@@ -5362,8 +5357,6 @@ bool GraphHost::TryEnqueueOnSubmitThread(std::function<void()> a_closure) {
 bool GraphHost::DrainSubmissions(const char* why) {
 	auto* queue = m_impl->m_submitQueue.get();
 	if (!queue) return false;
-	// The submissions drained may wait for late recordings nobody took yet.
-	if (std::this_thread::get_id() != queue->threadId) HelpLateRecording();
 	std::unique_lock lock(queue->mutex);
 	// The thread's own work (a pass recorded there that reaches a drain) is already in order.
 	if (std::this_thread::get_id() == queue->threadId) return false;
@@ -5601,13 +5594,18 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 			graph.Internals().ResolvePersistentTicketLate(*commit.ticket, resolved);
 			std::vector<const compiler::PreparedRhiExecutionBatch*> here, worker;
 			for (const auto* batch : resolved) (batch->WorkerRecordable() ? worker : here).push_back(batch);
+			// A pass that does not opt in to workers keeps its batch here (strict late recording makes that fatal).
+			for (const auto* batch : here)
+				NoteLateRecordingFallback(batch->InlineFallbackText("an inline late batch was recorded on the committing thread"));
 			RenderGraph::Impl::RecordResolvedLate(here);
 			if (!worker.empty()) {
 				auto job = graph.Internals().MakeLateRecordingJob(commit.ticket, std::move(worker));
-				if (!m_lateRecorder->Post(job)) m_lateRecorder->Help();
+				// Without a runner the job stays queued: the submission's Gather claims it (JoinLateRecording). This thread does not.
+				const bool posted = m_lateRecorder->Post(job);
 				if (mode == GraphHost::LateRecording::WorkerJoin) {
 					BT_ZONE_SCOPE("ORG.LateRecord.WorkerJoinWait");
-					job->Wait();
+					if (posted) job->Wait();
+					else org::JoinLateRecording(*job);
 				}
 			}
 		}
