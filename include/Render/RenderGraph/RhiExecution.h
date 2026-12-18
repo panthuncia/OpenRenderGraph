@@ -13,6 +13,7 @@
 #include "Render/Runtime/IStatisticsService.h"
 #include "Render/Validation/Memcheck.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <span>
@@ -869,11 +870,12 @@ struct FoldedPassBarriers {
     bool asPlanned = false;  // nothing changed: the recording's own barriers apply
 };
 
-// The last fold of a recording's barriers (FoldedBarriersOf). Late batches skip the same passes run after run, so the fold
-// is made again only when the skip answers or the untouched backings change.
+// The last folds of a recording's barriers (FoldedBarriersOf), most recent first. Late batches skip the same few patterns run
+// after run (a UI or a periodic pass that alternates), so a fold is made again only for a pattern none of them holds.
 struct FoldedPassBarriersCache {
+    static constexpr size_t kFolds = 4;
     std::mutex mutex;
-    std::shared_ptr<const FoldedPassBarriers> last;
+    std::array<std::shared_ptr<const FoldedPassBarriers>, kFolds> folds;
 };
 
 struct OwnedRecordingList {
@@ -1198,7 +1200,12 @@ inline std::shared_ptr<const FoldedPassBarriers> FoldedBarriersOf(const OwnedRec
     auto& cache = *recording.foldedBarriers;
     {
         std::scoped_lock lock(cache.mutex);
-        if (cache.last && cache.last->skips == skips && std::ranges::equal(cache.last->untouched, keys)) return cache.last;
+        for (size_t i = 0; i < cache.folds.size() && cache.folds[i]; ++i) {
+            const auto& fold = cache.folds[i];
+            if (fold->skips != skips || !std::ranges::equal(fold->untouched, keys)) continue;
+            std::rotate(cache.folds.begin(), cache.folds.begin() + static_cast<ptrdiff_t>(i), cache.folds.begin() + static_cast<ptrdiff_t>(i) + 1);
+            return cache.folds.front();
+        }
     }
     auto folded = std::make_shared<FoldedPassBarriers>();
     folded->skips = skips;
@@ -1218,7 +1225,8 @@ inline std::shared_ptr<const FoldedPassBarriers> FoldedBarriersOf(const OwnedRec
         }
     }
     std::scoped_lock lock(cache.mutex);
-    cache.last = folded;
+    std::rotate(cache.folds.begin(), cache.folds.end() - 1, cache.folds.end());
+    cache.folds.front() = folded;
     return folded;
 }
 
@@ -1319,9 +1327,11 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
     const bool skipQueries = diagnostics::DiagnosticSkipPassQueries().load(std::memory_order_relaxed);
     if (skipQueries && statistics) statistics->gpuQueries = false;
     // The diagnostic skips it only for lists of copies alone (the latched copies'), which read no descriptor.
-    const bool copiesOnly = std::all_of(recording.passes.begin(), recording.passes.end(),
-        [](const PreparedPass& p) { return p.DebugName().ends_with("latched-copies"); });
-    if (recording.resourceDescriptorHeap.valid() && !(copiesOnly && diagnostics::DiagnosticSkipListHeapBinds().load(std::memory_order_relaxed))) {
+    const auto copiesOnly = [&] {
+        return std::all_of(recording.passes.begin(), recording.passes.end(),
+            [](const PreparedPass& p) { return p.DebugName().ends_with("latched-copies"); });
+    };
+    if (recording.resourceDescriptorHeap.valid() && !(diagnostics::DiagnosticSkipListHeapBinds().load(std::memory_order_relaxed) && copiesOnly())) {
         context.Commands().SetDescriptorHeaps(recording.resourceDescriptorHeap,
             recording.samplerDescriptorHeap.valid()
                 ? std::optional<rhi::DescriptorHeapHandle>{recording.samplerDescriptorHeap}
@@ -1438,7 +1448,8 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
         const auto& pass = recording.passes[passIndex];
         if (a_atExecution ? skips[passIndex] != 0 : pass.SkippedAhead()) {
             // No zone: most passes of a late batch skip (every UI instance is declared), and a zone each would cost more than the pass.
-            const auto passLabel = pass.DebugName();
+            // The name is read only for the barrier ranges: it is in the pass's storage, a cache miss per skipped pass otherwise.
+            const auto passLabel = barrierRanges || ownedQueries ? pass.DebugName() : std::string_view{};
 #if ORG_ENABLE_MEMCHECK
             if (memcheck) memcheck->passBegin(context.Commands(), static_cast<uint32_t>(passIndex), true);
 #endif
