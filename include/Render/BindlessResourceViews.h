@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <rhi.h>
 
@@ -48,7 +49,35 @@ struct BindlessResourceViews {
             + " variant=" + std::to_string(request.variant)
             + " mip=" + std::to_string(request.mip)
             + " slice=" + std::to_string(request.slice)
-            + " available=" + std::to_string(views.size()));
+            + "; " + Describe());
+    }
+    // The resource these views were made for and every view, for an error that has to say why a view is missing: a UAV
+    // request on a resource created without RF_AllowUnorderedAccess, or views snapshotted before the resource made them.
+    // Kinds are BindlessViewKind values; variant -1 is the kind's default view.
+    std::string Describe() const {
+        std::string text = "resource type=" + std::to_string(static_cast<uint32_t>(description.type))
+            + " flags=0x" + ToHex(static_cast<uint32_t>(description.resourceFlags));
+        if (description.type == rhi::ResourceType::Buffer) {
+            text += " bytes=" + std::to_string(description.buffer.sizeBytes);
+        } else if (description.type != rhi::ResourceType::Unknown) {
+            text += " " + std::to_string(description.texture.width) + "x" + std::to_string(description.texture.height)
+                + "x" + std::to_string(description.texture.depthOrLayers)
+                + " mips=" + std::to_string(description.texture.mipLevels)
+                + " format=" + std::to_string(static_cast<uint32_t>(description.texture.format));
+        }
+        text += "; " + std::to_string(views.size()) + " views (kind:variant:mip:slice)";
+        for (const auto& view : views) {
+            text += " " + std::to_string(static_cast<uint32_t>(view.kind)) + ":"
+                + (view.variant == UINT32_MAX ? std::string("-1") : std::to_string(view.variant)) + ":"
+                + std::to_string(view.mip) + ":" + std::to_string(view.slice);
+        }
+        return text;
+    }
+    static std::string ToHex(uint32_t value) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        do { text.insert(text.begin(), digits[value & 0xF]); value >>= 4; } while (value);
+        return text;
     }
     uint32_t SliceCount(BindlessViewRequest request) const noexcept {
         if (request.kind == BindlessViewKind::ShaderResource && request.variant == UINT32_MAX)

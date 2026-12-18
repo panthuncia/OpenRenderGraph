@@ -126,6 +126,22 @@ bool BindEntryOnly(State& state, persistent::GraphEditTransaction& edit, uint32_
 		} catch (const std::invalid_argument& error) {
 			// The transaction names slots by index only. Name the resource too, so a failed build says what it bound.
 			throw std::invalid_argument(std::string(error.what()) + " [binding '" + entry.resource->GetName() + "']");
+		} catch (const std::out_of_range& error) {
+			// A view a pass needs is missing from the capture. A capture of the resource taken now says whether the
+			// resource made the view after the capture (a race with its view creation) or does not make it at all.
+			std::string now;
+			try {
+				const auto recapture = PublicationBindingBundle::Capture(*entry.resource);
+				now = !recapture ? "no backing" : !recapture->views ? "no views"
+					: "backing generation " + std::to_string(recapture->backingGeneration) + ", " + recapture->views->Describe();
+			} catch (const std::exception& recaptureError) {
+				now = std::string("the capture failed: ") + recaptureError.what();
+			}
+			auto* concrete = UnwrapDynamic(entry.resource);
+			throw std::out_of_range(std::string(error.what()) + " [binding '" + entry.resource->GetName() + "' ("
+				+ typeid(*entry.resource).name()
+				+ (concrete && concrete != entry.resource ? std::string(" over ") + typeid(*concrete).name() : std::string{})
+				+ "), " + (entry.isBound ? "rebinding" : "first binding") + "; captured again now: " + now + "]");
 		}
 	}
 	entry.isBound = true;

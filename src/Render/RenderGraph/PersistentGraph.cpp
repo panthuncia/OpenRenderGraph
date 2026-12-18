@@ -930,7 +930,30 @@ void GraphEditTransaction::ReplaceBinding(ResourceSlotId slot, BindingVersion bi
         for (const auto& view : entry.requiredViews) {
             Require(view.request.mip < binding.shape.mips && view.request.slice < binding.shape.slices,
                 "Required view outside replacement contract");
-            const auto descriptor = binding.recording->views->Resolve(view.request);
+            rhi::DescriptorSlot descriptor;
+            try {
+                descriptor = binding.recording->views->Resolve(view.request);
+            } catch (const std::out_of_range& error) {
+                const auto& names = logical.declarations.diagnosticResourceNames;
+                // Whether the slot's previous binding published the view tells a view the resource never had from one its
+                // new backing lacks or has not made yet.
+                std::string previous = "no previous binding";
+                if (previousBinding.recording && previousBinding.recording->views) {
+                    bool had = true;
+                    try { (void)previousBinding.recording->views->Resolve(view.request); } catch (const std::out_of_range&) { had = false; }
+                    previous = std::string("the previous binding (resource id ") + std::to_string(previousBinding.recording->resourceID)
+                        + ", backing generation " + std::to_string(previousBinding.recording->backingGeneration) + ") "
+                        + (had ? "published it" : "did not publish it either");
+                }
+                throw std::out_of_range(std::string(error.what()) + "; slot " + std::to_string(slot.index)
+                    + (slot.index < names.size() ? " (" + names[slot.index] + ")" : std::string{}) + " read by pass '"
+                    + logical.passSlots.at(pass).debugName + "', which needs " + std::to_string(entry.requiredViews.size())
+                    + " views; the capture: resource id " + std::to_string(binding.recording->resourceID)
+                    + ", backing generation " + std::to_string(binding.recording->backingGeneration)
+                    + (binding.recording->backingVersion ? ", a backing version" : ", the resource's own views")
+                    + ", slot shape mips=" + std::to_string(binding.shape.mips) + " slices=" + std::to_string(binding.shape.slices)
+                    + "; " + previous);
+            }
             Require(descriptor.heap.valid(), "Required view has invalid descriptor heap");
             prepared.push_back(descriptor);
         }
