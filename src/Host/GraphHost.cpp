@@ -1,4 +1,5 @@
 #include "GraphHostImpl.h"
+#include "Render/RenderGraph/RecordFrameStats.h"
 
 #include <rhi_interop_vulkan.h>
 
@@ -4538,6 +4539,7 @@ bool GraphHost::Impl::AdvanceRecordingRequests(Async& state) {
 				request.result->copies[copy] = std::move(recording);
 				request.recorded[copy] = 1;
 				state.revisionCopiesRecorded.fetch_add(1, std::memory_order_relaxed);
+				diagnostics::RecordFrameStats::Add(diagnostics::RecordFrameStats::Counter::RevisionRecordings);
 				advanced = true;
 				// One copy per pass: the epochs' tickets come first between copies.
 				break;
@@ -5055,6 +5057,8 @@ void GraphHost::SubmitEpoch(uint32_t epoch, const FrameCallback& beforeSubmit, s
 	if (!ticket) {
 		++m_impl->m_asyncStats.waited;
 		BT_ZONE_SCOPE("ORG.Host.TicketNotReady");
+		diagnostics::RecordFrameStats::Add(diagnostics::RecordFrameStats::Counter::TicketWaits);
+		diagnostics::RecordFrameStats::Timer waitTimer(diagnostics::RecordFrameStats::Counter::TicketWaitUs);
 		// The ticket may only be prepared once an earlier one is submitted.
 		Impl::SubmitQueue::Waiting waiting(m_impl->m_submitQueue.get());
 		ticket = async.WaitTicket(index);
@@ -5514,6 +5518,8 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// replacement. Both must see that state as the commit left it, before the render thread moves on to the next run.
 	if (!async.revisionDriven[index] && !async.Current(*ticket)) {
 		BT_ZONE_SCOPE("ORG.Host.ReprepareStaleTicket");
+		diagnostics::RecordFrameStats::Add(diagnostics::RecordFrameStats::Counter::Reprepares);
+		diagnostics::RecordFrameStats::Timer reprepareTimer(diagnostics::RecordFrameStats::Counter::ReprepareUs);
 		m_asyncStats.staleBacking += RenderGraph::Impl::PersistentTicketCurrent(*ticket);
 		{
 			// Why tickets were stale, by epoch and reason: the counts are logged every 500 stale tickets.
@@ -5586,6 +5592,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	// thread then admits and submits finished lists.
 	if (!commit.external) {
 		BT_ZONE_SCOPE("ORG.Host.RecordLate");
+		diagnostics::RecordFrameStats::Timer recordLateTimer(diagnostics::RecordFrameStats::Counter::RecordLateUs);
 		const auto mode = m_lateRecorder ? m_lateRecording : GraphHost::LateRecording::Inline;
 		if (mode == GraphHost::LateRecording::Inline) graph.Internals().RecordPersistentTicketLate(*commit.ticket);
 		else {

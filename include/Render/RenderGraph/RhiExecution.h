@@ -4,6 +4,7 @@
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
 #include "Render/RenderGraph/LateRecording.h"
+#include "Render/RenderGraph/RecordFrameStats.h"
 #include "Render/PreparedPass.h"
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/BufferBarrierHelpers.h"
@@ -601,6 +602,7 @@ public:
             } else {
                 basic_telemetry::AddCounter("ORG.Execution.InlineRecordedAtSubmission");
                 NoteLateRecordingFallback(InlineFallbackText("an inline late batch reached its submission unrecorded and was recorded there"));
+                diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::AtSubmission);
                 recorded = RecordInline(batch.skips, batch.untouched);
             }
             if (!recorded) {
@@ -753,6 +755,8 @@ private:
     // resources. The skips and keys are in the list's KeptList.
     mutable uint32_t m_aheadTarget = 0;
     mutable bool m_aheadKeyed = false;
+    // Why ResolveAhead's run records (diagnostics::RecordFrameStats, while it is on).
+    mutable diagnostics::RecordMiss m_aheadMiss = diagnostics::RecordMiss::Other;
     mutable const UntouchedResources* m_aheadUntouched = nullptr;
     mutable std::atomic<LateRecordingJob*> m_aheadJob{nullptr};
     bool m_workerRecordable = false;
@@ -764,11 +768,19 @@ private:
     mutable uint64_t m_lastSignalValue = 0;
     // Logs (and with BASICRHI_LIST_LIFETIME=2 ends the process) when the inline list's last submission is not reached.
     void CheckInlineListIdle(const char* a_use) const noexcept;
-    // For RecordInline's zone: "<reason> <first pass> +<other passes> [<pass the reason names>]". The reason is one of
-    // kept, first, was-unkeyed, not-replayable, unstable-run, unkeyed-pass-runs, skips-changed,
-    // untouched-changed, key-changed.
-    // The text is kept per thread until the next call.
+    // Why a run records rather than submitting a kept list again, and the pass the reason is about (SIZE_MAX: none). Kept: a
+    // kept list matches.
+    struct InlineMissResult {
+        bool kept = false;
+        diagnostics::RecordMiss reason = diagnostics::RecordMiss::Other;
+        size_t named = SIZE_MAX;
+    };
+    InlineMissResult InlineMiss(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed, const std::vector<uint64_t>& a_keys) const;
+    // For RecordInline's zone: "<reason> <first pass> +<other passes> [<pass the reason names>]". The reason is kept or one of
+    // diagnostics::kRecordMissNames. The text is kept per thread until the next call.
     const std::string& InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed, const std::vector<uint64_t>& a_keys) const;
+    // "<first pass> +<other passes>".
+    std::string InlineBatchName() const;
 };
 
 // One owned recording packet. The binding table transitively owns descriptor
@@ -1667,8 +1679,8 @@ inline bool PreparedRhiExecutionBatch::ResolveAhead(std::span<const uint8_t> a_s
             for (size_t i = 0; i < skips.size(); ++i)
                 if (!skips[i]) observer->Ran(m_deferred->passes[i].DebugName());
         const uint64_t untouched = a_untouched ? a_untouched->signature : 0;
-        // Keyed this run: every pass not keyed by its answer is skipped.
-        const bool keyed = m_keyedBySkips && std::ranges::all_of(m_unkeyedPasses, [&](uint32_t pass) { return skips[pass] != 0; });
+        // Keyed this run: keeping is on (ORG_INLINE_KEEP) and every pass not keyed by its answer is skipped.
+        const bool keyed = m_keyedBySkips && diagnostics::InlineKeepEnabled() && std::ranges::all_of(m_unkeyedPasses, [&](uint32_t pass) { return skips[pass] != 0; });
         thread_local std::vector<uint64_t> keys;
         keys.clear();
         if (keyed) {
@@ -1682,6 +1694,8 @@ inline bool PreparedRhiExecutionBatch::ResolveAhead(std::span<const uint8_t> a_s
             const auto& why = InlineReason(skips, untouched, keyed, keys);
             BT_ZONE_TEXT(why.data(), why.size());
         }
+        const bool stats = diagnostics::RecordFrameStats::Enabled();
+        if (stats) diagnostics::RecordFrameStats::Add(diagnostics::RecordFrameStats::Counter::Resolved);
         const auto usable = [](const KeptList& a_kept) {
             const auto& allocation = *a_kept.allocation;
             return a_kept.kept && allocation.closed && allocation.pool && allocation.pair.list;
@@ -1698,8 +1712,15 @@ inline bool PreparedRhiExecutionBatch::ResolveAhead(std::span<const uint8_t> a_s
                     statistics->recorded.store(true, std::memory_order_release);
                 m_ahead = kept.allocation->pair.list.Get();
                 m_aheadState.store(AheadState::Recorded, std::memory_order_release);
+                if (stats) diagnostics::RecordFrameStats::Add(diagnostics::RecordFrameStats::Counter::Kept);
                 return false;
             }
+        }
+        // Why no kept list matched, asked before the target list's answers and keys are replaced.
+        if (stats) {
+            const auto miss = InlineMiss(skips, untouched, keyed, keys);
+            m_aheadMiss = miss.kept ? diagnostics::RecordMiss::Other : miss.reason;
+            diagnostics::RecordFrameStats::Miss(m_aheadMiss);
         }
         // The list to record: an unkeyed run records into the recording's own list. A keyed one takes a list no key holds, then a
         // new one while there are fewer than kKeptLists (each with its own allocation and retention), then the least recently used.
@@ -1758,7 +1779,16 @@ inline void PreparedRhiExecutionBatch::RecordResolved() const noexcept {
                 diagnostics::InlineRecordPassTimes());
         }
     } timedReport{timed, timedStart, *m_deferred};
+    const bool stats = diagnostics::RecordFrameStats::Enabled();
+    const auto statsStart = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    size_t recordedPasses = 0;
     const auto finish = [&](rhi::CommandList a_list) {
+        if (stats) {
+            const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - statsStart).count());
+            diagnostics::RecordFrameStats::Recorded(recordedPasses, us, [&] {
+                return InlineBatchName() + " (" + diagnostics::kRecordMissNames[static_cast<size_t>(m_aheadMiss)] + ")";
+            });
+        }
         m_ahead = a_list;
         m_aheadState.store(a_list ? AheadState::Recorded : AheadState::Failed, std::memory_order_release);
         m_aheadState.notify_all();
@@ -1781,7 +1811,7 @@ inline void PreparedRhiExecutionBatch::RecordResolved() const noexcept {
         if (target->recorded && target->retention) target->retention->Release();
         m_deferred->retention = target->retention;
         auto list = allocation.pair.list.Get();
-        (void)RecordDeferredCommands(list, target->skips, m_aheadUntouched, keyed);
+        recordedPasses = RecordDeferredCommands(list, target->skips, m_aheadUntouched, keyed);
         target->recorded = true;
         const auto closed = [&] {
             BT_ZONE_SCOPE("ORG.Execution.RecordInline.End");
@@ -1801,11 +1831,10 @@ inline void PreparedRhiExecutionBatch::RecordResolved() const noexcept {
     }
 }
 
-inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed,
-    const std::vector<uint64_t>& a_keys) const {
-    const auto& passes = m_deferred->passes;
-    const char* reason = "kept";
-    size_t named = SIZE_MAX;  // the pass the reason is about
+inline PreparedRhiExecutionBatch::InlineMissResult PreparedRhiExecutionBatch::InlineMiss(const std::vector<uint8_t>& a_skips, uint64_t a_untouched,
+    bool a_keyed, const std::vector<uint64_t>& a_keys) const {
+    using diagnostics::RecordMiss;
+    InlineMissResult out;
     const auto firstDifferent = [](const auto& a, const auto& b) {
         for (size_t i = 0; i < a.size() && i < b.size(); ++i) if (a[i] != b[i]) return i;
         return SIZE_MAX;
@@ -1818,26 +1847,40 @@ inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vec
         matched = matched || (kept.skips == a_skips && kept.untouched == a_untouched && kept.keys == a_keys);
         if (!recent || kept.lastUse > recent->lastUse) recent = &kept;
     }
-    if (!m_replayable) reason = "not-replayable";
-    else if (!m_deferred->run.Stable()) reason = "unstable-run";
+    if (!m_replayable) out.reason = RecordMiss::NotReplayable;
+    else if (!m_deferred->run.Stable()) out.reason = RecordMiss::UnstableRun;
+    else if (!a_keyed && !diagnostics::InlineKeepEnabled()) out.reason = RecordMiss::KeepOff;
     else if (!a_keyed) {
-        reason = "unkeyed-pass-runs";
-        for (const auto pass : m_unkeyedPasses) if (!a_skips[pass]) { named = pass; break; }
-    } else if (matched) reason = "kept";
-    else if (!recent) reason = m_deferredRecorded.load(std::memory_order_relaxed) ? "was-unkeyed" : "first";
+        out.reason = RecordMiss::UnkeyedPassRuns;
+        for (const auto pass : m_unkeyedPasses) if (!a_skips[pass]) { out.named = pass; break; }
+    } else if (matched) out.kept = true;
+    else if (!recent) out.reason = m_deferredRecorded.load(std::memory_order_relaxed) ? RecordMiss::WasUnkeyed : RecordMiss::First;
     else if (a_skips != recent->skips) {
-        reason = "skips-changed";
-        named = firstDifferent(a_skips, recent->skips);
-    } else if (a_untouched != recent->untouched) reason = "untouched-changed";
+        out.reason = RecordMiss::SkipsChanged;
+        out.named = firstDifferent(a_skips, recent->skips);
+    } else if (a_untouched != recent->untouched) out.reason = RecordMiss::UntouchedChanged;
     else if (a_keys != recent->keys) {
-        reason = "key-changed";
-        named = firstDifferent(a_keys, recent->keys);
+        out.reason = RecordMiss::KeyChanged;
+        out.named = firstDifferent(a_keys, recent->keys);
     }
-    thread_local std::string text;
-    text.assign(reason).push_back(' ');
-    text.append(passes.front().DebugName());
+    return out;
+}
+
+inline std::string PreparedRhiExecutionBatch::InlineBatchName() const {
+    const auto& passes = m_deferred->passes;
+    std::string text(passes.front().DebugName());
     if (passes.size() > 1) text.append(" +").append(std::to_string(passes.size() - 1));
-    if (named < passes.size()) text.append(" [").append(passes[named].DebugName()).push_back(']');
+    return text;
+}
+
+inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vector<uint8_t>& a_skips, uint64_t a_untouched, bool a_keyed,
+    const std::vector<uint64_t>& a_keys) const {
+    const auto& passes = m_deferred->passes;
+    const auto miss = InlineMiss(a_skips, a_untouched, a_keyed, a_keys);
+    thread_local std::string text;
+    text.assign(miss.kept ? "kept" : diagnostics::kRecordMissNames[static_cast<size_t>(miss.reason)]).push_back(' ');
+    text.append(InlineBatchName());
+    if (miss.named < passes.size()) text.append(" [").append(passes[miss.named].DebugName()).push_back(']');
     return text;
 }
 

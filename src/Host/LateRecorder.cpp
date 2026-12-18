@@ -1,4 +1,5 @@
 #include "LateRecorder.h"
+#include "Render/RenderGraph/RecordFrameStats.h"
 #include "Render/Runtime/LateRecordingThread.h"
 
 #include <BasicTelemetry/Telemetry.h>
@@ -22,6 +23,7 @@ void JoinLateRecording(LateRecordingJob& a_job) noexcept {
 		basic_telemetry::AddCounter("ORG.LateRecord.ByWaiter");
 		// Off the committing thread, as a worker's recording.
 		runtime::LateRecordingWorkerScope worker;
+		diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::ByWaiter);
 		a_job.RunClaimed();
 	}
 	a_job.Wait();
@@ -124,6 +126,7 @@ std::shared_ptr<LateRecordingJob> LateRecorder::Pop() noexcept {
 
 void LateRecorder::RunRunner() noexcept {
 	runtime::LateRecordingWorkerScope worker;
+	diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::Worker);
 	for (;;) {
 		std::shared_ptr<LateRecordingJob> job;
 		{
@@ -144,6 +147,7 @@ void LateRecorder::RunRunner() noexcept {
 uint32_t LateRecorder::Help() noexcept {
 	if (!m_anyQueued.load(std::memory_order_acquire)) return 0;
 	BT_ZONE_SCOPE("ORG.LateRecord.Help");
+	diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::Helped);
 	uint32_t ran = 0;
 	while (auto job = Pop()) {
 		if (!job->TryClaim()) continue;
@@ -166,6 +170,7 @@ void LateRecorder::Join() noexcept {
 	BT_ZONE_SCOPE("ORG.LateRecord.FrameJoinWait");
 	const auto start = std::chrono::steady_clock::now();
 	// A job a runner popped but has not claimed yet is claimed here or by the runner, whichever comes first.
+	diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::Helped);
 	for (const auto& job : posted) {
 		if (job->TryClaim()) job->RunClaimed();
 		else job->Wait();
