@@ -5,13 +5,9 @@
 #include <cstdint>
 #include <utility>
 
-namespace org::runtime {
+#include "Render/Runtime/QueueTeardown.h"
 
-// What a queue does with its storage and its events when it is destroyed.
-enum class QueueTeardown : uint8_t {
-    Free,  // frees its ring and destroys the events still in it
-    Leak,  // frees nothing: for queues that live as long as the process and hold objects that must not be released at its end
-};
+namespace org::runtime {
 
 // A multi-producer, single-consumer queue. Producers on any thread push without blocking and without allocating while the ring
 // has room; a push to a full ring spills onto a lock-free stack. No event is ever lost.
