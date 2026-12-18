@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "OpenRenderGraph/Switches.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -32,11 +33,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(RecordMiss::kCount)
 // ORG_INLINE_KEEP=0: no inline late batch keeps its list for a key; every run records it again. Read once.
 inline bool InlineKeepEnabled() noexcept {
     static const bool enabled = [] {
-        char* value = nullptr;
-        size_t size = 0;
-        const bool off = _dupenv_s(&value, &size, "ORG_INLINE_KEEP") == 0 && value && value[0] == '0';
-        free(value);
-        return !off;
+        const auto value = ::org::runtime::SwitchValue("ORG_INLINE_KEEP");
+        return !(value && !value->empty() && value->front() == '0');
     }();
     return enabled;
 }

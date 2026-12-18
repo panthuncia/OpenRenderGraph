@@ -1,4 +1,5 @@
 #include "FramePlacement.h"
+#include "OpenRenderGraph/Switches.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,15 @@
 #include "Render/RenderGraph/PersistentAliasArena.h"
 
 namespace org {
+
+FramePlacementSettings FramePlacementSettings::FromSwitches(bool enabledByDefault) {
+	FramePlacementSettings settings{};
+	const auto enabled = runtime::SwitchValue("ORG_FRAME_PLACEMENT");
+	settings.enabled = enabled && !enabled->empty() ? enabled->front() != '0' : enabledByDefault;
+	settings.logLifetimes = runtime::SwitchOn("ORG_FRAME_PLACEMENT_LOG");
+	settings.checkUses = settings.logLifetimes;
+	return settings;
+}
 
 namespace {
 double MB(uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }

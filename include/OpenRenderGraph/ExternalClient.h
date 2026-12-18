@@ -93,6 +93,15 @@ public:
 		// writer on every queue, and every later access on any queue waits for it. A relocation copy reads its source this way,
 		// so no other queue overlaps it.
 		bool exclusive = false;
+
+		// The whole resource, read by a copy.
+		static Access CopySource(Resource& resource) {
+			return {&resource, {}, {rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, rhi::ResourceSyncState::Copy}};
+		}
+		// The whole resource, written by a copy.
+		static Access CopyDestination(Resource& resource) {
+			return {&resource, {}, {rhi::ResourceAccessType::CopyDest, rhi::ResourceLayout::CopyDest, rhi::ResourceSyncState::Copy}};
+		}
 	};
 	// The timeline value a submission signals when it finishes. Wait on it or poll it.
 	// A queued submission (Desc::router) returns a value reserved at Submit on a timeline of the client's for queued
