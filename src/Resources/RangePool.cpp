@@ -1,4 +1,5 @@
 #include <rhi_interop_vulkan.h>
+#include "OpenRenderGraph/Switches.h"
 
 #include "Resources/RangePool.h"
 
@@ -24,8 +25,7 @@ namespace {
 std::atomic<RangePool*> g_active{nullptr};
 
 bool EnvironmentSwitch(const char* name) {
-    const auto* value = std::getenv(name);
-    return value && *value && *value != '0';
+    return ::org::runtime::SwitchOn(name);
 }
 
 // What fits into one buffer, one allocation and one view of the whole buffer.

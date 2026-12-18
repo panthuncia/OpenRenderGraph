@@ -15,6 +15,7 @@
 // RenderGraphPersistentState.h: what the persistent route's units share (the execution state, tickets and
 // recordings, and the helpers over them). Private to src/Render/RenderGraph.
 #include "RenderGraphImpl.h"
+#include "OpenRenderGraph/Switches.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "RenderGraphCompilerState.h"
 #include "PersistentLowering.h"
@@ -77,13 +78,7 @@ void UpdateProfileAdd(const char* phase, std::string_view name, double microseco
 
 // ORG_STAGED_REVISION_DIAG=1: a staged recording that is stale by a pass's revision logs the rows that changed (diagnostic).
 inline bool StagedRevisionDiagnostics() {
-	static const bool on = [] {
-		char* value = nullptr;
-		size_t size = 0;
-		const bool set = _dupenv_s(&value, &size, "ORG_STAGED_REVISION_DIAG") == 0 && value && value[0] && value[0] != '0';
-		std::free(value);
-		return set;
-	}();
+	static const bool on = ::org::runtime::SwitchOn("ORG_STAGED_REVISION_DIAG");
 	return on;
 }
 

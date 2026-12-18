@@ -76,6 +76,10 @@ struct FramePlacementSettings {
 	// A development check: logs each epoch submitted with the old place of a resource that moved, and how long it went on
 	// (GraphHost::FramePlacementStaleUses counts them). It walks every submission's bindings.
 	bool checkUses = false;
+
+	// The settings ORG's switches ask for (OpenRenderGraph/Switches.h), the rest at their defaults: ORG_FRAME_PLACEMENT ("0" turns
+	// it off, any other value on; unset: `enabledByDefault`) and ORG_FRAME_PLACEMENT_LOG (logLifetimes and checkUses).
+	static FramePlacementSettings FromSwitches(bool enabledByDefault);
 };
 
 /** @brief What a frame placement the epoch's attached graph's latest alias plan took. Owner thread. */

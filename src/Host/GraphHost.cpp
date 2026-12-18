@@ -1,4 +1,5 @@
 #include "GraphHostImpl.h"
+#include "OpenRenderGraph/Switches.h"
 #include "Render/RenderGraph/RecordFrameStats.h"
 
 #include <rhi_interop_vulkan.h>
@@ -76,13 +77,7 @@ using TimelinePoints = std::vector<std::pair<std::shared_ptr<rhi::TimelinePtr>, 
 
 // ORG_STAGED_REVISION_DIAG=1: also logs whether a graph staged by run takes its copies in run order (diagnostic).
 bool StagedRunOrderDiagnostics() {
-	static const bool on = [] {
-		char* value = nullptr;
-		size_t size = 0;
-		const bool set = _dupenv_s(&value, &size, "ORG_STAGED_REVISION_DIAG") == 0 && value && value[0] && value[0] != '0';
-		std::free(value);
-		return set;
-	}();
+	static const bool on = ::org::runtime::SwitchOn("ORG_STAGED_REVISION_DIAG");
 	return on;
 }
 
@@ -731,7 +726,7 @@ GraphHost::GraphHost(Desc desc) : m_impl(std::make_unique<Impl>(*this, std::move
 		LatchBlock::SetStableRunProbe(&LatchPointsReached);
 		spdlog::info("[ORG] latch write check on (ORG_LATCH_WRITE_CHECK): host writes into stable runs' regions are checked against their last submission");
 	}
-	if (const auto* value = std::getenv("ORG_BLOCK_REPORT")) m_impl->m_blockReportSeconds = std::strtod(value, nullptr);
+	if (const auto value = ::org::runtime::SwitchValue("ORG_BLOCK_REPORT")) m_impl->m_blockReportSeconds = std::strtod(value->c_str(), nullptr);
 	// A graph per epoch, in the frame's order; one of every pass without epochs.
 	if (m_impl->m_desc.epochOrder.empty()) m_impl->m_instances.emplace_back();
 	for (const auto epoch : m_impl->m_desc.epochOrder) {

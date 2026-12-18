@@ -1,4 +1,5 @@
 #include "Render/RenderGraph/GraphReplay.h"
+#include "OpenRenderGraph/Switches.h"
 #include <istream>
 #include <ostream>
 #include <stdexcept>
@@ -204,7 +205,7 @@ void ObserveGraphReplay(std::shared_ptr<const GraphCompileStructure> structure) 
         std::mutex mutex;
         std::shared_ptr<const GraphCompileStructure> latest;
         Recorder() {
-            if (const auto* value = std::getenv("ORG_GRAPH_REPLAY_OUTPUT")) path = value;
+            if (auto value = ::org::runtime::SwitchValue("ORG_GRAPH_REPLAY_OUTPUT")) path = std::move(*value);
         }
         ~Recorder() {
             if (path.empty() || !latest) return;

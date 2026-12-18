@@ -1,4 +1,5 @@
 #include "Resources/Relocation.h"
+#include "OpenRenderGraph/Switches.h"
 
 #include <algorithm>
 #include <chrono>
@@ -583,21 +584,33 @@ struct Service::Batch {
 
 Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std::make_unique<Poison>()), m_gpuTimer(std::make_unique<GpuTimer>()),
                      m_timings(std::make_unique<Timings>()) {
-    // A debug switch, read once from the environment like ORG's other ones. SetStress overrides it.
-    if (const auto* value = std::getenv("ORG_RELOCATION_STRESS")) {
-        const auto parsed = (std::min)(std::strtoul(value, nullptr, 10), 4096ul);
+    // Debug switches, read once through ORG's switch source (OpenRenderGraph/Switches.h) like its other ones. SetStress overrides it.
+    if (const auto stress = ::org::runtime::SwitchNumber("ORG_RELOCATION_STRESS")) {
+        const auto parsed = (std::min)(*stress, uint64_t{4096});
         m_stress.store(static_cast<uint32_t>(parsed), std::memory_order_release);
         if (parsed) spdlog::info("ORG relocation: ORG_RELOCATION_STRESS moves {} ReadOnly backings at each commit", parsed);
     }
     // The seed sets where the stress switch's turn through the candidates starts, so a failing run can be repeated.
-    if (const auto* value = std::getenv("ORG_RELOCATION_STRESS_SEED"); value && *value)
-        m_stressSeed = std::strtoull(value, nullptr, 10);
+    if (const auto seed = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS_SEED"); seed && !seed->empty())
+        m_stressSeed = std::strtoull(seed->c_str(), nullptr, 10);
     else
         m_stressSeed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     if (m_stress.load(std::memory_order_acquire))
         spdlog::info("ORG relocation: stress seed {} (ORG_RELOCATION_STRESS_SEED repeats it)", m_stressSeed);
-    if (const auto* value = std::getenv("ORG_RELOCATION_OVERLAP_CHECK"); value && *value && *value != '0') SetOverlapCheck(true);
-    if (const auto* value = std::getenv("ORG_RELOCATION_POISON"); value && *value && *value != '0') SetPoison(true);
+    if (::org::runtime::SwitchOn("ORG_RELOCATION_OVERLAP_CHECK")) SetOverlapCheck(true);
+    if (::org::runtime::SwitchOn("ORG_RELOCATION_POISON")) SetPoison(true);
+}
+
+void Service::RereadSwitches() noexcept {
+    // Only the switches the source sets: an unset one leaves what the service has.
+    if (const auto seed = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS_SEED"); seed && !seed->empty())
+        SetStressSeed(std::strtoull(seed->c_str(), nullptr, 10));
+    if (const auto stress = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS"); stress && !stress->empty())
+        SetStress(static_cast<uint32_t>((std::min)(std::strtoull(stress->c_str(), nullptr, 10), 4096ull)));
+    if (const auto check = ::org::runtime::SwitchValue("ORG_RELOCATION_OVERLAP_CHECK"); check && !check->empty())
+        SetOverlapCheck(::org::runtime::SwitchOn("ORG_RELOCATION_OVERLAP_CHECK"));
+    if (const auto poison = ::org::runtime::SwitchValue("ORG_RELOCATION_POISON"); poison && !poison->empty())
+        SetPoison(::org::runtime::SwitchOn("ORG_RELOCATION_POISON"));
 }
 
 void Service::SetPoison(bool on) noexcept {
@@ -870,10 +883,24 @@ void Service::MakeStressRelocations(uint32_t count, std::vector<Relocation>& out
     }
 }
 
+namespace {
+std::atomic<Service*> g_service{nullptr};
+}
+
 Service& Service::Get() {
     // Never destroyed: retirements may run during static destruction.
-    static auto* service = new Service();
+    static auto* service = [] {
+        auto* made = new Service();
+        g_service.store(made, std::memory_order_release);
+        return made;
+    }();
     return *service;
+}
+
+namespace detail {
+void RereadSwitches() {
+    if (auto* service = g_service.load(std::memory_order_acquire)) service->RereadSwitches();
+}
 }
 
 void Service::AddSource(std::shared_ptr<IRelocationSource> source) {

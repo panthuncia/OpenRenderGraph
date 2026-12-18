@@ -336,6 +336,8 @@ public:
     // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, read once; the clock without it): where its turn through the
     // candidates starts. Logged when stress is on, so a run can be repeated. Set it before the first commit. Owner thread.
     void SetStressSeed(uint64_t seed) noexcept;
+    // Reads again the relocation switches the switch source sets (org::runtime::SetSwitchSource calls it). Before the first commit.
+    void RereadSwitches() noexcept;
     uint32_t Stress() const noexcept { return m_stress.load(std::memory_order_acquire); }
 
     // A resource was marked ReadOnly (BackedResource::SetRelocationClass). The stress switch picks from those marked while it is on, so

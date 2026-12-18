@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include "OpenRenderGraph/Switches.h"
 #include "Render/RenderGraph/GraphCompiler.h"
 #include "Render/RenderGraph/ExecutionState.h"
 #include "Render/RenderGraph/LateRecording.h"
@@ -992,13 +993,7 @@ inline std::atomic<uint64_t>& UntouchedEntryBarriers() {
 // Diagnostics (ORG_INLINE_RECORD_TIMING=1): the CPU time of each inline late batch's recording (PreparedRhiExecutionBatch::
 // RecordInline: begin, barriers, passes, end) and of each of its passes' Record, logged per batch every 600 recordings.
 inline bool InlineRecordTimingEnabled() {
-    static const bool enabled = [] {
-        char* value = nullptr;
-        size_t size = 0;
-        const bool set = _dupenv_s(&value, &size, "ORG_INLINE_RECORD_TIMING") == 0 && value && value[0] && value[0] != '0';
-        free(value);
-        return set;
-    }();
+    static const bool enabled = ::org::runtime::SwitchOn("ORG_INLINE_RECORD_TIMING");
     return enabled;
 }
 // The pass times of the inline recording on this thread, by pass index (RecordOwnedRecordingCommands writes them).

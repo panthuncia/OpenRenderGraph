@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "OpenRenderGraph/Switches.h"
 #include <format>
 
 #include "RenderGraphInternal.h"
@@ -22,14 +23,7 @@ struct UpdateProfile {
 thread_local std::map<uint32_t, UpdateProfile>* t_updateProfiles = nullptr;
 thread_local UpdateProfile* t_updateProfile = nullptr;
 uint32_t UpdateProfileEvery() noexcept {
-	static const uint32_t every = [] {
-		char* value = nullptr;
-		size_t size = 0;
-		uint32_t n = 0;
-		if (_dupenv_s(&value, &size, "ORG_UPDATE_PROFILE") == 0 && value) n = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
-		std::free(value);
-		return n;
-	}();
+	static const uint32_t every = static_cast<uint32_t>(::org::runtime::SwitchNumber("ORG_UPDATE_PROFILE").value_or(0));
 	return every;
 }
 }
