@@ -344,6 +344,41 @@ uint32_t FrameArena::Prewarm(uint64_t bytes, uint64_t likeBytes, OversizeMemory 
 	return made;
 }
 
+uint32_t FrameArena::PrewarmEmpty(uint64_t bytes, uint32_t count, OversizeMemory memory) {
+	if (!bytes || bytes > (1ull << 31) || !count) return 0;
+	if (m_prewarming.exchange(true, std::memory_order_acquire)) return 0;
+	struct Done {
+		std::atomic<bool>& flag;
+		~Done() { flag.store(false, std::memory_order_release); }
+	} done{m_prewarming};
+	const auto size = AlignUp(static_cast<uint32_t>(bytes));
+	const uint64_t largest = 2ull * OversizeCapacity(size);
+	uint32_t missing = 0;
+	size_t number = 0;
+	{
+		std::scoped_lock lock(m_mutex);
+		uint32_t have = 0;
+		// The empty chunks AcquireOversize would take for a region of `size`.
+		for (const auto& chunk : m_chunks)
+			if (chunk->oversize && chunk->memory == memory && chunk->live == 0 && chunk->capacity >= size && chunk->capacity <= largest) ++have;
+		missing = count > have ? count - have : 0;
+		number = m_chunks.size();
+	}
+	uint32_t made = 0;
+	for (; made < missing; ++made) {
+		std::unique_ptr<Chunk> chunk;
+		try {
+			chunk = MakeChunk(size, Kind::Oversize, memory, number + made);
+		} catch (const std::exception& e) {
+			spdlog::warn("[ORG] frame arena: a chunk of {} bytes made ahead could not be made: {}", OversizeCapacity(size), e.what());
+			break;
+		}
+		std::scoped_lock lock(m_mutex);
+		AddChunkLocked(std::move(chunk));
+	}
+	return made;
+}
+
 void FrameArena::ReleaseRunLocked(RunRegions& run) {
 	for (auto& owner : run.owners) m_dropped.push_back(std::move(owner));
 	run.owners.clear();

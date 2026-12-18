@@ -126,6 +126,11 @@ public:
 	// and empty ones of that size already there, stay until a region takes them or the next Prewarm names another size: Trim
 	// leaves them alone. One call at a time; a call while another runs does nothing. Returns how many chunks it made. Any thread.
 	uint32_t Prewarm(uint64_t bytes, uint64_t likeBytes, OversizeMemory memory = OversizeMemory::Arena);
+	// Makes empty oversize chunks for regions of `bytes` in `memory` until `count` empty ones are there, for a client that takes
+	// several regions of one size and is about to take more. It reserves nothing: Trim treats the chunks as any empty chunk. It runs
+	// the driver allocations on the calling thread, without the arena's lock. Shares Prewarm's one-call-at-a-time rule. Returns how
+	// many chunks it made. Any thread.
+	uint32_t PrewarmEmpty(uint64_t bytes, uint32_t count, OversizeMemory memory = OversizeMemory::Arena);
 
 	// Frees empty chunks past what the arena keeps: per kind, one spare and empty bytes up to what the kind has in use (or a small
 	// floor), the most recently used first. The host calls it once a frame.
