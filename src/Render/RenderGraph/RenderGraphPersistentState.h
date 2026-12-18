@@ -298,6 +298,11 @@ struct PersistentRecording {
 	mutable std::shared_ptr<const persistent::SelectedPublication> lateUntouchedPublication;
 	mutable persistent::SharedFrameRebindings lateUntouchedRebindings;
 	mutable std::array<LateUntouched, kLateUntouchedKept> lateUntouched;
+	// The answers of the batches recorded ahead, for RecordPersistentTicketLate: whether each pass was skipped ahead. They are
+	// the recording's own, so they are found once per publication they are asked for (held, as lateUntouchedPublication), not
+	// walked pass by pass each ticket. The committing thread's, as lateUntouched.
+	mutable std::shared_ptr<const persistent::SelectedPublication> aheadSkipsPublication;
+	mutable std::vector<std::vector<uint8_t>> aheadSkips;
 	// Likewise the batches that wait for the frame's values (persistent::FrameWaitReaders), and the backing set they were found for.
 	mutable std::vector<uint8_t> frameReaders;
 	mutable uint64_t frameReadersBackings = 0;

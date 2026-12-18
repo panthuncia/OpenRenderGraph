@@ -628,6 +628,23 @@ void RenderGraph::Impl::ResolvePersistentTicketLate(PersistentTicket& ticket, st
 				thread_local std::vector<uint8_t> lateBatches;
 				lateBatches.assign(batchCount, 0);
 				bool lateSkips = false;
+				const auto& recorded = *segment.recording;
+				if (ahead && (recorded.aheadSkipsPublication != segment.admission.publication || recorded.aheadSkips.size() != batchCount)) {
+					const auto& snapshot = *recorded.snapshot;
+					recorded.aheadSkipsPublication.reset();
+					ResetInner(recorded.aheadSkips, batchCount);
+					for (uint32_t batch = 0; batch < batchCount; ++batch) {
+						const auto* packet = batch < packets.size() ? RhiOf(packets[batch]) : nullptr;
+						if (packet && packet->Inline()) continue;
+						auto& answers = recorded.aheadSkips[batch];
+						answers.reserve(graph.batches[batch].passes.size());
+						for (const auto pass : graph.batches[batch].passes) {
+							const auto prepared = graph.structure->passes.at(pass).preparedPassIndex;
+							answers.push_back(prepared < snapshot.passes.size() && snapshot.passes[prepared].SkippedAhead() ? 1 : 0);
+						}
+					}
+					recorded.aheadSkipsPublication = segment.admission.publication;
+				}
 				for (uint32_t batch = 0; batch < batchCount; ++batch) {
 					const auto* packet = batch < packets.size() ? RhiOf(packets[batch]) : nullptr;
 					if (packet && packet->Inline()) {
@@ -635,11 +652,7 @@ void RenderGraph::Impl::ResolvePersistentTicketLate(PersistentTicket& ticket, st
 						lateBatches[batch] = 1;
 						lateSkips = lateSkips || std::ranges::any_of(late.skips[batch], [](uint8_t skip) { return skip != 0; });
 					} else if (ahead) {
-						const auto& snapshot = *segment.recording->snapshot;
-						for (const auto pass : graph.batches[batch].passes) {
-							const auto prepared = graph.structure->passes.at(pass).preparedPassIndex;
-							late.skips[batch].push_back(prepared < snapshot.passes.size() && snapshot.passes[prepared].SkippedAhead() ? 1 : 0);
-						}
+						late.skips[batch] = recorded.aheadSkips[batch];
 					}
 				}
 				if (lateSkips || ahead) {
