@@ -459,17 +459,7 @@ public:
     // (PreparedPass::RecordsOnWorker).
     bool WorkerRecordable() const noexcept { return m_workerRecordable; }
     // a_what, then the batch's first pass and, for a batch that is not worker recordable, its first pass that does not opt in.
-    std::string InlineFallbackText(std::string_view a_what) const {
-        std::string text(a_what);
-        if (!m_deferred || m_deferred->passes.empty()) return text;
-        text.append(" (first pass ").append(m_deferred->passes.front().DebugName()).append(")");
-        for (const auto& pass : m_deferred->passes)
-            if (!pass.RecordsOnWorker()) {
-                text.append("; not on workers: ").append(pass.DebugName());
-                break;
-            }
-        return text;
-    }
+    std::string InlineFallbackText(std::string_view a_what) const;
     // A pending batch's recording job (ResolveAhead returned true and another thread records it): the job that records it.
     // Set before the job is handed out; cleared by Gather.
     void SetAheadJob(LateRecordingJob* a_job) const noexcept { m_aheadJob.store(a_job, std::memory_order_release); }
@@ -1645,6 +1635,18 @@ inline void PreparedRhiExecutionBatch::RecordDeferred(rhi::CommandList a_list) c
     if (m_deferredRecorded.load(std::memory_order_relaxed) && m_deferred->retention) m_deferred->retention->Release();
     RecordDeferredCommands(a_list);
     if (!m_replayable && !CommitEffectsSubmitted(m_deferredSignal)) throw std::logic_error("A deferred packet's passes could not be committed as submitted");
+}
+
+inline std::string PreparedRhiExecutionBatch::InlineFallbackText(std::string_view a_what) const {
+    std::string text(a_what);
+    if (!m_deferred || m_deferred->passes.empty()) return text;
+    text.append(" (first pass ").append(m_deferred->passes.front().DebugName()).append(")");
+    for (const auto& pass : m_deferred->passes)
+        if (!pass.RecordsOnWorker()) {
+            text.append("; not on workers: ").append(pass.DebugName());
+            break;
+        }
+    return text;
 }
 
 inline rhi::CommandList PreparedRhiExecutionBatch::RecordInline(std::span<const uint8_t> a_skips, const UntouchedResources* a_untouched) const noexcept {
