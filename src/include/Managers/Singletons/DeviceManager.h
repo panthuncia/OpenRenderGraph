@@ -89,10 +89,13 @@ public:
 
 	// The block size of a memory group's pools, and the largest buffer that goes there. Default allocations use the allocator's own blocks.
 	// 0: the group takes any size. MappedLarge has no blocks, StaticTextures has blocks of the allocator's own size, and
-	// EngineTextures and PinnedBuffers 64 MB blocks (four 16 MB textures or range pages).
+	// EngineTextures 64 MB blocks (four 16 MB textures). PinnedBuffers blocks are one range page each, so a page the range pool
+	// empties and drops frees its memory. With several pages to a block, a page that outlives a load keeps its block and the
+	// empty space beside it.
 	static constexpr uint64_t MemoryGroupBlockBytes(MemoryGroup group) noexcept {
 		return group == MemoryGroup::MappedLarge || group == MemoryGroup::StaticTextures ? 0
-			: group == MemoryGroup::EngineTextures || group == MemoryGroup::PinnedBuffers ? 64ull << 20 : 32ull << 20;
+			: group == MemoryGroup::EngineTextures ? 64ull << 20
+			: group == MemoryGroup::PinnedBuffers ? 16ull << 20 : 32ull << 20;
 	}
 	static constexpr bool MemoryGroupTakes(MemoryGroup group, uint64_t bytes) noexcept {
 		const auto blockBytes = MemoryGroupBlockBytes(group);
