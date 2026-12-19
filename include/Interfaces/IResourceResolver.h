@@ -71,6 +71,12 @@ class IResourceResolver {
     // nonzero and unchanged, CaptureDeclarationState() would return an
     // equivalent state. Zero means the state is unknown, and the caller must capture it to find out.
     virtual uint64_t DeclarationVersionHint() const noexcept { return 0; }
+    // The change hint for CaptureDeclarationState(context). While it is nonzero and unchanged, a capture with that context
+    // returns an equivalent state. A resolver whose capture reads the context's publication must return the hint of that
+    // publication, not the hint of the newest one. Otherwise a graph can capture an older publication, store the newest
+    // publication's hint with it, and then skip every poll until the next publication. A staged recording captures with its
+    // build's publication, so this happened at every attach that followed a publication (BasicRenderer D158, D159).
+    virtual uint64_t DeclarationVersionHint(const ResolverCaptureContext&) const noexcept { return DeclarationVersionHint(); }
     // How many members the graph should reserve slots for when it first declares this resolver. Going past the
     // reserved count needs a structural build, so a resolver whose set grows over time should return its expected
     // size. Zero leaves it to the graph. It must depend only on the resolver's configuration, so clones agree.
