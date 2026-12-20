@@ -2187,6 +2187,10 @@ static int Run(int argc, char** argv) {
 							REQUIRE(stage(0, nullptr) && host.EpochsAwaitingPlacement() == std::vector<uint32_t>{1}, "staged: epoch 1's build is missing");
 							REQUIRE(host.BuildForPlacement(nullptr, "test: gave up").empty() && host.RebuildRequested(0) && host.RebuildRequested(1),
 								"staged: giving up asks for both epochs again");
+							REQUIRE(host.StagedGeneration(0) == 0, "staged: giving up drops the graph staged for the layout");
+							auto given = host.BuildEpochGraph(1, "test: built for the layout given up", nullptr, proposed);
+							REQUIRE(given && given->Built() && host.StageEpochGraph(given).refusal == Refusal::PlacementStale,
+								"staged: a graph for the layout given up is refused");
 							REQUIRE(stage(0, nullptr) && stage(1, nullptr) && host.AttachStagedEpochGraphs(both).attached && host.AdoptedFramePlacement() == adoptedBefore,
 								"staged: graphs for the layout in use attach");
 							recording.reset();
