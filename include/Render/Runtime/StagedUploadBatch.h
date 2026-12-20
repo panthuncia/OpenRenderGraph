@@ -81,8 +81,13 @@ public:
     // rhi::helpers::PlanTextureUploadSubresources. False when the format has no copy layout or nothing was given.
     bool StageTexture(UploadTarget target, rhi::Format format, uint32_t width, uint32_t height, uint32_t depthOrLayers, uint32_t mips,
         uint32_t arraySize, std::span<const rhi::helpers::SubresourceData> subresources);
-    // Forgets the entries and keeps the pages, for the next payload.
+    // Forgets the entries, for the next payload. It keeps as many pages as the most that one of its last kKeptPayloads payloads
+    // filled, and lets go of the rest: a load's burst fills many pages, and a batch kept for reuse would hold them through the play
+    // that follows, where a payload fills one or two.
     void Reset();
+    // Lets go of every page of a free batch that no reset of any batch picked for its last kIdleResets resets: a pooled batch that
+    // only a burst needed. A producer that keeps batches calls it on the free ones it passes over. The batch stays usable.
+    void TrimIdle() noexcept;
     // Lets the targets move again (relocation::Hold). A staged target may not be replaced before its bytes are copied: they would go to
     // the resource its users have left. Called once the copies are recorded: from then on the list they are in orders the move
     // behind them. RecordCopies does it for batches it records whole.
@@ -117,6 +122,8 @@ public:
 
 private:
     explicit StagedUploadBatch(size_t pageSize) : m_pageSize(pageSize) {}
+    static constexpr size_t kKeptPayloads = 16;
+    static constexpr uint64_t kIdleResets = 4096;
     struct Page {
         std::shared_ptr<Buffer> buffer;
         std::byte* mapped = nullptr;
@@ -125,7 +132,12 @@ private:
     };
     // `size` bytes at an `alignment` multiple in a page, and the page.
     std::byte* Allocate(size_t size, size_t alignment, std::shared_ptr<Buffer>& outPage, size_t& outOffset);
+    // Unmaps and lets go of the pages from `kept` on. Copies already recorded keep their own references to the buffers.
+    void ReleasePagesFrom(size_t kept) noexcept;
     std::vector<Page> m_pages;
+    uint32_t m_recentPages[kKeptPayloads] = {};  // the pages each of the last payloads filled, oldest overwritten
+    size_t m_recentAt = 0;
+    uint64_t m_lastReset = 0;  // s_resets at this batch's last reset
     size_t m_current = 0;
     std::vector<Entry> m_entries;
     std::vector<TextureEntry> m_textures;

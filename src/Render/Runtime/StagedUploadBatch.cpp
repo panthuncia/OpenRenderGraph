@@ -14,6 +14,9 @@
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/Buffers/Buffer.h"
 
+#include <algorithm>
+#include <atomic>
+
 namespace org::runtime {
 
 std::shared_ptr<StagedUploadBatch> StagedUploadBatch::Create(size_t pageSize) {
@@ -154,7 +157,35 @@ void StagedUploadBatch::RetireOwners(StagedOwners&& owners) {
     DeletionManager::GetInstance().MarkForRelease(std::move(copies));
 }
 
+namespace {
+// Every batch's resets: the clock TrimIdle measures idleness by.
+std::atomic<uint64_t> s_resets{0};
+}
+
+void StagedUploadBatch::ReleasePagesFrom(size_t kept) noexcept {
+    for (size_t i = kept; i < m_pages.size(); ++i)
+        if (m_pages[i].buffer && m_pages[i].mapped) m_pages[i].buffer->GetAPIResource().Unmap(0, m_pages[i].capacity);
+    if (kept < m_pages.size()) m_pages.resize(kept);
+}
+
+void StagedUploadBatch::TrimIdle() noexcept {
+    if (m_pages.empty() || !m_entries.empty() || !m_textures.empty()) return;
+    if (s_resets.load(std::memory_order_relaxed) - m_lastReset < kIdleResets) return;
+    ReleasePagesFrom(0);
+    for (auto& recent : m_recentPages) recent = 0;
+}
+
 void StagedUploadBatch::Reset() {
+    // Pages fill in order, so the payload just over used the pages up to its last used one. One too small for a large entry is
+    // passed over and stays empty.
+    uint32_t filled = static_cast<uint32_t>(m_pages.size());
+    while (filled > 0 && !m_pages[filled - 1].used) --filled;
+    m_recentPages[m_recentAt] = filled;
+    m_recentAt = (m_recentAt + 1) % kKeptPayloads;
+    uint32_t kept = 0;
+    for (const auto recent : m_recentPages) kept = (std::max)(kept, recent);
+    ReleasePagesFrom(kept);
+    m_lastReset = s_resets.fetch_add(1, std::memory_order_relaxed) + 1;
     for (auto& page : m_pages) page.used = 0;
     m_current = 0;
     m_entries.clear();
