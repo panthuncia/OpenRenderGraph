@@ -154,6 +154,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/DefaultRenderGraphSettingsService.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/RuntimeDevice.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/Runtime.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/GpuMemoryLedger.cpp"
     
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PassBuilders.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/FeatureDomainRegistry.cpp"
@@ -565,6 +566,24 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_definitions(OpenRenderGraphAsyncCompileTests PRIVATE NOMINMAX)
     _org_provide_backend_runtime(OpenRenderGraphAsyncCompileTests)
     add_test(NAME OpenRenderGraphAsyncCompileTests COMMAND OpenRenderGraphAsyncCompileTests)
+    # The GPU memory ledger's checks and report, fed synthetic tap calls: no device.
+    add_executable(OpenRenderGraphGpuMemoryLedgerTests tests/GpuMemoryLedgerTests.cpp)
+    target_compile_definitions(OpenRenderGraphGpuMemoryLedgerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(OpenRenderGraphGpuMemoryLedgerTests PRIVATE src/include)
+    if(MSVC)
+        target_compile_options(OpenRenderGraphGpuMemoryLedgerTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(OpenRenderGraphGpuMemoryLedgerTests PRIVATE OpenRenderGraph BasicRHI::BasicRHI)
+    if(BASICRHI_ENABLE_STREAMLINE)
+        target_sources(OpenRenderGraphGpuMemoryLedgerTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+        if(TARGET Streamline::headers)
+            target_link_libraries(OpenRenderGraphGpuMemoryLedgerTests PRIVATE Streamline::headers)
+        endif()
+    endif()
+    if(TARGET Pix::headers)
+        target_link_libraries(OpenRenderGraphGpuMemoryLedgerTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+    endif()
+    add_test(NAME OpenRenderGraphGpuMemoryLedgerTests COMMAND OpenRenderGraphGpuMemoryLedgerTests)
     if(_org_d3d12_tests)
     add_executable(OpenRenderGraphExternalResourceTests tests/ExternalResourceTests.cpp tests/RuntimeTests.cpp tests/ExternalClientTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp tests/ProgramVersionTests.cpp tests/RebindingGpuTests.cpp tests/RelocationTests.cpp tests/RunGateTests.cpp tests/LatchBlockTests.cpp)
     target_include_directories(OpenRenderGraphExternalResourceTests PRIVATE src/include)

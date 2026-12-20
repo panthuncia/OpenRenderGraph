@@ -1,6 +1,7 @@
 #include "Render/RenderGraph/FrameAliasArena.h"
 
 #include <algorithm>
+#include <format>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 #include "AliasPacking.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "OpenRenderGraph/GpuMemoryLedger.h"
 #include "Render/RenderGraph/Aliasing/RenderGraphAliasingSubsystem.h"
 #include "Resources/MemoryStatisticsComponents.h"
 #include "Resources/PixelBuffer.h"
@@ -130,6 +132,8 @@ std::shared_ptr<FrameAliasArena::Reservation> FrameAliasArena::ReserveRange(uint
 			throw std::runtime_error("Failed to allocate frame alias arena memory for '" + name + "'");
 		// Frame targets and per-frame working memory: over the OS budget, the costliest to leave in system memory.
 		DeviceManager::GetInstance().SetResidencyPriority(block.allocation, rhi::ResidencyPriorityHigh);
+		GpuMemoryLedger::NoteAllocationOwner(block.allocation.GetAllocation(),
+			std::format("FrameAliasArena block {:#x} class {} for '{}'", block.poolID, resourceClass, name));
 		block.heap = AliasHeapGeneration::Capture(block.allocation, 1);
 		spdlog::info("Frame alias arena: block {:#x} allocated: class={} capacity={} for '{}'", block.poolID, resourceClass, block.capacity, name);
 		impl.blocks.push_back(std::move(block));

@@ -1,6 +1,7 @@
 #include "Render/RenderGraph/FramePlacement.h"
 
 #include <algorithm>
+#include <format>
 #include <map>
 #include <mutex>
 #include <set>
@@ -13,6 +14,7 @@
 #include "AliasPacking.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "OpenRenderGraph/GpuMemoryLedger.h"
 #include "OpenRenderGraph/Switches.h"
 #include "Render/RenderGraph/Aliasing/RenderGraphAliasingSubsystem.h"
 #include "Resources/MemoryStatisticsComponents.h"
@@ -615,6 +617,8 @@ std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(const F
 		throw std::runtime_error("Failed to allocate frame placement memory");
 	// Frame targets and per-frame working memory: over the OS budget, the costliest to leave in system memory.
 	DeviceManager::GetInstance().SetResidencyPriority(allocation, rhi::ResidencyPriorityHigh);
+	GpuMemoryLedger::NoteAllocationOwner(allocation.GetAllocation(),
+		std::format("FramePlacement block {:#x} class {} version {}", block.poolID, block.memoryClass, versionID));
 	const auto heap = AliasHeapGeneration::Capture(allocation, 1);
 	record.block = block;
 	record.heap = heap;

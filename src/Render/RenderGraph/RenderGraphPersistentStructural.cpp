@@ -2,6 +2,7 @@
 #include "RenderGraphPersistentState.h"
 #include "PlacementUseCheck.h"
 #include "Resources/RelocationRecord.h"
+#include "OpenRenderGraph/GpuMemoryLedger.h"
 #include <rhi_interop_dx12.h>
 #include <array>
 #include <bit>
@@ -1784,6 +1785,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 			if (!rhi::IsOk(result)) throw std::runtime_error("Failed to allocate persistent alias pool memory");
 			// Frame targets and per-frame working buffers: over the OS budget, the costliest to leave in system memory.
 			DeviceManager::GetInstance().SetResidencyPriority(fresh, rhi::ResidencyPriorityHigh);
+			GpuMemoryLedger::NoteAllocationOwner(fresh.GetAllocation(), std::format("AliasPool {:#x} epoch {} generation {}", poolID, m_passEpochFilter, pool.generation + 1));
 			if (pool.allocation) DeletionManager::GetInstance().MarkForDelete(std::move(pool.allocation), "RenderGraph alias pool (replaced)");
 			pool.allocation = std::move(fresh);
 			pool.capacityBytes = capacity;
