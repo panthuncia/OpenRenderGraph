@@ -104,6 +104,13 @@ public:
     const std::vector<TextureEntry>& Textures() const noexcept { return m_textures; }
     bool Empty() const noexcept { return m_entries.empty() && m_textures.empty(); }
     size_t Bytes() const noexcept { return m_bytes; }
+    // The mapped pages it keeps for reuse, and their capacity: what a pool of batches holds between payloads.
+    size_t PageCount() const noexcept { return m_pages.size(); }
+    size_t PageBytes() const noexcept {
+        size_t bytes = 0;
+        for (const auto& page : m_pages) bytes += page.capacity;
+        return bytes;
+    }
 
     // Records the copies of a_batches into a_list, in order. A copy that overlaps an earlier copy gets a barrier before
     // it. There are none in steady state. Every target must be a pointer target with a backing. A copy past the end of a

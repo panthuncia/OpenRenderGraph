@@ -277,6 +277,19 @@ bool DeviceManager::MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics
     return any;
 }
 
+MemoryGroup DeviceManager::GroupOfPool(const rhi::ma::Pool* pool) noexcept {
+    if (!pool) return MemoryGroup::Default;
+    constexpr MemoryGroup kGroups[] = {MemoryGroup::PerFrame, MemoryGroup::Mapped, MemoryGroup::MappedLarge,
+        MemoryGroup::StaticTextures, MemoryGroup::EngineTextures, MemoryGroup::PinnedBuffers};
+    std::scoped_lock lock(m_poolMutex);
+    for (const auto group : kGroups) {
+        for (const auto* groupPool : m_groupPools[PoolRow(group)]) {
+            if (groupPool == pool) return group;
+        }
+    }
+    return MemoryGroup::Default;
+}
+
 void DeviceManager::ReleasePools() noexcept {
     std::scoped_lock lock(m_poolMutex);
     for (auto& row : m_groupPools) {

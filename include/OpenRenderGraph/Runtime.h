@@ -161,6 +161,21 @@ public:
 	// Whether the GPU reached a point of a frontier, including the points of queues unregistered since (reached: they were
 	// drained when they went).
 	bool Reached(const runtime::SubmittedPoint& point) const;
+	// What the deferred deletions and descriptor releases hold now, for a census. Any thread.
+	struct PendingRetirement {
+		uint64_t objects = 0;
+		uint64_t allocations = 0;       // allocations and tracked allocations
+		uint64_t allocationBytes = 0;
+		uint64_t owners = 0;
+		uint64_t descriptorReleases = 0;  // descriptor heap releases waiting for their frontier
+	};
+	PendingRetirement Pending() const;
+	// The upload instance's pages as its last deferred-release pass left them, for a census. Any thread.
+	struct UploadPages {
+		uint64_t free = 0, ready = 0, open = 0, inFlight = 0;
+		uint64_t bytes = 0;  // all four lists' capacity
+	};
+	static UploadPages UploadPageCensus() noexcept;
 	// Releases the descriptors and destroys the deferred deletions whose frontier is reached.
 	// where (all three): the caller, named in the log of a slow free. A free of a retired object that takes over 100 ms is
 	// logged with the object, where it was marked, the frontier its batch was sealed with, and each timeline now.

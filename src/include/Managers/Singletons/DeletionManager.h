@@ -33,6 +33,7 @@ public:
 		uint64_t allocationCount = 0;
 		uint64_t trackedAllocationCount = 0;
 		uint64_t ownerCount = 0;
+		uint64_t allocationBytes = 0;  // the allocations' and tracked allocations' sizes; objects and owners are not sized
 	};
 
 	// A place in the code: where an object was marked, where its batch was sealed, where it was retired.
@@ -259,6 +260,8 @@ public:
 			stats.allocationCount += batch.allocations.size();
 			stats.trackedAllocationCount += batch.trackedAllocations.size();
 			stats.ownerCount += batch.owners.size();
+			for (const auto* labels : {&batch.allocationLabels, &batch.trackedLabels})
+				for (const auto& label : *labels) stats.allocationBytes += label.bytes;
 		};
 		count(m_open);
 		for (const auto& batch : m_waiting) count(batch.contents);

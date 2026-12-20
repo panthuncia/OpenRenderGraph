@@ -2,6 +2,7 @@
 #include "OpenRenderGraph/DeviceMemory.h"
 
 #include <utility>
+#include <vector>
 
 #include "Managers/Singletons/DeviceManager.h"
 #include "Resources/AllocationRelease.h"
@@ -137,6 +138,44 @@ bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept
         return false;
     }
     allocator->GetBlockCensus(census);
+    return true;
+}
+
+bool MemoryGroupBlocks(GroupBlocks (&out)[kMemoryGroups]) noexcept
+{
+    for (auto& group : out) {
+        group = {};
+    }
+    auto* allocator = DeviceManager::GetInstance().GetAllocator();
+    if (!allocator) {
+        return false;
+    }
+    // The visit holds each block's vector lock, so it only records the blocks; their groups are looked up after.
+    struct Seen {
+        const rhi::ma::Pool* pool;
+        uint64_t size;
+        uint64_t used;
+    };
+    std::vector<Seen> seen;
+    const auto visit = [](void* context, const rhi::ma::BlockVisit& block, const rhi::ma::BlockAllocationVisit*, uint32_t) {
+        static_cast<std::vector<Seen>*>(context)->push_back({block.pool, block.size, block.usedBytes});
+    };
+    seen.reserve(1024);
+    allocator->VisitBlocks(rhi::MemorySegmentGroup::Local, visit, &seen);
+    allocator->VisitBlocks(rhi::MemorySegmentGroup::NonLocal, visit, &seen);
+    auto& devices = DeviceManager::GetInstance();
+    for (const auto& block : seen) {
+        auto& group = out[static_cast<size_t>(devices.GroupOfPool(block.pool))];
+        ++group.blocks;
+        group.blockBytes += block.size;
+        group.usedBytes += block.used;
+        if (block.used == 0) {
+            ++group.emptyBlocks;
+            group.emptyBytes += block.size;
+        } else if (block.used < block.size) {
+            ++group.partialBlocks;
+        }
+    }
     return true;
 }
 

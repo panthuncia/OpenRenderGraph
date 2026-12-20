@@ -34,6 +34,18 @@ namespace {
 	bool UploadTelemetryLoggingEnabled() {
 		return org::runtime::DiagnosticLogEnabled(org::runtime::DiagnosticLog::UploadTelemetry);
 	}
+
+	// The page lists' sizes as the owner's last deferred-release pass left them (Runtime::UploadPageCensus).
+	struct PageCensus {
+		std::atomic<uint64_t> free{0}, ready{0}, open{0}, inFlight{0}, bytes{0};
+	};
+	PageCensus g_pageCensus;
+}
+
+Runtime::UploadPages Runtime::UploadPageCensus() noexcept {
+	return {g_pageCensus.free.load(std::memory_order_relaxed), g_pageCensus.ready.load(std::memory_order_relaxed),
+		g_pageCensus.open.load(std::memory_order_relaxed), g_pageCensus.inFlight.load(std::memory_order_relaxed),
+		g_pageCensus.bytes.load(std::memory_order_relaxed)};
 }
 
 UploadInstance::UploadInstance(uint32_t numFramesInFlight, size_t pageSize)
@@ -1332,6 +1344,11 @@ void UploadInstance::ProcessDeferredReleases(uint32_t frameIndex) {
 		framePageCount += pages.size();
 		framePageBytes += bytes(pages);
 	}
+	g_pageCensus.free.store(m_freePages.size(), std::memory_order_relaxed);
+	g_pageCensus.ready.store(m_readyPages.size(), std::memory_order_relaxed);
+	g_pageCensus.open.store(m_openPages.size(), std::memory_order_relaxed);
+	g_pageCensus.inFlight.store(framePageCount, std::memory_order_relaxed);
+	g_pageCensus.bytes.store(bytes(m_freePages) + bytes(m_readyPages) + bytes(m_openPages) + framePageBytes, std::memory_order_relaxed);
 	basic_telemetry::SetGauge("ORG.Upload.Pages.Free", static_cast<std::int64_t>(m_freePages.size()));
 	basic_telemetry::SetGauge("ORG.Upload.Pages.Ready", static_cast<std::int64_t>(m_readyPages.size()));
 	basic_telemetry::SetGauge("ORG.Upload.Pages.Open", static_cast<std::int64_t>(m_openPages.size()));

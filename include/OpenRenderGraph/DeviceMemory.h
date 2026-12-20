@@ -87,4 +87,21 @@ rhi::ma::Pool* MemoryGroupPool(MemoryGroup group, rhi::HeapType heapType) noexce
 // for MemoryGroup::Default, whose memory is the allocator's own blocks, and while the group has no pool yet.
 bool MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept;
 
+// One memory group's blocks by fill: the census of what its pools keep.
+struct GroupBlocks {
+    uint32_t blocks = 0;
+    uint32_t emptyBlocks = 0;    // no allocation in them
+    uint32_t partialBlocks = 0;  // some allocation, some free space
+    uint64_t blockBytes = 0;
+    uint64_t usedBytes = 0;
+    uint64_t emptyBytes = 0;     // the empty blocks' size
+};
+
+// The number of memory groups, Default included: the size of MemoryGroupBlocks' array.
+inline constexpr size_t kMemoryGroups = 7;
+
+// Any thread. Each memory group's blocks in both segment groups, indexed by MemoryGroup; Default counts the allocator's own pools.
+// Visits every block (rhi::ma::Allocator::VisitBlocks), so for a census on request, not every frame. False without an allocator.
+bool MemoryGroupBlocks(GroupBlocks (&out)[kMemoryGroups]) noexcept;
+
 } // namespace org::memory

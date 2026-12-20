@@ -422,6 +422,17 @@ runtime::SubmissionFrontier Runtime::Frontier() const {
 	return frontier;
 }
 
+Runtime::PendingRetirement Runtime::Pending() const {
+	const auto deletions = DeletionManager::GetInstance().GetStats();
+	PendingRetirement pending;
+	pending.objects = deletions.objectCount;
+	pending.allocations = deletions.allocationCount + deletions.trackedAllocationCount;
+	pending.allocationBytes = deletions.allocationBytes;
+	pending.owners = deletions.ownerCount;
+	pending.descriptorReleases = DescriptorHeapManager::GetInstance().GetDeferredReleaseStats().releaseCount;
+	return pending;
+}
+
 void Runtime::Retire(const std::source_location& where) {
 	DescriptorHeapManager::GetInstance().ProcessDeferredReleases(0);
 	TimedRetired retired(DeletionManager::GetInstance().Retire(where));

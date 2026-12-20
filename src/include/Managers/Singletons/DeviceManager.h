@@ -117,6 +117,8 @@ public:
 	 * @return False for MemoryGroup::Default or when the group has no pool yet; out is zero then.
 	 */
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::ma::Statistics& out) noexcept;
+	// The group a pool belongs to, or Default for a pool that is none of the groups' (the allocator's own pools pass null).
+	MemoryGroup GroupOfPool(const rhi::ma::Pool* pool) noexcept;
 
 	/** @brief Like MemoryGroupStatistics, for one heap type only. */
 	bool MemoryGroupStatistics(MemoryGroup group, rhi::HeapType heapType, rhi::ma::Statistics& out) noexcept;
