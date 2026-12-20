@@ -27,6 +27,7 @@ public:
         StatisticsManager::GetInstance().RegisterQueue(queueKind);
     }
 
+    void SetSharedTimestamps(bool wanted) override { StatisticsManager::GetInstance().SetSharedTimestamps(wanted); }
     void SetupQueryHeap() override {
         StatisticsManager::GetInstance().SetupQueryHeap();
     }

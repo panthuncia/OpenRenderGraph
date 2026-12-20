@@ -4585,6 +4585,10 @@ static int Run(int argc, char** argv) {
 						more.clear();
 						b.reset();
 						c.reset();
+						// A pool whose last slice went is freed: with nothing sliced, no pool is left.
+						const auto cleared = statistics.GetOwnedTimestampPoolStats();
+						REQUIRE(cleared.sliced ? cleared.blocks <= after.blocks : cleared.blocks == 0 && cleared.blocksDropped > after.blocksDropped,
+							"timestamps: a pool with no slice left is freed");
 						// The kept recordings' own timestamps, recorded again with them on, read back from their slices.
 						std::mutex timedMutex;
 						uint32_t replayed = 0;

@@ -42,6 +42,9 @@ public:
 	void RegisterQueue(rhi::QueueKind queue);
 
 	void SetupQueryHeap();
+	// Whether the shared pools exist (IStatisticsService::SetSharedTimestamps). Off frees them; on makes them for the passes
+	// registered so far.
+	void SetSharedTimestamps(bool wanted);
 	// Query ranges for frame indices 0 .. frames - 1 (a host's run leases): the pools are made again, larger, when they hold
 	// fewer. Call it from the thread that records with the shared pools.
 	void EnsureFrameCapacity(unsigned frames);
@@ -79,6 +82,7 @@ public:
 		uint64_t sliced = 0;       // queries in slices held now
 		uint64_t blocksMade = 0;   // since the start
 		uint64_t slicesMade = 0;
+		uint64_t blocksDropped = 0;  // freed when their last slice went
 	};
 	OwnedTimestampPoolStats GetOwnedTimestampPoolStats();
 	// The pass names and their indices now (IStatisticsService::PassIndices). Made again after a pass registers.
@@ -118,14 +122,14 @@ private:
 	// A pool and buffer of their own cost about 0.15-0.5 ms to make, and a Visibility recording takes one per batch (4-10 ms
 	// per re-recorded Visibility, about 50 ms of a session's first resize staging). A block is made once and sliced from
 	// then on. A released slice is used again only once kRecycleFrames frames began since its release, which is past any
-	// frame that could still run it. Under m_blockMutex.
+	// frame that could still run it. A block whose last slice is released goes at once (TimestampBlocks::DropIfEmpty): kept
+	// recordings take slices only while their passes are timed, so a session that stopped timing them holds no queries.
 	struct TimestampBlock;
 	struct TimestampSlice;
+	struct TimestampBlocks;
 	static constexpr uint64_t kRecycleFrames = 8;
 	static constexpr uint32_t kBlockQueries = 32768;
-	std::mutex m_blockMutex;
-	std::vector<std::shared_ptr<TimestampBlock>> m_timestampBlocks;
-	uint64_t m_blocksMade = 0, m_slicesMade = 0;
+	std::shared_ptr<TimestampBlocks> m_timestampBlocks;
 	// The pass index table (PassIndices), under m_queryMutex; null after a pass registers.
 	std::shared_ptr<const org::runtime::PassIndexTable> m_passIndexTable;
 
@@ -152,6 +156,9 @@ private:
 		std::vector<rhi::helpers::AnyObjectPtr> replaced;
 		~SharedQueryObjects();
 	};
+	// Hands the shared pools and buffers to the set the lists that used them hold, and makes a new, empty set current.
+	void RetireSharedQueries();
+	bool m_sharedTimestamps = true;  // under m_queryMutex
 	std::shared_ptr<const void> CurrentSharedQueries() const { return m_sharedQueries.load(std::memory_order_acquire); }
 	std::atomic<std::shared_ptr<SharedQueryObjects>> m_sharedQueries{std::make_shared<SharedQueryObjects>()};
 

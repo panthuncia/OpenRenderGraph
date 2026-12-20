@@ -101,6 +101,9 @@ public:
     virtual unsigned RegisterPass(const std::string& passName, bool isGeometryPass, std::string_view techniquePath = {}) = 0;
     virtual void RegisterQueue(rhi::QueueKind queueKind) = 0;
     virtual void SetupQueryHeap() = 0;
+    // Whether the shared, frame-indexed pools and their readback buffers exist. They hold two queries per pass per run lease
+    // (hundreds of thousands in a large host), so a host that reads no pass timings for a while can free them. On by default.
+    virtual void SetSharedTimestamps(bool wanted) { (void)wanted; }
     // Query ranges for frame indices 0 .. frames - 1 (a host's run leases, by index): grown when there are fewer. The
     // ranges held now.
     virtual void EnsureFrameCapacity(unsigned frames) { (void)frames; }

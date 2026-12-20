@@ -24,7 +24,18 @@ std::atomic<uint64_t> g_recycleFrame{0};
 
 // A shared timestamp pool and its readback buffer, sliced per kept recording (CreateOwnedTimestamps). The free ranges are its
 // own, under its mutex: a slice may be released on any thread, after the manager is gone too.
+// The blocks the manager slices. A slice's block names it weakly, so a slice released after the manager is gone frees only
+// its block.
+struct StatisticsManager::TimestampBlocks {
+    std::mutex mutex;  // taken before a block's
+    std::vector<std::shared_ptr<TimestampBlock>> blocks;
+    uint64_t made = 0, slices = 0, dropped = 0;
+    // Drops a block that no slice holds. Under this mutex no slice can be taken from it, so it stays empty.
+    void DropIfEmpty(const TimestampBlock* block);
+};
+
 struct StatisticsManager::TimestampBlock {
+    std::weak_ptr<TimestampBlocks> owner;
     rhi::QueryPoolPtr pool;
     rhi::ResourcePtr readback;
     rhi::QueueKind queueKind = rhi::QueueKind::Graphics;
@@ -73,20 +84,41 @@ struct StatisticsManager::TimestampBlock {
         }
         return false;
     }
-    void Give(uint32_t first, uint32_t count, uint64_t frame) {
+    // True when no slice is left.
+    bool Give(uint32_t first, uint32_t count, uint64_t frame) {
         std::lock_guard lock(mutex);
         const auto at = std::lower_bound(free.begin(), free.end(), first, [](const Range& range, uint32_t value) { return range.first < value; });
         free.insert(at, Range{first, count, (std::max)(frame, uint64_t{1})});
         sliced -= (std::min)(sliced, uint64_t{count});
+        return sliced == 0;
     }
 };
+
+void StatisticsManager::TimestampBlocks::DropIfEmpty(const TimestampBlock* block) {
+    std::shared_ptr<TimestampBlock> last;  // destroyed outside the locks: it hands its pool and buffer to deferred deletion
+    std::lock_guard lock(mutex);
+    const auto it = std::find_if(blocks.begin(), blocks.end(), [&](const auto& held) { return held.get() == block; });
+    if (it == blocks.end()) return;
+    {
+        std::lock_guard blockLock((*it)->mutex);
+        if ((*it)->sliced) return;
+    }
+    last = std::move(*it);
+    blocks.erase(it);
+    ++dropped;
+}
 
 // One recording's queries in a block: given back when the recording goes.
 struct StatisticsManager::TimestampSlice {
     std::shared_ptr<TimestampBlock> block;
     uint32_t first = 0, count = 0;
     ~TimestampSlice() {
-        if (block) block->Give(first, count, g_recycleFrame.load(std::memory_order_acquire));
+        if (!block || !block->Give(first, count, g_recycleFrame.load(std::memory_order_acquire))) return;
+        if (const auto owner = block->owner.lock()) {
+            const auto* emptied = block.get();
+            block.reset();
+            owner->DropIfEmpty(emptied);
+        }
     }
 };
 
@@ -97,21 +129,24 @@ StatisticsManager& StatisticsManager::GetInstance() {
 
 StatisticsManager::~StatisticsManager() {
     // Blocks still sliced go once their last slice does.
-    std::lock_guard lock(m_blockMutex);
-    m_timestampBlocks.clear();
+    if (!m_timestampBlocks) return;
+    std::lock_guard lock(m_timestampBlocks->mutex);
+    m_timestampBlocks->blocks.clear();
 }
 
 StatisticsManager::OwnedTimestampPoolStats StatisticsManager::GetOwnedTimestampPoolStats() {
-    std::lock_guard lock(m_blockMutex);
     OwnedTimestampPoolStats stats;
-    stats.blocks = static_cast<uint32_t>(m_timestampBlocks.size());
-    for (const auto& block : m_timestampBlocks) {
+    if (!m_timestampBlocks) return stats;
+    std::lock_guard lock(m_timestampBlocks->mutex);
+    stats.blocks = static_cast<uint32_t>(m_timestampBlocks->blocks.size());
+    for (const auto& block : m_timestampBlocks->blocks) {
         stats.queries += block->queries;
         std::lock_guard blockLock(block->mutex);
         stats.sliced += block->sliced;
     }
-    stats.blocksMade = m_blocksMade;
-    stats.slicesMade = m_slicesMade;
+    stats.blocksMade = m_timestampBlocks->made;
+    stats.slicesMade = m_timestampBlocks->slices;
+    stats.blocksDropped = m_timestampBlocks->dropped;
     return stats;
 }
 
@@ -422,12 +457,44 @@ void StatisticsManager::EnsureFrameCapacity(unsigned frames) {
     SetupQueryHeap();
 }
 
+void StatisticsManager::RetireSharedQueries() {
+    // The old pools and buffers go to the set the lists recorded with them hold. Lists recorded ahead (another epoch's
+    // ticket) or in a host's stream that has not reached the GPU yet still name them. The set hands them to the
+    // deletion queue when the last of those lists is released, after its submissions completed. A new set takes the
+    // new objects.
+    auto replaced = m_sharedQueries.exchange(std::make_shared<SharedQueryObjects>(), std::memory_order_acq_rel);
+    if (m_timestampPool) replaced->replaced.emplace_back(std::move(m_timestampPool));
+    if (m_pipelineStatsPool) replaced->replaced.emplace_back(std::move(m_pipelineStatsPool));
+    for (auto& kv : m_timestampBuffers)
+        if (kv.second) replaced->replaced.emplace_back(std::move(kv.second));
+    for (auto& kv : m_meshStatsBuffers)
+        if (kv.second) replaced->replaced.emplace_back(std::move(kv.second));
+}
+
+void StatisticsManager::SetSharedTimestamps(bool wanted) {
+    std::scoped_lock queryLock(m_queryMutex);
+    if (m_sharedTimestamps == wanted) return;
+    m_sharedTimestamps = wanted;
+    if (wanted) {
+        SetupQueryHeap();
+        return;
+    }
+    if (!m_timestampPool) return;
+    // The ranges already resolved into the retired buffers are not read: the next completions find no pool.
+    const auto queries = m_timestampQueryInfo.count;
+    RetireSharedQueries();
+    m_queryPoolPassCapacity = 0;
+    for (auto& kv : m_recordedQueries) kv.second.clear();
+    for (auto& kv : m_pendingResolves) kv.second.clear();
+    spdlog::info("StatisticsManager: shared query pools freed ({} timestamps): nothing collects pass timings", queries);
+}
+
 void StatisticsManager::SetupQueryHeap() {
     // Shared with the thread that submits (MergePendingResolves) and the one that retires runs (OnFrameComplete), which
     // are not one thread with a host's submission thread. Recursive: a completion runs publications that merge.
     std::scoped_lock queryLock(m_queryMutex);
     auto device = DeviceManager::GetInstance().GetDevice();
-    if (!m_collectPassStatistics) {
+    if (!m_collectPassStatistics || !m_sharedTimestamps) {
         return;
     }
 
@@ -440,20 +507,7 @@ void StatisticsManager::SetupQueryHeap() {
     }
 
     m_queryPoolPassCapacity = m_numPasses;
-
-    // The old pools and buffers go to the set the lists recorded with them hold. Lists recorded ahead (another epoch's
-    // ticket) or in a host's stream that has not reached the GPU yet still name them. The set hands them to the
-    // deletion queue when the last of those lists is released, after its submissions completed. A new set takes the
-    // new objects.
-    {
-        auto replaced = m_sharedQueries.exchange(std::make_shared<SharedQueryObjects>(), std::memory_order_acq_rel);
-        if (m_timestampPool) replaced->replaced.emplace_back(std::move(m_timestampPool));
-        if (m_pipelineStatsPool) replaced->replaced.emplace_back(std::move(m_pipelineStatsPool));
-        for (auto& kv : m_timestampBuffers)
-            if (kv.second) replaced->replaced.emplace_back(std::move(kv.second));
-        for (auto& kv : m_meshStatsBuffers)
-            if (kv.second) replaced->replaced.emplace_back(std::move(kv.second));
-    }
+    RetireSharedQueries();
 
     // The timestamp heap holds 2 queries per pass per frame. The pass timings need nothing else.
     rhi::QueryPoolDesc tq;
@@ -481,6 +535,8 @@ void StatisticsManager::SetupQueryHeap() {
         }
     }
 
+    spdlog::info("StatisticsManager: shared query pools made for {} passes and {} runs in flight: {} timestamps, {} pipeline statistics",
+        m_queryPoolPassCapacity, m_numFramesInFlight, tq.count, m_pipelineStatsPool ? m_queryPoolPassCapacity * m_numFramesInFlight : 0u);
     m_timestampQueryInfo = m_timestampPool->GetQueryResultInfo();
     if (m_pipelineStatsPool) {
         m_pipelineStatsQueryInfo = m_pipelineStatsPool->GetQueryResultInfo();
@@ -1001,8 +1057,10 @@ std::shared_ptr<OwnedTimestampQueries> StatisticsManager::CreateOwnedTimestamps(
     slice->count = count;
     {
         // A slice of a block of the queue's (TimestampBlock), or of a new block when none has room.
-        std::lock_guard lock(m_blockMutex);
-        for (const auto& block : m_timestampBlocks)
+        if (!m_timestampBlocks) m_timestampBlocks = std::make_shared<TimestampBlocks>();
+        auto& blocks = *m_timestampBlocks;
+        std::lock_guard lock(blocks.mutex);
+        for (const auto& block : blocks.blocks)
             if (block->queueKind == queueKind && block->Take(count, frame, slice->first)) {
                 slice->block = block;
                 break;
@@ -1011,6 +1069,7 @@ std::shared_ptr<OwnedTimestampQueries> StatisticsManager::CreateOwnedTimestamps(
             BT_ZONE_SCOPE("ORG.Statistics.MakeTimestampBlock");
             const auto start = std::chrono::steady_clock::now();
             auto block = std::make_shared<TimestampBlock>();
+            block->owner = m_timestampBlocks;
             block->queueKind = queueKind;
             block->queries = (std::max)(kBlockQueries, count);
             rhi::QueryPoolDesc desc;
@@ -1031,13 +1090,13 @@ std::shared_ptr<OwnedTimestampQueries> StatisticsManager::CreateOwnedTimestamps(
             block->free.push_back({0, block->queries, 0});
             if (!block->Take(count, frame, slice->first)) return nullptr;
             slice->block = block;
-            m_timestampBlocks.push_back(std::move(block));
-            ++m_blocksMade;
-            spdlog::info("StatisticsManager: timestamp pool {} for kept recordings made ({} queries, {:.2f} ms; {} slices so far)", m_blocksMade,
-                m_timestampBlocks.back()->queries, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-                m_slicesMade + 1);
+            blocks.blocks.push_back(std::move(block));
+            ++blocks.made;
+            spdlog::info("StatisticsManager: timestamp pool {} for kept recordings made ({} queries, {:.2f} ms; {} slices so far; {} pools held, {} dropped empty)",
+                blocks.made, blocks.blocks.back()->queries, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                blocks.slices + 1, blocks.blocks.size(), blocks.dropped);
         }
-        ++m_slicesMade;
+        ++blocks.slices;
     }
     auto owned = std::make_shared<OwnedTimestampQueries>();
     const auto& block = *slice->block;
