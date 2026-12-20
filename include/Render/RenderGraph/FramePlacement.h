@@ -229,10 +229,23 @@ public:
 		bool versioned = false;  // a versioned resource: objectId is its slot's id and 1
 		// Why it is not placed. Empty when placed.
 		std::string reason;
+		// Left out by a diagnostic switch (ORG_FRAME_PLACEMENT_EXCLUDE or _EXCLUDE_NAMES).
+		bool excluded = false;
 		bool MultiEpoch() const noexcept { return uses.size() > 1; }
 		// The use in an epoch, or null.
 		const Use* UseIn(uint32_t epoch) const noexcept;
 	};
+
+	/**
+	 * @brief The ORG_FRAME_PLACEMENT_EXCLUDE_MODE switch: true when each entry a diagnostic switch leaves out takes an alias pool of
+	 * its own in its graph, so exactly one resource moves out of the shared bytes; false when it joins its graph's own pools.
+	 */
+	static bool ExcludedGetOwnPool();
+	/**
+	 * @brief The ORG_FRAME_PLACEMENT_PAD switch in bytes (0 when unset): every block is this much larger, and what is placed in it
+	 * starts this far in. Layouts then differ while the set of resources stays the same.
+	 */
+	static uint64_t PadBytes();
 
 	/** @brief Computes the placement. id: the version's number. */
 	static std::shared_ptr<FramePlacementVersion> Compute(const FramePlacementInputs& inputs, uint64_t id);

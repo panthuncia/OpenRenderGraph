@@ -1393,6 +1393,15 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 				c.versionDeclined = !entry->placed;
 			} else {
 				++frameOwnPath;
+				if (entry->excluded) {
+					// A diagnostic switch left it out: it stays out of the frame placement's bytes too, and with the own-pool
+					// mode it takes an alias pool of its own, so it is the only resource that moves.
+					c.versionDeclined = true;
+					if (c.pooled && FramePlacementVersion::ExcludedGetOwnPool()) {
+						boost::hash_combine(c.poolID, c.key);
+						c.ownPoolID = c.poolID;
+					}
+				}
 			}
 		}
 		// The version kept this graph's candidates apart over the ranks it saw. A rebuilt graph's ranks may differ, so two that
@@ -1482,8 +1491,8 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 					for (const auto& o : held)
 						if (!(o.last < c.firstUse || c.lastUse < o.first)) busy.emplace_back(o.begin, o.end);
 					std::sort(busy.begin(), busy.end());
-					uint64_t offset = 0;
 					const uint64_t alignment = (std::max<uint64_t>)(c.alignment, 1);
+					uint64_t offset = (FramePlacementVersion::PadBytes() + alignment - 1) / alignment * alignment;
 					for (const auto& [begin, end] : busy) {
 						if (offset + c.sizeBytes <= begin) break;
 						if (end > offset) offset = (end + alignment - 1) / alignment * alignment;
@@ -1756,7 +1765,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 			} else {
 			rhi::ma::AllocationDesc allocDesc{};
 			allocDesc.heapType = rhi::HeapType::DeviceLocal;
-			allocDesc.flags = rhi::ma::AllocationFlagCanAlias;
+			allocDesc.flags = alias::AliasBlockAllocationFlags();
 			allocDesc.extraHeapFlags = alias::AliasClassHeapFlags(candidates[members.front()].resourceClass);
 			rhi::ResourceAllocationInfo allocInfo{};
 			allocInfo.alignment = poolAlignment;

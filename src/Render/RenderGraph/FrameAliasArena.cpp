@@ -115,7 +115,7 @@ std::shared_ptr<FrameAliasArena::Reservation> FrameAliasArena::ReserveRange(uint
 		block.capacity = (size + kBlockGranularity - 1) / kBlockGranularity * kBlockGranularity;
 		rhi::ma::AllocationDesc allocDesc{};
 		allocDesc.heapType = rhi::HeapType::DeviceLocal;
-		allocDesc.flags = rhi::ma::AllocationFlagCanAlias;
+		allocDesc.flags = alias::AliasBlockAllocationFlags();
 		allocDesc.extraHeapFlags = alias::AliasClassHeapFlags(resourceClass);
 		rhi::ResourceAllocationInfo allocInfo{};
 		allocInfo.alignment = block.alignment;

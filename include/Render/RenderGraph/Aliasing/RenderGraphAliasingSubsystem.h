@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <rhi.h>
+#include <rhi_allocator.h>
 
 namespace org {
 enum class AutoAliasMode : uint8_t {
@@ -96,5 +97,10 @@ rhi::ResourceDesc AliasBufferResourceDesc(uint64_t sizeBytes, bool unorderedAcce
 // The heap flags for an alias memory class (1 buffers, 2 render-target or depth textures, 3 other textures). D3D12 resource
 // heap tier 1 heaps hold one class only, so each class gets its own heaps. None for any other value.
 rhi::HeapFlags AliasClassHeapFlags(uint8_t memoryClass);
+
+// The allocation flags of an alias block: a frame placement block, a frame alias arena block or a graph's alias pool. With the
+// ORG_ALIAS_CLASS_HEAPS switch on, each block is a heap of its own that holds only its class. Otherwise, on D3D12 resource heap
+// tier 2, a block is a range of a heap the allocator shares with other memory, buffers included.
+rhi::ma::AllocationFlags AliasBlockAllocationFlags();
 
 } // namespace org::alias

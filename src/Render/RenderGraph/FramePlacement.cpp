@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
@@ -11,6 +13,7 @@
 #include "AliasPacking.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "OpenRenderGraph/Switches.h"
 #include "Render/RenderGraph/Aliasing/RenderGraphAliasingSubsystem.h"
 #include "Resources/MemoryStatisticsComponents.h"
 
@@ -32,6 +35,59 @@ struct Hasher {
 
 uint64_t AlignUp(uint64_t value, uint64_t alignment) {
 	return alignment <= 1 ? value : (value + alignment - 1) / alignment * alignment;
+}
+
+// The diagnostic switches that change what is placed and where. Read once: a test sets them for the whole run.
+struct PlacementSwitches {
+	// Memory classes left out (bit 1 << class: 2 buffers, 4 render-target or depth textures, 8 other textures), 16 versioned
+	// resources, 32 resources several epochs use.
+	uint64_t excludeMask = 0;
+	std::vector<std::string> excludeNames;  // left out when the name contains one of these
+	bool ownPool = false;
+	uint64_t pad = 0;
+};
+
+const PlacementSwitches& Switches() {
+	static const PlacementSwitches switches = [] {
+		PlacementSwitches out;
+		out.excludeMask = runtime::SwitchNumber("ORG_FRAME_PLACEMENT_EXCLUDE").value_or(0);
+		if (const auto names = runtime::SwitchValue("ORG_FRAME_PLACEMENT_EXCLUDE_NAMES")) {
+			for (size_t at = 0; at <= names->size();) {
+				const size_t end = (std::min)(names->find(',', at), names->size());
+				if (end > at) out.excludeNames.push_back(names->substr(at, end - at));
+				at = end + 1;
+			}
+		}
+		out.ownPool = runtime::SwitchNumber("ORG_FRAME_PLACEMENT_EXCLUDE_MODE").value_or(0) == 1;
+		out.pad = AlignUp(runtime::SwitchNumber("ORG_FRAME_PLACEMENT_PAD").value_or(0), 64) * 1024;
+		if (out.excludeMask || !out.excludeNames.empty())
+			spdlog::info("Frame placement: diagnostic exclusion: class mask {:#x}, {} names, excluded entries go to {}", out.excludeMask,
+				out.excludeNames.size(), out.ownPool ? "an alias pool of their own" : "their graph's pools");
+		if (out.pad) spdlog::info("Frame placement: diagnostic padding: blocks {} KiB larger, entries shifted by it", out.pad / 1024);
+		return out;
+	}();
+	return switches;
+}
+
+// Why the diagnostic switches leave an entry out, or null.
+const char* ExcludedBy(const FramePlacementVersion::Entry& entry) {
+	const auto& switches = Switches();
+	if ((switches.excludeMask >> entry.memoryClass) & 1) return "excluded by class (ORG_FRAME_PLACEMENT_EXCLUDE)";
+	if ((switches.excludeMask & 16) && entry.versioned) return "excluded as versioned (ORG_FRAME_PLACEMENT_EXCLUDE)";
+	if ((switches.excludeMask & 32) && entry.MultiEpoch()) return "excluded as used by several epochs (ORG_FRAME_PLACEMENT_EXCLUDE)";
+	for (const auto& name : switches.excludeNames)
+		if (entry.name.find(name) != std::string::npos) return "excluded by name (ORG_FRAME_PLACEMENT_EXCLUDE_NAMES)";
+	return nullptr;
+}
+
+// Logs each excluded resource once per run, so a test's log names exactly what moved.
+void LogExcluded(const FramePlacementVersion::Entry& entry) {
+	static std::mutex mutex;
+	static std::set<std::string> logged;
+	std::lock_guard lock(mutex);
+	if (logged.insert(entry.name).second)
+		spdlog::info("Frame placement: '{}' (class {}, {} bytes, {} epochs) {}; it goes to {}", entry.name, entry.memoryClass, entry.size,
+			entry.uses.size(), entry.reason, Switches().ownPool ? "an alias pool of its own" : "its graph's pools");
 }
 
 // Where a layout puts the members of one memory class and backend set.
@@ -101,7 +157,7 @@ Packed PackAround(const std::vector<FramePlacementVersion::Entry*>& members, con
 			for (const auto other : placed[b])
 				if (meet(i, other)) inTheWay.push_back(other);
 			std::ranges::sort(inTheWay, {}, [&](size_t other) { return packed.places[other].second; });
-			uint64_t offset = 0;
+			uint64_t offset = AlignUp(Switches().pad, index(i).alignment);
 			for (const auto other : inTheWay) {
 				if (offset + index(i).size <= packed.places[other].second) break;
 				offset = (std::max)(offset, AlignUp(packed.places[other].second + index(other).size, index(i).alignment));
@@ -124,7 +180,8 @@ Packed PackAround(const std::vector<FramePlacementVersion::Entry*>& members, con
 			block.backendMask = index(0).backendMask;
 			block.memoryClass = index(0).memoryClass;
 			block.alignment = (std::max)(fresh.alignment, kBlockGranularity);
-			block.capacity = AlignUp(fresh.heapEnd, kBlockGranularity);
+			const uint64_t shift = AlignUp(Switches().pad, block.alignment);
+			block.capacity = AlignUp(fresh.heapEnd + shift, kBlockGranularity);
 			// The same for two layouts computed from one that add the same block, so either finds the other's memory.
 			Hasher identity;
 			for (const auto part : {previous ? previous->Id() : uint64_t{0}, uint64_t{newOrdinal}, block.backendMask, uint64_t{block.memoryClass},
@@ -133,7 +190,7 @@ Packed PackAround(const std::vector<FramePlacementVersion::Entry*>& members, con
 			block.poolID = kFramePlacementPoolBase | (identity.h & 0xFFFFFFFFFFFFull);
 			placed.emplace_back();
 			for (size_t i = 0; i < left.size(); ++i) {
-				packed.places[left[i]] = {static_cast<uint32_t>(packed.blocks.size()), fresh.offsets[i]};
+				packed.places[left[i]] = {static_cast<uint32_t>(packed.blocks.size()), fresh.offsets[i] + shift};
 				placed.back().push_back(left[i]);
 			}
 			packed.blocks.push_back(block);
@@ -294,7 +351,11 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 		else if (!pending.firstWriteGuaranteed)
 			entry.reason = "its first writer in frame order (epoch " + std::to_string(first.epoch) + ") may not write";
 		else if (entry.MultiEpoch() && !pending.versioned) entry.reason = "used by several epochs, and not versioned";
-		else entry.placed = true;
+		else if (const char* excluded = ExcludedBy(entry)) {
+			entry.reason = excluded;
+			entry.excluded = true;
+			LogExcluded(entry);
+		} else entry.placed = true;
 	}
 
 	// The entries in an order that does not depend on identities: by their first epoch in frame order, then by key (unique in an
@@ -390,6 +451,14 @@ std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const Fram
 	}
 	version->m_placementHash = places.h;
 	return version;
+}
+
+bool FramePlacementVersion::ExcludedGetOwnPool() {
+	return Switches().ownPool;
+}
+
+uint64_t FramePlacementVersion::PadBytes() {
+	return Switches().pad;
 }
 
 bool FramePlacementVersion::Fragmented() const noexcept {
@@ -530,7 +599,7 @@ std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(const F
 	if (auto heap = record.heap.lock()) return heap;
 	rhi::ma::AllocationDesc allocDesc{};
 	allocDesc.heapType = rhi::HeapType::DeviceLocal;
-	allocDesc.flags = rhi::ma::AllocationFlagCanAlias;
+	allocDesc.flags = alias::AliasBlockAllocationFlags();
 	allocDesc.extraHeapFlags = alias::AliasClassHeapFlags(block.memoryClass);
 	rhi::ResourceAllocationInfo allocInfo{};
 	allocInfo.alignment = block.alignment;

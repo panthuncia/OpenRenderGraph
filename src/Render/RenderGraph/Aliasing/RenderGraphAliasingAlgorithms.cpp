@@ -15,6 +15,9 @@
 #include <tuple>
 
 #include <rhi_helpers.h>
+#include <spdlog/spdlog.h>
+
+#include "OpenRenderGraph/Switches.h"
 
 #include "Managers/Singletons/DeviceManager.h"
 #include "Managers/Singletons/DeletionManager.h"
@@ -204,6 +207,16 @@ rhi::HeapFlags org::alias::AliasClassHeapFlags(uint8_t memoryClass) {
 	case 3: return rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures;
 	default: return rhi::HeapFlags::None;
 	}
+}
+
+rhi::ma::AllocationFlags org::alias::AliasBlockAllocationFlags() {
+	static const bool classHeaps = [] {
+		const bool on = runtime::SwitchOn("ORG_ALIAS_CLASS_HEAPS");
+		if (on) spdlog::info("ORG_ALIAS_CLASS_HEAPS: alias blocks get heaps of their own, one memory class each");
+		return on;
+	}();
+	// A committed allocation that may alias is a heap of its own, made with the class's heap flags.
+	return classHeaps ? rhi::ma::AllocationFlagCanAlias | rhi::ma::AllocationFlagCommitted : rhi::ma::AllocationFlagCanAlias;
 }
 
 } // namespace org
