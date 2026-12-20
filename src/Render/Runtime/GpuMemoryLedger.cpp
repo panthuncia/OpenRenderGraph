@@ -241,19 +241,16 @@ void GpuMemoryLedger::SpaceFreed(uint64_t spaceId, const rhi::MemoryProgress& pr
 		for (const auto object : found->second.occupants) {
 			auto* occupant = FindLocked(object);
 			if (!occupant) continue;
-			if (m_settings.level >= 2 && occupant->state == State::Occupied)
-				FindingLocked(Check::FreedInFlight, std::format("heap {} freed under a live occupant: {}", Hex(spaceId), DescribeLocked(object)), object, 0);
-			else if (m_settings.level >= 2 && InFlight(*occupant, progress.completed))
+			if (m_settings.level >= 2 && InFlight(*occupant, progress.completed))
 				FindingLocked(Check::FreedInFlight,
 					std::format("heap {} freed while an occupant's last use is in flight (completed {}): {}", Hex(spaceId), Array(progress.completed), DescribeLocked(object)),
 					object, 0);
-			// The heap takes its occupants with it: a live one is a finding above, and the table keeps neither.
+			// A live occupant stays in the table until it is freed itself, marked so that a later use of it is reported.
 			if (occupant->state == State::Occupied) {
-				--m_census.occupants;
-				m_census.occupantBytes -= occupant->size;
-			} else {
-				--m_census.freedTracked;
+				occupant->orphaned = true;
+				continue;
 			}
+			--m_census.freedTracked;
 			m_occupants.erase(object);
 		}
 		m_spaces.erase(found);
@@ -465,12 +462,12 @@ void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcep
 			for (const auto object : list.bakes) {
 				auto* occupant = FindLocked(object);
 				if (!occupant) continue;
-				if (occupant->state == State::Freed) {
+				if (occupant->state == State::Freed || occupant->orphaned) {
 					++m_census.staleBakes;
 					if (m_settings.level >= 2)
 						FindingLocked(Check::StaleBake,
-							std::format("list '{}' (recording {}) submitted #{} touches a freed resource: {}", kept.name, list.recording, submission.seq,
-								DescribeLocked(object)),
+							std::format("list '{}' (recording {}) submitted #{} touches a resource whose {} was released: {}", kept.name, list.recording,
+								submission.seq, occupant->state == State::Freed ? "object" : "heap", DescribeLocked(object)),
 							object, 0);
 					continue;
 				}
@@ -512,16 +509,21 @@ void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcep
 
 void GpuMemoryLedger::CheckerMain() {
 	uint64_t pass = 0;
+	uint64_t logged = 0;
 	while (!m_stop.load(std::memory_order_acquire)) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(4));
 		Drain();
-		if (++pass % 2500 == 0) {
-			const auto census = GetCensus();
-			uint64_t findings = 0;
-			for (const auto count : census.findings) findings += count;
-			spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings, {} stale bakes; tap {:.3f} ms, checks {:.3f} ms in total",
-				census.submissions, census.stamps, census.uses, findings, census.staleBakes, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6);
-		}
+		// Every ten seconds, and within a second of new findings, so the log's last stats line has nearly every finding (cs-test
+		// reads it for the run's result).
+		if (++pass % 250 != 0) continue;
+		const auto census = GetCensus();
+		uint64_t findings = 0;
+		for (const auto count : census.findings) findings += count;
+		if (findings == logged && pass % 2500 != 0) continue;
+		logged = findings;
+		spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings {}, {} stale bakes; tap {:.3f} ms, checks {:.3f} ms in total",
+			census.submissions, census.stamps, census.uses, findings, Array(census.findings), census.staleBakes, census.tapNanoseconds / 1e6,
+			census.checkerNanoseconds / 1e6);
 	}
 }
 

@@ -419,16 +419,27 @@ int TestFreedInFlight() {
         ledger->AllocatorRange(kSpace, 0, 1024, false, Completed(2));
         CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
     }
-    // A heap freed under an occupant that was never freed, whatever the GPU's progress.
+    // A heap freed while a live occupant's last use is in flight.
+    {
+        auto ledger = MakeLedger();
+        Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "A");
+        Submit(*ledger, { rhi::QueueKind::Graphics, 3, 1 }, {}, { Object(1) });
+        ledger->SpaceFreed(kSpace, Completed(2));
+        CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
+    }
+    // A heap freed under a live occupant whose uses completed is legal, but using the occupant afterwards is a stale bake. The
+    // occupant stays counted until it is freed itself.
     {
         auto ledger = MakeLedger();
         Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "A");
         ledger->SpaceFreed(kSpace, Completed(10));
-        CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
-        // The heap takes the live occupant with it: the table no longer counts it.
-        const auto census = ledger->GetCensus();
-        CHECK(census.occupants == 0);
-        CHECK(census.occupantBytes == 0);
+        CHECK(Findings(*ledger, {}));
+        CHECK(ledger->GetCensus().occupants == 1);
+        Submit(*ledger, { rhi::QueueKind::Graphics, 11, 2 }, {}, { Object(1) });
+        CHECK(Findings(*ledger, { { Check::StaleBake, 1 } }));
+        ledger->Freed(Object(1), Completed(11));
+        CHECK(ledger->GetCensus().occupants == 0);
+        CHECK(ledger->GetCensus().occupantBytes == 0);
     }
     return 0;
 }

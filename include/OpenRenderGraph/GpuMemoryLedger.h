@@ -148,6 +148,9 @@ private:
 		Points freedAt{};              // each queue's completed progress when it was freed
 		uint64_t placedSeq = 0;        // the ledger's event number when placed
 		uint64_t lastSubmission = 0;   // the newest submission (MemorySubmission::seq) that baked it
+		// Its heap was released while it lived. Legal until it is used again: a D3D12 placed resource keeps its heap alive, and
+		// Vulkan only forbids using an object whose memory is gone. A later bake of it is a StaleBake finding.
+		bool orphaned = false;
 	};
 
 	struct Range {

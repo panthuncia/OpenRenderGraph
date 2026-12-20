@@ -34,7 +34,7 @@ The levels (`rhi::MemoryTapLevel`) set how much a backend records:
 |---|---|
 | `ORG_GPU_LEDGER` | 0 off. 1 (default in every build): the table, the bake stamps and the loss/stall report. 2: adds the use stream and the checks, run on a checker thread (cs-test's default for runs that are not timing runs) |
 | `ORG_GPU_LEDGER_FATAL` | the first finding writes a report and ends the process |
-| `ORG_GPU_LEDGER_STRICT_CREATE` | a resource made over bytes whose previous occupant may still be in use on the GPU writes a report and ends the process (cs-test's default for runs that are not timing runs) |
+| `ORG_GPU_LEDGER_STRICT_CREATE` | a resource made over bytes whose previous occupant may still be in use on the GPU writes a report and ends the process |
 | `ORG_GPU_LEDGER_HISTORY` | submissions kept per queue for the report (default 64) |
 
 The host installs the ledger with `GpuMemoryLedger::Install()` before it makes a device, and names the report folder with
@@ -57,7 +57,12 @@ on its own.
 | `StaleBake` | a submitted list whose bake set references a freed resource |
 
 A freed occupant's last use stays visible to these checks until a later use covers its bytes. The newest 8192 freed resources
-are kept. Each check logs its first 200 findings as `[GPULEDGER] <check> #n: ...`, and the census counts all of them.
+are kept. Each check logs its first 200 findings as `[GPULEDGER] <check> #n: ...`, and the census counts all of them. The checker
+thread logs a stats line with the count per check (in the order of the table above) within a second of a new finding;
+cs-test reads the last one into the run's result (`gpu_ledger`) and summary line.
+
+A heap released under a live occupant is not a finding by itself: a D3D12 placed resource keeps its heap alive, and Vulkan only
+forbids using an object whose memory is gone. The occupant is marked, and a later bake of it is a `StaleBake` finding.
 
 ## Reports
 
