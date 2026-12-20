@@ -2014,6 +2014,8 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 	if (built->m_placement && m_impl->m_buildPlacement && built->m_placement->version.load(std::memory_order_acquire) != m_impl->m_buildPlacement
 		&& std::ranges::find(m_impl->m_buildPlacementEpochs, built->m_epoch) != m_impl->m_buildPlacementEpochs.end())
 		return refuse(AttachRefusal::PlacementStale, "its build started before the epoch's builds were for a new frame placement");
+	if (built->m_placement && m_impl->PlacementGivenUp(built->m_placement->version.load(std::memory_order_acquire).get()))
+		return refuse(AttachRefusal::PlacementStale, "it was built for a frame placement that was given up");
 	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
 		return refuse(AttachRefusal::HostConfiguration, "the host's configuration changed since its build started");
 	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
@@ -2185,6 +2187,8 @@ GraphHost::AttachResult GraphHost::Impl::CheckPlacement(std::span<const Placemen
 			member.pin->version.store(current, std::memory_order_release);
 			continue;
 		}
+		if (PlacementGivenUp(version.get()))
+			return Refuse(AttachRefusal::PlacementStale, member.epoch, "it was built for a frame placement that was given up");
 		if (brought) return Refuse(AttachRefusal::PlacementMixed, member.epoch, "the set's graphs were built for different frame placements");
 		brought = std::move(version);
 		broughtBy = member.epoch;
@@ -2207,6 +2211,12 @@ GraphHost::AttachResult GraphHost::Impl::CheckPlacement(std::span<const Placemen
 	return {true, {}};
 }
 
+bool GraphHost::Impl::PlacementGivenUp(const FramePlacementVersion* version) const {
+	if (!version || version == m_buildPlacement.get() || version->Id() > m_givenUpPlacement) return false;
+	const auto current = m_framePlacement ? m_framePlacement->Current() : nullptr;
+	return !current || version->Id() > current->Id();
+}
+
 void GraphHost::Impl::AdoptPlacement(std::shared_ptr<const FramePlacementVersion> placement) {
 	for (auto& instance : m_instances)
 		if (instance.graph && instance.placement) instance.placement->version.store(placement, std::memory_order_release);
@@ -2220,11 +2230,27 @@ std::vector<uint32_t> GraphHost::BuildForPlacement(std::shared_ptr<const FramePl
 	m_impl->CheckOwner("BuildForPlacement");
 	auto epochs = placement ? EpochsChangedBy(*placement) : std::vector<uint32_t>{};
 	std::vector<uint32_t> ended;
+	std::shared_ptr<const FramePlacementVersion> givenUp;
 	if (m_impl->m_framePlacement) m_impl->m_framePlacement->SetBuilding(placement);
 	{
 		std::scoped_lock lock(m_impl->m_configMutex);
 		ended = std::exchange(m_impl->m_buildPlacementEpochs, epochs);
-		m_impl->m_buildPlacement = std::move(placement);
+		givenUp = std::exchange(m_impl->m_buildPlacement, std::move(placement));
+	}
+	// A layout given up is never adopted, so the graphs staged for it go now. Left staged, any later attach of the epoch would
+	// bring that layout in and leave the builds started meanwhile for the layout in use stale.
+	if (givenUp && givenUp != m_impl->m_buildPlacement) {
+		m_impl->m_givenUpPlacement = (std::max)(m_impl->m_givenUpPlacement, givenUp->Id());
+		std::vector<uint32_t> stale;
+		for (const auto& instance : m_impl->m_instances)
+			if (instance.staged && instance.staged->m_placement && instance.staged->m_placement->version.load(std::memory_order_acquire) == givenUp)
+				stale.push_back(instance.epoch);
+		if (!stale.empty()) {
+			std::string names;
+			for (const auto epoch : stale) names += (names.empty() ? "" : ", ") + std::to_string(epoch);
+			spdlog::info("GraphHost: frame placement {} given up: the graphs staged for it are dropped (epochs {})", givenUp->Id(), names);
+			(void)DropStagedEpochGraphs(stale);
+		}
 	}
 	for (const auto epoch : epochs) RequestRebuild(epoch, reason);
 	for (const auto epoch : ended)

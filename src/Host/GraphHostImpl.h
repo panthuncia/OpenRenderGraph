@@ -85,6 +85,11 @@ struct GraphHost::Impl {
 	// BuildForPlacement: the layout builds of these epochs are for, set on the owner thread under m_configMutex. Null: the host's.
 	std::shared_ptr<const FramePlacementVersion> m_buildPlacement;
 	std::vector<uint32_t> m_buildPlacementEpochs;
+	// Owner thread: the newest layout BuildForPlacement gave up (0: none). A graph built for it or an older layout never adopted is
+	// refused, since no revision will adopt that layout.
+	uint64_t m_givenUpPlacement = 0;
+	// Whether a graph built for `version` waits for a layout that was given up.
+	bool PlacementGivenUp(const FramePlacementVersion* version) const;
 	// Counts a refusal and returns it as an AttachResult.
 	AttachResult Refuse(AttachRefusal refusal, uint32_t epoch, std::string reason) noexcept;
 	// EpochsDeclaring's view, per instance (index as m_instances). Written on the owner thread under the mutex.

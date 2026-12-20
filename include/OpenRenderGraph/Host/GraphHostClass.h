@@ -526,8 +526,9 @@ public:
 	/**
 	 * @brief Owner thread: from now on, builds of the epochs `placement` changes are for it (ProposedFramePlacement), and each of them is
 	 * asked for. Builds that started before are refused at their staging. It ends when the layout is adopted, or with null, which asks
-	 * for those epochs' builds again, for the layout the host runs. A build the host makes itself at a submission is always for the
-	 * layout it runs. Returns the epochs.
+	 * for those epochs' builds again, for the layout the host runs. A layout it ends without adopting is given up: the graphs staged
+	 * for it are dropped, and a later build for it is refused at its staging. A build the host makes itself at a submission is always
+	 * for the layout it runs. Returns the epochs.
 	 */
 	std::vector<uint32_t> BuildForPlacement(std::shared_ptr<const FramePlacementVersion> placement, std::string_view reason);
 	/**
