@@ -154,9 +154,9 @@ public:
     // way is dropped: its items keep the ranges they have. Where the host commits, or after the host is gone. The runtime's end does it
     // for a pool that is still open.
     void Close() noexcept;
-    // Any thread. Frees the storage of emptied pages that the pool keeps for its next pages, for when video memory is short.
-    // Returns its bytes.
-    uint64_t ReleaseKeptPages() noexcept;
+    // The pool keeps no emptied pages: each goes with its last range, so there is nothing to free. Returns 0. Hosts that free memory
+    // under pressure still call it.
+    uint64_t ReleaseKeptPages() noexcept { return 0; }
 
     // Any thread. An object with a copy of `bytes` bytes of `data`, which the next upload brings to the GPU. `kind` is a static string
     // for reports. Throws for a size of 0, for one above Largest, and when the memory can't be had.
@@ -211,13 +211,11 @@ public:
         // The worker makes pages ahead of time. One that a creating thread had to make itself cost that thread the time.
         uint64_t pagesMade = 0, pagesMadeInline = 0;
         double slowestInlineMilliseconds = 0;
-        // Emptied pages whose storage was used again, and those kept for that now.
-        uint64_t pagesReused = 0, pagesParked = 0;
         // With the checks on only.
         std::vector<Left> left;
         std::vector<KindBytes> kinds;
 
-        uint64_t CommittedBytes() const noexcept { return (pages.size() + pagesParked) * pageBytes + ownBytes; }
+        uint64_t CommittedBytes() const noexcept { return pages.size() * pageBytes + ownBytes; }
         std::vector<std::string> Lines() const;
     };
     Report MakeReport() const;

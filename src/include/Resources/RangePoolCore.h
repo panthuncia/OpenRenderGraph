@@ -138,14 +138,6 @@ struct Core : std::enable_shared_from_this<Core> {
     std::atomic<int64_t> slowestInline{0};
     std::atomic<uint64_t> ownBuffers{0}, ownBytes{0};
     std::atomic<bool> closed{false};
-    // Emptied page storage kept for the next page, so the compactor's churn doesn't allocate and free device memory. Without the core
-    // pointer, so it keeps nothing alive.
-    // The compactor empties several pages at once after it filled new ones, so a few are kept. Video memory pressure frees them.
-    static constexpr size_t kParkedPages = 8;
-    std::mutex parkedMutex;
-    std::vector<PageHost::Storage> parked;
-    std::atomic<uint64_t> pagesReused{0};
-    uint64_t ReleaseParked() noexcept;
 
     std::shared_ptr<const Range> Allocate(uint64_t bytes, const char* kind);
     // `bytes` as SizeRule gave them.

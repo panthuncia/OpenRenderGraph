@@ -217,6 +217,9 @@ rhi::ma::Pool* DeviceManager::MemoryGroupPool(MemoryGroup group, rhi::HeapType h
     desc.heapType = heapType;
     desc.blockSize = MemoryGroupBlockBytes(group);
     if (group == MemoryGroup::MappedLarge) desc.flags = rhi::ma::PoolFlagsAlwaysCommitted;
+    // A range page's block is the page, so an empty one kept would be a page kept. The arena keeps the mapped chunks it reuses
+    // itself, and an empty mapped block kept behind that holds memory nothing asks for.
+    if (group == MemoryGroup::PinnedBuffers || group == MemoryGroup::Mapped) desc.keptEmptyBlocks = 0;
     // One kind of resource only, which D3D12 resource heap tier 1 needs and tier 2 allows.
     const bool textures = group == MemoryGroup::StaticTextures || group == MemoryGroup::EngineTextures;
     desc.heapFlags = textures ? rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures :

@@ -90,19 +90,6 @@ Core::~Core() = default;
 PageHost::Storage PageHost::MakeStorage(uint32_t index) {
     const int64_t start = Now();
     Storage storage;
-    {
-        std::scoped_lock lock(core.parkedMutex);
-        if (!core.parked.empty()) {
-            storage = std::move(core.parked.back());
-            core.parked.pop_back();
-        }
-    }
-    if (storage.buffer) {
-        storage.core = core.shared_from_this();
-        core.pageCount.fetch_add(1, std::memory_order_relaxed);
-        core.pagesReused.fetch_add(1, std::memory_order_relaxed);
-        return storage;
-    }
     storage.buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, core.desc.pageBytes);
     // In the pinned buffers' pool: a page made or dropped is a placement in a block, not a driver allocation or free, and no
     // shared block holds a page the mover can't move. Pinned: every range has the page's address.
@@ -132,23 +119,10 @@ void PageHost::ReserveWanted() noexcept { core.Wake(); }
 
 void PageHost::DropStorage(Storage storage) {
     core.pageCount.fetch_sub(1, std::memory_order_relaxed);
-    // A page empties only after the GPU is past its last range (ranges are freed through the deletion manager), so its storage can be
-    // used again at once, as the table does with a page that becomes the reserve.
+    // An empty page is not kept for the next one: its buffer marks its memory for deletion when `storage` goes, which frees its
+    // PinnedBuffers block. The core may go with `keep`, and this host in it.
     const auto keep = std::move(storage.core);
-    {
-        std::scoped_lock lock(core.parkedMutex);
-        if (!core.closed.load(std::memory_order_acquire) && core.parked.size() < Core::kParkedPages) core.parked.push_back(std::move(storage));
-    }
-    // Otherwise the buffer marks its memory for deletion when `storage` goes. The core may go with `keep`, and this host in it.
-}
-
-uint64_t Core::ReleaseParked() noexcept {
-    std::vector<PageHost::Storage> kept;
-    {
-        std::scoped_lock lock(parkedMutex);
-        kept.swap(parked);
-    }
-    return kept.size() * desc.pageBytes;
+    storage = {};
 }
 
 void PageHost::DropNotes(Note* notes) {
@@ -332,7 +306,6 @@ void RangePool::Close() noexcept {
     m_core->Close();
 }
 
-uint64_t RangePool::ReleaseKeptPages() noexcept { return m_core->ReleaseParked(); }
 
 RangePool* RangePool::Active() noexcept { return g_active.load(std::memory_order_acquire); }
 
@@ -424,11 +397,6 @@ RangePool::Report RangePool::MakeReport() const {
     report.pagesMade = core.pagesMade.load(std::memory_order_relaxed);
     report.pagesMadeInline = core.pagesMadeInline.load(std::memory_order_relaxed);
     report.slowestInlineMilliseconds = ranges::Milliseconds(core.slowestInline.load(std::memory_order_relaxed));
-    report.pagesReused = core.pagesReused.load(std::memory_order_relaxed);
-    {
-        std::scoped_lock lock(core.parkedMutex);
-        report.pagesParked = core.parked.size();
-    }
     for (uint32_t index = 0; index < ranges::Table::kEntries; ++index) {
         const auto& entry = core.table.Pages()[index];
         if (!entry.refs.load(std::memory_order_acquire)) continue;
@@ -467,8 +435,8 @@ std::vector<std::string> RangePool::Report::Lines() const {
     lines.push_back(std::format("{}: {} pages, {:.1f} MB, {:.1f} MB of ranges in them, {:.1f} MB of it current; {} own buffers, {:.1f} MB", name,
         pages.size(), mb(pages.size() * pageBytes), mb(live), mb(listed), ownBuffers, mb(ownBytes)));
     lines.push_back(std::format("  {} batches moved {} ranges, {:.1f} MB; {} batches failed", batches, moved, mb(movedBytes), failedBatches));
-    lines.push_back(std::format("  {} pages made, {} of them by a thread that needed room ({:.2f} ms at most); {} reused, {} kept empty", pagesMade,
-        pagesMadeInline, slowestInlineMilliseconds, pagesReused, pagesParked));
+    lines.push_back(std::format("  {} pages made, {} of them by a thread that needed room ({:.2f} ms at most)", pagesMade, pagesMadeInline,
+        slowestInlineMilliseconds));
     if (misses) lines.push_back(std::format("  {} FAULTS found by the checks, see the log", misses));
     for (const auto& kind : kinds) lines.push_back(std::format("  {}: {} ranges, {:.1f} MB", kind.kind, kind.ranges, mb(kind.bytes)));
     for (const auto& page : pages) {
