@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -77,6 +78,7 @@ public:
 		uint64_t invalidTimelineCount = 0;
 		uint64_t deviceErrorTimelineCount = 0;
 		uint64_t incompleteTimelineCount = 0;
+		uint64_t oldestSerial = 0;  // the oldest waiting release's serial, 0 with none: one that stays the oldest is stuck
 		std::vector<uint64_t> resourceIDs;
 	};
 	// Installs the runtime's frontier, which every release waits for. PublishQueueFenceSnapshot adds more points for work
@@ -173,7 +175,12 @@ private:
 		std::vector<QueueFenceSnapshotPoint> requiredFences;
 		bool open = false;  // made while an assignment scope was open: requiredFences is not taken yet
 		uint64_t mark = 0;  // the gate's mark when made, for an open one
+		uint64_t serial = NextReleaseSerial();
 	};
+	static uint64_t NextReleaseSerial() noexcept {
+		static std::atomic<uint64_t> serial{0};
+		return serial.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
 	std::vector<DeferredRelease> m_deferredReleases;
 	std::unordered_set<const Resource*> m_deferredResourcePointers;
 	std::vector<QueueFenceSnapshotPoint> m_latestQueueFenceSnapshot;

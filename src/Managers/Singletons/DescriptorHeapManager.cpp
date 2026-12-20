@@ -452,6 +452,7 @@ DescriptorHeapManager::DeferredReleaseStats DescriptorHeapManager::GetDeferredRe
         stats.bufferBackingCount += release.bufferBackings.size();
         stats.resourceCount += release.resources.size();
         stats.relocatedBackingCount += release.relocatedBackings.size();
+        stats.oldestSerial = stats.oldestSerial ? std::min(stats.oldestSerial, release.serial) : release.serial;
         for (const auto& resource : release.resources) {
             if (resource) {
                 stats.resourceIDs.push_back(resource->GetGlobalResourceID());

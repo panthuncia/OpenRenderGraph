@@ -34,6 +34,8 @@ public:
 		uint64_t trackedAllocationCount = 0;
 		uint64_t ownerCount = 0;
 		uint64_t allocationBytes = 0;  // the allocations' and tracked allocations' sizes; objects and owners are not sized
+		// Names the oldest batch past the open one, 0 with none: one that stays the oldest is stuck.
+		uint64_t oldestBatch = 0;
 	};
 
 	// A place in the code: where an object was marked, where its batch was sealed, where it was retired.
@@ -266,6 +268,11 @@ public:
 		count(m_open);
 		for (const auto& batch : m_waiting) count(batch.contents);
 		for (const auto& batch : m_sealed) count(batch.contents);
+		// A sealed batch by its seal time, else a waiting one by its gate mark, with the top bit set so the two never meet.
+		if (!m_sealed.empty())
+			stats.oldestBatch = static_cast<uint64_t>(m_sealed.front().batch.sealedAt.time_since_epoch().count());
+		else if (!m_waiting.empty())
+			stats.oldestBatch = m_waiting.front().mark | (uint64_t{1} << 63);
 		return stats;
 	}
 

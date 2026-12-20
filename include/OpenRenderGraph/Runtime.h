@@ -168,6 +168,8 @@ public:
 		uint64_t allocationBytes = 0;
 		uint64_t owners = 0;
 		uint64_t descriptorReleases = 0;  // descriptor heap releases waiting for their frontier
+		// Each names the oldest entry of its queue, 0 with none, so a census can tell an entry that stays the oldest.
+		uint64_t oldestDeletion = 0, oldestDescriptorRelease = 0;
 	};
 	PendingRetirement Pending() const;
 	// The upload instance's pages as its last deferred-release pass left them, for a census. Any thread.

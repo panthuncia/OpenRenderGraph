@@ -429,7 +429,10 @@ Runtime::PendingRetirement Runtime::Pending() const {
 	pending.allocations = deletions.allocationCount + deletions.trackedAllocationCount;
 	pending.allocationBytes = deletions.allocationBytes;
 	pending.owners = deletions.ownerCount;
-	pending.descriptorReleases = DescriptorHeapManager::GetInstance().GetDeferredReleaseStats().releaseCount;
+	pending.oldestDeletion = deletions.oldestBatch;
+	const auto descriptors = DescriptorHeapManager::GetInstance().GetDeferredReleaseStats();
+	pending.descriptorReleases = descriptors.releaseCount;
+	pending.oldestDescriptorRelease = descriptors.oldestSerial;
 	return pending;
 }
 
