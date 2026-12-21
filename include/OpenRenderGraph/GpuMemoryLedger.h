@@ -99,6 +99,9 @@ public:
 		uint64_t freedTracked = 0;               // freed occupants kept for the checks
 		uint64_t submissions = 0, stamps = 0;
 		uint64_t staleBakes = 0;                 // bakes of a freed resource, at any level
+		// CreatedInFlight resources at their first use: on the one queue the previous occupant was still in flight on (the queue
+		// orders the two), or on another queue or with the previous occupant in flight on several.
+		uint64_t createsOrdered = 0, createsCrossQueue = 0;
 		std::array<uint64_t, kChecks> findings{};
 		uint64_t uses = 0;                       // uses the checks processed
 		uint64_t tapNanoseconds = 0;             // time spent in the tap calls on the submitting and creating threads
@@ -242,6 +245,12 @@ private:
 	mutable std::mutex m_mutex;
 	std::unordered_map<uint64_t, Occupant> m_occupants;
 	std::unordered_map<uint64_t, Space> m_spaces;
+	// CreatedInFlight resources not used yet: the previous occupant and the queues it was in flight on when this one was placed.
+	struct PendingCreate {
+		uint64_t previous = 0;
+		uint8_t inFlightQueues = 0;
+	};
+	std::unordered_map<uint64_t, std::vector<PendingCreate>> m_pendingCreates;
 	std::deque<uint64_t> m_freedOrder;  // freed occupants in the order freed, pruned past kFreedKept
 	std::array<std::deque<HistoryEntry>, kQueues> m_history;
 	std::deque<HistoryEvent> m_events;

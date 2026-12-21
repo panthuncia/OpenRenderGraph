@@ -56,6 +56,11 @@ on its own.
 | `FreedInFlight` | a resource, range or heap given back while its last use is in flight, or a heap released under a live occupant |
 | `StaleBake` | a submitted list whose bake set references a freed resource |
 
+A `CreatedInFlight` resource is followed to its first use, which logs a line naming both resources (names are set after
+creation, so the finding itself may not have them) and says whether one queue orders the two: the new resource is first used on
+the only queue the previous occupant was still in flight on. The census counts both kinds (`createsOrdered`,
+`createsCrossQueue`).
+
 A freed occupant's last use stays visible to these checks until a later use covers its bytes. The newest 8192 freed resources
 are kept. Each check logs its first 200 findings as `[GPULEDGER] <check> #n: ...`, and the census counts all of them. The checker
 thread logs a stats line with the count per check (in the order of the table above) within a second of a new finding;

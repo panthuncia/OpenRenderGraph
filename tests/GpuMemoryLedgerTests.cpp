@@ -151,6 +151,9 @@ int TestCreatedInFlight() {
         Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, {}, { Object(1) });
         Place(*ledger, Object(2), 128, 256, kBuffer, kTransient, "New", Completed(4));
         CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
+        // Its first use on the queue the old occupant was in flight on: the queue orders the two.
+        Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, {}, { Object(2) });
+        CHECK(ledger->GetCensus().createsOrdered == 1 && ledger->GetCensus().createsCrossQueue == 0);
     }
     // Each queue counts on its own: graphics far ahead does not cover a use on compute.
     {
@@ -159,6 +162,9 @@ int TestCreatedInFlight() {
         Submit(*ledger, { rhi::QueueKind::Compute, 5, 1 }, {}, { Object(1) });
         Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "New", Completed(100, 4));
         CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
+        // First used on graphics while the old occupant is in flight on compute: no one queue orders them.
+        Submit(*ledger, { rhi::QueueKind::Graphics, 101, 2 }, {}, { Object(2) });
+        CHECK(ledger->GetCensus().createsOrdered == 0 && ledger->GetCensus().createsCrossQueue == 1);
     }
     return 0;
 }

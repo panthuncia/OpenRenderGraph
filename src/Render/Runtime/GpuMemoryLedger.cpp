@@ -351,6 +351,10 @@ void GpuMemoryLedger::Placed(const rhi::MemoryPlacement& placement) noexcept {
 					const auto* previous = FindLocked(other);
 					if (!previous || other == placement.object || !Overlaps(previous->offset, previous->size, placement.offset, placement.size)) continue;
 					if (!InFlight(*previous, placement.progress.completed)) continue;
+					uint8_t inFlight = 0;
+					for (size_t q = 0; q < kQueues; ++q)
+						if (previous->lastUse[q] > placement.progress.completed[q]) inFlight |= static_cast<uint8_t>(1u << q);
+					m_pendingCreates[placement.object].push_back({ other, inFlight });
 					FindingLocked(Check::CreatedInFlight,
 						std::format("'{}' {} placed at {} [{}, {}) over bytes whose last use is in flight (completed {}): {}", occupant.name, Hex(placement.object),
 							Hex(placement.space), placement.offset, placement.offset + placement.size, Array(placement.progress.completed), DescribeLocked(other)),
@@ -395,6 +399,7 @@ void GpuMemoryLedger::Freed(uint64_t object, const rhi::MemoryProgress& progress
 				object, 0);
 		occupant->state = State::Freed;
 		occupant->freedAt = progress.completed;
+		m_pendingCreates.erase(object);
 		--m_census.occupants;
 		m_census.occupantBytes -= occupant->size;
 		++m_census.freedTracked;
@@ -477,6 +482,21 @@ void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcep
 				}
 				occupant->lastSubmission = submission.seq;
 				++m_census.stamps;
+				if (const auto pending = m_pendingCreates.find(object); pending != m_pendingCreates.end()) {
+					// Its first use: the names are known by now, and the queue says whether the GPU orders it after the previous
+					// occupant's last use.
+					for (const auto& create : pending->second) {
+						const bool ordered = create.inFlightQueues == (1u << q);
+						++(ordered ? m_census.createsOrdered : m_census.createsCrossQueue);
+						const auto* previous = FindLocked(create.previous);
+						if (m_census.createsOrdered + m_census.createsCrossQueue <= kLoggedPerCheck)
+							spdlog::info("[GPULEDGER] created-in-flight first use: '{}' {} on queue {} in submission #{} list '{}'; previous occupant '{}' {} in flight on "
+										 "queues {:#x}: {}",
+								occupant->name, Hex(object), q, submission.seq, kept.name, previous ? previous->name : std::string(), Hex(create.previous),
+								create.inFlightQueues, ordered ? "ordered by the queue" : "not ordered by one queue");
+					}
+					m_pendingCreates.erase(pending);
+				}
 			}
 		}
 		history.push_back(std::move(entry));
@@ -521,9 +541,10 @@ void GpuMemoryLedger::CheckerMain() {
 		for (const auto count : census.findings) findings += count;
 		if (findings == logged && pass % 2500 != 0) continue;
 		logged = findings;
-		spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings {}, {} stale bakes; tap {:.3f} ms, checks {:.3f} ms in total",
-			census.submissions, census.stamps, census.uses, findings, Array(census.findings), census.staleBakes, census.tapNanoseconds / 1e6,
-			census.checkerNanoseconds / 1e6);
+		spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings {}, {} stale bakes, created-in-flight first uses {} "
+					 "ordered {} cross-queue; tap {:.3f} ms, checks {:.3f} ms in total",
+			census.submissions, census.stamps, census.uses, findings, Array(census.findings), census.staleBakes, census.createsOrdered,
+			census.createsCrossQueue, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6);
 	}
 }
 
