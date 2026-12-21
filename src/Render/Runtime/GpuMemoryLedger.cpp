@@ -522,6 +522,10 @@ void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcep
 		}
 		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
 		m_census.tapNanoseconds += NowNs() - start;
+		// Level 1 has no checker thread to log stats: its cost is logged from here, every 16384 submissions.
+		if (m_settings.level < 2 && m_census.submissions % 16384 == 0)
+			spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} stale bakes; tap {:.3f} ms in total", m_census.submissions, m_census.stamps,
+				m_census.staleBakes, m_census.tapNanoseconds / 1e6);
 	} catch (...) {
 	}
 	if (fail != Check::Count) Fail(fail);
