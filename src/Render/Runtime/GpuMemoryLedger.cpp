@@ -1,11 +1,14 @@
 #include "OpenRenderGraph/GpuMemoryLedger.h"
 
+#if ORG_ENABLE_GPU_LEDGER
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <utility>
 
 #include <spdlog/spdlog.h>
 
@@ -23,9 +26,11 @@ constexpr size_t kEventsKept = 16384;
 constexpr uint64_t kLoggedPerCheck = 200;
 // Findings kept for the report.
 constexpr size_t kFindingsKept = 256;
+// Ranges a report reads back.
+constexpr size_t kReadbacks = 256;
 // Reports written per process.
 constexpr uint64_t kReportsMax = 8;
-// D3D12_BARRIER_LAYOUT_UNDEFINED and D3D12_BARRIER_SYNC_NONE, without the D3D12 headers.
+// D3D12_BARRIER_SYNC_NONE, without the D3D12 headers.
 constexpr uint32_t kD3D12SyncNone = 0;
 
 std::mutex g_installMutex;
@@ -85,24 +90,36 @@ const char* KindName(rhi::MemoryUseKind kind) noexcept {
 	case rhi::MemoryUseKind::DepthTarget: return "depth target";
 	case rhi::MemoryUseKind::IndirectArguments: return "indirect arguments";
 	case rhi::MemoryUseKind::IndirectCount: return "indirect count";
-	case rhi::MemoryUseKind::DescriptorSlot: return "descriptor slot";
 	case rhi::MemoryUseKind::ConstantBuffer: return "constant buffer";
 	}
 	return "?";
 }
 
-// Uses a report reads back: what the GPU reads to decide how much work to do, and the constants it reads.
-bool Readable(const rhi::MemoryUse& use) noexcept {
-	return use.kind == rhi::MemoryUseKind::IndirectArguments || use.kind == rhi::MemoryUseKind::IndirectCount ||
-		use.kind == rhi::MemoryUseKind::ConstantBuffer;
-}
-
-std::string LabelOf(const rhi::MemoryList& list, uint32_t label) {
-	if (label == UINT32_MAX || label >= list.labelStarts.size || !list.labelText) return {};
-	return list.labelText + list.labelStarts[label];
+template<class Occupant>
+bool InFlight(const Occupant& occupant, const std::array<uint64_t, 3>& completed) noexcept {
+	for (size_t q = 0; q < completed.size(); ++q)
+		if (occupant.lastUse[q] > completed[q]) return true;
+	return false;
 }
 
 }  // namespace
+
+struct GpuMemoryLedger::Event {
+	enum class Kind : uint8_t { SpaceCreated, SpaceFreed, RangeAllocated, RangeFreed, Owner, Placed, Freed, Renamed, Submitted };
+	Event* next = nullptr;
+	Kind kind = Kind::Placed;
+	rhi::MemoryObjectKind objectKind = rhi::MemoryObjectKind::Buffer;
+	rhi::ContentLifetime content = rhi::ContentLifetime::Unspecified;
+	uint8_t queue = 0;
+	uint8_t spaceKinds = 0;
+	bool d3d12 = false;
+	uint32_t heapTier = 0;
+	uint64_t object = 0, space = 0, offset = 0, size = 0;
+	uint64_t seq = 0, point = 0;
+	Points progress{};
+	std::string text;  // the resource's or owner's name, or the space's backend
+	std::vector<rhi::MemoryRecordingRef> lists;
+};
 
 const char* GpuMemoryLedger::CheckName(Check check) noexcept {
 	switch (check) {
@@ -120,7 +137,7 @@ const char* GpuMemoryLedger::CheckName(Check check) noexcept {
 
 GpuMemoryLedger::Settings GpuMemoryLedger::SettingsFromSwitches() {
 	Settings settings;
-	settings.level = static_cast<uint8_t>((std::min<uint64_t>)(runtime::SwitchNumber("ORG_GPU_LEDGER").value_or(1), 2));
+	settings.level = static_cast<uint8_t>((std::min<uint64_t>)(runtime::SwitchNumber("ORG_GPU_LEDGER").value_or(0), 2));
 	settings.fatal = runtime::SwitchOn("ORG_GPU_LEDGER_FATAL");
 	settings.history = static_cast<uint32_t>(std::clamp<uint64_t>(runtime::SwitchNumber("ORG_GPU_LEDGER_HISTORY").value_or(64), 4, 4096));
 	settings.strictCreate = runtime::SwitchOn("ORG_GPU_LEDGER_STRICT_CREATE");
@@ -132,7 +149,7 @@ GpuMemoryLedger* GpuMemoryLedger::Install() {
 	if (g_ledger) return g_ledger.get();
 	const auto settings = SettingsFromSwitches();
 	if (settings.level == 0) {
-		spdlog::info("[GPULEDGER] off (ORG_GPU_LEDGER=0)");
+		spdlog::info("[GPULEDGER] off (ORG_GPU_LEDGER=1 or 2 turns it on)");
 		return nullptr;
 	}
 	g_ledger = std::make_unique<GpuMemoryLedger>(settings);
@@ -153,7 +170,7 @@ void GpuMemoryLedger::SetReportDirectory(std::filesystem::path directory) {
 }
 
 GpuMemoryLedger::GpuMemoryLedger(Settings settings) : m_settings(settings) {
-	if (m_settings.level >= 2 && m_settings.checkerThread) m_checker = std::thread([this] { CheckerMain(); });
+	if (m_settings.checkerThread) m_checker = std::thread([this] { CheckerMain(); });
 }
 
 GpuMemoryLedger::~GpuMemoryLedger() {
@@ -161,25 +178,251 @@ GpuMemoryLedger::~GpuMemoryLedger() {
 	if (g_current.load(std::memory_order_acquire) == this) g_current.store(nullptr, std::memory_order_release);
 	m_stop.store(true, std::memory_order_release);
 	if (m_checker.joinable()) m_checker.join();
+	for (auto* event = m_inbox.exchange(nullptr); event;) delete std::exchange(event, event->next);
 }
 
-GpuMemoryLedger::Occupant* GpuMemoryLedger::FindLocked(uint64_t object) {
-	const auto found = m_occupants.find(object);
-	return found != m_occupants.end() ? &found->second : nullptr;
+// ---- The tap calls: each leaves an event and returns ----
+
+void GpuMemoryLedger::Push(Event* event) noexcept {
+	event->next = m_inbox.load(std::memory_order_relaxed);
+	while (!m_inbox.compare_exchange_weak(event->next, event, std::memory_order_release, std::memory_order_relaxed)) {
+	}
+	if (Synchronous()) CatchUp();
 }
 
-std::string GpuMemoryLedger::DescribeLocked(uint64_t object) {
+void GpuMemoryLedger::CatchUp() noexcept {
+	try {
+		Drain();
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::SpaceCreated(const rhi::MemorySpace& created) noexcept {
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::SpaceCreated;
+		event->space = created.space;
+		event->size = created.size;
+		event->spaceKinds = created.kinds;
+		event->heapTier = created.heapTier;
+		event->text = created.backend ? created.backend : "";
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::SpaceFreed(uint64_t space, const rhi::MemoryProgress& progress) noexcept {
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::SpaceFreed;
+		event->space = space;
+		event->progress = progress.completed;
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::AllocatorRange(uint64_t space, uint64_t offset, uint64_t size, bool allocated, const rhi::MemoryProgress& progress) noexcept {
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = allocated ? Event::Kind::RangeAllocated : Event::Kind::RangeFreed;
+		event->space = space;
+		event->offset = offset;
+		event->size = size;
+		event->progress = progress.completed;
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::NoteOwner(uint64_t space, uint64_t offset, uint64_t size, std::string owner) {
+	auto event = std::make_unique<Event>();
+	event->kind = Event::Kind::Owner;
+	event->space = space;
+	event->offset = offset;
+	event->size = size;
+	event->text = std::move(owner);
+	Push(event.release());
+}
+
+void GpuMemoryLedger::NoteAllocationOwner(rhi::ma::Allocation* allocation, std::string owner) {
+	if (!allocation) return;
+	const auto heap = allocation->GetHeap();
+	if (!heap.valid()) return;
+	NoteOwner(rhi::MemorySpaceId(heap.index, heap.generation), allocation->GetOffset(), allocation->GetSize(), std::move(owner));
+}
+
+void GpuMemoryLedger::Placed(const rhi::MemoryPlacement& placement) noexcept {
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::Placed;
+		event->object = placement.object;
+		event->space = placement.space;
+		event->offset = placement.offset;
+		event->size = placement.size;
+		event->objectKind = placement.kind;
+		event->content = placement.content;
+		event->progress = placement.progress.completed;
+		event->text = placement.name ? placement.name : "";
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::Freed(uint64_t object, const rhi::MemoryProgress& progress) noexcept {
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::Freed;
+		event->object = object;
+		event->progress = progress.completed;
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::Renamed(uint64_t object, const char* name) noexcept {
+	if (!name) return;
+	try {
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::Renamed;
+		event->object = object;
+		event->text = name;
+		Push(event.release());
+	} catch (...) {
+	}
+}
+
+void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcept {
+	try {
+		const auto start = NowNs();
+		auto event = std::make_unique<Event>();
+		event->kind = Event::Kind::Submitted;
+		event->queue = static_cast<uint8_t>(QueueIndex(submission.queue));
+		event->seq = submission.seq;
+		event->point = submission.point;
+		event->d3d12 = submission.backend && submission.backend[0] == 'd';
+		event->lists.assign(submission.lists.begin(), submission.lists.end());
+		Push(event.release());
+		m_tapNanoseconds.fetch_add(NowNs() - start, std::memory_order_relaxed);
+	} catch (...) {
+	}
+}
+
+// ---- The table, brought up to date in the order of the calls ----
+
+void GpuMemoryLedger::Drain() {
+	Check fail = Check::Count;
+	{
+		std::lock_guard lock(m_mutex);
+		// Taken under the lock, so two threads that catch up keep the order.
+		Event* newest = m_inbox.exchange(nullptr, std::memory_order_acquire);
+		if (newest) {
+			const auto start = NowNs();
+			Event* oldest = nullptr;
+			while (newest) {
+				auto* next = newest->next;
+				newest->next = oldest;
+				oldest = newest;
+				newest = next;
+			}
+			while (oldest) {
+				const std::unique_ptr<Event> event(oldest);
+				oldest = event->next;
+				try {
+					ProcessLocked(*event);
+				} catch (...) {
+				}
+			}
+			m_census.spaces = m_spaces.size();
+			m_census.ranges = m_ranges.Count();
+			m_census.rangeBytes = m_ranges.Bytes();
+			m_census.checkerNanoseconds += NowNs() - start;
+			std::lock_guard published(m_publishedMutex);
+			m_published = m_census;
+		}
+		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
+	}
+	if (fail != Check::Count) Fail(fail);
+}
+
+void GpuMemoryLedger::ProcessLocked(Event& event) {
+	switch (event.kind) {
+	case Event::Kind::SpaceCreated: {
+		auto& space = m_spaces[event.space];
+		space.size = event.size;
+		space.kinds = event.spaceKinds;
+		space.backend = std::move(event.text);
+		space.heapTier = event.heapTier;
+		break;
+	}
+	case Event::Kind::SpaceFreed: SpaceFreedLocked(event); break;
+	case Event::Kind::RangeAllocated: m_ranges.Allocate(event.space, event.offset, event.size); break;
+	case Event::Kind::RangeFreed: RangeFreedLocked(event); break;
+	case Event::Kind::Owner: m_ranges.SetOwner(event.space, event.offset, event.size, OwnerLocked(std::move(event.text))); break;
+	case Event::Kind::Placed: PlacedLocked(event); break;
+	case Event::Kind::Freed: FreedLocked(event); break;
+	case Event::Kind::Renamed:
+		if (auto* occupant = FindLocked(event.object)) occupant->name = std::move(event.text);
+		break;
+	case Event::Kind::Submitted: SubmittedLocked(event); break;
+	}
+}
+
+GpuMemoryLedger::Occupant* GpuMemoryLedger::FindLocked(uint64_t object) const noexcept {
+	const auto index = rhi::MemoryObjectIndex(object);
+	if (index < m_byIndex.size() && m_byIndex[index] && m_byIndex[index]->object == object) return m_byIndex[index];
+	if (m_older.empty()) return nullptr;
+	const auto found = m_older.find(object);
+	return found != m_older.end() ? found->second : nullptr;
+}
+
+GpuMemoryLedger::Occupant& GpuMemoryLedger::MakeOccupantLocked(uint64_t object) {
+	if (auto* known = FindLocked(object)) ForgetOccupantLocked(*known);
+	const auto index = rhi::MemoryObjectIndex(object);
+	if (index >= m_byIndex.size()) m_byIndex.resize((std::max)(static_cast<size_t>(index) + 1, m_byIndex.size() * 2));
+	if (auto* previous = m_byIndex[index]) m_older[previous->object] = previous;
+	if (m_unused.empty()) m_unused.push_back(&m_occupants.emplace_back());
+	auto* occupant = m_unused.back();
+	m_unused.pop_back();
+	occupant->object = object;
+	m_byIndex[index] = occupant;
+	return *occupant;
+}
+
+void GpuMemoryLedger::Unshare(Occupant& occupant) {
+	for (auto* other : occupant.sharers) std::erase(other->sharers, &occupant);
+	occupant.sharers.clear();
+}
+
+void GpuMemoryLedger::ForgetOccupantLocked(Occupant& occupant) {
+	if (occupant.state == State::Freed) {
+		--m_census.freedTracked;
+	} else {
+		--m_census.occupants;
+		m_census.occupantBytes -= occupant.size;
+	}
+	Unshare(occupant);
+	if (const auto space = m_spaces.find(occupant.space); space != m_spaces.end())
+		std::erase_if(space->second.occupants, [&](const Space::Entry& entry) { return entry.occupant == &occupant; });
+	const auto index = rhi::MemoryObjectIndex(occupant.object);
+	if (m_byIndex[index] == &occupant) m_byIndex[index] = nullptr;
+	else m_older.erase(occupant.object);
+	occupant = {};
+	m_unused.push_back(&occupant);
+}
+
+uint32_t GpuMemoryLedger::OwnerLocked(std::string&& name) {
+	const auto [found, made] = m_ownerNumbers.try_emplace(std::move(name), static_cast<uint32_t>(m_owners.size()));
+	if (made) m_owners.push_back(found->first);
+	return found->second;
+}
+
+std::string GpuMemoryLedger::DescribeLocked(uint64_t object) const {
 	const auto* occupant = FindLocked(object);
 	if (!occupant) return std::format("object {} (unknown)", Hex(object));
 	return std::format("'{}' {} {} space {} [{}, {}) gen {} {}{} last use {}", occupant->name, Hex(object), rhi::MemoryObjectKindName(occupant->kind),
 		Hex(occupant->space), occupant->offset, occupant->offset + occupant->size, occupant->generation, rhi::ContentLifetimeName(occupant->content),
 		occupant->state == State::Freed ? " FREED" : "", Array(occupant->lastUse));
-}
-
-bool GpuMemoryLedger::InFlight(const Occupant& occupant, const Points& completed) const noexcept {
-	for (size_t q = 0; q < kQueues; ++q)
-		if (occupant.lastUse[q] > completed[q]) return true;
-	return false;
 }
 
 void GpuMemoryLedger::FindingLocked(Check check, std::string text, uint64_t a, uint64_t b) {
@@ -197,6 +440,7 @@ void GpuMemoryLedger::FindingLocked(Check check, std::string text, uint64_t a, u
 
 void GpuMemoryLedger::Fail(Check check) {
 	static std::atomic<bool> failing{ false };
+	// The report below comes back here, and so may another thread.
 	if (failing.exchange(true)) return;
 	try {
 		rhi::MemoryReport report;
@@ -212,323 +456,209 @@ void GpuMemoryLedger::Fail(Check check) {
 	std::abort();
 }
 
-void GpuMemoryLedger::PruneFreedLocked(Space& space, uint64_t spaceId) {
-	(void)spaceId;
-	std::erase_if(space.occupants, [&](uint64_t object) { return !m_occupants.contains(object); });
+void GpuMemoryLedger::SpaceFreedLocked(const Event& event) {
+	m_ranges.FreeSpace(event.space);
+	const auto found = m_spaces.find(event.space);
+	if (found == m_spaces.end()) return;
+	// The occupants stay in the table: a live one until it is freed itself, a freed one until it is forgotten. A later use of
+	// either is reported.
+	for (const auto& entry : found->second.occupants) {
+		auto& occupant = *entry.occupant;
+		if (m_settings.level >= 2 && InFlight(occupant, event.progress))
+			FindingLocked(Check::FreedInFlight,
+				std::format("heap {} freed while an occupant's last use is in flight (completed {}): {}", Hex(event.space), Array(event.progress),
+					DescribeLocked(occupant.object)),
+				occupant.object, 0);
+		if (occupant.state == State::Occupied) occupant.orphaned = true;
+	}
+	m_spaces.erase(found);
 }
 
-void GpuMemoryLedger::SpaceCreated(const rhi::MemorySpace& created) noexcept {
-	try {
-		const auto start = NowNs();
-		std::lock_guard lock(m_mutex);
-		auto& space = m_spaces[created.space];
-		space.size = created.size;
-		space.kinds = created.kinds;
-		space.backend = created.backend ? created.backend : "";
-		space.heapTier = created.heapTier;
-		m_census.tapNanoseconds += NowNs() - start;
-	} catch (...) {
+void GpuMemoryLedger::RangeFreedLocked(const Event& event) {
+	const auto range = m_ranges.Free(event.space, event.offset);
+	const uint64_t size = range ? range->size : event.size;
+	// No progress (no device told the tap how to read it): the GPU's position is unknown, so nothing is checked.
+	const bool progressKnown = std::ranges::any_of(event.progress, [](uint64_t value) { return value != 0; });
+	if (m_settings.level < 2 || !size || !progressKnown) return;
+	const auto space = m_spaces.find(event.space);
+	if (space == m_spaces.end()) return;
+	for (const auto& entry : space->second.occupants) {
+		if (entry.offset >= event.offset + size || event.offset >= entry.end || !InFlight(*entry.occupant, event.progress)) continue;
+		FindingLocked(Check::FreedInFlight,
+			std::format("allocator range {} [{}, {}) '{}' given back while an occupant's last use is in flight (completed {}): {}", Hex(event.space), event.offset,
+				event.offset + size, range ? m_owners[range->owner] : std::string(), Array(event.progress), DescribeLocked(entry.occupant->object)),
+			entry.occupant->object, 0);
+		break;
 	}
 }
 
-void GpuMemoryLedger::SpaceFreed(uint64_t spaceId, const rhi::MemoryProgress& progress) noexcept {
-	Check fail = Check::Count;
-	try {
-		const auto start = NowNs();
-		std::lock_guard lock(m_mutex);
-		const auto found = m_spaces.find(spaceId);
-		if (found == m_spaces.end()) return;
-		for (const auto object : found->second.occupants) {
+void GpuMemoryLedger::PlacedLocked(Event& event) {
+	auto& occupant = MakeOccupantLocked(event.object);
+	occupant.name = std::move(event.text);
+	occupant.space = event.space;
+	occupant.offset = event.offset;
+	occupant.size = event.size;
+	occupant.kind = event.objectKind;
+	occupant.content = event.content;
+	occupant.placedSeq = ++m_event;
+	++m_census.occupants;
+	m_census.occupantBytes += event.size;
+	// Memory of its own is shared with nobody: only its uses and its free are followed.
+	if (!event.space) return;
+	auto& space = m_spaces[event.space];
+	occupant.generation = ++space.generation;
+	m_events.push_back({ m_event, event.object, event.space, event.offset, event.size, occupant.generation, event.progress, true });
+	if (m_events.size() > kEventsKept) m_events.pop_front();
+	const uint64_t end = event.offset + event.size;
+	if (event.size)
+		for (const auto& entry : space.occupants) {
+			if (entry.offset >= end || event.offset >= entry.end) continue;
+			auto& previous = *entry.occupant;
+			if (m_settings.level >= 2 && !previous.superseded && (previous.state == State::Occupied || previous.last.seq)) {
+				occupant.sharers.push_back(&previous);
+				previous.sharers.push_back(&occupant);
+			}
+			if ((m_settings.level < 2 && !m_settings.strictCreate) || !InFlight(previous, event.progress)) continue;
+			uint8_t inFlight = 0;
+			for (size_t q = 0; q < kQueues; ++q)
+				if (previous.lastUse[q] > event.progress[q]) inFlight |= static_cast<uint8_t>(1u << q);
+			occupant.pendingCreates.push_back({ previous.object, inFlight });
+			FindingLocked(Check::CreatedInFlight,
+				std::format("'{}' {} placed at {} [{}, {}) over bytes whose last use is in flight (completed {}): {}", occupant.name, Hex(event.object), Hex(event.space),
+					event.offset, end, Array(event.progress), DescribeLocked(previous.object)),
+				event.object, previous.object);
+		}
+	space.occupants.push_back({ event.offset, end, &occupant });
+}
+
+void GpuMemoryLedger::FreedLocked(const Event& event) {
+	auto* occupant = FindLocked(event.object);
+	if (!occupant || occupant->state == State::Freed) return;
+	if (m_settings.level >= 2 && InFlight(*occupant, event.progress))
+		FindingLocked(Check::FreedInFlight,
+			std::format("freed while its last use is in flight (completed {}): {}", Array(event.progress), DescribeLocked(event.object)), event.object, 0);
+	occupant->state = State::Freed;
+	occupant->pendingCreates.clear();
+	--m_census.occupants;
+	m_census.occupantBytes -= occupant->size;
+	++m_census.freedTracked;
+	// Its last use stays with the occupants of the same bytes: their first use or a History read must still see it. Without one
+	// it says nothing.
+	if (!occupant->last.seq) Unshare(*occupant);
+	++m_event;
+	if (occupant->space) {
+		m_events.push_back({ m_event, event.object, occupant->space, occupant->offset, occupant->size, occupant->generation, event.progress, false });
+		if (m_events.size() > kEventsKept) m_events.pop_front();
+	}
+	m_freedOrder.push_back(event.object);
+	while (m_freedOrder.size() > kFreedKept) {
+		if (auto* oldest = FindLocked(m_freedOrder.front()); oldest && oldest->state == State::Freed) ForgetOccupantLocked(*oldest);
+		m_freedOrder.pop_front();
+	}
+}
+
+void GpuMemoryLedger::SubmittedLocked(Event& event) {
+	const uint8_t q = event.queue;
+	++m_census.submissions;
+	m_ranges.Submitted(q, event.point);
+	HistoryEntry entry{ event.seq, event.point, m_event, std::move(event.lists) };
+	for (const auto& ref : entry.lists) {
+		if (!ref) continue;
+		auto& recording = *ref;
+		if (!recording.sorted) {
+			++m_census.recordings;
+			m_census.recordedUses += recording.uses.size();
+		}
+		for (const auto object : recording.SortObjects()) {
 			auto* occupant = FindLocked(object);
 			if (!occupant) continue;
-			if (m_settings.level >= 2 && InFlight(*occupant, progress.completed))
-				FindingLocked(Check::FreedInFlight,
-					std::format("heap {} freed while an occupant's last use is in flight (completed {}): {}", Hex(spaceId), Array(progress.completed), DescribeLocked(object)),
-					object, 0);
-			// A live occupant stays in the table until it is freed itself, marked so that a later use of it is reported.
-			if (occupant->state == State::Occupied) {
-				occupant->orphaned = true;
+			if (occupant->state == State::Freed || occupant->orphaned) {
+				++m_census.staleBakes;
+				if (m_settings.level >= 2)
+					FindingLocked(Check::StaleBake,
+						std::format("list '{}' (recording {}) submitted #{} touches a resource whose {} was released: {}", recording.name, recording.number,
+							event.seq, occupant->state == State::Freed ? "object" : "heap", DescribeLocked(object)),
+						object, 0);
 				continue;
 			}
-			--m_census.freedTracked;
-			m_occupants.erase(object);
-		}
-		m_spaces.erase(found);
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-		m_census.tapNanoseconds += NowNs() - start;
-	} catch (...) {
-	}
-	if (fail != Check::Count) Fail(fail);
-}
-
-void GpuMemoryLedger::AllocatorRange(uint64_t spaceId, uint64_t offset, uint64_t size, bool allocated, const rhi::MemoryProgress& progress) noexcept {
-	Check fail = Check::Count;
-	try {
-		const auto start = NowNs();
-		std::lock_guard lock(m_mutex);
-		auto& space = m_spaces[spaceId];
-		if (allocated) {
-			std::erase_if(space.ranges, [&](const Range& range) { return range.offset == offset; });
-			space.ranges.push_back({ offset, size, {} });
-			++m_census.ranges;
-			m_census.rangeBytes += size;
-		} else {
-			const auto found = std::ranges::find_if(space.ranges, [&](const Range& range) { return range.offset == offset; });
-			const uint64_t rangeSize = found != space.ranges.end() ? found->size : size;
-			// No progress (no device told the tap how to read it): the GPU's position is unknown, so nothing is checked.
-			const bool progressKnown = std::ranges::any_of(progress.completed, [](uint64_t value) { return value != 0; });
-			if (m_settings.level >= 2 && rangeSize && progressKnown)
-				for (const auto object : space.occupants) {
-					const auto* occupant = FindLocked(object);
-					if (!occupant || !Overlaps(occupant->offset, occupant->size, offset, rangeSize) || !InFlight(*occupant, progress.completed)) continue;
-					FindingLocked(Check::FreedInFlight,
-						std::format("allocator range {} [{}, {}) '{}' given back while an occupant's last use is in flight (completed {}): {}", Hex(spaceId), offset,
-							offset + rangeSize, found != space.ranges.end() ? found->owner : std::string(), Array(progress.completed), DescribeLocked(object)),
-						object, 0);
-					break;
-				}
-			if (found != space.ranges.end()) {
-				--m_census.ranges;
-				m_census.rangeBytes -= found->size;
-				space.ranges.erase(found);
+			if (event.point) {
+				if (!occupant->firstUse[q]) occupant->firstUse[q] = event.point;
+				occupant->lastUse[q] = (std::max)(occupant->lastUse[q], event.point);
 			}
-		}
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-		m_census.tapNanoseconds += NowNs() - start;
-	} catch (...) {
-	}
-	if (fail != Check::Count) Fail(fail);
-}
-
-void GpuMemoryLedger::NoteOwner(uint64_t spaceId, uint64_t offset, uint64_t size, std::string_view owner) {
-	std::lock_guard lock(m_mutex);
-	auto& space = m_spaces[spaceId];
-	for (auto& range : space.ranges)
-		if (range.offset == offset) {
-			range.owner = owner;
-			return;
-		}
-	space.ranges.push_back({ offset, size, std::string(owner) });
-	++m_census.ranges;
-	m_census.rangeBytes += size;
-}
-
-void GpuMemoryLedger::NoteAllocationOwner(rhi::ma::Allocation* allocation, std::string_view owner) {
-	auto* ledger = Get();
-	if (!ledger || !allocation) return;
-	const auto heap = allocation->GetHeap();
-	if (!heap.valid()) return;
-	ledger->NoteOwner(rhi::MemorySpaceId(heap.index, heap.generation), allocation->GetOffset(), allocation->GetSize(), owner);
-}
-
-void GpuMemoryLedger::ForgetOwner(uint64_t spaceId, uint64_t offset) {
-	std::lock_guard lock(m_mutex);
-	const auto found = m_spaces.find(spaceId);
-	if (found == m_spaces.end()) return;
-	for (auto& range : found->second.ranges)
-		if (range.offset == offset) range.owner.clear();
-}
-
-void GpuMemoryLedger::Placed(const rhi::MemoryPlacement& placement) noexcept {
-	Check fail = Check::Count;
-	try {
-		const auto start = NowNs();
-		std::lock_guard lock(m_mutex);
-		Occupant occupant;
-		occupant.object = placement.object;
-		occupant.name = placement.name ? placement.name : "";
-		occupant.space = placement.space;
-		occupant.offset = placement.offset;
-		occupant.size = placement.size;
-		occupant.kind = placement.kind;
-		occupant.content = placement.content;
-		occupant.placedSeq = ++m_event;
-		if (placement.space) {
-			auto& space = m_spaces[placement.space];
-			occupant.generation = ++space.generation;
-			if ((m_settings.level >= 2 || m_settings.strictCreate) && placement.size)
-				for (const auto other : space.occupants) {
-					const auto* previous = FindLocked(other);
-					if (!previous || other == placement.object || !Overlaps(previous->offset, previous->size, placement.offset, placement.size)) continue;
-					if (!InFlight(*previous, placement.progress.completed)) continue;
-					uint8_t inFlight = 0;
-					for (size_t q = 0; q < kQueues; ++q)
-						if (previous->lastUse[q] > placement.progress.completed[q]) inFlight |= static_cast<uint8_t>(1u << q);
-					m_pendingCreates[placement.object].push_back({ other, inFlight });
-					FindingLocked(Check::CreatedInFlight,
-						std::format("'{}' {} placed at {} [{}, {}) over bytes whose last use is in flight (completed {}): {}", occupant.name, Hex(placement.object),
-							Hex(placement.space), placement.offset, placement.offset + placement.size, Array(placement.progress.completed), DescribeLocked(other)),
-						placement.object, other);
-				}
-			std::erase(space.occupants, placement.object);
-			space.occupants.push_back(placement.object);
-		}
-		m_occupants[placement.object] = std::move(occupant);
-		++m_census.occupants;
-		m_census.occupantBytes += placement.size;
-		m_events.push_back({ m_event, placement.object, placement.space, placement.offset, placement.size, m_occupants[placement.object].generation,
-			placement.progress.completed, true });
-		if (m_events.size() > kEventsKept) m_events.pop_front();
-		if (m_settings.level >= 2) {
-			StreamItem item;
-			item.kind = StreamItem::PlacedEvent;
-			item.object = placement.object;
-			item.use.use.space = placement.space;
-			item.use.use.offset = placement.offset;
-			item.use.use.size = placement.size;
-			item.use.use.flags = static_cast<uint8_t>(placement.content);
-			std::lock_guard inbox(m_inboxMutex);
-			m_inbox.push_back(item);
-		}
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-		m_census.tapNanoseconds += NowNs() - start;
-	} catch (...) {
-	}
-	if (fail != Check::Count) Fail(fail);
-}
-
-void GpuMemoryLedger::Freed(uint64_t object, const rhi::MemoryProgress& progress) noexcept {
-	Check fail = Check::Count;
-	try {
-		const auto start = NowNs();
-		std::lock_guard lock(m_mutex);
-		auto* occupant = FindLocked(object);
-		if (!occupant || occupant->state == State::Freed) return;
-		if (m_settings.level >= 2 && InFlight(*occupant, progress.completed))
-			FindingLocked(Check::FreedInFlight, std::format("freed while its last use is in flight (completed {}): {}", Array(progress.completed), DescribeLocked(object)),
-				object, 0);
-		occupant->state = State::Freed;
-		occupant->freedAt = progress.completed;
-		m_pendingCreates.erase(object);
-		--m_census.occupants;
-		m_census.occupantBytes -= occupant->size;
-		++m_census.freedTracked;
-		m_events.push_back({ ++m_event, object, occupant->space, occupant->offset, occupant->size, occupant->generation, progress.completed, false });
-		if (m_events.size() > kEventsKept) m_events.pop_front();
-		m_freedOrder.push_back(object);
-		while (m_freedOrder.size() > kFreedKept) {
-			const auto oldest = m_freedOrder.front();
-			m_freedOrder.pop_front();
-			const auto found = m_occupants.find(oldest);
-			if (found == m_occupants.end() || found->second.state != State::Freed) continue;
-			if (const auto space = m_spaces.find(found->second.space); space != m_spaces.end()) std::erase(space->second.occupants, oldest);
-			m_occupants.erase(found);
-			--m_census.freedTracked;
-		}
-		if (m_settings.level >= 2) {
-			StreamItem item;
-			item.kind = StreamItem::FreedEvent;
-			item.object = object;
-			std::lock_guard inbox(m_inboxMutex);
-			m_inbox.push_back(item);
-		}
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-		m_census.tapNanoseconds += NowNs() - start;
-	} catch (...) {
-	}
-	if (fail != Check::Count) Fail(fail);
-}
-
-void GpuMemoryLedger::Renamed(uint64_t object, const char* name) noexcept {
-	try {
-		std::lock_guard lock(m_mutex);
-		if (auto* occupant = FindLocked(object); occupant && name) occupant->name = name;
-	} catch (...) {
-	}
-}
-
-void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcept {
-	Check fail = Check::Count;
-	try {
-		const auto start = NowNs();
-		const size_t q = QueueIndex(submission.queue);
-		std::lock_guard lock(m_mutex);
-		++m_census.submissions;
-		auto& history = m_history[q];
-		HistoryEntry entry;
-		if (history.size() >= m_settings.history) {
-			entry = std::move(history.front());
-			history.pop_front();
-		}
-		entry.seq = submission.seq;
-		entry.point = submission.point;
-		entry.event = m_event;
-		entry.queue = static_cast<uint8_t>(q);
-		entry.lists.resize(submission.lists.size);
-		for (uint32_t l = 0; l < submission.lists.size; ++l) {
-			const auto& list = submission.lists[l];
-			auto& kept = entry.lists[l];
-			kept.name = list.name ? list.name : "";
-			kept.recording = list.recording;
-			kept.bakes.assign(list.bakes.begin(), list.bakes.end());
-			kept.readable.clear();
-			for (const auto& use : list.uses)
-				if (Readable(use) && kept.readable.size() < 64) kept.readable.push_back({ use, LabelOf(list, use.label) });
-			for (const auto object : list.bakes) {
-				auto* occupant = FindLocked(object);
-				if (!occupant) continue;
-				if (occupant->state == State::Freed || occupant->orphaned) {
-					++m_census.staleBakes;
-					if (m_settings.level >= 2)
-						FindingLocked(Check::StaleBake,
-							std::format("list '{}' (recording {}) submitted #{} touches a resource whose {} was released: {}", kept.name, list.recording,
-								submission.seq, occupant->state == State::Freed ? "object" : "heap", DescribeLocked(object)),
-							object, 0);
-					continue;
-				}
-				if (submission.point) {
-					if (!occupant->firstUse[q]) occupant->firstUse[q] = submission.point;
-					occupant->lastUse[q] = (std::max)(occupant->lastUse[q], submission.point);
-				}
-				occupant->lastSubmission = submission.seq;
-				++m_census.stamps;
-				if (const auto pending = m_pendingCreates.find(object); pending != m_pendingCreates.end()) {
-					// Its first use: the names are known by now, and the queue says whether the GPU orders it after the previous
-					// occupant's last use.
-					for (const auto& create : pending->second) {
-						const bool ordered = create.inFlightQueues == (1u << q);
-						++(ordered ? m_census.createsOrdered : m_census.createsCrossQueue);
-						const auto* previous = FindLocked(create.previous);
-						if (m_census.createsOrdered + m_census.createsCrossQueue <= kLoggedPerCheck)
-							spdlog::info("[GPULEDGER] created-in-flight first use: '{}' {} on queue {} in submission #{} list '{}'; previous occupant '{}' {} in flight on "
-										 "queues {:#x}: {}",
-								occupant->name, Hex(object), q, submission.seq, kept.name, previous ? previous->name : std::string(), Hex(create.previous),
-								create.inFlightQueues, ordered ? "ordered by the queue" : "not ordered by one queue");
-					}
-					m_pendingCreates.erase(pending);
-				}
+			occupant->lastSubmission = event.seq;
+			++m_census.stamps;
+			if (occupant->pendingCreates.empty()) continue;
+			// Its first use: the names are known by now, and the queue says whether the GPU orders it after the previous
+			// occupant's last use.
+			for (const auto& create : occupant->pendingCreates) {
+				const bool ordered = create.inFlightQueues == (1u << q);
+				++(ordered ? m_census.createsOrdered : m_census.createsCrossQueue);
+				const auto* previous = FindLocked(create.previous);
+				if (m_census.createsOrdered + m_census.createsCrossQueue <= kLoggedPerCheck)
+					spdlog::info("[GPULEDGER] created-in-flight first use: '{}' {} on queue {} in submission #{} list '{}'; previous occupant '{}' {} in flight on "
+								 "queues {:#x}: {}",
+						occupant->name, Hex(object), q, event.seq, recording.name, previous ? previous->name : std::string(), Hex(create.previous),
+						create.inFlightQueues, ordered ? "ordered by the queue" : "not ordered by one queue");
 			}
+			occupant->pendingCreates.clear();
 		}
-		history.push_back(std::move(entry));
-		if (m_settings.level >= 2) {
-			std::lock_guard inbox(m_inboxMutex);
-			for (uint32_t l = 0; l < submission.lists.size; ++l) {
-				const auto& list = submission.lists[l];
-				const std::string name = list.name ? list.name : "";
-				auto [found, made] = m_listNameIds.try_emplace(name, static_cast<uint16_t>((std::min<size_t>)(m_listNames.size(), 0xFFFF)));
-				if (made && m_listNames.size() < 0xFFFF) m_listNames.push_back(name);
-				for (const auto& use : list.uses) {
-					StreamItem item;
-					item.use.use = use;
-					item.use.submission = submission.seq;
-					item.use.point = submission.point;
-					item.use.list = reinterpret_cast<uintptr_t>(list.list) ^ (list.recording << 48);
-					item.use.queue = static_cast<uint8_t>(q);
-					item.use.listName = found->second;
-					item.use.d3d12 = submission.backend && submission.backend[0] == 'd';
-					m_inbox.push_back(item);
-				}
-			}
-		}
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-		m_census.tapNanoseconds += NowNs() - start;
-		// Level 1 has no checker thread to log stats: its cost is logged from here, every 16384 submissions.
-		if (m_settings.level < 2 && m_census.submissions % 16384 == 0)
-			spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} stale bakes; tap {:.3f} ms in total", m_census.submissions, m_census.stamps,
-				m_census.staleBakes, m_census.tapNanoseconds / 1e6);
-	} catch (...) {
 	}
-	if (fail != Check::Count) Fail(fail);
+	if (m_settings.level >= 2)
+		for (const auto& ref : entry.lists)
+			if (ref)
+				for (const auto& use : ref->uses) CheckUseLocked(use, *ref, event);
+	auto& history = m_history[q];
+	history.push_back(std::move(entry));
+	while (history.size() > m_settings.history) history.pop_front();
+}
+
+void GpuMemoryLedger::CheckUseLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission) {
+	auto* occupant = FindLocked(use.object);
+	// Objects with memory of their own, or made before the ledger, share bytes with nothing it knows. A freed one was reported.
+	if (!occupant || !occupant->space || !occupant->size || occupant->state == State::Freed) return;
+	const uint64_t seq = ++m_useSeq;
+	++m_census.uses;
+
+	// The newest use of the other occupants of these bytes.
+	const Occupant* newest = nullptr;
+	for (const auto* other : occupant->sharers)
+		if (other->last.seq && (!newest || other->last.seq > newest->last.seq)) newest = other;
+	if (newest) {
+		const bool since = newest->last.seq > occupant->last.seq;
+		const bool first = occupant->last.seq == 0;
+		const bool barrier = use.kind == rhi::MemoryUseKind::Barrier;
+		const bool discards = (use.flags & (rhi::MemoryUseDiscard | rhi::MemoryUseInitializes)) != 0;
+		const bool keepsNothing = discards || (use.flags & rhi::MemoryUseNoAccessBefore) != 0;
+		const bool lasting = occupant->content == rhi::ContentLifetime::History || occupant->content == rhi::ContentLifetime::Persistent ||
+			occupant->content == rhi::ContentLifetime::Static;
+		const auto& last = newest->last;
+		Check check = Check::Count;
+		if (barrier && use.call && last.call == use.call && last.submission == submission.seq && last.recording == recording.number)
+			check = Check::SameCall;
+		else if (first && (use.flags & rhi::MemoryUseTexture) && !discards)
+			check = Check::FirstUseUninitialized;
+		else if (submission.d3d12 && barrier && (use.flags & rhi::MemoryUseDiscard) && use.syncBefore == kD3D12SyncNone && last.submission == submission.seq &&
+			last.queue == submission.queue)
+			check = Check::FirstUseUninitialized;
+		else if (!first && !keepsNothing && since && (lasting || barrier))
+			check = lasting ? Check::StaleContents : Check::Interleave;
+		if (check != Check::Count)
+			FindingLocked(check,
+				std::format("{} in list '{}' submission #{} q{} label '{}': {} (before {:#x} after {:#x} sync {:#x}->{:#x}{}) / other occupant used in submission #{} q{}: {}",
+					KindName(use.kind), recording.name, submission.seq, submission.queue, recording.Label(use.label), DescribeLocked(use.object), use.before, use.after,
+					use.syncBefore, use.syncAfter, discards ? " discards" : "", last.submission, last.queue, DescribeLocked(newest->object)),
+				use.object, newest->object);
+	}
+
+	occupant->last = { seq, submission.seq, recording.number, use.call, submission.queue };
+	// A freed occupant's last use whose bytes this use covers tells the checks nothing this one does not. From the back, as
+	// unsharing takes the entry out of this list.
+	for (size_t i = occupant->sharers.size(); i-- > 0;) {
+		auto& other = *occupant->sharers[i];
+		if (other.state != State::Freed || other.offset < occupant->offset || other.offset + other.size > occupant->offset + occupant->size) continue;
+		other.superseded = true;
+		Unshare(other);
+	}
 }
 
 void GpuMemoryLedger::CheckerMain() {
@@ -536,7 +666,8 @@ void GpuMemoryLedger::CheckerMain() {
 	uint64_t logged = 0;
 	while (!m_stop.load(std::memory_order_acquire)) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(4));
-		Drain();
+		// When a finding ends the process, the calls do the checks.
+		if (!Synchronous()) CatchUp();
 		// Every ten seconds, and within a second of new findings, so the log's last stats line has nearly every finding (cs-test
 		// reads it for the run's result).
 		if (++pass % 250 != 0) continue;
@@ -546,151 +677,25 @@ void GpuMemoryLedger::CheckerMain() {
 		if (findings == logged && pass % 2500 != 0) continue;
 		logged = findings;
 		spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings {}, {} stale bakes, created-in-flight first uses {} "
-					 "ordered {} cross-queue; tap {:.3f} ms, checks {:.3f} ms in total",
+					 "ordered {} cross-queue; tap {:.3f} ms, checks {:.3f} ms in total; {} recordings with {} uses",
 			census.submissions, census.stamps, census.uses, findings, Array(census.findings), census.staleBakes, census.createsOrdered,
-			census.createsCrossQueue, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6);
+			census.createsCrossQueue, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6, census.recordings, census.recordedUses);
 	}
-}
-
-void GpuMemoryLedger::Drain() {
-	if (m_settings.level < 2) return;
-	std::vector<StreamItem> items;
-	{
-		std::lock_guard inbox(m_inboxMutex);
-		items.swap(m_inbox);
-	}
-	if (items.empty()) return;
-	Check fail = Check::Count;
-	{
-		const auto start = NowNs();
-		std::lock_guard check(m_checkMutex);
-		ProcessLocked(items);
-		std::lock_guard lock(m_mutex);
-		m_census.checkerNanoseconds += NowNs() - start;
-		if (const auto failing = m_failing.load(std::memory_order_acquire)) fail = static_cast<Check>(failing - 1);
-	}
-	if (fail != Check::Count) Fail(fail);
-}
-
-void GpuMemoryLedger::ProcessLocked(std::vector<StreamItem>& items) {
-	for (auto& item : items) {
-		switch (item.kind) {
-		case StreamItem::PlacedEvent: {
-			auto& state = m_checkState[item.object];
-			state = {};
-			state.space = item.use.use.space;
-			state.offset = item.use.use.offset;
-			state.size = item.use.use.size;
-			state.content = static_cast<rhi::ContentLifetime>(item.use.use.flags);
-			break;
-		}
-		case StreamItem::FreedEvent: {
-			const auto found = m_checkState.find(item.object);
-			if (found == m_checkState.end()) break;
-			// The last use stays: the next occupant of these bytes was placed over it, and its first use or a History read must
-			// still see it. A later use that covers the bytes drops it.
-			if (const auto space = m_lastBySpace.find(found->second.space); space != m_lastBySpace.end())
-				if (const auto recent = space->second.find(item.object); recent != space->second.end()) {
-					recent->second.freed = true;
-					m_freedRecent.emplace_back(found->second.space, item.object);
-				}
-			while (m_freedRecent.size() > kFreedKept) {
-				const auto [spaceId, object] = m_freedRecent.front();
-				m_freedRecent.pop_front();
-				if (const auto space = m_lastBySpace.find(spaceId); space != m_lastBySpace.end()) {
-					space->second.erase(object);
-					if (space->second.empty()) m_lastBySpace.erase(space);
-				}
-			}
-			m_checkState.erase(found);
-			break;
-		}
-		case StreamItem::Use: CheckUse(item.use); break;
-		}
-	}
-}
-
-void GpuMemoryLedger::CheckUse(const StreamUse& stream) {
-	const auto& use = stream.use;
-	if (!use.object || use.kind == rhi::MemoryUseKind::DescriptorSlot) return;
-	const auto found = m_checkState.find(use.object);
-	// Objects with memory of their own, or made before the ledger, share bytes with nothing it knows.
-	if (found == m_checkState.end() || !found->second.space || !found->second.size) return;
-	auto& state = found->second;
-	const uint64_t seq = ++m_checkSeq;
-	{
-		std::lock_guard lock(m_mutex);
-		++m_census.uses;
-	}
-	const bool first = state.lastSeq == 0;
-	const bool barrier = use.kind == rhi::MemoryUseKind::Barrier;
-	const bool discards = (use.flags & (rhi::MemoryUseDiscard | rhi::MemoryUseInitializes)) != 0;
-	const bool keepsNothing = discards || (use.flags & rhi::MemoryUseNoAccessBefore) != 0;
-	auto& spaceUses = m_lastBySpace[state.space];
-
-	// The other occupants of these bytes: the newest use of any, and the newest since this one's last use.
-	const RecentUse* newest = nullptr;
-	const RecentUse* since = nullptr;
-	for (const auto& [object, recent] : spaceUses) {
-		if (object == use.object || !Overlaps(recent.offset, recent.size, state.offset, state.size)) continue;
-		if (!newest || recent.seq > newest->seq) newest = &recent;
-		if (recent.seq > state.lastSeq && (!since || recent.seq > since->seq)) since = &recent;
-	}
-	const auto describe = [&](const RecentUse* other) {
-		std::lock_guard lock(m_mutex);
-		std::string text = std::format("{} in list '{}' submission #{} q{} label {}: {}", KindName(use.kind),
-			stream.listName < m_listNames.size() ? m_listNames[stream.listName] : std::string(), stream.submission, stream.queue,
-			use.label == UINT32_MAX ? -1 : static_cast<int64_t>(use.label), DescribeLocked(use.object));
-		text += std::format(" (before {:#x} after {:#x} sync {:#x}->{:#x}{})", use.before, use.after, use.syncBefore, use.syncAfter, discards ? " discards" : "");
-		if (other)
-			text += std::format(" / other occupant used in submission #{} q{}: {}", other->submission, other->queue, DescribeLocked(other->object));
-		return text;
-	};
-	const auto finding = [&](Check check, const RecentUse* other) {
-		auto text = describe(other);
-		std::lock_guard lock(m_mutex);
-		FindingLocked(check, std::move(text), use.object, other ? other->object : 0);
-	};
-
-	if (barrier && newest && use.call && newest->call == use.call && newest->submission == stream.submission && newest->list == stream.list)
-		finding(Check::SameCall, newest);
-	else if (first && (use.flags & rhi::MemoryUseTexture) && !discards && newest)
-		finding(Check::FirstUseUninitialized, newest);
-	else if (stream.d3d12 && barrier && (use.flags & rhi::MemoryUseDiscard) && use.syncBefore == kD3D12SyncNone && newest && newest->submission == stream.submission &&
-		newest->queue == stream.queue)
-		finding(Check::FirstUseUninitialized, newest);
-	else if (!first && !keepsNothing && since &&
-		(state.content == rhi::ContentLifetime::History || state.content == rhi::ContentLifetime::Persistent || state.content == rhi::ContentLifetime::Static))
-		finding(Check::StaleContents, since);
-	else if (!first && barrier && !keepsNothing && since)
-		finding(Check::Interleave, since);
-
-	state.lastSeq = seq;
-	auto& recent = spaceUses[use.object];
-	recent.object = use.object;
-	recent.offset = state.offset;
-	recent.size = state.size;
-	recent.seq = seq;
-	recent.submission = stream.submission;
-	recent.list = stream.list;
-	recent.call = use.call;
-	recent.queue = stream.queue;
-	// A freed object's last use whose bytes this use covers tells the checks nothing this one does not.
-	std::erase_if(spaceUses, [&](const auto& entry) {
-		const auto& other = entry.second;
-		return other.freed && other.offset >= state.offset && other.offset + other.size <= state.offset + state.size;
-	});
 }
 
 GpuMemoryLedger::Census GpuMemoryLedger::GetCensus() const {
-	std::lock_guard lock(m_mutex);
-	auto census = m_census;
-	census.spaces = m_spaces.size();
+	Census census;
+	{
+		std::lock_guard lock(m_publishedMutex);
+		census = m_published;
+	}
+	census.tapNanoseconds = m_tapNanoseconds.load(std::memory_order_relaxed);
+	census.reports = m_reports.load(std::memory_order_relaxed);
 	return census;
 }
 
 std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
-	if (m_settings.level >= 2) Drain();
+	Drain();
 
 	// What to read back, chosen under the lock and read outside it: the readback waits for a copy queue.
 	struct Read {
@@ -726,20 +731,20 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 			const HistoryEntry* entry = nullptr;
 			for (const auto& candidate : m_history[q])
 				if (candidate.seq == stuck.seq) entry = &candidate;
-			const HistoryList* list = nullptr;
+			const rhi::MemoryRecording* list = nullptr;
 			if (entry)
 				for (const auto& candidate : entry->lists)
-					if (candidate.name == (stuck.list ? stuck.list : "")) {
-						list = &candidate;
+					if (candidate && candidate->name == (stuck.list ? stuck.list : "")) {
+						list = candidate.get();
 						break;
 					}
 			stuckJson += std::format("{}{{\"queue\":{},\"seq\":{},\"list\":{},\"began\":{},\"finished\":{},\"started\":{},\"inHistory\":{}", s ? "," : "", q, stuck.seq,
 				Quote(stuck.list ? stuck.list : ""), Quote(stuck.began ? stuck.began : ""), Quote(stuck.finished ? stuck.finished : ""), stuck.started ? "true" : "false",
 				list ? "true" : "false");
 			if (list) {
-				stuckJson += std::format(",\"point\":{},\"recording\":{},\"occupants\":[", entry->point, list->recording);
+				stuckJson += std::format(",\"point\":{},\"recording\":{},\"occupants\":[", entry->point, list->number);
 				bool firstOccupant = true;
-				for (const auto object : list->bakes) {
+				for (const auto object : list->objects) {
 					const auto* occupant = FindLocked(object);
 					if (!occupant) continue;
 					stuckJson += std::format("{}{{\"occupant\":{},\"findings\":{},\"others\":[", firstOccupant ? "" : ",", occupantJson(*occupant), findingsOf(object));
@@ -748,10 +753,10 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 						if (std::ranges::find(spacesSeen, occupant->space) == spacesSeen.end()) spacesSeen.push_back(occupant->space);
 						bool firstOther = true;
 						if (const auto space = m_spaces.find(occupant->space); space != m_spaces.end())
-							for (const auto other : space->second.occupants) {
-								const auto* o = FindLocked(other);
-								if (!o || other == object || !Overlaps(o->offset, o->size, occupant->offset, occupant->size)) continue;
-								stuckJson += std::format("{}{{\"occupant\":{},\"findings\":{}}}", firstOther ? "" : ",", occupantJson(*o), findingsOf(other));
+							for (const auto& other : space->second.occupants) {
+								const auto& o = *other.occupant;
+								if (&o == occupant || !Overlaps(o.offset, o.size, occupant->offset, occupant->size)) continue;
+								stuckJson += std::format("{}{{\"occupant\":{},\"findings\":{}}}", firstOther ? "" : ",", occupantJson(o), findingsOf(o.object));
 								firstOther = false;
 							}
 					}
@@ -770,22 +775,22 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 				}
 				stuckJson += "]";
 				// The stuck pass's indirect arguments and constants: those under the marker it began, else all of the list's.
-				bool any = false;
-				for (const auto& readable : list->readable)
-					if (stuck.began && *stuck.began && readable.label == stuck.began) any = true;
-				for (const auto& readable : list->readable) {
-					if (any && readable.label != stuck.began) continue;
-					const auto* occupant = FindLocked(readable.use.object);
+				const std::string_view began = stuck.began ? stuck.began : "";
+				const bool any = !began.empty() && std::ranges::any_of(list->reads, [&](const auto& kept) { return list->Label(kept.label) == began; });
+				for (const auto& kept : list->reads) {
+					if (reads.size() >= kReadbacks) break;
+					if (any && list->Label(kept.label) != began) continue;
+					const auto* occupant = FindLocked(kept.object);
 					Read read;
-					read.object = readable.use.object;
+					read.object = kept.object;
 					read.generation = occupant ? occupant->generation : 0;
 					read.name = occupant ? occupant->name : std::string();
-					read.what = KindName(readable.use.kind);
-					read.label = readable.label;
-					read.request.object = readable.use.object;
-					read.request.offset = readable.use.offset;
-					const uint64_t cap = readable.use.kind == rhi::MemoryUseKind::IndirectArguments ? 64 * 1024 : 4096;
-					read.request.size = (std::min)(readable.use.size ? readable.use.size : 256, cap);
+					read.what = KindName(kept.kind);
+					read.label = list->Label(kept.label);
+					read.request.object = kept.object;
+					read.request.offset = kept.offset;
+					const uint64_t cap = kept.kind == rhi::MemoryUseKind::IndirectArguments ? 64 * 1024 : 4096;
+					read.request.size = (std::min)(kept.size ? kept.size : 256, cap);
 					reads.push_back(std::move(read));
 				}
 			}
@@ -800,7 +805,8 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 					std::ranges::find(spacesSeen, occupant->space) == spacesSeen.end())
 					spacesSeen.push_back(occupant->space);
 
-		body = std::format("\"why\":{},\"deviceLost\":{},\"level\":{},", Quote(report.why ? report.why : ""), report.deviceLost ? "true" : "false", m_settings.level);
+		body = std::format("\"why\":{},\"deviceLost\":{},\"level\":{},\"submitted\":{},", Quote(report.why ? report.why : ""), report.deviceLost ? "true" : "false", m_settings.level,
+			Array(m_ranges.Position()));
 		body += "\"spaces\":[";
 		for (size_t i = 0; i < spacesSeen.size(); ++i) {
 			const auto found = m_spaces.find(spacesSeen[i]);
@@ -811,12 +817,13 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 				if (space.kinds & (1u << k)) kinds += std::format("{}{}", kinds.empty() ? "" : ",", Quote(rhi::MemoryObjectKindName(static_cast<rhi::MemoryObjectKind>(k))));
 			std::string held;
 			std::array<uint64_t, 4> heldKinds{};
-			for (const auto object : space.occupants)
-				if (const auto* o = FindLocked(object); o && o->state == State::Occupied) ++heldKinds[static_cast<size_t>(o->kind)];
+			for (const auto& entry : space.occupants)
+				if (entry.occupant->state == State::Occupied) ++heldKinds[static_cast<size_t>(entry.occupant->kind)];
 			body += std::format("{}{{\"space\":{},\"size\":{},\"backend\":{},\"heapTier\":{},\"mayHold\":[{}],\"holds\":{},\"ranges\":[", i ? "," : "", Quote(Hex(spacesSeen[i])),
 				space.size, Quote(space.backend), space.heapTier, kinds, Array(heldKinds));
-			for (size_t r = 0; r < space.ranges.size(); ++r)
-				body += std::format("{}{{\"offset\":{},\"size\":{},\"owner\":{}}}", r ? "," : "", space.ranges[r].offset, space.ranges[r].size, Quote(space.ranges[r].owner));
+			const auto& ranges = m_ranges.Ranges(spacesSeen[i]);
+			for (size_t r = 0; r < ranges.size(); ++r)
+				body += std::format("{}{{\"offset\":{},\"size\":{},\"owner\":{}}}", r ? "," : "", ranges[r].offset, ranges[r].size, Quote(m_owners[ranges[r].owner]));
 			body += "]}";
 		}
 		body += "],\"events\":[";
@@ -835,15 +842,15 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 			for (const auto& entry : m_history[q]) {
 				std::string lists;
 				for (const auto& list : entry.lists)
-					lists += std::format("{}{{\"name\":{},\"recording\":{},\"bakes\":{}}}", lists.empty() ? "" : ",", Quote(list.name), list.recording, list.bakes.size());
+					if (list)
+						lists += std::format("{}{{\"name\":{},\"recording\":{},\"bakes\":{}}}", lists.empty() ? "" : ",", Quote(list->name), list->number, list->objects.size());
 				body += std::format("{}{{\"queue\":{},\"seq\":{},\"point\":{},\"event\":{},\"lists\":[{}]}}", firstEntry ? "" : ",", q, entry.seq, entry.point, entry.event, lists);
 				firstEntry = false;
 			}
 		body += "],\"findings\":[";
 		for (size_t i = 0; i < m_findings.size(); ++i)
 			body += std::format("{}{}", i ? "," : "", Quote(std::string(CheckName(m_findings[i].check)) + ": " + m_findings[i].text));
-		auto census = m_census;
-		census.spaces = m_spaces.size();
+		const auto& census = m_census;
 		body += std::format("],\"census\":{{\"spaces\":{},\"occupants\":{},\"occupantBytes\":{},\"submissions\":{},\"stamps\":{},\"staleBakes\":{},\"findings\":{}}}",
 			census.spaces, census.occupants, census.occupantBytes, census.submissions, census.stamps, census.staleBakes, Array(census.findings));
 	}
@@ -879,10 +886,7 @@ std::filesystem::path GpuMemoryLedger::WriteReport(const rhi::MemoryReport& repo
 	static std::atomic<uint64_t> written{ 0 };
 	const auto number = ++written;
 	if (number > kReportsMax) return {};
-	{
-		std::lock_guard lock(m_mutex);
-		++m_census.reports;
-	}
+	m_reports.fetch_add(1, std::memory_order_relaxed);
 	const auto json = BuildReport(report);
 	std::filesystem::path directory;
 	{
@@ -908,3 +912,5 @@ void GpuMemoryLedger::Report(const rhi::MemoryReport& report) noexcept {
 }
 
 } // namespace org
+
+#endif // ORG_ENABLE_GPU_LEDGER

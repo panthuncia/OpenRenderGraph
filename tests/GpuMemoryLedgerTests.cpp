@@ -1,26 +1,37 @@
 // The GPU memory ledger's checks (OpenRenderGraph/GpuMemoryLedger.h), without a device.
 //
 // Each test makes a ledger of its own at level 2 with no checker thread, plays tap calls at it the way BasicRHI would
-// (heaps, placements, frees, allocator ranges, submissions with bake sets and use streams), runs the checks with Drain and
+// (heaps, placements, frees, allocator ranges, submissions with their lists' recordings), runs the checks with Drain and
 // reads the census. Every check has a case that must produce its finding and a legal case close to it that must not.
 // The ledger is never installed as BasicRHI's tap: nothing else may call it while a test drives it.
+// The tests of settings that end the process run this program again with --end <mistake> and look at its exit code.
 //   --only <test>
+//   --cost: instead, prints what the recording and submitting threads pay per call
+//   --device <vulkan|d3d12>: instead, the self-test's real mistakes on a real device, through BasicRHI's tap
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <rhi.h>
 #include <spdlog/spdlog.h>
 
+#include "OpenRenderGraph/GpuLedger.h"
 #include "OpenRenderGraph/GpuMemoryLedger.h"
+#include "OpenRenderGraph/Switches.h"
 #include "TestSupport.h"
 
 namespace {
@@ -42,12 +53,7 @@ rhi::MemoryProgress Completed(uint64_t graphics, uint64_t compute = 0, uint64_t 
 }
 
 // Level 2 (the checks), nothing fatal, checks only when the test drains.
-std::unique_ptr<GpuMemoryLedger> MakeLedger() {
-    GpuMemoryLedger::Settings settings;
-    settings.level = 2;
-    settings.fatal = false;
-    settings.strictCreate = false;
-    settings.checkerThread = false;
+std::unique_ptr<GpuMemoryLedger> MakeLedger(GpuMemoryLedger::Settings settings = { .level = 2, .checkerThread = false }) {
     auto ledger = std::make_unique<GpuMemoryLedger>(settings);
     rhi::MemorySpace space;
     space.space = kSpace;
@@ -76,7 +82,6 @@ void Place(GpuMemoryLedger& ledger, uint64_t object, uint64_t offset, uint64_t s
 rhi::MemoryUse Use(uint64_t object, rhi::MemoryUseKind kind, uint8_t flags = 0, uint32_t call = 0, uint32_t syncBefore = 0) {
     rhi::MemoryUse use;
     use.object = object;
-    use.space = kSpace;
     use.kind = kind;
     use.flags = flags;
     use.call = call;
@@ -96,27 +101,34 @@ struct SubmitInfo {
     const char* name = "List";
 };
 
-// One submission of one list. The bake set is every object the uses touch plus the extra bakes, sorted and once each,
-// as BasicRHI's MemoryTapRecord hands it over.
-void Submit(GpuMemoryLedger& ledger, const SubmitInfo& info, const std::vector<rhi::MemoryUse>& uses, std::vector<uint64_t> bakes = {}) {
-    for (const auto& use : uses)
-        if (use.object) bakes.push_back(use.object);
-    std::sort(bakes.begin(), bakes.end());
-    bakes.erase(std::unique(bakes.begin(), bakes.end()), bakes.end());
-    rhi::MemoryList list;
-    // The same backend list for every submission, so only the submission tells lists apart, as for a reused allocator list.
-    list.list = &ledger;
-    list.recording = info.seq;
-    list.name = info.name;
-    list.bakes = { bakes.data(), static_cast<uint32_t>(bakes.size()) };
-    list.uses = { uses.data(), static_cast<uint32_t>(uses.size()) };
+// What a list touched: the objects of its uses, and the extra ones.
+rhi::MemoryRecordingRef Record(const char* name, const std::vector<rhi::MemoryUse>& uses, const std::vector<uint64_t>& touched = {}) {
+    rhi::MemoryRecordingRef recording;
+    recording.Renew(true);
+    recording->name = name;
+    for (const auto object : touched) recording->Touch(object);
+    for (const auto& use : uses) recording->Use(use);
+    return recording;
+}
+
+void Submit(GpuMemoryLedger& ledger, const SubmitInfo& info, const std::vector<rhi::MemoryRecordingRef>& lists) {
     rhi::MemorySubmission submission;
     submission.queue = info.queue;
     submission.point = info.point;
     submission.seq = info.seq;
     submission.backend = info.backend;
-    submission.lists = { &list, 1 };
+    submission.lists = { lists.data(), static_cast<uint32_t>(lists.size()) };
     ledger.Submitted(submission);
+}
+
+// One submission of one list, recorded for it.
+void Submit(GpuMemoryLedger& ledger, const SubmitInfo& info, const std::vector<rhi::MemoryUse>& uses, const std::vector<uint64_t>& touched = {}) {
+    Submit(ledger, info, std::vector{ Record(info.name, uses, touched) });
+}
+
+GpuMemoryLedger::Census Census(GpuMemoryLedger& ledger) {
+    ledger.Drain();
+    return ledger.GetCensus();
 }
 
 // Drains the checks and compares every check's count with the expected ones (the rest must be 0).
@@ -153,7 +165,7 @@ int TestCreatedInFlight() {
         CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
         // Its first use on the queue the old occupant was in flight on: the queue orders the two.
         Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, {}, { Object(2) });
-        CHECK(ledger->GetCensus().createsOrdered == 1 && ledger->GetCensus().createsCrossQueue == 0);
+        CHECK(Census(*ledger).createsOrdered == 1 && Census(*ledger).createsCrossQueue == 0);
     }
     // Each queue counts on its own: graphics far ahead does not cover a use on compute.
     {
@@ -164,7 +176,7 @@ int TestCreatedInFlight() {
         CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
         // First used on graphics while the old occupant is in flight on compute: no one queue orders them.
         Submit(*ledger, { rhi::QueueKind::Graphics, 101, 2 }, {}, { Object(2) });
-        CHECK(ledger->GetCensus().createsOrdered == 0 && ledger->GetCensus().createsCrossQueue == 1);
+        CHECK(Census(*ledger).createsOrdered == 0 && Census(*ledger).createsCrossQueue == 1);
     }
     return 0;
 }
@@ -440,12 +452,12 @@ int TestFreedInFlight() {
         Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "A");
         ledger->SpaceFreed(kSpace, Completed(10));
         CHECK(Findings(*ledger, {}));
-        CHECK(ledger->GetCensus().occupants == 1);
+        CHECK(Census(*ledger).occupants == 1);
         Submit(*ledger, { rhi::QueueKind::Graphics, 11, 2 }, {}, { Object(1) });
         CHECK(Findings(*ledger, { { Check::StaleBake, 1 } }));
         ledger->Freed(Object(1), Completed(11));
-        CHECK(ledger->GetCensus().occupants == 0);
-        CHECK(ledger->GetCensus().occupantBytes == 0);
+        CHECK(Census(*ledger).occupants == 0);
+        CHECK(Census(*ledger).occupantBytes == 0);
     }
     return 0;
 }
@@ -492,7 +504,6 @@ int TestFreedInFlightLegal() {
         ledger->Freed(Object(1), Completed(3));
         ledger->SpaceFreed(kSpace, Completed(3));
         CHECK(Findings(*ledger, {}));
-        CHECK(ledger->GetCensus().freedTracked == 0);
     }
     return 0;
 }
@@ -506,7 +517,7 @@ int TestStaleBake() {
     ledger->Freed(Object(1), Completed(0));
     Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, {}, { Object(1) });
     CHECK(Findings(*ledger, { { Check::StaleBake, 1 } }));
-    CHECK(ledger->GetCensus().staleBakes == 1);
+    CHECK(Census(*ledger).staleBakes == 1);
     return 0;
 }
 
@@ -517,7 +528,187 @@ int TestStaleBakeLegal() {
     Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, {}, { Object(1) });
     ledger->Freed(Object(1), Completed(1));
     CHECK(Findings(*ledger, {}));
-    CHECK(ledger->GetCensus().staleBakes == 0);
+    CHECK(Census(*ledger).staleBakes == 0);
+    return 0;
+}
+
+// The freed resource's heap is gone too, and its handle index names a newer resource: the list is still found out.
+int TestStaleBakeAfterHeap() {
+    auto ledger = MakeLedger();
+    const uint64_t old = rhi::MemoryObjectId(7, 1), next = rhi::MemoryObjectId(7, 2);
+    Place(*ledger, old, 0, 256, kBuffer, kTransient, "Old");
+    const auto kept = Record("Kept", { Barrier(old, 1, rhi::MemoryUseWrites) });
+    Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { kept });
+    ledger->Freed(old, Completed(1));
+    Place(*ledger, next, 1024, 256, kBuffer, kTransient, "Next", Completed(1));
+    ledger->SpaceFreed(kSpace, Completed(1));
+    CHECK(Findings(*ledger, {}));
+    Submit(*ledger, { rhi::QueueKind::Graphics, 2, 2 }, { kept });
+    CHECK(Findings(*ledger, { { Check::StaleBake, 1 } }));
+    // The newer resource is told apart from the old one.
+    ledger->Freed(next, Completed(1));
+    CHECK(Census(*ledger).occupants == 0);
+    return 0;
+}
+
+// Memory of its own is followed for its free and its uses, although it shares bytes with nobody.
+int TestOwnMemory() {
+    auto ledger = MakeLedger();
+    rhi::MemoryPlacement placement;
+    placement.object = Object(1);
+    placement.size = 256;
+    placement.name = "Committed";
+    ledger->Placed(placement);
+    const auto kept = Record("Kept", { Barrier(Object(1), 1, rhi::MemoryUseWrites) });
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, { kept });
+    ledger->Freed(Object(1), Completed(4));
+    CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
+    Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, { kept });
+    CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 }, { Check::StaleBake, 1 } }));
+    return 0;
+}
+
+// ---- Recordings ----
+
+// A list reset while the ledger still holds its recording takes another one: what was submitted stays as it was.
+int TestRecordingHeld() {
+    auto ledger = MakeLedger();
+    Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "First");
+    Place(*ledger, Object(2), 1024, 256, kBuffer, kTransient, "Second");
+    auto list = Record("List", { Barrier(Object(1), 1) });
+    const auto number = list->number;
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, { list });
+    list.Renew(true);
+    CHECK(list->number != number && list->objects.empty());
+    list->Use(Barrier(Object(2), 1));
+    ledger->Freed(Object(1), Completed(4));
+    ledger->Freed(Object(2), Completed(4));
+    CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
+    // Nobody else holds it: a reset keeps the recording and gives it a new number.
+    const auto* const memory = list.get();
+    const auto second = list->number;
+    list.Renew(true);
+    CHECK(list.get() == memory && list->number != second);
+    return 0;
+}
+
+// A list that ran another one's recording touched what that one touched, and its barrier calls stay apart from its own.
+int TestRecordingRun() {
+    auto ledger = MakeLedger();
+    Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "A");
+    Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "B");
+    const auto inner = Record("Inner", { Barrier(Object(2), 1) });
+    inner->calls = 1;
+    auto outer = Record("Outer", { Barrier(Object(1), 1) });
+    outer->calls = 1;
+    outer->BeginLabel("Bundle");
+    outer->Run(*inner, outer->OpenLabel());
+    outer->EndLabel();
+    CHECK(outer->uses.size() == 2 && outer->uses[1].call == 2 && outer->Label(outer->uses[1].label) == "Bundle");
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, { outer });
+    ledger->Freed(Object(2), Completed(4));
+    CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
+    return 0;
+}
+
+// ---- Threads ----
+
+// Threads create, submit and free while the checker thread runs: nothing is lost, and correct use has no finding.
+int TestThreads() {
+    auto ledger = MakeLedger({ .level = 2, .checkerThread = true });
+    constexpr uint32_t kThreads = 4, kRounds = 2000;
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < kThreads; ++t)
+        threads.emplace_back([&, t] {
+            // Bytes and points of the thread's own. The same handle index every time, with a new generation.
+            for (uint32_t round = 1; round <= kRounds; ++round) {
+                const uint64_t object = rhi::MemoryObjectId(t, round);
+                const auto done = Completed(uint64_t{ kThreads } * kRounds);
+                Place(*ledger, object, t * 1024ull, 1024, kTexture, kTransient, "Texture", done);
+                const auto recording = Record("List", { Barrier(object, 1, rhi::MemoryUseTexture | rhi::MemoryUseDiscard), Barrier(object, 2, rhi::MemoryUseTexture) });
+                Submit(*ledger, { rhi::QueueKind::Graphics, uint64_t{ t } * kRounds + round, uint64_t{ t } * kRounds + round }, { recording });
+                ledger->Freed(object, done);
+            }
+        });
+    for (auto& thread : threads) thread.join();
+    CHECK(Findings(*ledger, {}));
+    const auto census = Census(*ledger);
+    CHECK(census.submissions == uint64_t{ kThreads } * kRounds && census.stamps == census.submissions && census.uses == 2 * census.submissions);
+    CHECK(census.occupants == 0 && census.staleBakes == 0);
+    return 0;
+}
+
+// ---- Levels and settings ----
+
+// Level 1 keeps the table and counts bakes of freed resources, and checks nothing.
+int TestLevelOne() {
+    auto ledger = MakeLedger({ .level = 1, .checkerThread = false });
+    Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "A");
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, {}, { Object(1) });
+    Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "B", Completed(4));
+    ledger->Freed(Object(1), Completed(4));
+    Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, {}, { Object(1) });
+    CHECK(Findings(*ledger, {}));
+    CHECK(Census(*ledger).stamps == 1 && Census(*ledger).staleBakes == 1);
+    return 0;
+}
+
+constexpr int kEnded = 42;    // the ledger ended the process
+constexpr int kReturned = 7;  // the faulty call returned
+
+// The mistake, in a process of its own: the call that makes it must not return.
+int End(const std::string& mistake) {
+    std::signal(SIGABRT, [](int) { std::_Exit(kEnded); });
+    GpuMemoryLedger::SetReportDirectory(std::filesystem::temp_directory_path());
+    const bool strict = mistake.starts_with("strict");
+    // With the checker thread, as in a real run.
+    auto ledger = MakeLedger({ .level = static_cast<uint8_t>(mistake == "strict1" ? 1 : 2), .fatal = !strict, .strictCreate = strict });
+    Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "Old");
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, {}, { Object(1) });
+    if (strict || mistake == "create") {
+        Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "New", Completed(4));
+    } else if (mistake == "free") {
+        ledger->Freed(Object(1), Completed(4));
+    } else if (mistake == "bake") {
+        ledger->Freed(Object(1), Completed(5));
+        Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, {}, { Object(1) });
+    }
+    std::_Exit(kReturned);
+}
+
+std::string g_program;
+
+int TestEnds() {
+    const auto run = [](const char* mistake) { return std::system(("\"\"" + g_program + "\" --end " + mistake + "\"").c_str()); };
+    CHECK(run("create") == kEnded);
+    CHECK(run("free") == kEnded);
+    CHECK(run("bake") == kEnded);
+    CHECK(run("strict") == kEnded);
+    CHECK(run("strict1") == kEnded);
+    CHECK(run("none") == kReturned);
+    return 0;
+}
+
+// ---- GpuRangeTable ----
+
+int TestRangeTable() {
+    org::GpuRangeTable table;
+    table.Allocate(kSpace, 512, 256, 1);
+    table.Allocate(kSpace, 0, 256, 2);
+    table.SetOwner(kSpace, 512, 256, 3);
+    table.SetOwner(kSpace, 1024, 128, 4);  // no range there yet
+    const auto& ranges = table.Ranges(kSpace);
+    CHECK(ranges.size() == 3 && ranges[0].offset == 0 && ranges[1].offset == 512 && ranges[2].offset == 1024);
+    CHECK(ranges[1].owner == 3 && table.Count() == 3 && table.Bytes() == 640);
+    const auto freed = table.Free(kSpace, 512);
+    CHECK(freed && freed->size == 256 && freed->owner == 3);
+    CHECK(!table.Free(kSpace, 512) && !table.Free(kSpace, 100));
+    table.FreeSpace(kSpace);
+    CHECK(table.Count() == 0 && table.Bytes() == 0 && table.Ranges(kSpace).empty());
+    table.Submitted(0, 5);
+    table.Submitted(0, 4);
+    table.Submitted(2, 9);
+    CHECK((table.Position() == org::GpuRangeTable::Points{ 5, 0, 9 }));
     return 0;
 }
 
@@ -564,6 +755,48 @@ int TestReport() {
     return 0;
 }
 
+// Every kind of mistake, made on a device with BasicRHI's tap in between.
+int RunOnDevice(const char* backend) {
+    org::runtime::SetSwitchSource([](std::string_view name) -> std::optional<std::string> {
+        return name == "ORG_GPU_LEDGER" ? std::optional<std::string>("2") : std::nullopt;
+    });
+    CHECK(GpuMemoryLedger::Install());
+    rhi::DeviceCreateInfo info{};
+    const bool d3d12 = !std::strcmp(backend, "d3d12");
+    info.backend = d3d12 ? rhi::Backend::D3D12 : rhi::Backend::Vulkan;
+    rhi::DevicePtr device;
+    CHECK(rhi::IsOk(d3d12 ? rhi::CreateD3D12Device(info, device) : rhi::CreateVulkanDevice(info, device)));
+    CHECK(org::gpu_ledger::RunSelfTest(device.Get()) == GpuMemoryLedger::kChecks);
+    return 0;
+}
+
+// What the hot threads pay: a list that touches 100 objects of 2000, with 160 uses, over and over, with the checker thread on.
+int Cost() {
+    auto ledger = MakeLedger({ .level = 2 });
+    constexpr uint32_t kObjects = 2000, kLists = 20000, kUses = 160, kPerList = 100;
+    for (uint32_t i = 0; i < kObjects; ++i) Place(*ledger, Object(i), i * 256ull, 256, kBuffer, kTransient, "Buffer");
+    ledger->Drain();
+    using Clock = std::chrono::steady_clock;
+    Clock::duration recording{}, submitting{};
+    rhi::MemoryRecordingRef list;
+    for (uint32_t l = 0; l < kLists; ++l) {
+        const auto start = Clock::now();
+        list.Renew(true);
+        for (uint32_t u = 0; u < kUses; ++u) list->Use(Barrier(Object((l * 37 + u % kPerList) % kObjects), u + 1, rhi::MemoryUseWrites));
+        const auto recorded = Clock::now();
+        Submit(*ledger, { rhi::QueueKind::Graphics, l + 1ull, l + 1ull }, { list });
+        submitting += Clock::now() - recorded;
+        recording += recorded - start;
+    }
+    const auto ns = [](Clock::duration time, uint64_t count) { return std::chrono::duration<double, std::nano>(time).count() / count; };
+    std::printf("recording: %.1f ns per use; submitting: %.0f ns per submission (the test's own copies included)\n", ns(recording, uint64_t{ kLists } * kUses),
+        ns(submitting, kLists));
+    const auto census = Census(*ledger);
+    std::printf("tap calls: %.0f ns per submission; ledger's thread: %.1f ns per use\n", double(census.tapNanoseconds) / census.submissions,
+        double(census.checkerNanoseconds) / census.uses);
+    return 0;
+}
+
 struct Test {
     const char* name;
     int (*run)();
@@ -590,6 +823,14 @@ constexpr Test kTests[] = {
     { "FreedInFlightLegal", TestFreedInFlightLegal },
     { "StaleBake", TestStaleBake },
     { "StaleBakeLegal", TestStaleBakeLegal },
+    { "StaleBakeAfterHeap", TestStaleBakeAfterHeap },
+    { "OwnMemory", TestOwnMemory },
+    { "RecordingHeld", TestRecordingHeld },
+    { "RecordingRun", TestRecordingRun },
+    { "Threads", TestThreads },
+    { "LevelOne", TestLevelOne },
+    { "Ends", TestEnds },
+    { "RangeTable", TestRangeTable },
     { "Report", TestReport },
 };
 
@@ -599,8 +840,15 @@ int main(int argc, char** argv) {
     std::string only;
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
+    g_program = argv[0];
     // Every finding logs a critical line; the tests count them through the census instead.
     spdlog::set_level(spdlog::level::off);
+    if (argc == 3 && !std::strcmp(argv[1], "--end")) return End(argv[2]);
+    if (argc == 2 && !std::strcmp(argv[1], "--cost")) return Cost();
+    if (argc == 3 && !std::strcmp(argv[1], "--device")) {
+        spdlog::set_level(spdlog::level::info);
+        return RunOnDevice(argv[2]) ? 1 : 0;
+    }
     int failed = 0;
     for (const auto& test : kTests) {
         if (!only.empty() && only != test.name) continue;

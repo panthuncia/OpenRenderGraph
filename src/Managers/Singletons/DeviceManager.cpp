@@ -13,6 +13,7 @@
 #include "Utilities/ORGUtilities.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
 #include "Resources/GPUBacking/GPUTextureBacking.h"
+#include "OpenRenderGraph/GpuLedger.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
 
 
@@ -383,6 +384,7 @@ void DeviceManager::Initialize(rhi::Device device) {
     m_graphicsQueue.SetName("ORG Primary Graphics Queue");
     m_computeQueue.SetName("ORG Primary Compute Queue");
     m_copyQueue.SetName("ORG Primary Copy Queue");
+    gpu_ledger::SelfTestIfAsked(m_device.Get());
 
     rhi::ma::AllocatorDesc desc;
     desc.device = m_device.Get();

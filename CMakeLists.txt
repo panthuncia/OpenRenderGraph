@@ -12,6 +12,12 @@ option(OPENRENDERGRAPH_BUILD_TESTS "Build OpenRenderGraph tests" OFF)
 # Memory write validation (rhi_memcheck.h): ORG's annotations of its command lists, pass isolation and pads. Turns on BasicRHI's
 # layer too. Off builds none of it.
 option(OPENRENDERGRAPH_ENABLE_MEMCHECK "Build ORG's side of BasicRHI's memory write validation layer" OFF)
+# The GPU memory ledger (OpenRenderGraph/GpuMemoryLedger.h) and BasicRHI's memory tap that feeds it. Off builds none of either:
+# owners' calls (GpuLedger.h) are empty.
+option(OPENRENDERGRAPH_ENABLE_GPU_LEDGER "Build the GPU memory ledger" OFF)
+if(OPENRENDERGRAPH_ENABLE_GPU_LEDGER)
+    set(BASICRHI_ENABLE_MEMORY_TAP ON CACHE BOOL "" FORCE)
+endif()
 if(OPENRENDERGRAPH_ENABLE_MEMCHECK)
     set(BASICRHI_ENABLE_MEMCHECK ON CACHE BOOL "" FORCE)
 endif()
@@ -155,6 +161,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/RuntimeDevice.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/Runtime.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/GpuMemoryLedger.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/GpuLedgerSelfTest.cpp"
     
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PassBuilders.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/FeatureDomainRegistry.cpp"
@@ -238,6 +245,7 @@ if(OPENRENDERGRAPH_ENABLE_MEMCHECK)
 else()
     target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_MEMCHECK=0)
 endif()
+target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_GPU_LEDGER=$<BOOL:${OPENRENDERGRAPH_ENABLE_GPU_LEDGER}>)
 
 target_precompile_headers(OpenRenderGraph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
 
@@ -566,6 +574,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_definitions(OpenRenderGraphAsyncCompileTests PRIVATE NOMINMAX)
     _org_provide_backend_runtime(OpenRenderGraphAsyncCompileTests)
     add_test(NAME OpenRenderGraphAsyncCompileTests COMMAND OpenRenderGraphAsyncCompileTests)
+    if(OPENRENDERGRAPH_ENABLE_GPU_LEDGER)
     # The GPU memory ledger's checks and report, fed synthetic tap calls: no device.
     add_executable(OpenRenderGraphGpuMemoryLedgerTests tests/GpuMemoryLedgerTests.cpp)
     target_compile_definitions(OpenRenderGraphGpuMemoryLedgerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -584,6 +593,14 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         target_link_libraries(OpenRenderGraphGpuMemoryLedgerTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
     endif()
     add_test(NAME OpenRenderGraphGpuMemoryLedgerTests COMMAND OpenRenderGraphGpuMemoryLedgerTests)
+    # The same mistakes made on a device, through the tap.
+    if(BASICRHI_ENABLE_VULKAN)
+        add_test(NAME OpenRenderGraphGpuMemoryLedgerTests.Vulkan COMMAND OpenRenderGraphGpuMemoryLedgerTests --device vulkan)
+    endif()
+    if(BASICRHI_ENABLE_D3D12)
+        add_test(NAME OpenRenderGraphGpuMemoryLedgerTests.D3D12 COMMAND OpenRenderGraphGpuMemoryLedgerTests --device d3d12)
+    endif()
+    endif()
     if(_org_d3d12_tests)
     add_executable(OpenRenderGraphExternalResourceTests tests/ExternalResourceTests.cpp tests/RuntimeTests.cpp tests/ExternalClientTests.cpp tests/FrameRetirementTests.cpp tests/BindingOwnershipTests.cpp tests/ProgramVersionTests.cpp tests/RebindingGpuTests.cpp tests/RelocationTests.cpp tests/RunGateTests.cpp tests/LatchBlockTests.cpp)
     target_include_directories(OpenRenderGraphExternalResourceTests PRIVATE src/include)
