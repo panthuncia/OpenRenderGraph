@@ -108,6 +108,7 @@ public:
         if (m_descriptorRequirements) buffer->SetDescriptorRequirements(*m_descriptorRequirements);
         buffer->SetUploadPolicyTag(GetUploadPolicyTag());
         buffer->SetName(GetName());
+        if (IsAccelerationStructureStorage()) buffer->SetAccelerationStructureStorage(true);
         return buffer;
     }
 
