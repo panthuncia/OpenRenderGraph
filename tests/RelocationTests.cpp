@@ -2158,6 +2158,8 @@ int RunAccelerationStructureStorage() {
     CHECK(org::relocation::KindMayMove(*buffer, &reason) && reason == org::relocation::IgnoreReason::Count);
     buffer->SetAccelerationStructureStorage(true);
     CHECK(!org::relocation::KindMayMove(*buffer, &reason) && reason == org::relocation::IgnoreReason::Unsupported);
+    // Another backing of the same resource, as a resize makes it.
+    CHECK(buffer->UnmaterializedLike()->IsAccelerationStructureStorage());
     return 0;
 }
 
