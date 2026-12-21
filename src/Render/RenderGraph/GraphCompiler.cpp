@@ -447,7 +447,7 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     SymbolicStatePlan plan;
     auto fallback = [&](const char* reason) {
         BT_ZONE_SCOPE("ORG.FreshCompile.StateFallback");
-        plan.steps.clear(); plan.finalStates.clear(); plan.fallbackReason = reason;
+        plan.steps.clear(); plan.finalStates.clear(); plan.passExits.clear(); plan.fallbackReason = reason;
         BT_ZONE_TEXT(plan.fallbackReason.data(), plan.fallbackReason.size());
         // A bounded set of literal reasons: diagnostic attempts include jobs
         // later cancelled/coalesced, unlike the coordinator acceptance counts.
@@ -584,9 +584,12 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
         for (const auto& use : pass.exitStates) if (auto error = apply(use, true)) return fallback(error);
         }
     }
-    for (uint32_t r = 0; r < regions.size(); ++r) for (const auto& region : regions[r])
-        if (region.batch != UINT32_MAX) plan.finalStates.push_back({r, region.batch, region.range,
+    for (uint32_t r = 0; r < regions.size(); ++r) for (const auto& region : regions[r]) {
+        if (region.batch == UINT32_MAX) continue;
+        plan.finalStates.push_back({r, region.batch, region.range,
             region.step == UINT32_MAX ? region.state : plan.steps[region.step].after});
+        if (region.step == UINT32_MAX) plan.passExits.push_back(plan.finalStates.back());
+    }
     // The entry steps, and the exit steps: walking back, a step is the last of every cell of its range not yet seen.
     std::vector<std::vector<uint8_t>> seen(s.resourceShapes.size());
     for (uint32_t index = static_cast<uint32_t>(plan.steps.size()); index-- > 0;) {
@@ -1444,6 +1447,7 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                 ++result->stateSeedCapacityByBatch.at(step.batch);
             }
         }
+        for (const auto& exit : result->states.passExits) ++result->stateDeltaCapacityByBatch.at(exit.batch);
         }
     }
     // The renderer compiles a fresh graph every frame. Replaying the complete

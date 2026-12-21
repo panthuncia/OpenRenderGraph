@@ -718,6 +718,23 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         output.committedStates.push_back({step.range, step.after});
         output.committedQueues.push_back(graph.batches[step.batch].queue);
     }
+    // What a pass left in a state of its own, over its last step's.
+    for (const auto& exit : graph.states.passExits) {
+        const auto& captured = ordered[exit.resource];
+        if (!captured.resource.valid() || captured.exempt) continue;
+        auto& output = result.batches[exit.batch];
+        output.committedResources.push_back(captured.resource);
+        output.committedIndices.push_back(exit.resource);
+        output.committedStates.push_back({exit.range, exit.state});
+        output.committedQueues.push_back(graph.batches[exit.batch].queue);
+    }
+    // The state a cell's last step leaves it in.
+    const auto leaves = [&](const SymbolicStateStep& last, uint32_t mip, uint32_t slice) {
+        for (const auto& exit : graph.states.passExits)
+            if (exit.resource == last.resource && mip >= exit.range.mip && mip < exit.range.mip + exit.range.mips
+                && slice >= exit.range.slice && slice < exit.range.slice + exit.range.slices) return exit.state;
+        return last.after;
+    };
     {
         // A multi-device resource leaves every execution released to COMMON on the device of its last use, so the next one may
         // acquire it on any device (the timeline orders the two).
@@ -741,6 +758,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     if (index == UINT32_MAX) continue;
                     // A buffer (one cell) or each texture cell, released after its own last use.
                     const auto& last = graph.states.steps[index];
+                    const auto left = leaves(last, mip, slice);
                     const auto queue = graph.batches[last.lastBatch].queue;
                     auto& output = result.batches[last.lastBatch];
                     auto& after = output.afterPass[graph.positionByPass[last.lastPass]];
@@ -748,18 +766,18 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         rhi::TextureBarrier barrier{};
                         barrier.texture = handleOn(captured, queue);
                         barrier.range = {mip, 1, slice, 1};
-                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(last.after.access);
+                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(left.access);
                         barrier.afterAccess = rhi::ResourceAccessType::Common;
-                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(last.after.layout);
+                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(left.layout);
                         barrier.afterLayout = rhi::ResourceLayout::Common;
-                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(last.after.sync);
+                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(left.sync);
                         barrier.afterSync = rhi::ResourceSyncState::All;
                         toExternal(barrier, rhi::QueueOwnership::Release);
                         after.textures.push_back(barrier);
                     } else {
                         auto barrier = MakeWholeBufferBarrier(handleOn(captured, queue),
-                            static_cast<rhi::ResourceAccessType>(last.after.access), rhi::ResourceAccessType::Common,
-                            static_cast<rhi::ResourceSyncState>(last.after.sync), rhi::ResourceSyncState::All);
+                            static_cast<rhi::ResourceAccessType>(left.access), rhi::ResourceAccessType::Common,
+                            static_cast<rhi::ResourceSyncState>(left.sync), rhi::ResourceSyncState::All);
                         toExternal(barrier, rhi::QueueOwnership::Release);
                         after.buffers.push_back(barrier);
                     }
@@ -840,6 +858,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         home = {static_cast<uint64_t>(rhi::ResourceAccessType::Common), static_cast<uint64_t>(rhi::ResourceLayout::Common),
                             static_cast<uint64_t>(rhi::ResourceSyncState::All), false};
                     auto& output = result.batches[last.lastBatch];
+                    const auto left = leaves(last, mip, slice);
                     const auto lastQueue = graph.batches[last.lastBatch].queue;
                     if (external && lastQueue != 0 && !fixedHeapState) {
                         // Released on its last use's queue to graphics, from where it was left to Common, and acquired on
@@ -848,11 +867,11 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         rhi::TextureBarrier barrier{};
                         barrier.texture = captured.resource;
                         barrier.range = {mip, 1, slice, 1};
-                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(last.after.access);
+                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(left.access);
                         barrier.afterAccess = rhi::ResourceAccessType::Common;
-                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(last.after.layout);
+                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(left.layout);
                         barrier.afterLayout = rhi::ResourceLayout::Common;
-                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(last.after.sync);
+                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(left.sync);
                         barrier.afterSync = rhi::ResourceSyncState::All;
                         barrier.queueOwnership = rhi::QueueOwnership::Release;
                         barrier.ownershipPeer = rhi::QueueKind::Graphics;
@@ -874,16 +893,16 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         }
                         if (std::ranges::find(result.homeAcquires.producers, last.lastBatch) == result.homeAcquires.producers.end())
                             result.homeAcquires.producers.push_back(last.lastBatch);
-                    } else if (captured.shape.hasLayout && !fixedHeapState && home.layout != last.after.layout
+                    } else if (captured.shape.hasLayout && !fixedHeapState && home.layout != left.layout
                         && !(external && entryOnly)) {
                         rhi::TextureBarrier barrier{};
                         barrier.texture = captured.resource;
                         barrier.range = {mip, 1, slice, 1};
-                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(last.after.access);
+                        barrier.beforeAccess = static_cast<rhi::ResourceAccessType>(left.access);
                         barrier.afterAccess = rhi::ResourceAccessType::Common;
-                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(last.after.layout);
+                        barrier.beforeLayout = static_cast<rhi::ResourceLayout>(left.layout);
                         barrier.afterLayout = static_cast<rhi::ResourceLayout>(home.layout);
-                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(last.after.sync);
+                        barrier.beforeSync = static_cast<rhi::ResourceSyncState>(left.sync);
                         barrier.afterSync = rhi::ResourceSyncState::All;
                         output.afterPass[graph.positionByPass[last.lastPass]].textures.push_back(barrier);
                     }

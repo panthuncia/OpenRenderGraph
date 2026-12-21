@@ -925,6 +925,40 @@ int main() {
         ENSURE(visits(partial, full, 3) == 1);
     }
     {
+        // A pass's own exit state is what the execution leaves, when no later pass uses the range: the next execution enters
+        // that range from it, with a full plan and with an entry-only one.
+        const CompileResourceState ownState{64, 128, 256, true};
+        auto exitInput = stateInput;
+        exitInput.structure.passes[2].entryStates = {{0, {0, 4, 0, 2}, writeState}};
+        exitInput.structure.passes[2].exitStates = {{0, {1, 2, 0, 2}, ownState}};
+        for (auto& access : exitInput.structure.passes[2].accesses) access.write = true;
+        const auto exitGraph = workspace.Compile(std::make_shared<const GraphCompileInput>(exitInput), cancelled);
+        ENSURE(exitGraph->states.complete && ValidateSymbolicStates(exitInput, *exitGraph).empty());
+        rhi::ResourceHandle handle{};
+        handle.index = 53; handle.generation = 3;
+        const PreparedBackingState backing{
+            .graphResourceID = 1,
+            .resource = handle,
+            .shape = {4, 2, true},
+            .regions = std::make_shared<const std::vector<PreparedStateRegion>>(
+                std::initializer_list<PreparedStateRegion>{{{0, 4, 0, 2}, readState}}),
+        };
+        const std::span<const PreparedBackingState> backings{&backing, size_t{1}};
+        for (const bool entryOnly : {false, true}) {
+            BackingStateAdmissionLedger ledger;
+            const auto first = ledger.Prepare(*exitGraph, backings, {}, entryOnly);
+            ledger.CommitBatches(first.batches, backings, 0);
+            const auto next = ledger.Prepare(*exitGraph, backings);
+            size_t own = 0, written = 0;
+            for (const auto& texture : next.batches.front().textures) {
+                const auto cells = texture.range.mipCount * texture.range.layerCount;
+                own += static_cast<uint64_t>(texture.beforeLayout) == ownState.layout ? cells : 0;
+                written += static_cast<uint64_t>(texture.beforeLayout) == writeState.layout ? cells : 0;
+            }
+            ENSURE(own == 4 && written == 4);
+        }
+    }
+    {
         // FindUntouched: a resource every pass of which skips is untouched. A pass of a batch recorded ahead counts as running,
         // unless the resource is one every use of which was skipped ahead (`ahead`).
         auto structure = std::make_shared<GraphCompileStructure>();

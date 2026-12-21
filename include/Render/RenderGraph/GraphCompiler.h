@@ -224,6 +224,9 @@ struct SymbolicStatePlan {
     // ledger), and the last step of each mip/slice cell of each resource (what an execution leaves in the ledger). An admission
     // whose body is recorded already walks these alone (BackingStateAdmissionLedger::Prepare's entryOnly).
     std::vector<uint32_t> entrySteps, exitSteps;
+    // The final states a pass set itself (GraphPassStructure's exitStates): no step carries them, and they replace the `after` of
+    // the exit step on their range.
+    std::vector<SymbolicFinalState> passExits;
 };
 
 struct Schedule {
