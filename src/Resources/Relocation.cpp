@@ -103,6 +103,8 @@ bool KindMayMove(Resource& resource, IgnoreReason* why) {
         if (description.sampleCount > 1 || description.hasDSV) reason = IgnoreReason::Unsupported;
     } else if (auto* buffer = dynamic_cast<BufferBase*>(&resource)) {
         if (!MemoryGroupMayMove(buffer->GetMemoryGroup())) reason = IgnoreReason::Pinned;
+        // A copy of the bytes is not a copy of the acceleration structures in them, and the GPU data that names them holds their addresses.
+        else if (buffer->IsAccelerationStructureStorage()) reason = IgnoreReason::Unsupported;
         else if (!buffer->IsMaterialized()) reason = IgnoreReason::Unsupported;
     } else {
         reason = IgnoreReason::Unsupported;

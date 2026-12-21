@@ -2151,6 +2151,16 @@ int RunVersionSlots(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     return 0;
 }
 
+// Acceleration structure storage never moves: its content is not copyable as bytes, and other GPU data holds addresses into it.
+int RunAccelerationStructureStorage() {
+    const auto buffer = MakeBuffer(rhi::HeapType::DeviceLocal, "storage.plain");
+    auto reason = org::relocation::IgnoreReason::Count;
+    CHECK(org::relocation::KindMayMove(*buffer, &reason) && reason == org::relocation::IgnoreReason::Count);
+    buffer->SetAccelerationStructureStorage(true);
+    CHECK(!org::relocation::KindMayMove(*buffer, &reason) && reason == org::relocation::IgnoreReason::Unsupported);
+    return 0;
+}
+
 // An import is captured like any other resource: the memory, the views and their owners come from one version, which a move leaves
 // behind as a replica and whoever captured it keeps alive.
 int RunImportVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
@@ -2597,6 +2607,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("a move inside a capture", RunCaptureRace);
     run("a pinned version keeps its slots", [&] { return RunVersionSlots(device, runtime); });
     run("an import's version", [&] { return RunImportVersion(device, runtime); });
+    run("acceleration structure storage stays", [&] { return RunAccelerationStructureStorage(); });
     for (const bool texture : {false, true}) {
         const std::string kind = texture ? " (texture)" : " (buffer)";
         run("lost write, revision recording" + kind, [&] { return RunLostWrite(device, runtime, {.texture = texture, .revisions = true}); });
