@@ -258,6 +258,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/Buffer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/DynamicBufferBase.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/ResourceStateTracker.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Sampler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/GPUBacking/GpuBufferBacking.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/GPUBacking/GPUTextureBacking.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/RelocationRecord.cpp"
@@ -503,6 +504,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_link_libraries(OpenRenderGraphDrainPlanTests PRIVATE OpenRenderGraph)
     _org_provide_backend_runtime(OpenRenderGraphDrainPlanTests)
     add_test(NAME OpenRenderGraphDrainPlanTests COMMAND OpenRenderGraphDrainPlanTests)
+    # Shared samplers and their descriptor per service (no device).
+    add_executable(OpenRenderGraphSamplerTests tests/SamplerTests.cpp)
+    target_compile_features(OpenRenderGraphSamplerTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphSamplerTests PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphSamplerTests)
+    add_test(NAME OpenRenderGraphSamplerTests COMMAND OpenRenderGraphSamplerTests)
     # The headers an application includes on their own compile on their own, each in a file of its own.
     file(GLOB _org_narrow_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Host/*.h")
