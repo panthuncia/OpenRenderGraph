@@ -925,7 +925,6 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 OpenRenderGraphPersistentVulkanHostTests.AsyncOpen OpenRenderGraphPersistentVulkanHostTests.ReuseOpen
                 OpenRenderGraphPersistentVulkanHostTests.RevisionOpen OpenRenderGraphPersistentVulkanHostTests.ExternalOpen
                 OpenRenderGraphPersistentVulkanHostTests.Contributor OpenRenderGraphPersistentVulkanHostTests.Rebinding
-                OpenRenderGraphPersistentVulkanHostTests.Relocation
                 OpenRenderGraphPersistentVulkanHostTests.Pipelines OpenRenderGraphPersistentVulkanHostTests.Inline
                 OpenRenderGraphPersistentVulkanHostTests.AsyncInline OpenRenderGraphPersistentVulkanHostTests.AsyncOpenInline
                 OpenRenderGraphPersistentVulkanHostTests.ReuseInline OpenRenderGraphPersistentVulkanHostTests.RevisionInline
@@ -934,6 +933,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
                 OpenRenderGraphPersistentVulkanHostTests.PlacementSyncSubmit OpenRenderGraphPersistentVulkanHostTests.SharedRebuildSyncSubmit
                 OpenRenderGraphPersistentVulkanHostTests.BuiltSyncSubmit OpenRenderGraphPersistentVulkanHostTests.SegmentSyncSubmit
                 OpenRenderGraphPersistentVulkanHostTests.RetiredSyncSubmit OpenRenderGraphPersistentVulkanHostTests.StagedPlacementSyncSubmit
+                OpenRenderGraphPersistentVulkanHostTests.Relocation
                 PROPERTIES TIMEOUT 120)
 
         endif()

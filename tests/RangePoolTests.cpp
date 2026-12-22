@@ -31,6 +31,7 @@
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/PassBuilders.h"
 #include "Render/RenderGraph/RenderGraph.h"
+#include "Render/Runtime/Deleter.h"
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/StagedUploadBatch.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
@@ -140,12 +141,12 @@ struct World {
         runtime->WakeDeleter();
         ++frames;
     }
-    // Until the condition holds, with the GPU idle each time. False after ten seconds.
+    // Until the condition holds, with the GPU idle each time. False after the deadline.
     template <class Condition>
     bool Until(Condition condition) {
-        const auto start = std::chrono::steady_clock::now();
+        const org::test::Deadline deadline;
         while (!condition()) {
-            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) return false;
+            if (deadline.Passed()) return false;
             Frame();
             (void)device.WaitIdle();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -485,6 +486,8 @@ int RunDrain(rhi::Device device) {
     items.front().reset();
     CHECK(world.LiveBytes() == live);
     items.clear();
+    // What the frames retired may still be with the deleter, which DrainAll doesn't wait for: the runtime's end drains it first, too.
+    org::runtime::Deleter::Shared()->Drain();
     org::DeletionManager::GetInstance().DrainAll();
     CHECK(world.Empty());
     const auto waiting = org::DeletionManager::GetInstance().GetStats();
@@ -521,7 +524,18 @@ int RunMoves(rhi::Device device) {
                 for (auto& object : objects) object.moved += object.item->Contents() == contents;
         });
     };
-    for (int frame = 0; frame < 400; ++frame) {
+    // The batches are planned on other threads: the frames go on until enough were moved.
+    const auto enough = [&] {
+        uint64_t twice = 0, elsewhere = 0;
+        for (const auto& object : objects) {
+            const auto current = object.item->Current();
+            twice += current->InPage() && object.moved >= 2;
+            elsewhere += object.held && object.held != current;
+        }
+        return world.pool->MakeReport().batches > 20 && twice > 50 && elsewhere > 10;
+    };
+    const org::test::Deadline deadline;
+    for (int frame = 0; frame < 400 || (!enough() && !deadline.Passed()); ++frame) {
         for (int i = 0; i < 5; ++i) {
             auto& victim = objects[rng() % objects.size()];
             victim = std::move(objects.back());
@@ -650,9 +664,9 @@ struct Moving {
     bool Bring(BatchState state, std::optional<Block>& block) {
         world.pool->SetPaused(false);
         const auto wait = [&](BatchState for_) {
-            const auto start = std::chrono::steady_clock::now();
+            const org::test::Deadline deadline;
             while (world.pool->GetBatchState() != for_)
-                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) return false;
+                if (deadline.Passed()) return false;
             return true;
         };
         if (!wait(BatchState::Ready)) return false;

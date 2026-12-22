@@ -5058,6 +5058,9 @@ void GraphHost::Impl::AddRevisionCandidate(Async& state, uint32_t epochIndex, Re
 	// A recording of some copies only (RequestEpochRecording's copy) is no candidate for a run of another copy.
 	if (!recording.copies[run.copy]) return;
 	m_instances[state.instanceOf[epochIndex]].graph->Internals().AddPersistentTicketCandidate(ticket, recording.copies[run.copy]);
+	// Its application still holds it, though what it bound has moved. DropSuperseded may have been here for that move already, before
+	// there was this ticket: it looks again, or the ticket would keep the old memory until something else moves.
+	if (RenderGraph::Impl::PersistentRecordingSuperseded(*recording.copies[run.copy])) state.supersededLeft = true;
 }
 
 bool GraphHost::EpochRecordingVersionsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {

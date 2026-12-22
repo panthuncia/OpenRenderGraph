@@ -308,7 +308,9 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
     1.  takes the next ticket from the epoch's queue (waiting only if none is ready);
     2.  runs `beforeSubmit`, the feature's commit;
     3.  checks the passes' revision hashes against the ticket (`RenderGraphPass::RevisionHash`, a typed pass's `Revision`).
-        A stale ticket is prepared again for the same run lease, whose latch regions `beforeSubmit` just wrote;
+        A stale ticket is prepared again for the same run lease, whose latch regions `beforeSubmit` just wrote.
+        The preparation reads each revision before the pass prepares, and a ticket that bound a backing replaced meanwhile
+        counts as stale too, so an owner may replace an import and change the revision at any time;
     4.  admits the ticket (`AdmitPersistentTicket`), records the pending uploads into the lease's upload list, and submits
         the uploads and the ticket with the handoff lists (`SubmitPersistentTicket`), then commits.
 -   **Coalesced submissions.** A ticket's consecutive batches on one queue go to the queue in one submission:

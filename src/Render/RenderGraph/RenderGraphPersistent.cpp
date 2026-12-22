@@ -2250,6 +2250,16 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
                 return {};
             };
 
+			// The pass's revision, read before it prepares: a ticket is prepared off the owner's thread, and what the owner changes
+			// meanwhile must make it stale. Read afterwards, the new revision would stand for a preparation from the old state.
+			const RenderGraphPass* const object = std::visit([](auto& value) -> const RenderGraphPass* {
+				using T = std::decay_t<decltype(value)>;
+				if constexpr (std::is_same_v<T, std::monostate>) return nullptr;
+				else return value.pass.get();
+			}, any.pass);
+			uint64_t revision = 0;
+			const bool revisioned = (options.ticket || keeping) && object && object->RevisionHash(revision);
+
 			PreparedPass packet;
 			const auto prepareStarted = std::chrono::steady_clock::now();
 			try {
@@ -2274,13 +2284,7 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
 			}
 			packet.SetDebugName(any.name);
 			// A pass the host turned off for this execution by its host data (RenderGraphPass::SetSkipWhen) records only its barriers.
-			if (const RenderGraphPass* object = std::visit([](auto& value) -> const RenderGraphPass* {
-					using T = std::decay_t<decltype(value)>;
-					if constexpr (std::is_same_v<T, std::monostate>) return nullptr;
-					else return value.pass.get();
-				}, any.pass);
-				object && object->SkipsFor(passPreparation.preparationData))
-				packet.MarkSkippedAhead();
+			if (object && object->SkipsFor(passPreparation.preparationData)) packet.MarkSkippedAhead();
 			if (auditing && (!partial || reused)) {
 				auditPass(any, packet);
 				packet.Abandon(AbandonReason::GenerationInvalidated);
@@ -2290,14 +2294,8 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
 			if (confirming) confirmPass(any, packet);
 			main.invocations[pass.id.index] = std::move(packet);
 			if (auto* ticket = options.ticket) {
-				const RenderGraphPass* object = std::visit([](auto& value) -> const RenderGraphPass* {
-					using T = std::decay_t<decltype(value)>;
-					if constexpr (std::is_same_v<T, std::monostate>) return nullptr;
-					else return value.pass.get();
-				}, any.pass);
-				uint64_t hash = 0;
-				if (object && object->RevisionHash(hash)) {
-					ticket->revisions.emplace_back(object, hash);
+				if (revisioned) {
+					ticket->revisions.emplace_back(object, revision);
 					ticket->revisionNames.push_back(any.name);
 				}
 				else {
@@ -2306,14 +2304,8 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
 				}
 			} else if (keeping) {
 				// What a kept copy's next run checks its recording against: each pass's revision and skip answer.
-				const RenderGraphPass* object = std::visit([](auto& value) -> const RenderGraphPass* {
-					using T = std::decay_t<decltype(value)>;
-					if constexpr (std::is_same_v<T, std::monostate>) return nullptr;
-					else return value.pass.get();
-				}, any.pass);
-				uint64_t hash = 0;
-				if (object && object->RevisionHash(hash)) {
-					main.revisions.emplace_back(object, hash);
+				if (revisioned) {
+					main.revisions.emplace_back(object, revision);
 					main.revisionNames.push_back(any.name);
 					main.revisionPrepared.push_back(pass.id.index);
 					main.skips.emplace_back(object, object->SkipsFor(passPreparation.preparationData) ? uint8_t{1} : uint8_t{0});
