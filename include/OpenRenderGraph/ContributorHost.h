@@ -45,6 +45,7 @@ public:
 		std::function<std::shared_ptr<Resource>()> resource;
 	};
 	/// What a pass prepares for: the frame (frameIndex, frameSlot, extents, epoch) and the host's per-frame snapshot.
+	/// frameIndex is the host's own count: FramePreparationContext::executionIndex starts again with every graph that is built.
 	struct FrameView { ORGFrameInfo frame{}; ORGHostSnapshot snapshot{}; };
 	struct Extents { uint32_t renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0; };
 

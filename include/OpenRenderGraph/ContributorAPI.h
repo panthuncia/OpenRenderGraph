@@ -195,7 +195,9 @@ typedef ORGStatus(ORG_RG_CALL* ORGBuildCallback)(void* userData, ORGBuildHandle 
 typedef void(ORG_RG_CALL* ORGGenerationCallback)(void* userData, ORGGenerationHandle generation);
 typedef void(ORG_RG_CALL* ORGDeviceLostCallback)(void* userData, uint32_t reason);
 typedef void(ORG_RG_CALL* ORGShutdownCallback)(void* userData);
-/* generationRetired may run on any thread. By then, all of the generation's packets are destroyed. */
+/* generationRetired may run on any thread. By then, all of the generation's packets are destroyed.
+ * A registration is ORG_RG_REGISTRATION_RETIRED once no callback of it runs or can run again. From then on the module's
+ * code is not called through this API, and the module may be unloaded (ContributorModule.h). */
 typedef struct ORGContributorDesc {
 	uint32_t structSize, apiVersion; const char* id; ORGContributorKind kind; void* userData;
 	ORGBuildCallback build; ORGGenerationCallback generationActivated, generationRetired;

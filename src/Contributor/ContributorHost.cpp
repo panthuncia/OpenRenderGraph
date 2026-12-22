@@ -143,6 +143,8 @@ struct AccessTokens {
 struct ContributorBindings { std::vector<AccessTokens> accesses; };
 
 struct PacketOwner {
+	// Released after the packet is destroyed: the last packet of a generation retires it, and the module may go then.
+	std::shared_ptr<const PassSource> source;
 	ORGPreparedPass packet{};
 	~PacketOwner() { if (packet.destroy) packet.destroy(packet.data); }
 };
@@ -367,6 +369,7 @@ public:
 		scope.uploads = &uploads;
 
 		auto owner = std::make_shared<PacketOwner>();
+		owner->source = m_source;
 		owner->packet.structSize = sizeof(ORGPreparedPass);
 		owner->packet.apiVersion = ORG_RENDER_GRAPH_API_CURRENT;
 		ORGStatus status = ORG_RG_E_CALLBACK_FAILED;

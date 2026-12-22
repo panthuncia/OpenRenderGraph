@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace org::contributor {
@@ -98,12 +99,17 @@ public:
 private:
 	struct Contributor;
 	struct Build;
+	struct CallScope;
+	void EndCompile() noexcept;
+	void EraseRetired() noexcept;  // under the lock
 	void SetDiagnostic(ORGRegistrationHandle, ORGStatus, uint32_t phase, uint64_t generation, std::string) noexcept;
 	static bool IsNamespaced(const char*) noexcept;
 	mutable std::shared_mutex mutex_;
 	mutable std::mutex buildMutex_;
 	std::unordered_map<uint64_t, Contributor> contributors_;
 	std::unordered_map<uint64_t, Contributor> unregistering_;
+	std::unordered_set<uint64_t> compiling_;        // in the last compile, until Activate or a failure
+	std::unordered_map<uint64_t, uint32_t> calls_;  // retirement, device-loss and shutdown callbacks running now
 	std::unordered_map<uint64_t, ORGDiagnostic> diagnostics_;
 	std::unordered_map<uint64_t, uint32_t> generationReferences_;
 	std::unordered_map<uint64_t, std::vector<uint64_t>> generationContributors_;

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <unordered_set>
 #include <string_view>
@@ -152,8 +153,46 @@ struct ContributorRegistry::Build
 	std::vector<Pass> passes;
 };
 
-ContributorRegistry::ContributorRegistry() = default;
+// Marks calls into contributors' modules that run outside the lock. A registration with a call running is not retired, so
+// a host that waits for ORG_RG_REGISTRATION_RETIRED can unload the module. Made under the lock, destroyed without it.
+struct ContributorRegistry::CallScope
+{
+	CallScope(ContributorRegistry& owner, const std::vector<Contributor>& called) : registry(owner)
+	{
+		handles.reserve(called.size());
+		for (const auto& contributor : called) { ++registry.calls_[contributor.handle]; handles.push_back(contributor.handle); }
+	}
+	~CallScope()
+	{
+		std::unique_lock lock(registry.mutex_);
+		for (const auto handle : handles)
+			if (const auto it = registry.calls_.find(handle); it != registry.calls_.end() && --it->second == 0) registry.calls_.erase(it);
+	}
+	CallScope(const CallScope&) = delete;
+	CallScope& operator=(const CallScope&) = delete;
+	ContributorRegistry& registry;
+	std::vector<uint64_t> handles;
+};
+
+ContributorRegistry::ContributorRegistry()
+{
+	// Handles are unique in the process: a module that outlives its host holds one that names nothing in the next host.
+	static std::atomic_uint64_t registries{ 0 };
+	nextHandle_ = (registries.fetch_add(1) << 40) + 1;
+}
 ContributorRegistry::~ContributorRegistry() = default;
+
+void ContributorRegistry::EndCompile() noexcept
+{
+	std::unique_lock lock(mutex_);
+	compiling_.clear();
+	EraseRetired();
+}
+
+void ContributorRegistry::EraseRetired() noexcept
+{
+	std::erase_if(unregistering_, [&](const auto& entry) { return entry.second.activeGenerations.empty() && !compiling_.contains(entry.first); });
+}
 
 void ContributorRegistry::SetHostSymbols(std::vector<std::string> anchors, std::vector<std::string> epochs, std::vector<Export> exports)
 {
@@ -222,7 +261,7 @@ ORGStatus ContributorRegistry::BeginUnregister(ORGRegistrationHandle handle) noe
 	unregistering_.emplace(handle, std::move(it->second));
 	contributors_.erase(it);
 	rebuildRequested_ = true;
-	if (unregistering_.at(handle).activeGenerations.empty()) unregistering_.erase(handle);
+	EraseRetired();
 	return ORG_RG_OK;
 }
 
@@ -231,7 +270,7 @@ ORGStatus ContributorRegistry::GetRegistrationState(ORGRegistrationHandle handle
 	if (!out) return ORG_RG_E_INVALID_ARGUMENT;
 	std::shared_lock lock(mutex_);
 	if (contributors_.contains(handle)) { *out = ORG_RG_REGISTRATION_ACTIVE; return ORG_RG_OK; }
-	if (unregistering_.contains(handle)) { *out = ORG_RG_REGISTRATION_UNREGISTERING; return ORG_RG_OK; }
+	if (unregistering_.contains(handle) || calls_.contains(handle)) { *out = ORG_RG_REGISTRATION_UNREGISTERING; return ORG_RG_OK; }
 	*out = ORG_RG_REGISTRATION_RETIRED;
 	return ORG_RG_OK;
 }
@@ -384,8 +423,17 @@ ORGStatus ContributorRegistry::Compile(uint64_t generation, uint32_t renderWidth
 	{
 		std::unique_lock lock(mutex_);
 		rebuildRequested_ = false;
-		for (const auto& [_, contributor] : contributors_) snapshot.push_back(contributor);
+		compiling_.clear();  // a compile that was never activated
+		for (const auto& [handle, contributor] : contributors_) { snapshot.push_back(contributor); compiling_.insert(handle); }
+		EraseRetired();
 	}
+	// The contributors stay registered until Activate, even if one unregisters meanwhile: its build callback may be running,
+	// and its passes may already be in the candidate.
+	struct FailureScope
+	{
+		ContributorRegistry* registry;
+		~FailureScope() { if (registry) registry->EndCompile(); }
+	} failure{ this };
 	std::ranges::sort(snapshot, {}, &Contributor::id);
 	Candidate candidate{};
 	candidate.generation = generation;
@@ -647,6 +695,7 @@ ORGStatus ContributorRegistry::Compile(uint64_t generation, uint32_t renderWidth
 	// dependency compiler. The contributor layer only validates symbolic inputs.
 	relativeResources_ = relative;
 	output = std::move(candidate);
+	failure.registry = nullptr;
 	return ORG_RG_OK;
 }
 
@@ -657,20 +706,25 @@ void ContributorRegistry::Activate(const Candidate& candidate) noexcept
 		std::unique_lock lock(mutex_);
 		generationContributors_[candidate.generation] = candidate.contributors;
 		for (const auto handle : candidate.contributors) {
-			auto it = contributors_.find(handle);
-			if (it == contributors_.end()) continue;
-			if (it->second.activeGenerations.insert(candidate.generation).second) callbacks.push_back(it->second);
+			// One that unregistered since the compile is in this generation too, until it retires.
+			const auto active = contributors_.find(handle);
+			const auto removing = unregistering_.find(handle);
+			Contributor* contributor = active != contributors_.end() ? &active->second :
+				removing != unregistering_.end() ? &removing->second : nullptr;
+			if (contributor && contributor->activeGenerations.insert(candidate.generation).second) callbacks.push_back(*contributor);
 		}
 	}
 	for (const auto& contributor : callbacks) if (contributor.activated)
 		try { contributor.activated(contributor.userData, candidate.generation); } catch (...) {
 			SetDiagnostic(contributor.handle, ORG_RG_E_CALLBACK_FAILED, 3, candidate.generation, "Activation callback threw an exception");
 		}
+	EndCompile();
 }
 
 void ContributorRegistry::Retire(uint64_t generation) noexcept
 {
 	std::vector<Contributor> callbacks;
+	std::optional<CallScope> calls;
 	{
 		std::unique_lock lock(mutex_);
 		const auto generationIt = generationContributors_.find(generation);
@@ -683,7 +737,8 @@ void ContributorRegistry::Retire(uint64_t generation) noexcept
 			if (contributor && contributor->activeGenerations.erase(generation)) callbacks.push_back(*contributor);
 		}
 		generationContributors_.erase(generationIt);
-		std::erase_if(unregistering_, [](const auto& entry) { return entry.second.activeGenerations.empty(); });
+		EraseRetired();
+		calls.emplace(*this, callbacks);
 	}
 	for (const auto& contributor : callbacks) if (contributor.retired)
 		try { contributor.retired(contributor.userData, generation); } catch (...) {
@@ -694,7 +749,12 @@ void ContributorRegistry::Retire(uint64_t generation) noexcept
 void ContributorRegistry::NotifyDeviceLost(uint32_t reason) noexcept
 {
 	std::vector<Contributor> snapshot;
-	{ std::shared_lock lock(mutex_); for (const auto& [_, value] : contributors_) snapshot.push_back(value); }
+	std::optional<CallScope> calls;
+	{
+		std::unique_lock lock(mutex_);
+		for (const auto& [_, value] : contributors_) snapshot.push_back(value);
+		calls.emplace(*this, snapshot);
+	}
 	for (const auto& contributor : snapshot) if (contributor.deviceLost)
 		try { contributor.deviceLost(contributor.userData, reason); } catch (...) {
 			SetDiagnostic(contributor.handle, ORG_RG_E_CALLBACK_FAILED, 5, 0, "Device-loss callback threw an exception");
@@ -704,11 +764,13 @@ void ContributorRegistry::NotifyDeviceLost(uint32_t reason) noexcept
 void ContributorRegistry::Shutdown() noexcept
 {
 	std::vector<Contributor> snapshot;
+	std::optional<CallScope> calls;
 	{
 		std::unique_lock lock(mutex_); open_ = false;
 		for (const auto& [_, value] : contributors_) snapshot.push_back(value);
 		for (const auto& [_, value] : unregistering_) snapshot.push_back(value);
-		contributors_.clear(); unregistering_.clear(); generationContributors_.clear();
+		contributors_.clear(); unregistering_.clear(); generationContributors_.clear(); compiling_.clear();
+		calls.emplace(*this, snapshot);
 	}
 	for (const auto& contributor : snapshot) {
 		if (contributor.retired) for (const auto generation : contributor.activeGenerations)

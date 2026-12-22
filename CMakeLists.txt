@@ -102,6 +102,7 @@ add_library(OpenRenderGraph STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/ContributorRegistry.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/BorrowedRecorder.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/ContributorHost.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/ContributorLoader.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Contributor/DeviceTable.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/EpochRecordings.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphHost.cpp"
@@ -752,6 +753,59 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         target_compile_features(ORGContributorSample PRIVATE cxx_std_20)
         target_include_directories(ORGContributorSample PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
             "$<TARGET_PROPERTY:BasicRHI::BasicRHI,INTERFACE_INCLUDE_DIRECTORIES>")
+    endif()
+    # Contributor modules in DLLs of their own (docs/contributor-dll.md), in C against the C headers, and a host that loads and
+    # unloads them (WARP). The sample's shader needs a DXC that makes DXIL.
+    if(WIN32 AND BASICRHI_ENABLE_D3D12)
+        find_program(OPENRENDERGRAPH_DXC_EXECUTABLE dxc HINTS "$ENV{VULKAN_SDK}/Bin" DOC "DXC that compiles the contributor module sample's shader to DXIL")
+    endif()
+    if(WIN32 AND BASICRHI_ENABLE_D3D12 AND OPENRENDERGRAPH_DXC_EXECUTABLE)
+        set(_org_sample_shader "${CMAKE_CURRENT_BINARY_DIR}/samples/ContributorModuleSampleShader.h")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/samples")
+        add_custom_command(OUTPUT "${_org_sample_shader}"
+            COMMAND "${OPENRENDERGRAPH_DXC_EXECUTABLE}" -nologo -T cs_6_6 -E main -Vn g_shader -Fh "${_org_sample_shader}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/samples/ContributorModuleSample.hlsl"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/samples/ContributorModuleSample.hlsl"
+            COMMENT "Compiling the contributor module sample's shader" VERBATIM)
+        function(_org_contributor_module target)
+            add_library(${target} SHARED ${ARGN})
+            set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON
+                RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:OpenRenderGraphContributorModuleTests>")
+            target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                "$<TARGET_PROPERTY:BasicRHI::BasicRHI,INTERFACE_INCLUDE_DIRECTORIES>")
+            add_dependencies(OpenRenderGraphContributorModuleTests ${target})
+        endfunction()
+        add_executable(OpenRenderGraphContributorModuleTests tests/ContributorModuleTests.cpp)
+        _org_contributor_module(ORGContributorModuleSample samples/ContributorModuleSample.c "${_org_sample_shader}")
+        target_include_directories(ORGContributorModuleSample PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/samples")
+        foreach(_refused NoEntry:NO_ENTRY OtherVersion:OTHER_VERSION RefusesHost:REFUSES_HOST SmallStruct:SMALL_STRUCT
+                NoStart:NO_START StartFails:START_FAILS NotRegistered:NOT_REGISTERED)
+            string(REPLACE ":" ";" _refused "${_refused}")
+            list(GET _refused 0 _refused_name)
+            list(GET _refused 1 _refused_define)
+            _org_contributor_module(ORGContributor${_refused_name} tests/ContributorRefusedModule.c)
+            target_compile_definitions(ORGContributor${_refused_name} PRIVATE REFUSED_${_refused_define})
+        endforeach()
+        add_dependencies(OpenRenderGraphContributorModuleTests ORGContributorSample)
+        target_compile_features(OpenRenderGraphContributorModuleTests PRIVATE cxx_std_23)
+        target_compile_definitions(OpenRenderGraphContributorModuleTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_include_directories(OpenRenderGraphContributorModuleTests PRIVATE src/include)
+        if(MSVC)
+            target_compile_options(OpenRenderGraphContributorModuleTests PRIVATE /utf-8)
+        endif()
+        target_link_libraries(OpenRenderGraphContributorModuleTests PRIVATE OpenRenderGraph BasicRHI::BasicRHI d3d12 dxgi)
+        if(BASICRHI_ENABLE_STREAMLINE)
+            target_sources(OpenRenderGraphContributorModuleTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRHI/tests/StreamlineStubs.cpp")
+            if(TARGET Streamline::headers)
+                target_link_libraries(OpenRenderGraphContributorModuleTests PRIVATE Streamline::headers)
+            endif()
+        endif()
+        if(TARGET Pix::headers)
+            target_link_libraries(OpenRenderGraphContributorModuleTests PRIVATE "${OPENRENDERGRAPH_PIX_RUNTIME}")
+            _org_copy_pix_runtime(OpenRenderGraphContributorModuleTests)
+        endif()
+        add_test(NAME OpenRenderGraphContributorModuleTests COMMAND OpenRenderGraphContributorModuleTests)
+        set_tests_properties(OpenRenderGraphContributorModuleTests PROPERTIES TIMEOUT 60)
     endif()
     add_executable(OpenRenderGraphContributorRegistryTests tests/ContributorRegistryTests.cpp)
     target_compile_features(OpenRenderGraphContributorRegistryTests PRIVATE cxx_std_23)

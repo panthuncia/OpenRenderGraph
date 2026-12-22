@@ -85,5 +85,40 @@ int main()
 	ORGRegistrationState state{};
 	CHECK(instance.GetRegistrationState(handle, &state) == ORG_RG_OK);
 	CHECK(state == ORG_RG_REGISTRATION_RETIRED);
+
+	// A contributor that unregisters while its build callback runs: its passes are in the candidate, so it is not retired until
+	// their generation is, nor while its retirement callback runs. A host unloads its module by this state.
+	static ORGRegistrationHandle leaving = 0;
+	static ORGRegistrationState duringBuild, duringRetire;
+	duringBuild = duringRetire = ORG_RG_REGISTRATION_RETIRED;
+	desc.id = "sample.leaving";
+	desc.build = [](void*, ORGBuildHandle build) -> ORGStatus {
+		if (Build(nullptr, build) != ORG_RG_OK || registry->BeginUnregister(leaving) != ORG_RG_OK) return ORG_RG_E_INTERNAL;
+		return registry->GetRegistrationState(leaving, &duringBuild);
+	};
+	desc.generationRetired = [](void*, ORGGenerationHandle) { registry->GetRegistrationState(leaving, &duringRetire); };
+	CHECK(instance.Register(&desc, &leaving) == ORG_RG_OK);
+	org::contributor::ContributorRegistry::Candidate last;
+	CHECK(instance.Compile(6, 1, 1, 1, 1, last) == ORG_RG_OK && last.passes.size() == 1);
+	CHECK(duringBuild == ORG_RG_REGISTRATION_UNREGISTERING && instance.HasPendingRebuild());
+	CHECK(instance.GetRegistrationState(leaving, &state) == ORG_RG_OK && state == ORG_RG_REGISTRATION_UNREGISTERING);
+	instance.Activate(last);
+	CHECK(instance.GetRegistrationState(leaving, &state) == ORG_RG_OK && state == ORG_RG_REGISTRATION_UNREGISTERING);
+	instance.Retire(6);
+	CHECK(duringRetire == ORG_RG_REGISTRATION_UNREGISTERING);
+	CHECK(instance.GetRegistrationState(leaving, &state) == ORG_RG_OK && state == ORG_RG_REGISTRATION_RETIRED);
+
+	// The same with a compile that fails: nothing holds it.
+	desc.kind = ORG_RG_CONTRIBUTOR_OPTIONAL;
+	desc.build = [](void*, ORGBuildHandle) -> ORGStatus { registry->BeginUnregister(leaving); return ORG_RG_E_INTERNAL; };
+	CHECK(instance.Register(&desc, &leaving) == ORG_RG_OK);
+	CHECK(instance.Compile(7, 1, 1, 1, 1, last) == ORG_RG_OK && last.passes.empty());
+	instance.Activate(last);
+	CHECK(instance.GetRegistrationState(leaving, &state) == ORG_RG_OK && state == ORG_RG_REGISTRATION_RETIRED);
+
+	// Handles do not repeat in the process's next registry.
+	org::contributor::ContributorRegistry second;
+	ORGRegistrationHandle other = 0;
+	CHECK(second.Register(&desc, &other) == ORG_RG_OK && other != handle && other != leaving);
 	return 0;
 }

@@ -159,6 +159,9 @@ every lookup the module and its passes make, while shader slot names stay logica
 (`IRenderGraphExtension::GetManifest`) lists its imports, which the graph checks at build. See
 [docs/module-bindings.md](docs/module-bindings.md).
 
+A module in a DLL of its own, which does not link OpenRenderGraph, adds passes through a C ABI instead. See
+[docs/contributor-dll.md](docs/contributor-dll.md).
+
 Resources are `Buffer`, `PixelBuffer` and the wrappers built on them (`VersionedBuffer`, `ExternalTextureResource`,
 ...). They are created unmaterialized and get memory when the graph first uses them; transient ones may share memory
 with others whose lifetimes do not overlap (automatic aliasing). Providers and resolvers supply resources by name and
