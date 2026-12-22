@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <rhi.h>
 
 #include "Render/Capture/CommandLog.h"
+#include "Render/RunRef.h"
 
 namespace org {
 class GraphHost;
@@ -182,6 +184,22 @@ std::shared_ptr<const ContentsRecord> TakeContents(GraphHost& host);
 // Why PollContents said Failed.
 std::string ContentsFailure();
 void CancelContents(GraphHost& host);
+
+// One submission of an epoch's graph, always noted, so a capture can say what ran before it was asked for.
+struct SubmittedRun {
+	static constexpr uint32_t kLogs = 16;
+
+	uint64_t hostFrame = 0;
+	int64_t at = 0;  // steady_clock, nanoseconds
+	uint32_t epoch = 0;
+	RunRef run{};
+	uint32_t segments = 0, batches = 0;
+	// Per batch, the first ones: the recording's log, whose serial recordings.jsonl calls id. 0: it was made without a log, or is made
+	// at its submission.
+	std::array<uint64_t, kLogs> logs{};
+};
+// The last thousands of them, oldest first. lost: how many older ones there were. Any thread.
+std::vector<SubmittedRun> SubmittedRuns(uint64_t& lost);
 
 // Any thread.
 void Write(const FrameRecord& record, const std::filesystem::path& directory, WriteResult& result);

@@ -3,6 +3,7 @@
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Render/Runtime/StagedUploadBatch.h"
 #include "PlacementUseCheck.h"
+#include "Render/Capture/RunRing.h"
 #include "Resources/Relocation.h"
 #include "Render/RenderGraph/LateRecording.h"
 #include "Render/Runtime/LateRecordingThread.h"
@@ -761,6 +762,22 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 		for (const auto& segment : ticket.segments) note->segments.push_back({segment.admission.publication, segment.admission.backings, segment.admission.rebound});
 		return note;
 	});
+	{
+		capture::SubmittedRun run{.hostFrame = ticket.hostFrame,
+			.at = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+			.epoch = ticket.epoch, .run = ticket.run, .segments = static_cast<uint32_t>(ticket.segments.size())};
+		for (const auto& segment : ticket.segments) {
+			if (!segment.recording) continue;
+			for (const auto& packet : segment.recording->packets) {
+				// An inline list may be recorded on another thread right now.
+				const auto* batch = RhiOf(packet);
+				const auto* lists = run.batches < capture::SubmittedRun::kLogs && batch && !batch->Inline() ? batch->RecordedLists() : nullptr;
+				if (lists && !lists->empty() && lists->front().log) run.logs[run.batches] = lists->front().log->serial;
+				++run.batches;
+			}
+		}
+		capture::NoteRun(run);
+	}
 	struct AbandonUncommitted {
 		Impl& graph;
 		PersistentTicket& ticket;
