@@ -78,11 +78,8 @@ void UpdateProfileAdd(const char* phase, std::string_view name, double microseco
 // ORG_STAGED_REVISION_DIAG=1: a staged recording that is stale by a pass's revision logs the rows that changed (diagnostic).
 inline bool StagedRevisionDiagnostics() {
 	static const bool on = [] {
-		char* value = nullptr;
-		size_t size = 0;
-		const bool set = _dupenv_s(&value, &size, "ORG_STAGED_REVISION_DIAG") == 0 && value && value[0] && value[0] != '0';
-		std::free(value);
-		return set;
+		const char* value = std::getenv("ORG_STAGED_REVISION_DIAG");
+		return value && value[0] && value[0] != '0';
 	}();
 	return on;
 }

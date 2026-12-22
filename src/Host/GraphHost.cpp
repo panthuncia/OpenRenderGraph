@@ -73,11 +73,8 @@ using TimelinePoints = std::vector<std::pair<std::shared_ptr<rhi::TimelinePtr>, 
 // ORG_STAGED_REVISION_DIAG=1: also logs whether a graph staged by run takes its copies in run order (diagnostic).
 bool StagedRunOrderDiagnostics() {
 	static const bool on = [] {
-		char* value = nullptr;
-		size_t size = 0;
-		const bool set = _dupenv_s(&value, &size, "ORG_STAGED_REVISION_DIAG") == 0 && value && value[0] && value[0] != '0';
-		std::free(value);
-		return set;
+		const char* value = std::getenv("ORG_STAGED_REVISION_DIAG");
+		return value && value[0] && value[0] != '0';
 	}();
 	return on;
 }

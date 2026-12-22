@@ -928,11 +928,8 @@ inline std::atomic<uint64_t>& UntouchedEntryBarriers() {
 // RecordInline: begin, barriers, passes, end) and of each of its passes' Record, logged per batch every 600 recordings.
 inline bool InlineRecordTimingEnabled() {
     static const bool enabled = [] {
-        char* value = nullptr;
-        size_t size = 0;
-        const bool set = _dupenv_s(&value, &size, "ORG_INLINE_RECORD_TIMING") == 0 && value && value[0] && value[0] != '0';
-        free(value);
-        return set;
+        const char* value = std::getenv("ORG_INLINE_RECORD_TIMING");
+        return value && value[0] && value[0] != '0';
     }();
     return enabled;
 }
@@ -1701,9 +1698,8 @@ inline const std::string& PreparedRhiExecutionBatch::InlineReason(const std::vec
 
 inline int OrgListLifetimeMode() noexcept {
     static const int mode = [] {
-        char value[16]{};
-        const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
-        return n && n < sizeof(value) ? std::atoi(value) : 0;
+        const char* value = std::getenv("BASICRHI_LIST_LIFETIME");
+        return value ? std::atoi(value) : 0;
     }();
     return mode;
 }

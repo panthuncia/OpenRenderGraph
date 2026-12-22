@@ -76,9 +76,8 @@ namespace {
 // ORG_LATCH_WRITE_CHECK: 0 off, 1 logs, 2 logs and ends the process.
 int WriteCheckLevel() {
 	static const int level = [] {
-		char value[8]{};
-		const DWORD n = GetEnvironmentVariableA("ORG_LATCH_WRITE_CHECK", value, sizeof(value));
-		return n && n < sizeof(value) ? std::atoi(value) : 0;
+		const char* value = std::getenv("ORG_LATCH_WRITE_CHECK");
+		return value ? std::atoi(value) : 0;
 	}();
 	return level;
 }
