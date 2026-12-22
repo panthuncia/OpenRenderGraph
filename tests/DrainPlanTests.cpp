@@ -71,6 +71,19 @@ int TestGoesOn() {
         pinned.stays = true;
         CHECK(Heaps(plan, {Block(1, 90), Block(2, 85), pinned}).empty());
     }
+    {  // a block that rests because nothing left it drains again once something does
+        DrainPlan plan;
+        std::vector<DrainBlock> blocks{Block(1, 50), Block(2, 90), Block(3, 10)};
+        CHECK(Heaps(plan, blocks) == List{3});
+        for (uint32_t i = 0; i < kTries; ++i) plan.NoteBatch(3);
+        CHECK(Heaps(plan, blocks, {.maxFill = 0.4}).empty());
+        CHECK(Heaps(plan, blocks, {.maxFill = 0.4}).empty());
+        blocks[2].live = 9;
+        CHECK(Heaps(plan, blocks, {.maxFill = 0.4}) == List{3});
+        plan.Rest(3, Clock::time_point{kRest});
+        blocks[2].live = 8;
+        CHECK(Heaps(plan, blocks, {.maxFill = 0.4}).empty());
+    }
     {  // batches that take nothing out of it end it, and it rests; one that does starts the count again
         DrainPlan plan;
         std::vector<DrainBlock> blocks{Block(1, 50), Block(2, 90), Block(3, 10)};

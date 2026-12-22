@@ -88,6 +88,9 @@ rhi::ResourceDesc TextureResourceDesc(const TextureDescription& desc)
 }
 
 namespace {
+// From this size on a texture that the GPU writes has memory of its own.
+constexpr uint64_t kOwnMemoryBytes = 1ull << 20;
+
 // The clear value a texture of this description is created with. False when it has none (no RTV or DSV).
 bool ClearValueOf(const TextureDescription& desc, rhi::ClearValue& out)
 {
@@ -247,6 +250,13 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 		// other use, and the upload service's copy-queue fills (banded copies after a copy-queue discard) do not count. A
 		// committed texture in zeroed memory needs no initialization, so these textures are committed on D3D12.
 		if (!vulkanInitialUndefined && (desc.hasRTV || desc.hasDSV)) {
+			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
+		}
+		// Written textures never move. In shared blocks the space one leaves, at a change of the render size or when a feature goes off,
+		// stays with the block for as long as anything else in it lives, and the mover can't empty a block that holds one. Large ones are
+		// few and live long, so an allocation of their own costs nothing in play and gives all of it back.
+		const bool written = desc.hasRTV || desc.hasDSV || desc.hasUAV || desc.hasNonShaderVisibleUAV;
+		if (written && !compaction && allocInfo.sizeInBytes >= kOwnMemoryBytes) {
 			allocationDesc.flags |= rhi::ma::AllocationFlagCommitted;
 		}
 

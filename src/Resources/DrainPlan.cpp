@@ -9,7 +9,10 @@ std::vector<uint32_t> DrainPlan::Choose(std::span<const DrainBlock> blocks, cons
     std::unordered_map<uint64_t, uint32_t> byHeap;
     byHeap.reserve(blocks.size());
     for (uint32_t i = 0; i < blocks.size(); ++i) byHeap.emplace(blocks[i].heap, i);
-    std::erase_if(m_resting, [&](const auto& entry) { return entry.second <= now || !byHeap.contains(entry.first); });
+    std::erase_if(m_resting, [&](const auto& entry) {
+        const auto found = byHeap.find(entry.first);
+        return found == byHeap.end() || entry.second.until <= now || blocks[found->second].live < entry.second.live;
+    });
 
     // What goes on draining.
     for (auto it = m_draining.begin(); it != m_draining.end();) {
@@ -27,7 +30,7 @@ std::vector<uint32_t> DrainPlan::Choose(std::span<const DrainBlock> blocks, cons
             drain.batches = 0;
         }
         const bool stuck = drain.batches >= batchesWithoutProgress;
-        if (stuck) m_resting[it->first] = now + rest;
+        if (stuck) m_resting[it->first] = {.until = now + rest, .live = drain.leastLive};
         it = stuck || block.stays ? m_draining.erase(it) : std::next(it);
     }
 
@@ -74,7 +77,7 @@ std::vector<uint32_t> DrainPlan::Choose(std::span<const DrainBlock> blocks, cons
         if (static_cast<double>(need + block.live) * (1.0 + settings.spare) > static_cast<double>(roomAfter)) continue;
         if (checks++ == kMostChecks) break;
         if (const auto wait = check(i); wait > Clock::duration::zero()) {
-            m_resting[block.heap] = now + wait;
+            m_resting[block.heap] = {.until = now + wait};
             continue;
         }
         m_draining.emplace(block.heap, Drain{.size = block.size, .leastLive = block.live});

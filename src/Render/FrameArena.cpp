@@ -427,7 +427,7 @@ void FrameArena::Trim() {
 	// first, so a client that takes a large region every frame keeps its chunk, and chunks of sizes no longer asked for go before
 	// it. What goes is freed through the GPU-done path. Chunks Prewarm made or kept for a client's next size are neither counted nor
 	// freed: they wait for that size, and the next Prewarm of another size gives them back to these rules.
-	constexpr uint64_t kKeptFloorBytes[4] = {4ull << 20, 4ull << 20, 64ull << 20, 64ull << 20};
+	constexpr uint64_t kKeptFloorBytes[4] = {4ull << 20, 4ull << 20, 32ull << 20, 64ull << 20};
 	const auto kindOf = [](const Chunk& chunk) -> size_t {
 		return chunk.oversize ? (chunk.memory == OversizeMemory::Host ? 3 : 2) : chunk.pinned ? 1 : 0;
 	};
