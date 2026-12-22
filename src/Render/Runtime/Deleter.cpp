@@ -32,6 +32,17 @@ struct Deleter::State {
     std::atomic<bool> closing{false};
     // Drain calls waiting: their posts wake the thread, since no frame may come to.
     std::atomic<uint32_t> draining{0};
+    // The thread runs below normal, but for as long as a Drain waits for it: on a PC whose cores are all busy it would get next to no
+    // time, and the waiting thread with it.
+    std::mutex priorityMutex;
+    uint32_t thread = 0;
+
+    void Draining(int change) noexcept {
+        std::scoped_lock lock(priorityMutex);
+        const auto before = draining.fetch_add(static_cast<uint32_t>(change), std::memory_order_acq_rel);
+        const auto now = before + static_cast<uint32_t>(change);
+        if (thread && !before != !now) SetPriorityOfThread(thread, now ? ThreadPriority::Normal : ThreadPriority::BelowNormal);
+    }
     // When the free in progress started (steady clock ticks), or 0; and the start last reported as stuck.
     std::atomic<int64_t> busySince{0};
     std::atomic<int64_t> stuckLogged{0};
@@ -45,7 +56,11 @@ struct Deleter::State {
         t_onDeleter = true;
         // It only waits on driver frees; nothing on the frame's path waits for it.
         NameCurrentThread(L"ORG deleter");
-        SetCurrentThreadPriority(ThreadPriority::BelowNormal);
+        {
+            std::scoped_lock lock(priorityMutex);
+            thread = CurrentThreadNumber();
+            if (!draining.load(std::memory_order_relaxed)) SetCurrentThreadPriority(ThreadPriority::BelowNormal);
+        }
         for (;;) {
             const auto observed = wake.load(std::memory_order_acquire);
             // The list comes newest first: reversed, entries go in the order they were posted.
@@ -136,10 +151,10 @@ void Deleter::Post(std::shared_ptr<void> objects, const char* what) {
 void Deleter::Drain() {
     if (t_onDeleter) throw std::logic_error("Deleter::Drain on the deleter's own thread would wait for itself");
     // Counted before the wake: a post that missed the count is in the list the wake hands over.
-    m_state->draining.fetch_add(1, std::memory_order_acq_rel);
+    m_state->Draining(1);
     m_state->Notify();
     for (auto count = Pending(); count; count = Pending()) m_state->pending.wait(count, std::memory_order_acquire);
-    m_state->draining.fetch_sub(1, std::memory_order_acq_rel);
+    m_state->Draining(-1);
 }
 
 uint64_t Deleter::Pending() const noexcept { return m_state->pending.load(std::memory_order_acquire); }

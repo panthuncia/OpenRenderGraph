@@ -32,6 +32,7 @@ std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PrepareP
 	update.ownedHostData = hostData;
 	// What it prepares for resolves the resolvers too: a revision names its resources (its versions of them), never the live ones.
 	if (hostData) update.resolverCaptureContext = std::make_shared<const ResolverCaptureContext>(hostData);
+	const auto superseded = BackingVersion::SupersededSerial();
 	Update(update, device, options);
 	PassExecutionContext execute{};
 	execute.device = device;
@@ -46,6 +47,12 @@ std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PrepareP
 	m_resolverCaptureContext.reset();
 	m_asyncUpdateHostData.reset();
 	if (hostData && m_compilerState->lastSubmittedFrameData == hostData) m_compilerState->lastSubmittedFrameData.reset();
+	// The backings are bound before the passes' revisions are read. An owner that replaced one in between (an import's native
+	// resource, ExternalBufferResource::RefreshShared) and then told its passes' revision is not seen by the revision check.
+	if (!hostData && BackingVersion::SupersededSerial() != superseded && PersistentTicketSuperseded(*ticket)) {
+		if (!ticket->uncheckable) ticket->uncheckableBy = "a backing was replaced while it was prepared";
+		ticket->uncheckable = true;
+	}
 	return ticket;
 }
 

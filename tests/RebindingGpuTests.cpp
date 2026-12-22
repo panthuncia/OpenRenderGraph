@@ -205,7 +205,8 @@ int RunScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime
             // Inline: the first frame already reads the new backing, from a new schedule. Deferred: the first frames read
             // the old one, with the same executable, until a worker build installs the new one. Never anything else.
             bool switched = false;
-            for (int i = 0; i < 30; ++i) {
+            const org::test::Deadline deadline;
+            for (int i = 0; !deadline.Passed(); ++i) {
                 const auto frame = run.Frame();
                 const auto newValue = newIsValue ? frame.value : expectNew;
                 const auto oldValue = oldIsValue ? frame.value : expectOld;
@@ -239,7 +240,7 @@ int RunScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime
         }
         buffers.readSource->SetResource(buffers.x2);
         int current = 0;
-        for (int i = 0; i < 30 && current < 4; ++i) {
+        for (const org::test::Deadline deadline; current < 4 && !deadline.Passed();) {
             const auto frame = run.Frame();
             CHECK(frame.read == frame.value || frame.read == kFill);
             current = frame.read == frame.value ? current + 1 : 0;
@@ -351,7 +352,7 @@ int RunRelowerScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& 
         const bool rebuilt = frame();
         if (declaredOnly) CHECK(!rebuilt && first->taken == 0);
         else CHECK(rebuilt && done(*first));
-        for (int i = 0; i < 30 && first->taken == 0; ++i) frame();
+        for (const org::test::Deadline deadline; first->taken == 0 && !deadline.Passed();) frame();
         CHECK(done(*first));
         // Jobs that arrive while a build is pending, one per frame: each is copied once, after a declaration with it installs.
         std::vector<std::shared_ptr<Job>> jobs;
@@ -361,13 +362,17 @@ int RunRelowerScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& 
             frame();
             for (const auto& job : jobs) CHECK(job->taken <= 1);
         }
-        for (int i = 0; i < 40; ++i) {
+        for (const org::test::Deadline deadline; !deadline.Passed();) {
             if (std::all_of(jobs.begin(), jobs.end(), [](const auto& job) { return job->taken == 1; })) break;
             frame();
         }
         for (const auto& job : jobs) CHECK(done(*job));
         // Idle again: the declaration without the jobs installs, then nothing rebuilds.
-        for (int i = 0; i < 30; ++i) frame();
+        int quiet = 0;
+        for (const org::test::Deadline deadline; quiet < 30 && !deadline.Passed();) {
+            quiet = frame() ? 0 : quiet + 1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         for (int i = 0; i < 4; ++i) CHECK(!frame());
         CHECK(first->taken == 1);
         for (const auto& job : jobs) CHECK(job->taken == 1);
@@ -441,7 +446,7 @@ int RunRedeclareScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
             CHECK(!rebuilt && copied);
         }
         bool switched = false;
-        for (int i = 0; i < 30 && !switched; ++i) {
+        for (const org::test::Deadline deadline; !switched && !deadline.Passed();) {
             const auto [rebuilt, copied] = frame(*second);
             if (copied) switched = true;
             else CHECK(Read(*first) == value);
@@ -540,7 +545,8 @@ int RunRebindSlotScenario(rhi::Device device, const std::shared_ptr<org::Runtime
         const auto readBefore = Read(*readback);
         write->SetTarget(shared);
         bool merged = false;
-        for (int i = 0; i < 30; ++i) {
+        const org::test::Deadline mergeDeadline;
+        for (int i = 0; !mergeDeadline.Passed(); ++i) {
             const auto result = frame();
             const bool sees = Read(*readback) == result.value;
             if (i == 0 && policy == Policy::Inline) CHECK(result.rebuilt && sees);
@@ -555,7 +561,8 @@ int RunRebindSlotScenario(rhi::Device device, const std::shared_ptr<org::Runtime
         write->SetTarget(privateA);
         bool split = false;
         uint32_t frozen = 0;
-        for (int i = 0; i < 30; ++i) {
+        const org::test::Deadline splitDeadline;
+        for (int i = 0; !splitDeadline.Passed(); ++i) {
             const auto result = frame();
             const bool privateGets = Read(*privateA) == result.value;
             if (i == 0 && policy == Policy::Inline) CHECK(result.rebuilt && privateGets);
@@ -673,7 +680,7 @@ int RunRemapScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
         // A fifth: past the reserved four, the group grows, which builds. Every member gets the copy once it installs.
         addMember();
         pass->Changed();
-        for (int i = 0; i < 30 && !allCopied(); ++i) frame();
+        for (const org::test::Deadline deadline; !allCopied() && !deadline.Passed();) frame();
         frame();
         CHECK(allCopied());
         for (int i = 0; i < 4; ++i) CHECK(!frame() && allCopied());
@@ -1105,6 +1112,8 @@ int RunCaptureDuringReplacementScenario() {
             if (!snapshot->views || !snapshot->descriptorOwner) torn.fetch_add(1, std::memory_order_relaxed);
         }
     });
+    // The replacements begin once the other thread captures. They are a fixed number: each takes descriptors that nothing gives back here.
+    for (const org::test::Deadline deadline; !captured.load(std::memory_order_relaxed) && !deadline.Passed();) std::this_thread::yield();
     for (int i = 0; i < 400; ++i) {
         texture->Dematerialize();
         texture->Materialize();

@@ -325,8 +325,8 @@ struct Scene {
             std::fprintf(stderr, "recording refused\n");
             return nullptr;
         }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (state.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const org::test::Deadline deadline;
+        while (state.load(std::memory_order_acquire) == 0 && !deadline.Passed()) std::this_thread::yield();
         return state.load(std::memory_order_acquire) == 1 ? result : nullptr;
     }
 
@@ -673,18 +673,19 @@ int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
         scene.Seal();
         LetGo(*runtime);
     }
-    // Work under way on the host's thread may hold it for a moment too, and nobody names that.
-    BlockReport report;
-    bool named = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    do {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        report = scene.host.ReportBlocks();
+    // What else held it lets go on other threads.
+    auto report = scene.host.ReportBlocks();
+    const auto isNamed = [&] {
         const auto old = Find(report, "history.a");
-        gone = !old;
-        named = old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
+        return old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
             && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "'s next run (not run for");
-    } while (!named && !gone && std::chrono::steady_clock::now() < deadline);
+    };
+    for (const org::test::Deadline deadline; !isNamed() && Find(report, "history.a") && !deadline.Passed(); report = scene.host.ReportBlocks()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        LetGo(*runtime);
+    }
+    const bool named = isNamed();
+    gone = !Find(report, "history.a");
     if (!named && !gone) Print(report);
     CHECK(named);
     CHECK(report.ifAll.blocks >= report.now.blocks && report.oldestLeftSeconds > 0);
@@ -805,17 +806,20 @@ int RunReportWorkload(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     buffers[Cache].clear();
     const auto generation = Backed(buffers[Window][0]).GetBackingGeneration();
     // Off, it looks and reports the blocks, and moves nothing. SetSharedOn turns it on while it runs.
-    for (int i = 0; i < 200 && mover.Figures().looks < 4; ++i) {
+    const auto looked = [&] {
+        const auto figures = mover.Figures();
+        return figures.looks >= 4 && figures.freeBytes > figures.spillFreeBytes && figures.blockBytes > figures.freeBytes;
+    };
+    for (const org::test::Deadline deadline; !looked() && !deadline.Passed();) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         scene.Seal();
         LetGo(*runtime);
     }
-    const auto figures = mover.Figures();
-    CHECK(figures.looks >= 4 && figures.freeBytes > figures.spillFreeBytes && figures.blockBytes > figures.freeBytes);
+    CHECK(looked());
     CHECK(Backed(buffers[Window][0]).GetBackingGeneration() == generation);
     mover.SetSharedOn(true);
     uint64_t after = before;
-    for (int i = 0; i < 200 && after + released > before; ++i) {
+    for (const org::test::Deadline deadline; after + released > before && !deadline.Passed();) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         scene.Seal();
         LetGo(*runtime);
@@ -1000,7 +1004,7 @@ int RunEveryPool(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
             if (now[pool] >= before[pool]) return false;
         return true;
     };
-    for (int i = 0; i < 300 && !released(); ++i) {
+    for (const org::test::Deadline deadline; !released() && !deadline.Passed();) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         scene.Seal();
         ENSURE(device.WaitIdle() == rhi::Result::Ok);
@@ -1098,7 +1102,7 @@ int RunStaticTextures(rhi::Device device, const std::shared_ptr<org::Runtime>& r
     mover.SetSharedOn(true);
     auto now = blocks();
     const auto done = [&] { return now.blockBytes * 2 <= before.blockBytes; };
-    for (int i = 0; i < 300 && !done(); ++i) {
+    for (const org::test::Deadline deadline; !done() && !deadline.Passed();) {
         turn();
         now = blocks();
     }
@@ -1385,7 +1389,7 @@ int RunQueuedMoves(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     scene->Seal();
     CHECK(source->results.size() == 2 && source->results[0].skipped && !source->results[1].skipped && !left(Uploading));
     CHECK(exact());
-    for (int i = 0; i < 64 && !freed.expired(); ++i) {
+    for (const org::test::Deadline deadline; !freed.expired() && !deadline.Passed();) {
         source->results.clear();
         scene->Seal();
         CHECK(scene->Run().Exact());
@@ -1488,8 +1492,8 @@ std::shared_ptr<org::TrackedUploadTicket> Stream(org::runtime::IUploadService& u
     return uploads.QueueTrackedStreamingUploadSegments({&segment, 1}, kBytes, {buffer, org::WorkerOwnedDestination::Ownership::PooledBackingLease});
 }
 bool WaitFor(const std::shared_ptr<org::TrackedUploadTicket>& ticket) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (ticket && std::chrono::steady_clock::now() < deadline) {
+    const org::test::Deadline deadline;
+    while (ticket && !deadline.Passed()) {
         (void)ticket->Complete();
         const auto state = ticket->state.load(std::memory_order_acquire);
         if (state == org::TrackedUploadTicketState::Completed) return true;
@@ -1627,7 +1631,7 @@ int RunQueuedReader(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     CHECK(!thread.forced.load());
     thread.open.store(true, std::memory_order_release);
     scene.host.DrainSubmissions("test");
-    for (int i = 0; i < 200 && !old.expired(); ++i) {
+    for (const org::test::Deadline deadline; !old.expired() && !deadline.Passed();) {
         CHECK(device.WaitIdle() == rhi::Result::Ok);
         scene.Seal();
         LetGo(*runtime);
@@ -1748,10 +1752,9 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
         exact = exact && scene.Run().Exact();
         scene.Seal();
     }
-    // On a busy PC the other threads need more rounds than that. A thread that is stuck fails the check below instead.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while ((handedOut.load(std::memory_order_acquire) < kPinned || writes.load() < 50 || streamed.load() < 50)
-        && std::chrono::steady_clock::now() < deadline) {
+    // Until every thread has had its share.
+    for (const org::test::Deadline deadline; !deadline.Passed() && (handedOut.load(std::memory_order_acquire) < kPinned || writes.load() < 50
+        || streamed.load() < 50 || service.Journal().Head() - moved < 300);) {
         exact = exact && scene.Run().Exact();
         scene.Seal();
     }
@@ -1918,7 +1921,7 @@ int RunFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
     rhi::TimelinePoint point{};
     for (const auto& resource : {std::shared_ptr<org::Resource>(sealed), first->resource, std::shared_ptr<org::Resource>(relaxed)}) CHECK(!service.MoveInFlight(*resource, point));
     // The destinations go once the GPU is past the batch.
-    for (int i = 0; i < 200 && !relaxedTarget.expired(); ++i) {
+    for (const org::test::Deadline deadline; !relaxedTarget.expired() && !deadline.Passed();) {
         CHECK(scene.Run().ran);
         (void)commit();
         LetGo(*runtime);
@@ -2060,7 +2063,7 @@ int RunForeignFailedWait(rhi::Device device, const std::shared_ptr<org::Runtime>
     }
     CHECK(commit() == 1);
     CHECK(handle() == next && service.Journal().Head() == journal + 1);
-    for (int i = 0; i < 200 && !(lent.expired() && lentLater.expired()); ++i) {
+    for (const org::test::Deadline deadline; !(lent.expired() && lentLater.expired()) && !deadline.Passed();) {
         CHECK(scene.Run().ran);
         (void)commit();
         LetGo(*runtime);
@@ -2084,6 +2087,7 @@ public:
                 const_cast<MovingBacking*>(this)->MoveBackingVersion(from);
                 m_moved = true;
             });
+            // Time to go wrong: where a capture is right, the move waits for it, and this runs out.
             for (int i = 0; i < 200 && !m_moved; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return generation;
@@ -2450,9 +2454,7 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
         CHECK(fresh);
         recording.reset();
     }
-    // The host's own thread lets go, and on a busy PC no number of rounds is long enough for it.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!old.expired() && std::chrono::steady_clock::now() < deadline) {
+    for (const org::test::Deadline deadline; !old.expired() && !deadline.Passed();) {
         if (revisions) scene.RunTouch();
         else CHECK(scene.Run().ran);
         scene.Seal();

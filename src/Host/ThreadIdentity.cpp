@@ -17,17 +17,36 @@ void NameCurrentThread(const wchar_t* name) noexcept {
 #endif
 }
 
+#if defined(_WIN32)
+namespace {
+int NativePriority(ThreadPriority priority) noexcept {
+	switch (priority) {
+	case ThreadPriority::Lowest: return THREAD_PRIORITY_LOWEST;
+	case ThreadPriority::BelowNormal: return THREAD_PRIORITY_BELOW_NORMAL;
+	case ThreadPriority::AboveNormal: return THREAD_PRIORITY_ABOVE_NORMAL;
+	case ThreadPriority::Normal: break;
+	}
+	return THREAD_PRIORITY_NORMAL;
+}
+} // namespace
+#endif
+
 void SetCurrentThreadPriority(ThreadPriority priority) noexcept {
 #if defined(_WIN32)
-	int value = THREAD_PRIORITY_NORMAL;
-	switch (priority) {
-	case ThreadPriority::Lowest: value = THREAD_PRIORITY_LOWEST; break;
-	case ThreadPriority::BelowNormal: value = THREAD_PRIORITY_BELOW_NORMAL; break;
-	case ThreadPriority::Normal: value = THREAD_PRIORITY_NORMAL; break;
-	case ThreadPriority::AboveNormal: value = THREAD_PRIORITY_ABOVE_NORMAL; break;
-	}
-	SetThreadPriority(GetCurrentThread(), value);
+	SetThreadPriority(GetCurrentThread(), NativePriority(priority));
 #else
+	(void)priority;
+#endif
+}
+
+void SetPriorityOfThread(uint32_t number, ThreadPriority priority) noexcept {
+#if defined(_WIN32)
+	if (const HANDLE thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, number)) {
+		SetThreadPriority(thread, NativePriority(priority));
+		CloseHandle(thread);
+	}
+#else
+	(void)number;
 	(void)priority;
 #endif
 }

@@ -57,6 +57,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -81,6 +82,9 @@ std::atomic<uint32_t> g_unrevisedInput{0};
 std::atomic<uint32_t> g_writePrepares{0};
 // "sync-submit": the copy pass's next Record throws (a failing pass on the submission thread).
 std::atomic<uint32_t> g_failCopyRecord{0};
+// Runs once when the copy pass's revision is read on another thread than the one that set it (the host's preparation).
+std::atomic<const std::function<void()>*> g_atPreparedRevision{nullptr};
+std::atomic<std::thread::id> g_revisionOwner{};
 // "several sync-submit": while set, the copy pass compares the source it resolves through its bindings with the object's backing
 // at that moment, and counts the recordings where they differ (the object was placed anew after the run was prepared).
 std::atomic<org::Buffer*> g_copySourceProbe{nullptr};
@@ -417,6 +421,8 @@ public:
 		return {builder.CopySource(m_source), builder.CopyDestination(m_destination)};
 	}
 	void Revision(std::vector<uint64_t>& out) const {
+		if (std::this_thread::get_id() != g_revisionOwner.load(std::memory_order_acquire))
+			if (const auto* act = g_atPreparedRevision.exchange(nullptr, std::memory_order_acq_rel)) (*act)();
 		out.push_back(m_destinationRevision->load(std::memory_order_acquire));
 	}
 	static void Record(const CopyBindings& bindings, org::PassRecordContext& recording) {
@@ -1600,9 +1606,11 @@ static int Run(int argc, char** argv) {
 					// Every pair a reader can see in this test: an attached build, and no staged build or a newer one. A build seen
 					// staged stays staged until a read finds it attached (the test never drops one). A torn read breaks one of these:
 					// half of an attach reads as the old attached build with no staged one, or as the new build both staged and attached.
+					std::latch reading{4};
 					const auto reader = [&](uint32_t epoch) {
 						org::GraphHost::Builds last{};
 						uint64_t staged = 0;
+						reading.count_down();
 						while (!stop.load(std::memory_order_acquire)) {
 							const auto builds = host.BuildsOf(epoch);
 							const char* why = nullptr;
@@ -1631,6 +1639,7 @@ static int Run(int argc, char** argv) {
 					};
 					std::vector<std::thread> readers;
 					for (const uint32_t epoch : {0u, 0u, 1u, 1u}) readers.emplace_back(reader, epoch);
+					reading.wait();
 					const auto cycles = [&]() -> int {
 						const uint32_t both[] = {0, 1};
 						for (int cycle = 0; cycle < 8; ++cycle) {
@@ -4263,13 +4272,44 @@ static int Run(int argc, char** argv) {
 				}
 				const HostBuffer& expected = frame < 3 ? first : second;
 				if (!Matches(expected, 1000u * (frame + 1))) {
-					std::fprintf(stderr, "FAIL: frame %u wrote %u..., expected %u...\n", frame, expected.mapped[0], 1000u * (frame + 1));
+					std::fprintf(stderr, "FAIL: frame %u wrote %u..., expected %u... (the first host buffer has %u...)\n", frame, expected.mapped[0],
+						1000u * (frame + 1), first.mapped[0]);
 					return 1;
 				}
 				if (frame >= 3 && !Matches(first, 3000u)) {
 					std::fprintf(stderr, "FAIL: frame %u touched the retired host buffer\n", frame);
 					return 1;
 				}
+			}
+			if (async) {
+				// The host buffer is rotated while a ticket is being prepared, after it bound the old one and just before the pass's
+				// revision is read. The ticket must be found stale, though its revision is the new one.
+				std::atomic<bool> rotated{false}, imported{false};
+				const std::function<void()> rotate = [&] {
+					imported.store(static_cast<bool>(ImportHostBuffer(device.Get(), first, "test.host-output.first again", output)));
+					outputRevision->fetch_add(1, std::memory_order_release);
+					rotated.store(true, std::memory_order_release);
+				};
+				g_revisionOwner.store(std::this_thread::get_id(), std::memory_order_release);
+				g_atPreparedRevision.store(&rotate, std::memory_order_release);
+				for (const org::test::Deadline deadline; !rotated.load(std::memory_order_acquire) && !deadline.Passed();) {
+					// Each submission makes room for the next ticket's preparation.
+					value = 7000u;
+					host.SubmitEpoch(0, upload);
+					REQUIRE(waitIdle() == rhi::Result::Ok, "wait for the run before the rotation");
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				g_atPreparedRevision.store(nullptr, std::memory_order_release);
+				REQUIRE(rotated.load() && imported.load(), "the host buffer is rotated during a preparation");
+				value = 8000u;
+				host.SubmitEpoch(0, upload);
+				REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, 8000u), "a ticket prepared across a rotation writes the new host buffer");
+				// The checks below read the second one.
+				REQUIRE(ImportHostBuffer(device.Get(), second, "test.host-output.second again", output), "RefreshShared host buffer");
+				outputRevision->fetch_add(1, std::memory_order_release);
+				value = 6000u;
+				host.SubmitEpoch(0, upload);
+				REQUIRE(waitIdle() == rhi::Result::Ok && Matches(second, 6000u), "and the rotation back is followed too");
 			}
 			REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 			if (syncReuse) {
