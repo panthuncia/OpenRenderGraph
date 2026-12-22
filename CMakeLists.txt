@@ -135,6 +135,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RecordingContext.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/LatchBlock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/CommandLog.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/Contents.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/FrameCapture.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/Journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RunGate.cpp"

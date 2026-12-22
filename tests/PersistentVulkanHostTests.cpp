@@ -26,7 +26,9 @@
 #include "Render/Runtime/ScopedActiveGraphServices.h"
 #include "Render/Runtime/DescriptorServiceAccess.h"
 #include "TestTaskService.h"
+#include "../src/Render/RenderGraph/RenderGraphImpl.h"
 #include "OpenRenderGraph/DeviceMemory.h"
+#include "OpenRenderGraph/Capture.h"
 #include "OpenRenderGraph/GraphHost.h"
 #include "Render/LatchBlock.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
@@ -3857,6 +3859,89 @@ static int Run(int argc, char** argv) {
 							REQUIRE(words[0] == 0u && words[1] == 0u && words[2] == (round == 0 ? 0xF00Du : 0u) && words[3] == 0u,
 								"the copy's run reads exactly what was staged since the staging run was cleared");
 						}
+					}
+					// Copies of what the passes write (capture::BeginContents): one run takes them, and every run before, with and after them
+					// writes what it would without. The copy holds that run's values, and a pass the revision turns off takes none.
+					{
+						uint32_t backings = 0, aliased = 0;
+						const auto difference = [&](const auto& x, const auto& y) { return org::RenderGraph::Impl::PersistentRecordingDifference(*x, *y, backings, aliased); };
+						REQUIRE(difference(slotted->copies[0], slotted->copies[0]).empty() && backings > 0, "a recording is the same as itself");
+						const auto other = difference(slotted->copies[0], full->copies[0]);
+						REQUIRE(!other.empty(), "a recording on another version of a buffer is another one");
+						std::printf("contents: a recording that would not stand in for another: %s\n", other.c_str());
+					}
+					const auto open = [](org::capture::State state) { return state == org::capture::State::Taking || state == org::capture::State::Building; };
+					for (const bool off : {false, true}) {
+						auto revisionRecording = off ? record(kCount, current, true) : slotted;
+						std::vector<uint32_t> written;
+						std::string refused;
+						org::capture::ContentsRequest request;
+						request.worker = [](std::function<void()> work) { work(); return true; };
+						request.epochs = {0};
+						REQUIRE(org::capture::BeginContents(host, request, refused), "the host takes a contents request");
+						REQUIRE(!org::capture::BeginContents(host, request, refused) && !refused.empty(), "one contents request at a time");
+						auto state = org::capture::State::Taking;
+						const uint32_t held = first.mapped[0];
+						const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+						for (uint32_t frame = 0; open(state) && std::chrono::steady_clock::now() < deadline; ++frame) {
+							value = 100000u + 10u * frame;
+							written.push_back(value);
+							host.SetEpochCopy(0, frame % copies);
+							host.SubmitEpoch(0, upload, {}, revisionRecording);
+							REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, off ? held : value), "a run writes the same with a contents request open");
+							state = org::capture::PollContents(host);
+						}
+						REQUIRE(state == org::capture::State::Ready, "a run took the copies");
+						const auto taken = org::capture::TakeContents(host);
+						REQUIRE(taken && taken->failed.empty() && taken->files.size() == 2, "the copies' files");
+						const auto& list = taken->files[0].bytes;
+						const auto& bytes = taken->files[1].bytes;
+						REQUIRE((list.find("\"ran\":false") != std::string::npos) == off && taken->skipped == (off ? 1u : 0u), "a pass that is off is listed as skipped");
+						REQUIRE(list.find("\"otherWords\":0") != std::string::npos, "the run with copies has the commands of the run without");
+						std::vector<uint32_t> words(bytes.size() / 4);
+						std::memcpy(words.data(), bytes.data(), words.size() * 4);
+						std::printf("contents: %u copies of %u passes after %zu runs, %llu bytes on the host\n", taken->copies, taken->passes, written.size(),
+							static_cast<unsigned long long>(taken->hostBytes));
+						if (!off) {
+							REQUIRE(words.size() >= kCount && std::ranges::find(written, words[0]) != written.end(), "the copy holds one run's value");
+							bool whole = true;
+							for (uint32_t i = 0; i < kCount; ++i) whole &= words[i] == words[0] + i;
+							REQUIRE(whole, "the copy holds everything the pass wrote in that run");
+						}
+						value = 77000u;
+						host.SetEpochCopy(0, 0);
+						host.SubmitEpoch(0, upload, {}, slotted);
+						REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, value), "the runs after the copies write every element");
+					}
+					// An epoch the host does not have: the request ends with the reason, and takes no copy.
+					{
+						org::capture::ContentsRequest request;
+						std::string refused;
+						request.worker = [](std::function<void()> work) { work(); return true; };
+						request.epochs = {7};
+						auto state = org::capture::State::Failed;
+						if (org::capture::BeginContents(host, request, refused)) {
+							const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+							do {
+								host.SetEpochCopy(0, 0);
+								host.SubmitEpoch(0, upload, {}, slotted);
+								REQUIRE(waitIdle() == rhi::Result::Ok, "wait for the run");
+								state = org::capture::PollContents(host);
+							} while (open(state) && std::chrono::steady_clock::now() < deadline);
+						}
+						const auto taken = state == org::capture::State::Ready ? org::capture::TakeContents(host) : nullptr;
+						REQUIRE(state == org::capture::State::Failed || (taken && taken->copies == 0 && taken->failed.size() == 1), "an unknown epoch takes no copies");
+						std::printf("contents: unknown epoch: %s\n", taken ? taken->failed[0].c_str() : (refused + org::capture::ContentsFailure()).c_str());
+						// A request that is dropped lets go of the host.
+						request.epochs = {0};
+						REQUIRE(org::capture::BeginContents(host, request, refused), "the next request is taken");
+						org::capture::CancelContents(host);
+						value = 77500u;
+						host.SetEpochCopy(0, 1);
+						host.SubmitEpoch(0, upload, {}, slotted);
+						REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, value), "a run after a dropped request writes every element");
+						REQUIRE(org::capture::BeginContents(host, request, refused), "a dropped request leaves room for the next");
+						org::capture::CancelContents(host);
 					}
 					// A staged graph (StageEpochGraph): recorded for before it runs, while the attached graph's recordings still submit, then
 					// swapped in with its recordings at one point.

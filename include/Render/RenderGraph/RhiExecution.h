@@ -10,6 +10,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/BufferBarrierHelpers.h"
 #include "Render/CommandListPool.h"
+#include "Render/Capture/Contents.h"
 #include "Render/Capture/Journal.h"
 #include "Render/PassNotes.h"
 #include "Render/Runtime/IStatisticsService.h"
@@ -673,6 +674,8 @@ public:
         if (m_replayable || m_consumed.exchange(true)) return;
         AbandonEffects();
     }
+    // Its lists recorded ahead, null for a batch recorded at execution.
+    const std::vector<OwnedRecordingList>* RecordedLists() const noexcept { return m_recordings; }
 private:
     // While a capture runs: tells it the packet's lists of this submission, with their logs and passes. recorded: an inline batch's list.
     void NoteLists(rhi::CommandList recorded, uint32_t batch) const;
@@ -920,6 +923,8 @@ struct OwnedRecordingList {
     std::shared_ptr<RecordingRetention> retention = std::make_shared<RecordingRetention>();
     // What the list was given, set when it is recorded (capture::ListRecording). Null when it was not logged.
     mutable capture::LogRef log;
+    // Copies of what its passes write (capture::ContentsRun). Null for every list but those of the one recording that takes them.
+    std::shared_ptr<const capture::ContentsList> contents;
     // The last fold of barriersBeforePass and barriersAfterPass for skipped passes (FoldedBarriersOf).
     std::shared_ptr<FoldedPassBarriersCache> foldedBarriers = std::make_shared<FoldedPassBarriersCache>();
     // What the list's passes declare, for memory write validation (rhi_memcheck.h). Null when it is off.
@@ -1461,6 +1466,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
             if (memcheck) memcheck->passBegin(context.Commands(), static_cast<uint32_t>(passIndex), true);
 #endif
             if (log.Log()) log.Log()->SkipPass(static_cast<uint32_t>(passIndex));
+            if (recording.contents) recording.contents->Skip(static_cast<uint32_t>(passIndex));
             recordPassBarriers(*beforeBatches, passIndex, "before", passLabel);
             if (!a_again) pass.RecordNothing();
             recordPassBarriers(*afterBatches, passIndex, "after", passLabel);
@@ -1550,6 +1556,8 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
                 statistics->service->EndQuery(static_cast<unsigned>(statisticsIndex), statistics->frameIndex,
                     queue, context.Commands(), statistics->queries);
         }
+        // Before the after-barriers: every resource is in the state the pass leaves it in, and an aliased one still owns its memory.
+        if (recording.contents) recording.contents->Record(context.Commands(), static_cast<uint32_t>(passIndex));
         if (!afterBatches->empty()) {
             BT_ZONE_SCOPE("ORG.Execution.RecordOwned.AfterBarriers");
             const auto& after = (*afterBatches)[passIndex];

@@ -320,6 +320,9 @@ struct PersistentRecording {
 	mutable std::atomic<uint64_t> backingsCheckedAt{UINT64_MAX};
 	// The strict serial when every version it bound was last found fit to submit (RenderGraph::Impl::PersistentTicketEligible).
 	mutable std::atomic<uint64_t> eligibleAt{0};
+	// Its lists copy what their passes write. It is submitted in the place of the recording it was made for, by one run
+	// (RenderGraph::Impl::BindPersistentTicketRecording). Set by the host's thread before any ticket admits it.
+	mutable std::shared_ptr<const capture::ContentsRun> contents;
 };
 
 // An epoch's main execution, prepared and recorded ahead of its submission (RenderGraph::Impl::PreparePersistentTicket).

@@ -11,7 +11,7 @@
 namespace org {
 
 std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
-	std::shared_ptr<const IHostExecutionData> hostData, bool admissionOnly) {
+	std::shared_ptr<const IHostExecutionData> hostData, bool admissionOnly, capture::ContentsRun* contents) {
 	BT_ZONE_SCOPE("ORG.Persistent.PrepareTicket");
 	const uint32_t slot = run.lease;
 	auto ticket = std::make_shared<PersistentTicket>();
@@ -21,7 +21,7 @@ std::shared_ptr<RenderGraph::Impl::PersistentTicket> RenderGraph::Impl::PrepareP
 	ticket->hostFrame = hostFrame;
 	ticket->external = IsExternalPersistentEpoch(epoch);
 	const PersistentExecutionOptions options{.ticket = ticket.get(), .admissionOnly = admissionOnly,
-		.hostData = static_cast<bool>(hostData), .run = run};
+		.hostData = static_cast<bool>(hostData), .run = run, .contents = contents};
 	SetPersistentEpoch(epoch);
 	UpdateExecutionContext update{};
 	update.frameIndex = slot;
@@ -168,6 +168,28 @@ bool RenderGraph::Impl::PersistentRecordingReplayable(const PersistentRecording&
 	return recording.replayable;
 }
 
+std::string RenderGraph::Impl::PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, uint32_t& backings, uint32_t& aliased) {
+	const auto same = [](const auto& x, const auto& y) { return x.index == y.index && x.generation == y.generation; };
+	if (a.publication != b.publication) return "another build or other bindings";
+	if (a.bindings != b.bindings) return "other frozen bindings";
+	if (!same(a.resourceHeap, b.resourceHeap) || !same(a.samplerHeap, b.samplerHeap)) return "other descriptor heaps";
+	if (a.revisions != b.revisions) return "a pass of another revision";
+	if (a.packets.size() != b.packets.size()) return "another number of batches";
+	const auto left = persistent::RebindingsOf(a.rebindings), right = persistent::RebindingsOf(b.rebindings);
+	if (!std::ranges::equal(left, right, [&](const auto& x, const auto& y) { return x.slot.index == y.slot.index && same(x.backing.resource, y.backing.resource); }))
+		return "other versions of its resources";
+	const auto &x = *a.snapshot->initialStates, &y = *b.snapshot->initialStates;
+	if (x.size() != y.size()) return "another number of resources";
+	backings = static_cast<uint32_t>(x.size());
+	aliased = 0;
+	for (size_t i = 0; i < x.size(); ++i) {
+		if (!same(x[i].resource, y[i].resource) || x[i].aliasPoolID != y[i].aliasPoolID || x[i].aliasOffset != y[i].aliasOffset || x[i].aliasSize != y[i].aliasSize)
+			return "'" + x[i].graphResourceKey + "' in another place";
+		aliased += x[i].aliasSize != 0;
+	}
+	return {};
+}
+
 namespace {
 // A candidate's segment for its ticket. A candidate holds only what AddPersistentTicketCandidate sets, so only that is copied (the
 // rest of a segment, its admission's plan above all, is empty until the ticket is admitted).
@@ -192,6 +214,13 @@ bool RenderGraph::Impl::BindPersistentTicketRecording(PersistentTicket& ticket, 
 	if (!recording) return fail("no recording");
 	if (ticket.revision) {
 		if (!ticket.segments.empty()) return fail("the ticket already has a recording");
+		// A capture's: the same recording with copies of what its passes write, for the first run that finds it.
+		for (const auto* candidate = ticket.candidates.load(std::memory_order_acquire); candidate; candidate = candidate->next) {
+			const auto& copies = candidate->segment.recording;
+			if (!copies->contents || !copies->contents->For(recording) || !PersistentRecordingBackingsCurrent(*copies) || !copies->contents->Claim()) continue;
+			recording = copies;
+			break;
+		}
 		for (const auto* candidate = ticket.candidates.load(std::memory_order_acquire); candidate; candidate = candidate->next) {
 			if (candidate->segment.recording != recording) continue;
 			recording->lastUse.store(ticket.hostFrame, std::memory_order_relaxed);

@@ -481,6 +481,9 @@ void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 			}
 			job.recording.gpuPassRanges = ranges;
 		}
+		if (auto* contents = run.execution.options.contents)
+			job.recording.contents = contents->Plan(*run.sealed, persistent::RebindingsOf(segment.rebindings), batch, rhiKind,
+				DeviceManager::GetInstance().GetDevice(), *m_descriptorService);
 	}
 	// Schedule introspection: an execution submitted here (a ticket's is recorded when the owner completes it) waits for its
 	// admission's incoming waits, the frame's values among them, and has the boundary barriers its jobs record.
