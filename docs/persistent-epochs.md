@@ -924,7 +924,8 @@ recorded inline: at its place in the graph's order, in a primary list of the gra
     batch (`ResolveAhead`: skip answers, untouched resources, the kept list it takes or the list it records into). A batch
     whose passes all set `kRecordOnWorker` (`PreparedPass::RecordsOnWorker`) is then recorded by a `LateRecordingJob` on the
     host's late recorder (runner tasks on the runtime's task service). The others are recorded on the committing thread, a
-    fallback that `SetLateRecordingStrict` makes fatal, as it does a batch that reaches `Gather` unrecorded.
+    fallback that `SetLateRecordingStrict` makes fatal, as it does a ticket's batch that reaches `Gather` unrecorded. A synchronous
+    execution's batches are always recorded there, on the thread that submits, and are no fallback.
     A pass whose recording needs inputs the commit started but may not have finished, such as culls on a pool, says when
     they are in (a typed pass's `WhenRecordable`). Each such pass adds a gate to its job, and the recorder queues the job
     only once every gate is open, so a runner never waits inside a recording, and never holds a pool lane that the work it

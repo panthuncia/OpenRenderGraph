@@ -30,6 +30,7 @@
 #include "OpenRenderGraph/DeviceMemory.h"
 #include "OpenRenderGraph/Capture.h"
 #include "OpenRenderGraph/GraphHost.h"
+#include "Render/RenderGraph/LateRecording.h"
 #include "Render/LatchBlock.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
@@ -3591,7 +3592,14 @@ static int Run(int argc, char** argv) {
 		org::GraphHost host(WithSyncSubmit({.runtime = runtime,
 			.queueBoundary = {.entry = true, .exit = true}, .epochOrder = {0}, .reuseRecordings = reuse || revision}));
 		const auto waitIdle = [&] { return WaitHostIdle(host, device.Get()); };
-		if (inlineLate) host.SetInlineAtExecution(true);
+		if (inlineLate) {
+			host.SetInlineAtExecution(true);
+			// Neither a synchronous epoch's late batch, recorded at its submission, nor a ticket's, recorded after its commit, is a fallback.
+			org::SetLateRecordingStrict([](std::string_view what) {
+				std::fprintf(stderr, "late recording fallback: %.*s\n", static_cast<int>(what.size()), what.data());
+				std::_Exit(1);
+			});
+		}
 		if (syncReuse) host.SetKeptEpochs({0});
 		{
 			auto program = CreateProgram(device.Get());

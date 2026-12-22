@@ -1192,6 +1192,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 			batches[i].extraTimelines = extra[i];
 			batches[i].skips = skips[i];
 			batches[i].untouched = untouched.Empty() ? nullptr : &untouched;
+			batches[i].ticket = true;
 			if (handoff[i]) batches[i].leading = {&handoff[i], 1};
 			for (const auto& leading : planned.leading) {
 				if (leading.batch != i || !leading.copies) continue;
@@ -1491,6 +1492,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 			batches[i].extraTimelines = extra[i];
 			batches[i].skips = skips[i];
 			batches[i].untouched = untouched.Empty() ? nullptr : &untouched;
+			batches[i].ticket = true;
 			if (handoff[i]) batches[i].leading = {&handoff[i], 1};
 			// An inline late batch is recorded here, and a pass recorded at execution may submit work of its own on the queue (an
 			// external client's). Such a submission sends the held group first (FlushRecordingSubmitCarry), so nothing comes ahead

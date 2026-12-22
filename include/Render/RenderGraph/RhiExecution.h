@@ -588,7 +588,8 @@ public:
         // An inline late batch's list was recorded after its run's commit (RecordAhead), usually by a late recording job, which this
         // waits for. Its barriers are the admission's, as any batch's, and it is submitted where a batch recorded ahead would be. A
         // ticket that reaches here without one was never resolved after its commit: a logic error, fatal under strict late recording
-        // (SetLateRecordingStrict). Otherwise it is recorded now; ORG.Execution.InlineRecordedAtSubmission counts those.
+        // (SetLateRecordingStrict). Otherwise it is recorded now. So is a synchronous execution's, always: it has no step between its
+        // commit and its submission. ORG.Execution.InlineRecordedAtSubmission counts both.
         rhi::CommandList recorded{};
         if (m_inline) {
             AwaitAhead();
@@ -598,7 +599,7 @@ public:
                 m_aheadState.store(AheadState::None, std::memory_order_relaxed);
             } else {
                 basic_telemetry::AddCounter("ORG.Execution.InlineRecordedAtSubmission");
-                NoteLateRecordingFallback(InlineFallbackText("an inline late batch reached its submission unrecorded and was recorded there"));
+                if (batch.ticket) NoteLateRecordingFallback(InlineFallbackText("an inline late batch reached its submission unrecorded and was recorded there"));
                 diagnostics::RecordFrameStats::ThreadScope kind(diagnostics::RecordThread::AtSubmission);
                 recorded = RecordInline(batch.skips, batch.untouched);
             }

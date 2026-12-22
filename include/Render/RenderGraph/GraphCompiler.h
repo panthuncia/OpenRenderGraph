@@ -411,6 +411,9 @@ struct ExecutionBatchTimeline {
     // and the resources no running pass of the execution touches, whose barriers it leaves out. Only for the call that submits it.
     std::span<const uint8_t> skips;
     const UntouchedResources* untouched = nullptr;
+    // The batch is a ticket's, whose late batches are recorded after its commit (ResolvePersistentTicketLate). A synchronous
+    // execution's are recorded by its submission. Only for the call that submits it.
+    bool ticket = false;
     // The batch's index in its graph, for a capture's notes (capture::ListNote).
     uint32_t index = UINT32_MAX;
 };

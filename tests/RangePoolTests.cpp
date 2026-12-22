@@ -272,24 +272,30 @@ int RunSizes(rhi::Device device) {
             CHECK(found && found->contents == items[i]->Contents() && found->bytes == sizes[i]);
         }
     }
-    // The page is memory of its own: the allocator's blocks know nothing of it.
+    // The page has a block of its own (MemoryGroup::PinnedBuffers), so dropping the page frees the block.
     struct Pages {
-        size_t seen = 0, found = 0;
+        size_t seen = 0, found = 0, besidePage = 0;
         rhi::ResourceHandle page, own;
     } pages;
     pages.page = items[0]->Current()->Resource()->GetAPIResource().GetHandle();
     pages.own = items[6]->Current()->Resource()->GetAPIResource().GetHandle();  // one that is in a block, to see that the search works
     org::DeviceManager::GetInstance().GetAllocator()->VisitBlocks(rhi::MemorySegmentGroup::Local,
         [](void* to, const rhi::ma::BlockVisit&, const rhi::ma::BlockAllocationVisit* allocations, uint32_t count) {
+            auto& pages = *static_cast<Pages*>(to);
+            size_t used = 0, foundHere = 0;
             for (uint32_t i = 0; i < count; ++i) {
-                auto& pages = *static_cast<Pages*>(to);
                 if (!allocations[i].allocation) continue;
                 const auto handle = allocations[i].allocation->GetResource().GetHandle();
                 pages.seen += handle.index == pages.own.index && handle.generation == pages.own.generation;
-                pages.found += handle.index == pages.page.index && handle.generation == pages.page.generation;
+                ++used;
+                foundHere += handle.index == pages.page.index && handle.generation == pages.page.generation;
             }
+            pages.found += foundHere;
+            if (foundHere) pages.besidePage += used - foundHere;
         }, &pages);
-    CHECK(pages.seen == 1 && !pages.found);
+    if (pages.seen != 1 || pages.found != 1 || pages.besidePage)
+        std::fprintf(stderr, "sizes: the blocks hold %zu of the own allocation and %zu of the page, with %zu others beside it\n", pages.seen, pages.found, pages.besidePage);
+    CHECK(pages.seen == 1 && pages.found == 1 && !pages.besidePage);
 
     const auto refused = [&](uint64_t bytes) {
         const auto before = world.pool->PageBytes();
