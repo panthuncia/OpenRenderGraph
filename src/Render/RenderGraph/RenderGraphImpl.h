@@ -53,6 +53,7 @@
 
 namespace org::compiler { struct ExecutionTimelinePoint; struct PreparedTimelineBinding; class PreparedRhiExecutionBatch; }
 namespace org { class LateRecordingJob; }
+namespace org::capture { class ContentsRun; }
 
 namespace org {
 
@@ -204,7 +205,10 @@ struct RenderGraph::Impl {
 	// carries the admission alone, and its recording is bound before submission (BindPersistentTicketRecording) - an epoch
 	// recorded ahead, for a revision (GraphHost::RequestEpochRecording).
 	std::shared_ptr<PersistentTicket> PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
-		std::shared_ptr<const IHostExecutionData> hostData = {}, bool admissionOnly = false);
+		std::shared_ptr<const IHostExecutionData> hostData = {}, bool admissionOnly = false, capture::ContentsRun* contents = nullptr);
+	// How two recordings of one epoch differ in what they run on: the build, the versions, the batches and where each resource's memory
+	// is. Empty when they do not; then the resources compared, and those of them in shared memory.
+	static std::string PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, uint32_t& backings, uint32_t& aliased);
 	// The ticket's recording (one segment), or null; the ticket keeps it.
 	static std::shared_ptr<const PersistentRecording> PersistentTicketRecording(const PersistentTicket& ticket) noexcept;
 	// Whether it may be submitted again and again (every pass replayable, recorded for resubmission).
@@ -497,6 +501,8 @@ struct RenderGraph::Impl {
 		// current, and keeps its own recording for the copy otherwise. The run must be the copy's own (its latch regions stay at
 		// its index), and the copy's last run must be complete. UINT32_MAX: no kept copy.
 		uint32_t keptCopy = UINT32_MAX;
+		// The recording's lists also copy what their passes write. The caller's, for the call.
+		capture::ContentsRun* contents = nullptr;
 		// A staged recording (RecordStagedCopy): no uploads are prepared, and every pass's frame data is kept to confirm it.
 		bool staged = false;
 	};

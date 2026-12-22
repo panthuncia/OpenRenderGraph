@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Render/Capture/Contents.h"
+
 // GraphHost's state and what works on it. Private to GraphHost.cpp.
 
 #include "OpenRenderGraph/GraphHost.h"
@@ -435,6 +437,11 @@ struct GraphHost::Impl {
 	// recently submitted copy whose last run is sealed (waited for here). Null when none of these exists.
 	RunLease* TakeLiveCopy(Async& state, uint32_t epochIndex);
 	bool AdvanceRecordingRequests(Async& state);
+	// Host thread: records the copies a capture asked for (capture::ContentsSession). For each epoch still without them, the recording its
+	// next run submits is recorded once more, with copies.
+	void AdvanceContents(Async& state);
+	// The same for one recording, for the epoch's prepared ticket.
+	void RecordContents(Async& state, uint32_t epochIndex, capture::ContentsSession::Epoch& entry, const std::shared_ptr<const EpochRecording>& of);
 	// Host thread: admits the recording's copy for the ticket's run as one of the revision ticket's candidates.
 	void AddRevisionCandidate(Async& state, uint32_t epochIndex, RenderGraph::Impl::PersistentTicket& ticket, const EpochRecording& recording);
 	void SubmitTicket(Async& state, uint32_t epochIndex, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,

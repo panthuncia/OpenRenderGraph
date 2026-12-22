@@ -38,6 +38,7 @@ class ResourceCleanupQueue;
 
 namespace org {
 
+namespace capture { struct ContentsSession; }
 class ExternalEpochExecution;
 class FrameAliasArena;
 class IVersionedResource;
@@ -659,6 +660,9 @@ public:
 	// graph. Any other generation that is not the attached one completes with EpochRecordingDropped.
 	bool RequestEpochRecording(uint32_t epoch, std::shared_ptr<const IHostExecutionData> hostData, EpochRecordingCallback done,
 		uint32_t copy = RunRef::kNoCopy, uint64_t generation = 0);
+	// Asks for copies of what epochs' passes write (OpenRenderGraph/Capture.h, BeginContents calls it). Any thread. False without async
+	// epochs.
+	bool PostContents(std::shared_ptr<capture::ContentsSession> session);
 	// Render thread, for an async epoch it did not submit this frame: its ready ticket, prepared and not submitted, goes back to the
 	// host's thread (abandoned, its run lease freed, a new one prepared). False when no ticket was ready (or the mailbox is full: it
 	// stays).
