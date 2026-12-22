@@ -1496,9 +1496,10 @@ int main() {
         };
         AliasAccessAdmissionLedger ledger;
         uint64_t value = 0;
-        const auto commit = [&](const PreparedBackingState& backing) {
+        const auto commit = [&](const PreparedBackingState& backing, bool touched = true) {
             GraphExecutionTimeline receipt; receipt.batches.resize(1); receipt.batches[0].signal = {7,++value};
-            ledger.Commit(graph, std::span(&backing,1), receipt);
+            const std::vector<uint32_t> unmoved = touched ? std::vector<uint32_t>{} : std::vector<uint32_t>{0};
+            ledger.Commit(graph, std::span(&backing,1), receipt, UINT32_MAX, unmoved);
         };
         const auto resolve = [&](const PreparedBackingState& backing) {
             const std::array<ExecutionTimelinePoint,1> queue{{{8,0}}};
@@ -1510,6 +1511,9 @@ int main() {
         commit(kept); commit(apart);
         CHECK(resolve(kept) == (std::pair{false, size_t{0}}));
         commit(over);
+        CHECK(resolve(kept) == (std::pair{true, size_t{1}}));
+        // An execution whose passes all skip leaves the bytes to the occupant that used them.
+        commit(kept, false);
         CHECK(resolve(kept) == (std::pair{true, size_t{1}}));
         ledger.Retire(over.resource);
         CHECK(resolve(kept) == (std::pair{true, size_t{0}}));

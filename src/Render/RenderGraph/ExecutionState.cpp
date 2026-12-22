@@ -1764,7 +1764,7 @@ std::vector<rhi::ResourceHandle> AliasAccessAdmissionLedger::Resolve(const Sched
 
 void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
     std::span<const PreparedBackingState> resources,
-    const GraphExecutionTimeline& execution, uint32_t batchCount) {
+    const GraphExecutionTimeline& execution, uint32_t batchCount, std::span<const uint32_t> unmoved) {
     BT_ZONE_SCOPE("ORG.Execution.CommitAliasHazards");
     if (execution.batches.size() != graph.batches.size())
         throw std::invalid_argument("Invalid submitted alias dimensions");
@@ -1778,6 +1778,8 @@ void AliasAccessAdmissionLedger::Commit(const Schedule& graph,
         for (const auto resourceIndex : graph.aliasFinalResourcesByBatch[batchIndex]) {
             const auto& resource = ordered[resourceIndex];
             if (!resource.aliasHeapIdentity || !resource.aliasSize) continue;
+            // No running pass touched it and its barriers were left out: another occupant may still hold the bytes.
+            if (std::binary_search(unmoved.begin(), unmoved.end(), resourceIndex)) continue;
             if (resource.aliasHeap) m_heapOwners[resource.aliasHeapIdentity] = resource.aliasHeap;
             auto& heap = m_heaps[resource.aliasHeapIdentity];
             const auto key = Key(resource.resource);
