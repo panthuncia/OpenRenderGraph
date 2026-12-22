@@ -131,7 +131,7 @@ struct ContentsRequest {
 	// The passes whose textures the policy is asked for before they run. The kept inputs are asked for everywhere.
 	std::function<bool(std::string_view)> inputs;
 	// Whether a pass is not expected to run in the frame. The room for copies is given out before the frame, so what such a pass writes
-	// comes after everything else, and an earlier frame's texture is taken at the first read of a pass that is expected.
+	// comes after everything else but the full copies with 1, and an earlier frame's texture is taken at the first read of a pass that is expected.
 	std::function<bool(std::string_view)> idle;
 	// The most host memory for the frame's copies. What it is spent on, in this order: indirect arguments and counts, full copies with 1,
 	// reduced pictures, buffers' first parts, the other full copies, and the rest of the buffers. What does not fit is left out and said so.

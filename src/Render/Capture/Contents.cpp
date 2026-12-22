@@ -195,7 +195,7 @@ constexpr uint64_t kScratchBytes = (uint64_t{(ContentsRequest::kGridWidth + 7) /
 	+ uint64_t{ContentsRequest::kGridWidth} * ContentsRequest::kGridHeight * ContentsList::Copy::kCellWords) * 4;
 
 // The order the bytes are spent in. A full copy with n > 1 comes at kFull + n, and a pass's picture i at kPicture + i.
-// Everything of a pass that is not expected to run comes at kIdle or later.
+// What a pass that is not expected to run writes comes at kIdle or later, except what was asked for first.
 constexpr uint32_t kArguments = 0, kFirst = 1, kReduced = 2, kBuffer = 3, kFull = 4, kPicture = kFull + 256, kIdle = 1u << 24;
 
 uint32_t FullOrder(uint8_t full) { return full == 1 ? kFirst : kFull + full; }
@@ -310,13 +310,15 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 			stateOf(copy);
 			copy.fixedLayout = backing.shape.commonLayoutOnly;
 			auto description = binding->description;
-			// An imported volume's description says a 2D texture; the device knows what it made.
-			if (noted && static_cast<rhi::ResourceType>(known.type) == rhi::ResourceType::Texture3D) {
-				description.type = rhi::ResourceType::Texture3D;
+			// A texture's description may be of a 2D texture for an imported volume, and is empty for a depth texture. The device knows what it made.
+			const auto madeAs = noted ? static_cast<rhi::ResourceType>(known.type) : rhi::ResourceType::Unknown;
+			if (madeAs == rhi::ResourceType::Texture2D || madeAs == rhi::ResourceType::Texture3D) {
+				description.type = madeAs;
 				description.texture.format = static_cast<rhi::Format>(known.format);
 				description.texture.width = known.width;
 				description.texture.height = known.height;
 				description.texture.depthOrLayers = known.depthOrLayers;
+				description.texture.sampleCount = known.samples;
 			}
 			WriteInfo info{.epoch = epoch, .pass = out.name, .name = copy.name, .key = backing.graphResourceKey, .input = input, .kept = kept,
 				.last = lastWriter.at(resource) == passIndex, .aliased = backing.aliasSize && !backing.aliasContinues};
@@ -339,10 +341,10 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 				if (!choice.taken) return leave("not asked for");
 				copy.bytes = (std::min)(copy.sourceBytes, request.bufferBytes) & ~uint64_t{3};
 				if (!copy.bytes) return leave("empty");
-				copy.order = arguments.at(resource) ? kArguments : kBuffer;
+				copy.order = choice.full == 1 ? kFirst : arguments.at(resource) ? kArguments : kBuffer;
 				if (choice.full) {
 					copy.restBytes = (copy.sourceBytes & ~uint64_t{3}) - copy.bytes;
-					copy.restOrder = arguments.at(resource) ? kArguments : FullOrder(choice.full);
+					copy.restOrder = choice.full != 1 && arguments.at(resource) ? kArguments : FullOrder(choice.full);
 				}
 				out.copies.push_back(std::move(copy));
 				return;
@@ -439,8 +441,8 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 		if (request.idle && request.idle(out.name))
 			for (auto* copies : {&out.inputs, &out.copies})
 				for (auto& copy : *copies) {
-					copy.order += kIdle;
-					copy.restOrder += kIdle;
+					if (copy.order != kFirst) copy.order += kIdle;
+					if (copy.restOrder != kFirst) copy.restOrder += kIdle;
 				}
 	}
 	return passes;
