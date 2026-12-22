@@ -3980,6 +3980,7 @@ void GraphHost::Impl::SubmitUnexecutedSegments(ExternalEpochExecution::Progress&
 		if (!claimed && expected > index) continue;
 		auto waits = segments[index].waits;
 		auto signals = segments[index].signals;
+		const capture::Naming naming("an unexecuted epoch's signals");
 		const auto result = m_async->graphicsQueue.Submit({}, {{waits.data(), static_cast<uint32_t>(waits.size())},
 			{signals.data(), static_cast<uint32_t>(signals.size())}});
 		if (result != rhi::Result::Ok)
@@ -5492,6 +5493,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 			m_submittingTicket = ticket.get();
 			beforeSubmit(graph);
 		}
+		capture::NoteValues(async.epochs[index], run);
 	}
 	lap(m_lastTimings.beforePrepareUs);
 	// A revision-driven epoch: the revision's copy for this run, recorded ahead. Never prepared again: a recording that does not

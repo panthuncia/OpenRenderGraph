@@ -27,6 +27,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "Managers/Singletons/StatisticsManager.h"
 #include "Managers/Singletons/UploadManager.h"
+#include "Render/Capture/Journal.h"
 
 namespace org {
 
@@ -354,6 +355,7 @@ Runtime::RelayedPoint Runtime::RelayWaits(const void* owner, const void* consume
 	rhi::SubmitDesc submit{};
 	submit.waits = {points.data(), static_cast<uint32_t>(points.size())};
 	submit.signals = {&signal, 1u};
+	const capture::Naming naming("device relay");
 	if (const auto result = relay->ownerDevice.GetQueue(rhi::QueueKind::Graphics).Submit({}, submit); result != rhi::Result::Ok) {
 		--relay->next;
 		throw std::runtime_error(std::string("RelayWaits: the relay submission failed: ") + rhi::ResultName(result));

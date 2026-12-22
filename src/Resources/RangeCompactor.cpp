@@ -10,6 +10,7 @@
 #include "Resources/QueuePoints.h"
 #include "Resources/RangePoolCore.h"
 #include "Resources/Relocation.h"
+#include "Render/Capture/Journal.h"
 
 // Empties pages that have many holes. A worker chooses the pages and prepares one batch of moves at a time. The host's frame boundary
 // queues the batch, the thread that submits records the copies, and a later boundary switches the objects to their new ranges.
@@ -246,6 +247,7 @@ bool Submission::Submit() {
     slot->list->Barriers(barriers);
     slot->list->End();
     const auto list = slot->list.Get();
+    const capture::Naming naming("range compaction");
     if (const auto result = queues[copySlot].Submit({&list, 1}, {}); result != rhi::Result::Ok)
         throw std::runtime_error(std::string("the copies weren't submitted: ") + rhi::ResultName(result));
     // The queue's own progress names the copies. Work that others put on it meanwhile makes the point later, never earlier.

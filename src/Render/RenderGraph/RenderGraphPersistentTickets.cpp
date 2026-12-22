@@ -722,6 +722,11 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 	} releaseScratch{scratch};
 	// The admission (AdmitPersistentTicket), the handoff and the commit with nothing admitted in between.
 	auto hold = state.admission->HoldSequencer();
+	const capture::SubmittingTicket noted([&] {
+		auto note = std::make_unique<capture::TicketNote>(capture::TicketNote{ticket.epoch, ticket.run, ticket.hostFrame, ScheduleTraceQueueNames(m_queueRegistry), {}});
+		for (const auto& segment : ticket.segments) note->segments.push_back({segment.admission.publication, segment.admission.backings, segment.admission.rebound});
+		return note;
+	});
 	struct AbandonUncommitted {
 		Impl& graph;
 		PersistentTicket& ticket;
@@ -941,6 +946,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 				}
 			}
 			PersistentExecutionsState::HandoffCache* cache = nullptr;
+			std::vector<capture::LogRef> madeLogs;
 			if (admission.sharedBarriers && ticket.segments.size() == 1) {
 				if (state.handoffCache.size() <= ticket.slot) state.handoffCache.resize(size_t{ticket.slot} + 1);
 				auto& entries = state.handoffCache[ticket.slot];
@@ -1029,6 +1035,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 						if (!passes.empty() && passes.front() < names.size() && !names[passes.front()].empty()) label += " > " + names[passes.front()];
 						rhi::census::SetLabel(label.c_str());
 					}
+					capture::ListRecording log(list.GetHandle(), ticket.run, cache != nullptr);
 					rhi::BarrierBatch barriers{};
 					barriers.textures = {entry.textures.data(), static_cast<uint32_t>(entry.textures.size())};
 					barriers.buffers = {entry.buffers.data(), static_cast<uint32_t>(entry.buffers.size())};
@@ -1043,6 +1050,10 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 						return list.EndChecked();
 					}();
 					if (closed != rhi::Result::Ok) throw std::runtime_error("A ticket's handoff list could not close");
+					if (auto made = log.Finish()) {
+						madeLogs.resize(batchCount);
+						madeLogs[batch] = std::move(made);
+					}
 					allocation->Close();
 					(inStream(batch) ? streamHandoff : handoff)[batch] = list;
 					if (cache) cache->allocations.push_back(allocation);
@@ -1052,11 +1063,18 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 					cache->plan = admission.sharedBarriers;
 					cache->external = ticket.external;
 					cache->handoff = handoff;
+					cache->handoffLogs = madeLogs;
 					cache->streamHandoff = streamHandoff;
 					cache->targets = targets;
 					cache->untouched = untouched.signature;
 					cache->leftOut = leftOut;
 				}
+			}
+			if (capture::Armed()) {
+				const auto& logs = cache && cache->plan ? cache->handoffLogs : madeLogs;
+				for (uint32_t batch = 0; batch < batchCount; ++batch)
+					for (const auto& list : {handoff[batch], streamHandoff[batch]})
+						if (list) capture::NoteList({list.GetHandle(), batch < logs.size() ? logs[batch] : nullptr, "handoff", batch, nullptr});
 			}
 		}
 		if (planned.planned && planned.waitsForUploads.size() != batchCount)
@@ -1094,6 +1112,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 		for (uint32_t batch = 0; batch < batchCount; ++batch) {
 			const auto queue = graph.batches[batch].queue;
 			if (queue >= nextQueueValues.size()) throw std::logic_error("Ticket batch on an unknown queue");
+			batches[batch].index = batch;
 			batches[batch].signal = {admission.queueTimelines.at(queue), ++nextQueueValues[queue]};
 			if (batch < incoming.size()) batches[batch].waits = incoming[batch];
 			// The uploads ahead of the ticket order only the batches on their own queue (its entry barrier): any other queue

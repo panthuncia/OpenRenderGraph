@@ -20,6 +20,7 @@
 #include "Resources/ResourceStateTracker.h"
 #include "OpenRenderGraph/ThreadIdentity.h"
 #include "Render/Validation/Memcheck.h"
+#include "Render/Capture/Journal.h"
 
 namespace org::runtime {
 
@@ -976,6 +977,7 @@ bool CopyQueueUploadService::RecordAndSubmit(Batch& batch) {
 	// A move's copy is already submitted on its queue (the commit submits before it switches), so the GPU wait is safe.
 	waits.insert(waits.end(), relocationWaits.begin(), relocationWaits.end());
 	for (const auto& [resource, noted] : relocationNotes) relocation::Service::Get().NoteUploadSubmitted(*resource, noted, "a copy");
+	const capture::Naming naming(m_config.debugName.c_str());
 	if (rhi::Failed(m_copyQueue.Submit(lists, { .waits = { waits.data(), static_cast<uint32_t>(waits.size()) },
 			.signals = { signals.data(), static_cast<uint32_t>(signals.size()) } }))) {
 		spdlog::error("CopyQueueUploadService '{}': copy queue submission failed{}", m_config.debugName,
