@@ -1944,9 +1944,8 @@ inline void PreparedRhiExecutionBatch::NoteLists(rhi::CommandList recorded, uint
 
 inline int OrgListLifetimeMode() noexcept {
     static const int mode = [] {
-        char value[16]{};
-        const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
-        return n && n < sizeof(value) ? std::atoi(value) : 0;
+        const char* value = std::getenv("BASICRHI_LIST_LIFETIME");
+        return value ? std::atoi(value) : 0;
     }();
     return mode;
 }
