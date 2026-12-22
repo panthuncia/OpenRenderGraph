@@ -94,9 +94,8 @@ namespace {
 // ORG_LATCH_WRITE_CHECK: 0 off, 1 logs, 2 logs and ends the process. Read once when the module loads, so the checks on every
 // host write are a plain load.
 int ReadWriteCheckLevel() {
-	char value[8]{};
-	const DWORD n = GetEnvironmentVariableA("ORG_LATCH_WRITE_CHECK", value, sizeof(value));
-	return n && n < sizeof(value) ? std::atoi(value) : 0;
+	const char* value = std::getenv("ORG_LATCH_WRITE_CHECK");
+	return value ? std::atoi(value) : 0;
 }
 // Tested before each call of CheckStableWrite, which runs on every stable write.
 const int g_writeCheckLevel = ReadWriteCheckLevel();
@@ -114,9 +113,7 @@ std::atomic<uint64_t> g_events{0};
 
 // ORG_LATCH_OWNER_CHECK (LatchBlock::OwnerCheckLevel). Read once when the module loads.
 int ReadOwnerCheckLevel() {
-	char value[8]{};
-	const DWORD n = GetEnvironmentVariableA("ORG_LATCH_OWNER_CHECK", value, sizeof(value));
-	if (n && n < sizeof(value)) return std::atoi(value);
+	if (const char* value = std::getenv("ORG_LATCH_OWNER_CHECK"); value && *value) return std::atoi(value);
 #ifdef NDEBUG
 	return 0;
 #else
