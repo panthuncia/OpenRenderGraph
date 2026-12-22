@@ -1753,7 +1753,10 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
         scene.host.DrainSubmissions("test");
     }
     const auto moves = service.Journal().Head() - moved;
-    if (writes.load() < 50 || moves < 300) std::fprintf(stderr, "moves against threads: only %u writes and %llu moves\n", writes.load(), moves);
+    if (!exact || writes.load() < 50 || streamed.load() < 50 || moves < 300) {
+        std::fprintf(stderr, "moves against threads: data %s, %u writes, %u streamed and %llu moves\n", exact ? "exact" : "WRONG",
+            unsigned(writes.load()), unsigned(streamed.load()), static_cast<unsigned long long>(moves));
+    }
     CHECK(exact && writes.load() >= 50 && streamed.load() >= 50 && moves >= 300);
     for (size_t i = 0; i < kPinned; ++i) {
         const auto now = pinned[i]->GetAPIResource().GetHandle();
