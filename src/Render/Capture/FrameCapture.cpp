@@ -615,7 +615,10 @@ void WriteRecording(JsonWriter& json, const Recording& recording, FrameRecord& r
 	VisitCommands(log, [&](Op op, std::span<const uint32_t> payload) {
 		if (op == Op::Pass || op == Op::SkippedPass) {
 			entry(payload.data(), op == Op::SkippedPass);
-			if (op == Op::Pass) ++record.passes;
+			if (op == Op::Pass) {
+				++record.passes;
+				if (recording.passes && payload[0] < recording.passes->size()) record.ran.insert((*recording.passes)[payload[0]]);
+			}
 		} else if (op == Op::EndPass) {
 			close();
 		} else {

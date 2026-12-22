@@ -24,6 +24,8 @@ namespace {
 
 // A placed copy's start keeps this on every backend.
 constexpr uint64_t kPlacement = 512;
+// And its rows this.
+constexpr uint32_t kRowPitch = 256;
 
 // Takes the copies' commands, so neither the list's log nor a capture's view of open lists gets them.
 struct Unlogged final : rhi::notes::Sink {
@@ -68,6 +70,16 @@ ReadAs ReadAsOf(rhi::Format format) {
 	case R8_Typeless: return {R8_UNorm};
 	case R32G32B32_Typeless: return {R32G32B32_Float};
 	default: return {format};
+	}
+}
+
+// Whether the texture can be a depth buffer.
+bool MayBeDepth(rhi::Format format) {
+	using enum rhi::Format;
+	switch (format) {
+	case R32_Typeless: case D32_Float: case R24G8_Typeless: case D24_UNorm_S8_UInt: case R32G8X24_Typeless: case D32_Float_S8X24_UInt: case R16_Typeless: case D16_UNorm:
+		return true;
+	default: return false;
 	}
 }
 
@@ -124,15 +136,21 @@ void ContentsList::Skip(uint32_t pass) const { passes[pass].state.store(kSkipped
 void ContentsList::Record(rhi::CommandList& commands, uint32_t passIndex) const {
 	auto& pass = passes[passIndex];
 	pass.state.store(kRan, std::memory_order_release);
-	if (pass.copies.empty()) return;
+	RecordCopies(commands, pass.copies);
+}
+
+void ContentsList::RecordInputs(rhi::CommandList& commands, uint32_t pass) const { RecordCopies(commands, passes[pass].inputs); }
+
+void ContentsList::RecordCopies(rhi::CommandList& commands, const std::vector<Copy>& copies) const {
+	if (copies.empty()) return;
 	static constinit Unlogged unlogged;
 	const rhi::notes::Scope scope(&unlogged);
 	const auto hostHandle = host->GetAPIResource().GetHandle();
-	for (const auto& copy : pass.copies) {
+	for (const auto& copy : copies) {
 		switch (copy.what) {
 		case What::Reduced: {
 			TransitionTexture(commands, copy, rhi::ResourceSyncState::ComputeShading, rhi::ResourceAccessType::ShaderResource, rhi::ResourceLayout::ShaderResource, false);
-			const auto& program = copy.integer ? reduceInteger : reduce;
+			const auto& program = copy.volume ? reduceVolume : copy.integer ? reduceInteger : reduce;
 			const uint32_t constants[]{copy.view.Index(), static_cast<uint32_t>(scratch->GetUAVShaderVisibleInfo(0).slot.index), copy.gridWidth, copy.gridHeight};
 			const auto scratchHandle = scratch->GetAPIResource().GetHandle();
 			commands.BindLayout(program.layout);
@@ -154,6 +172,8 @@ void ContentsList::Record(rhi::CommandList& commands, uint32_t passIndex) const 
 			region.buffer = hostHandle;
 			region.mip = copy.mip;
 			region.arraySlice = copy.slice;
+			region.x = copy.x;
+			region.y = copy.y;
 			region.footprint = copy.footprint;
 			commands.CopyTextureToBuffer(region);
 			TransitionTexture(commands, copy, rhi::ResourceSyncState::Copy, rhi::ResourceAccessType::CopySource, rhi::ResourceLayout::CopySource, true);
@@ -168,20 +188,243 @@ void ContentsList::Record(rhi::CommandList& commands, uint32_t passIndex) const 
 	}
 }
 
-std::shared_ptr<const ContentsList> ContentsRun::Plan(const compiler::RenderFrameSnapshot& frame, std::span<const persistent::FrameRebinding> rebindings,
-	uint32_t batch, rhi::QueueKind queue, rhi::Device device, runtime::IDescriptorService& descriptors) {
+namespace {
+
+// The reduce shader's output on the largest grid.
+constexpr uint64_t kScratchBytes = (uint64_t{(ContentsRequest::kGridWidth + 7) / 8} * ((ContentsRequest::kGridHeight + 7) / 8) * ContentsList::Copy::kGroupWords
+	+ uint64_t{ContentsRequest::kGridWidth} * ContentsRequest::kGridHeight * ContentsList::Copy::kCellWords) * 4;
+
+// The order the bytes are spent in. A full copy with n > 1 comes at kFull + n, and a pass's picture i at kPicture + i.
+// What a pass that is not expected to run writes comes at kIdle or later, except what was asked for first.
+constexpr uint32_t kArguments = 0, kFirst = 1, kReduced = 2, kBuffer = 3, kFull = 4, kPicture = kFull + 256, kIdle = 1u << 24;
+
+uint32_t FullOrder(uint8_t full) { return full == 1 ? kFirst : kFull + full; }
+
+// Every pass has its first picture before any has its second. One that writes a texture per layer and face has hundreds of them,
+// enough for the whole budget. So do the hundreds of passes that draw one menu each into one texture: copy.order comes in as the
+// rounds a texture's own writes put it back.
+constexpr uint32_t kWritesARound = 16;
+
+void OrderPictures(std::vector<ContentsList::Copy>& copies) {
+	uint32_t pictures = 0;
+	for (auto& copy : copies)
+		if (copy.what == ContentsList::What::Reduced) {
+			const auto round = copy.order + pictures++;
+			copy.order = round ? kPicture + round : kReduced;
+		}
+}
+
+// What the request asks for of a batch's passes: every copy with its size, and nothing made yet.
+std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const ContentsBudget& budget, uint32_t epoch, const compiler::RenderFrameSnapshot& frame,
+	std::span<const persistent::FrameRebinding> rebindings, uint32_t batch, bool copyQueue, rhi::Device device) {
 	const auto& graph = *frame.publication->executable->graph;
 	const auto& structure = *graph.structure;
 	const auto& backings = *frame.initialStates;
-	auto list = std::make_shared<ContentsList>();
-	list->batch = batch;
-	list->reduce = m_request->reduce;
-	list->reduceInteger = m_request->reduceInteger;
-	bool any = false;
+	// The batch and the pass that write a resource last, and the ones an indirect command reads.
+	std::vector<uint32_t> lastWriter(backings.size(), UINT32_MAX);
+	// Per written resource, how many passes wrote it up to each of this batch's.
+	std::vector<uint32_t> writes(backings.size(), 0);
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t> writesBefore;
+	std::vector<uint8_t> arguments(backings.size(), 0);
+	// The pass that uses it first, when that is a read of something this epoch is the first to use.
+	std::vector<uint32_t> firstReader(backings.size(), UINT32_MAX);
+	std::vector<uint8_t> used(backings.size(), 0);
+	for (const auto& each : graph.batches)
+		for (const auto passIndex : each.passes) {
+			const auto& pass = structure.passes.at(passIndex);
+			const bool idle = request.idle && request.idle(frame.passes.at(pass.preparedPassIndex).DebugName());
+			for (const auto& use : pass.entryStates) {
+				if (idle || used.at(use.resource)) continue;
+				if (use.state.write) used.at(use.resource) = 1;
+				else firstReader.at(use.resource) = passIndex;
+			}
+			for (const auto& use : pass.entryStates)
+				if (!idle) used.at(use.resource) = 1;
+			for (const auto* uses : {&pass.entryStates, &pass.exitStates})
+				for (const auto& use : *uses) {
+					if (use.state.write && lastWriter.at(use.resource) != passIndex) {
+						lastWriter.at(use.resource) = passIndex;
+						const auto before = writes.at(use.resource)++;
+						if (&each == &graph.batches.at(batch)) writesBefore.emplace(std::pair(passIndex, use.resource), before);
+					}
+					if (use.state.access & rhi::ResourceAccessType::IndirectArgument) arguments.at(use.resource) = 1;
+				}
+		}
+	std::vector<ContentsList::Pass> passes;
 	for (const auto passIndex : graph.batches.at(batch).passes) {
 		const auto& pass = structure.passes.at(passIndex);
-		auto& out = list->passes.emplace_back();
+		auto& out = passes.emplace_back();
 		out.name = std::string(frame.passes.at(pass.preparedPassIndex).DebugName());
+		const auto survey = [&](uint32_t resource, bool input, bool kept = false) {
+			const auto& backing = backings.at(resource);
+			const auto* binding = BindingOf(frame, rebindings, resource);
+			ContentsList::Copy copy;
+			copy.resource = resource;
+			copy.handle = backing.resource;
+			copy.name = backing.graphResourceKey;
+			rhi::notes::ResourceNote known;
+			const bool noted = backing.resource.valid() && rhi::notes::Find(backing.resource, known);
+			if (noted && known.name[0]) copy.name = known.name;
+			const auto leave = [&](std::string why) { out.left.push_back({copy.name, (input ? "as an input: " : "") + std::move(why)}); };
+			if (!backing.resource.valid() || !binding) {
+				if (!input) leave("not a resource of its own (a dependency, or bound at execution)");
+				return;
+			}
+			copy.kept = kept;
+			copy.aliasPool = backing.aliasPoolID;
+			copy.aliasOffset = backing.aliasOffset;
+			copy.aliasBytes = backing.aliasSize;
+			// The lowest mip of the uses, and its first slice. How far they go from there is noted.
+			const compiler::CompileStateUse* first = nullptr;
+			uint32_t endMip = 0, endSlice = 0;
+			const auto look = [&](const std::vector<compiler::CompileStateUse>& uses) {
+				for (const auto& use : uses) {
+					if (use.resource != resource || (!input && !use.state.write)) continue;
+					if (!first || use.range.mip < first->range.mip || (use.range.mip == first->range.mip && use.range.slice < first->range.slice)) first = &use;
+					endMip = (std::max)(endMip, use.range.mip + use.range.mips);
+					endSlice = (std::max)(endSlice, use.range.slice + use.range.slices);
+				}
+			};
+			look(pass.entryStates);
+			if (!input) look(pass.exitStates);
+			if (!first) {
+				if (!input) leave("the pass declares no state for its write");
+				return;
+			}
+			copy.mip = first->range.mip;
+			copy.slice = first->range.slice;
+			copy.mips = endMip - copy.mip;
+			copy.slices = endSlice - copy.slice;
+			// What the subresource is in where the copy is made.
+			const auto stateOf = [&](ContentsList::Copy& of) {
+				const auto* state = &first->state;
+				for (const auto& use : pass.entryStates)
+					if (use.resource == resource && (input || use.state.write) && Covers(use.range, of.mip, of.slice)) state = &use.state;
+				if (!input)
+					for (const auto& use : pass.exitStates)
+						if (use.resource == resource && Covers(use.range, of.mip, of.slice)) state = &use.state;
+				of.sync = static_cast<rhi::ResourceSyncState>(state->sync);
+				of.access = static_cast<rhi::ResourceAccessType>(state->access);
+				of.layout = static_cast<rhi::ResourceLayout>(state->layout);
+			};
+			stateOf(copy);
+			copy.fixedLayout = backing.shape.commonLayoutOnly;
+			auto description = binding->description;
+			// A texture's description may be of a 2D texture for an imported volume, and is empty for a depth texture. The device knows what it made.
+			const auto madeAs = noted ? static_cast<rhi::ResourceType>(known.type) : rhi::ResourceType::Unknown;
+			if (madeAs == rhi::ResourceType::Texture2D || madeAs == rhi::ResourceType::Texture3D) {
+				description.type = madeAs;
+				description.texture.format = static_cast<rhi::Format>(known.format);
+				description.texture.width = known.width;
+				description.texture.height = known.height;
+				description.texture.depthOrLayers = known.depthOrLayers;
+				description.texture.sampleCount = known.samples;
+			}
+			WriteInfo info{.epoch = epoch, .pass = out.name, .name = copy.name, .key = backing.graphResourceKey, .input = input, .kept = kept,
+				.last = lastWriter.at(resource) == passIndex, .aliased = backing.aliasSize && !backing.aliasContinues};
+			const auto choose = [&] { return request.policy ? request.policy(info) : CopyChoice{}; };
+			if (!backing.shape.hasLayout) {
+				if (input && !request.policy) return;
+				if (backing.heapType != rhi::HeapType::DeviceLocal) return input ? void() : leave("host memory");
+				if (first->state.access & (rhi::RaytracingAccelerationStructureRead | rhi::RaytracingAccelerationStructureWrite)) return leave("an acceleration structure");
+				if (description.type != rhi::ResourceType::Buffer) return leave("a resource that does not say its size");
+				copy.what = ContentsList::What::Buffer;
+				copy.sourceBytes = info.bytes = description.buffer.sizeBytes;
+				const auto choice = choose();
+				if (input) {
+					// Of a read buffer only a whole copy that was asked for.
+					copy.bytes = copy.sourceBytes & ~uint64_t{3};
+					copy.order = FullOrder(choice.full);
+					if (choice.full && copy.bytes) out.inputs.push_back(std::move(copy));
+					return;
+				}
+				if (!choice.taken) return leave("not asked for");
+				copy.bytes = (std::min)(copy.sourceBytes, request.bufferBytes) & ~uint64_t{3};
+				if (!copy.bytes) return leave("empty");
+				copy.order = choice.full == 1 ? kFirst : arguments.at(resource) ? kArguments : kBuffer;
+				if (choice.full) {
+					copy.restBytes = (copy.sourceBytes & ~uint64_t{3}) - copy.bytes;
+					copy.restOrder = choice.full != 1 && arguments.at(resource) ? kArguments : FullOrder(choice.full);
+				}
+				out.copies.push_back(std::move(copy));
+				return;
+			}
+			if (description.type != rhi::ResourceType::Texture2D && description.type != rhi::ResourceType::Texture3D) return leave("not a 2D texture or a volume");
+			copy.format = description.texture.format;
+			copy.width = (std::max)(description.texture.width >> copy.mip, 1u);
+			copy.height = (std::max)(description.texture.height >> copy.mip, 1u);
+			const bool volume = copy.volume = description.type == rhi::ResourceType::Texture3D;
+			if (volume) copy.depth = (std::max)(uint32_t{description.texture.depthOrLayers} >> copy.mip, 1u);
+			info.texture = true;
+			info.format = copy.format;
+			info.width = copy.width;
+			info.height = copy.height;
+			info.depth = copy.depth;
+			const auto choice = choose();
+			// A copy queue has no compute and keeps its own layouts.
+			if (copyQueue) return input ? void() : leave("written on a copy queue");
+			if (description.texture.sampleCount > 1) return leave("multisampled");
+			auto& copies = input ? out.inputs : out.copies;
+			if (choice.full && !volume) {
+				auto full = copy;
+				full.what = ContentsList::What::Full;
+				full.order = FullOrder(choice.full);
+				rhi::FootprintRangeDesc range{};
+				range.texture = copy.handle;
+				range.firstMip = copy.mip;
+				range.firstArraySlice = copy.slice;
+				const auto layout = device.GetCopyableFootprints(range, &full.footprint, 1);
+				// D3D12 copies a depth plane whole or not at all.
+				const auto &part = choice.part;
+				if (layout.count) {
+					full.bytes = layout.totalBytes;
+					if (part.width && part.height && !MayBeDepth(copy.format) && !rhi::helpers::IsBlockCompressed(copy.format) && part.x < copy.width && part.y < copy.height) {
+						full.x = part.x;
+						full.y = part.y;
+						full.footprint.width = (std::min)(part.width, copy.width - part.x);
+						full.footprint.height = (std::min)(part.height, copy.height - part.y);
+						full.footprint.rowPitch = (rhi::helpers::BytesPerBlock(copy.format) * full.footprint.width + kRowPitch - 1) / kRowPitch * kRowPitch;
+						full.bytes = uint64_t{full.footprint.rowPitch} * full.footprint.height;
+					}
+					copies.push_back(std::move(full));
+				} else
+					leave("in full: the device gave no layout for the copy");
+			}
+			if (input && !kept) return;
+			if (!choice.taken) return input ? void() : leave("not asked for");
+			const auto read = ReadAsOf(description.texture.format);
+			const auto& program = volume ? request.reduceVolume : read.integer ? request.reduceInteger : request.reduce;
+			if (read.format == rhi::Format::Unknown || (description.resourceFlags & rhi::ResourceFlags::RF_DenyShaderResource) != 0) return leave("no shader can read it");
+			if (!program.pipeline.valid() || (volume && read.integer)) return leave("no shader for its format");
+			copy.what = ContentsList::What::Reduced;
+			const auto before = writesBefore.find({passIndex, resource});
+			copy.order = info.last || before == writesBefore.end() ? 0 : before->second / kWritesARound;
+			copy.integer = read.integer;
+			copy.gridWidth = (std::min)(copy.width, ContentsRequest::kGridWidth);
+			copy.gridHeight = (std::min)(copy.height, ContentsRequest::kGridHeight);
+			copy.bytes = (uint64_t{copy.GroupsWords()} + uint64_t{copy.gridWidth} * copy.gridHeight * ContentsList::Copy::kCellWords) * 4;
+			// A picture per written slice of the mip.
+			const auto slices = volume ? 1u : (std::clamp)(copy.slices, 1u, (std::max)(request.slices, 1u));
+			for (uint32_t slice = 0; slice < slices; ++slice) {
+				auto each = copy;
+				each.slice += slice;
+				each.slices = 1;
+				stateOf(each);
+				copies.push_back(std::move(each));
+			}
+			if (!volume && slices < copy.slices) leave(std::format("{} more slices", copy.slices - slices));
+		};
+		if (!copyQueue) {
+			const bool all = request.inputs && request.inputs(out.name);
+			std::vector<uint32_t> read;
+			for (const auto& use : pass.entryStates) {
+				const auto& backing = backings.at(use.resource);
+				const bool kept = firstReader.at(use.resource) == passIndex && !backing.aliasSize && budget.FirstUsedIn(backing.resource, epoch);
+				if ((!all && !kept) || std::ranges::find(read, use.resource) != read.end()) continue;
+				read.push_back(use.resource);
+				survey(use.resource, true, kept);
+			}
+		}
 		std::vector<uint32_t> written;
 		const auto note = [&](uint32_t resource) {
 			if (std::ranges::find(written, resource) == written.end()) written.push_back(resource);
@@ -192,159 +435,145 @@ std::shared_ptr<const ContentsList> ContentsRun::Plan(const compiler::RenderFram
 			if (use.state.write) note(use.resource);
 		for (const auto& access : pass.accesses)
 			if (access.write) note(access.resourceIndex);
-		for (const auto resource : written) {
-			const auto& backing = backings.at(resource);
-			const auto* binding = BindingOf(frame, rebindings, resource);
-			ContentsList::Copy copy;
-			copy.resource = resource;
-			copy.handle = backing.resource;
-			copy.name = backing.graphResourceKey;
-			if (rhi::notes::ResourceNote known; backing.resource.valid() && rhi::notes::Find(backing.resource, known) && known.name[0]) copy.name = known.name;
-			const auto leave = [&](std::string why) { out.left.push_back({copy.name, std::move(why)}); };
-			if (!backing.resource.valid() || !binding) {
-				leave("not a resource of its own (a dependency, or bound at execution)");
-				continue;
-			}
-			copy.aliasPool = backing.aliasPoolID;
-			copy.aliasOffset = backing.aliasOffset;
-			copy.aliasBytes = backing.aliasSize;
-			// The lowest written mip, and its first slice. How far the writes go from there is noted.
-			const compiler::CompileStateUse* first = nullptr;
-			uint32_t endMip = 0, endSlice = 0;
-			for (const auto* uses : {&pass.entryStates, &pass.exitStates})
-				for (const auto& use : *uses) {
-					if (use.resource != resource || !use.state.write) continue;
-					if (!first || use.range.mip < first->range.mip || (use.range.mip == first->range.mip && use.range.slice < first->range.slice)) first = &use;
-					endMip = (std::max)(endMip, use.range.mip + use.range.mips);
-					endSlice = (std::max)(endSlice, use.range.slice + use.range.slices);
+		for (const auto resource : written) survey(resource, false);
+		OrderPictures(out.inputs);
+		OrderPictures(out.copies);
+		if (request.idle && request.idle(out.name))
+			for (auto* copies : {&out.inputs, &out.copies})
+				for (auto& copy : *copies) {
+					if (copy.order != kFirst) copy.order += kIdle;
+					if (copy.restOrder != kFirst) copy.restOrder += kIdle;
 				}
-			if (!first) {
-				leave("the pass declares no state for its write");
-				continue;
-			}
-			copy.mip = first->range.mip;
-			copy.slice = first->range.slice;
-			copy.mips = endMip - copy.mip;
-			copy.slices = endSlice - copy.slice;
-			// What the pass leaves it in.
-			const auto* state = &first->state;
-			for (const auto& use : pass.exitStates)
-				if (use.resource == resource && Covers(use.range, copy.mip, copy.slice)) state = &use.state;
-			copy.sync = static_cast<rhi::ResourceSyncState>(state->sync);
-			copy.access = static_cast<rhi::ResourceAccessType>(state->access);
-			copy.layout = static_cast<rhi::ResourceLayout>(state->layout);
-			copy.fixedLayout = backing.shape.commonLayoutOnly;
-			const auto& description = binding->description;
-			if (!backing.shape.hasLayout) {
-				if (backing.heapType != rhi::HeapType::DeviceLocal) {
-					leave("host memory");
-					continue;
-				}
-				if (state->access & (rhi::RaytracingAccelerationStructureRead | rhi::RaytracingAccelerationStructureWrite)) {
-					leave("an acceleration structure");
-					continue;
-				}
-				if (description.type != rhi::ResourceType::Buffer) {
-					leave("a resource that does not say its size");
-					continue;
-				}
-				copy.what = ContentsList::What::Buffer;
-				copy.sourceBytes = description.buffer.sizeBytes;
-				copy.bytes = (std::min)(copy.sourceBytes, m_request->bufferBytes) & ~uint64_t{3};
-				if (!copy.bytes) {
-					leave("empty");
-					continue;
-				}
-				copy.offset = Align(list->hostBytes);
-				list->hostBytes = copy.offset + copy.bytes;
-				out.copies.push_back(std::move(copy));
-				any = true;
-				continue;
-			}
-			// A copy queue has no compute and keeps its own layouts.
-			if (queue == rhi::QueueKind::Copy) {
-				leave("written on a copy queue");
-				continue;
-			}
-			copy.format = description.texture.format;
-			copy.width = (std::max)(description.texture.width >> copy.mip, 1u);
-			copy.height = (std::max)(description.texture.height >> copy.mip, 1u);
-			if (description.texture.sampleCount > 1) {
-				leave("multisampled");
-				continue;
-			}
-			if (description.type != rhi::ResourceType::Texture2D) {
-				leave(description.type == rhi::ResourceType::Texture3D ? "a volume" : "not a 2D texture");
-				continue;
-			}
-			const bool named = std::ranges::any_of(m_request->full, [&](const std::string& part) {
-				return !part.empty() && (copy.name.find(part) != std::string::npos || backing.graphResourceKey.find(part) != std::string::npos);
-			});
-			if (named || (m_request->fullAliased && backing.aliasSize && !backing.aliasContinues)) {
-				auto full = copy;
-				full.what = ContentsList::What::Full;
-				rhi::FootprintRangeDesc range{};
-				range.texture = copy.handle;
-				range.firstMip = copy.mip;
-				range.firstArraySlice = copy.slice;
-				const auto info = device.GetCopyableFootprints(range, &full.footprint, 1);
-				if (!info.count) leave("in full: the device gave no layout for the copy");
-				else if (m_fullBytes + info.totalBytes > m_request->fullBytes) leave("in full: over the request's bytes");
-				else {
-					m_fullBytes += info.totalBytes;
-					full.offset = Align(list->hostBytes);
-					full.footprint.offset += full.offset;
-					full.bytes = info.totalBytes;
-					list->hostBytes = full.offset + full.bytes;
-					out.copies.push_back(std::move(full));
-					any = true;
-				}
-			}
-			const auto read = ReadAsOf(description.texture.format);
-			const auto& program = read.integer ? m_request->reduceInteger : m_request->reduce;
-			if (read.format == rhi::Format::Unknown || (description.resourceFlags & rhi::ResourceFlags::RF_DenyShaderResource) != 0) {
-				leave("no shader can read it");
-				continue;
-			}
-			if (!program.pipeline.valid()) {
-				leave("no shader for its format");
-				continue;
-			}
-			copy.what = ContentsList::What::Reduced;
-			copy.integer = read.integer;
-			copy.gridWidth = (std::min)(copy.width, ContentsRequest::kGridWidth);
-			copy.gridHeight = (std::min)(copy.height, ContentsRequest::kGridHeight);
-			copy.bytes = (uint64_t{copy.GroupsWords()} + uint64_t{copy.gridWidth} * copy.gridHeight * ContentsList::Copy::kCellWords) * 4;
-			if (m_reducedBytes + copy.bytes > m_request->reducedBytes) {
-				leave("over the request's bytes");
-				continue;
-			}
+	}
+	return passes;
+}
+
+// Calls back with each copy, its key in the budget and the vector it is in. Passes of one name in a batch are told apart by their place.
+template <class F>
+void EachKey(uint32_t epoch, uint32_t batch, std::vector<ContentsList::Pass>& passes, F&& f) {
+	for (size_t index = 0; index < passes.size(); ++index) {
+		size_t twin = 0;
+		for (size_t i = 0; i < index; ++i) twin += passes[i].name == passes[index].name;
+		for (const bool input : {true, false})
+			for (auto& copy : input ? passes[index].inputs : passes[index].copies)
+				f(passes[index], copy, std::format("{} {} {} {} {} {} {} {} {} {}", epoch, batch, passes[index].name, twin, input, static_cast<int>(copy.what),
+					copy.name, copy.mip, copy.slice, copy.bytes));
+	}
+}
+
+}  // namespace
+
+void ContentsBudget::Decide(std::vector<Wish> wishes) {
+	std::ranges::stable_sort(wishes, {}, &Wish::order);
+	for (auto& wish : wishes) (void)Take(wish.key, wish.bytes);
+}
+
+void ContentsBudget::NoteUses(const ContentsRequest& request, uint32_t epoch, const compiler::RenderFrameSnapshot& frame) {
+	const auto& graph = *frame.publication->executable->graph;
+	for (const auto& batch : graph.batches)
+		for (const auto passIndex : batch.passes) {
+			const auto& pass = graph.structure->passes.at(passIndex);
+			if (request.idle && request.idle(frame.passes.at(pass.preparedPassIndex).DebugName())) continue;
+			for (const auto& use : pass.entryStates)
+				if (const auto& handle = frame.initialStates->at(use.resource).resource; handle.valid()) m_firstUse.try_emplace({handle.index, handle.generation}, epoch);
+		}
+}
+
+bool ContentsBudget::FirstUsedIn(const rhi::ResourceHandle& handle, uint32_t epoch) const {
+	const auto found = m_firstUse.find({handle.index, handle.generation});
+	return found != m_firstUse.end() && found->second == epoch;
+}
+
+bool ContentsBudget::Take(const std::string& key, uint64_t bytes) {
+	const auto [decided, made] = m_decided.try_emplace(key, false);
+	if (made && Align(bytes) <= m_left) {
+		m_left -= Align(bytes);
+		decided->second = true;
+	}
+	return decided->second;
+}
+
+std::shared_ptr<Buffer> ContentsBudget::HostFor(uint32_t epoch, uint32_t batch, uint64_t bytes) {
+	auto& host = m_host[{epoch, batch}];
+	if (!host || host->GetSize() < bytes) {
+		host = Buffer::CreateShared(rhi::ContentLifetime::Persistent, rhi::HeapType::Readback, bytes);
+		host->SetName("org.capture.contents.host");
+	}
+	return host;
+}
+
+std::shared_ptr<Buffer> ContentsBudget::ScratchOn(uint32_t queueSlot) {
+	auto& scratch = m_scratch[queueSlot];
+	if (!scratch) {
+		scratch = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Persistent, static_cast<uint32_t>(kScratchBytes / 4), 4, true);
+		scratch->SetName("org.capture.contents.scratch");
+		scratch->Materialize();
+	}
+	return scratch;
+}
+
+std::vector<ContentsBudget::Wish> ContentsRun::Wishes(const ContentsRequest& request, const ContentsBudget& budget, uint32_t epoch, const compiler::RenderFrameSnapshot& frame,
+	std::span<const persistent::FrameRebinding> rebindings, const std::function<bool(uint32_t)>& copyQueue, rhi::Device device) {
+	std::vector<ContentsBudget::Wish> wishes;
+	const auto& batches = frame.publication->executable->graph->batches;
+	for (uint32_t batch = 0; batch < batches.size(); ++batch) {
+		auto passes = Survey(request, budget, epoch, frame, rebindings, batch, copyQueue(batches[batch].queue), device);
+		EachKey(epoch, batch, passes, [&](ContentsList::Pass&, ContentsList::Copy& copy, std::string key) {
+			if (copy.restBytes) wishes.push_back({copy.restOrder, key + " rest", copy.restBytes});
+			wishes.push_back({copy.order, std::move(key), copy.bytes});
+		});
+	}
+	return wishes;
+}
+
+std::shared_ptr<const ContentsList> ContentsRun::Plan(const compiler::RenderFrameSnapshot& frame, std::span<const persistent::FrameRebinding> rebindings,
+	uint32_t batch, rhi::QueueKind queue, rhi::Device device, runtime::IDescriptorService& descriptors) {
+	auto list = std::make_shared<ContentsList>();
+	list->batch = batch;
+	list->reduce = m_request->reduce;
+	list->reduceInteger = m_request->reduceInteger;
+	list->reduceVolume = m_request->reduceVolume;
+	list->passes = Survey(*m_request, *m_budget, m_epoch, frame, rebindings, batch, queue == rhi::QueueKind::Copy, device);
+	const auto slot = frame.publication->executable->graph->batches.at(batch).queue;
+	EachKey(m_epoch, batch, list->passes, [&](ContentsList::Pass& pass, ContentsList::Copy& copy, std::string key) {
+		const auto over = [&](const char* what, uint64_t bytes) {
+			pass.left.push_back({copy.name, std::format("{}over the budget ({:.1f} MB)", what, static_cast<double>(bytes) / 1048576.0), true});
+		};
+		if (!m_budget->Take(key, copy.bytes)) {
+			over(copy.what == ContentsList::What::Full ? "in full: " : "", copy.bytes);
+			copy.bytes = 0;
+			return;
+		}
+		if (copy.restBytes) {
+			if (m_budget->Take(key + " rest", copy.restBytes)) copy.bytes += copy.restBytes;
+			else over("the rest: ", copy.restBytes);
+		}
+		if (copy.what == ContentsList::What::Reduced) {
+			const auto* binding = BindingOf(frame, rebindings, copy.resource);
 			rhi::SrvDesc view{};
-			view.dimension = rhi::SrvDim::Texture2DArray;
-			view.formatOverride = read.format;
-			view.tex2DArray = {.mostDetailedMip = copy.mip, .mipLevels = 1, .firstArraySlice = copy.slice, .arraySize = 1};
+			view.formatOverride = ReadAsOf(copy.format).format;
+			if (copy.volume) {
+				view.dimension = rhi::SrvDim::Texture3D;
+				view.tex3D = {.mostDetailedMip = copy.mip, .mipLevels = 1};
+			} else {
+				view.dimension = rhi::SrvDim::Texture2DArray;
+				view.tex2DArray = {.mostDetailedMip = copy.mip, .mipLevels = 1, .firstArraySlice = copy.slice, .arraySize = 1};
+			}
 			copy.view = descriptors.CreateOwnedShaderResourceView(m_request->deviceOwner, binding->resource, binding->allocationOwner, view);
 			if (!copy.view) {
-				leave("the device made no view of it");
-				continue;
+				pass.left.push_back({copy.name, "the device made no view of it"});
+				copy.bytes = 0;
+				return;
 			}
-			m_reducedBytes += copy.bytes;
-			copy.offset = Align(list->hostBytes);
-			list->hostBytes = copy.offset + copy.bytes;
-			list->scratchBytes = (std::max)(list->scratchBytes, copy.bytes);
-			out.copies.push_back(std::move(copy));
-			any = true;
+			if (!list->scratch) list->scratch = m_budget->ScratchOn(slot);
 		}
-	}
-	if (list->scratchBytes) {
-		list->scratch = Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Persistent, static_cast<uint32_t>(list->scratchBytes / 4), 4, true);
-		list->scratch->SetName("org.capture.contents.scratch");
-		list->scratch->Materialize();
-	}
-	if (any) {
-		list->host = Buffer::CreateShared(rhi::ContentLifetime::Persistent, rhi::HeapType::Readback, Align(list->hostBytes));
-		list->host->SetName("org.capture.contents.host");
-	}
+		copy.offset = Align(list->hostBytes);
+		copy.footprint.offset += copy.offset;
+		list->hostBytes = copy.offset + copy.bytes;
+	});
+	for (auto& pass : list->passes)
+		for (auto* copies : {&pass.inputs, &pass.copies}) std::erase_if(*copies, [](const auto& copy) { return !copy.bytes; });
+	if (list->hostBytes) list->host = m_budget->HostFor(m_epoch, batch, Align(list->hostBytes));
 	lists.push_back(list);
 	return list;
 }
@@ -382,6 +611,7 @@ namespace {
 
 std::shared_ptr<ContentsSession> s_contents;
 std::string s_contentsFailure;
+uint32_t s_contentsRuns = 0;  // the frame's, for ContentsGate::order
 
 void Field(JsonWriter& json, std::string_view key, std::string_view value) {
 	json.Key(key);
@@ -405,7 +635,7 @@ const char* WhatName(ContentsList::What what) {
 }
 
 // The smallest and largest values and the counts of a reduced picture, from its groups' records.
-void WriteRange(JsonWriter& json, const ContentsList::Copy& copy, const uint32_t* words) {
+void WriteRange(JsonWriter& json, const ContentsList::Copy& copy, const uint32_t* words, ContentsRecord::Copy& indexed) {
 	uint64_t nan = 0, infinite = 0, texels = 0;
 	std::array<float, 4> least, most;
 	std::array<uint32_t, 4> leastInteger, mostInteger;
@@ -436,6 +666,8 @@ void WriteRange(JsonWriter& json, const ContentsList::Copy& copy, const uint32_t
 	};
 	values("min", least, leastInteger);
 	values("max", most, mostInteger);
+	indexed.nan = nan;
+	indexed.infinite = infinite;
 	Field(json, "nan", nan);
 	Field(json, "inf", infinite);
 	Field(json, "texels", texels);
@@ -448,15 +680,23 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 	JsonWriter json;
 	std::string bytes;
 	const auto name = [&](uint32_t epoch) { return session.request->epochName ? session.request->epochName(epoch) : "epoch " + std::to_string(epoch); };
-	for (const auto& epoch : session.epochs) {
+	std::vector<const Buffer*> scratches;
+	// In the order the frame ran them.
+	std::vector<const ContentsSession::Epoch*> epochs;
+	for (const auto& epoch : session.epochs) epochs.push_back(epoch.get());
+	std::ranges::stable_sort(epochs, {}, [](const auto* epoch) { return epoch->gate->order; });
+	for (const auto* epoch : epochs) {
+		const auto epochState = epoch->state.load(std::memory_order_acquire);
+		// An epoch the host has and the frame did not run is no failure when nobody named it.
+		if (epochState != EpochState::Submitted && epoch->absent && session.request->epochs.empty()) continue;
 		json.BeginObject();
 		Field(json, "kind", "epoch");
 		Field(json, "epoch", epoch->epoch);
 		Field(json, "name", name(epoch->epoch));
-		const auto epochState = epoch->state.load(std::memory_order_acquire);
 		if (epochState != EpochState::Submitted) {
 			// failure is the host thread's until the state says Failed.
-			const auto why = epochState == EpochState::Failed ? epoch->failure : std::string("no run of it had its copies in time");
+			const auto why = epochState == EpochState::Failed ? epoch->failure
+				: epoch->missed ? std::string("its run in the frame had no recording with copies") : std::string("it had no run in the frame");
 			Field(json, "failed", why);
 			json.EndObject();
 			json.NextLine();
@@ -466,9 +706,12 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 		const auto& run = *epoch->run;
 		uint64_t device = 0, host = 0;
 		for (const auto& list : run.lists) {
-			device += list->scratchBytes;
-			host += list->host ? list->host->GetSize() : 0;
+			host += list->hostBytes;
+			if (!list->scratch || std::ranges::find(scratches, list->scratch.get()) != scratches.end()) continue;
+			scratches.push_back(list->scratch.get());
+			device += list->scratch->GetSize();
 		}
+		++record->epochs;
 		record->deviceBytes += device;
 		record->hostBytes += host;
 		record->recordMilliseconds += run.milliseconds;
@@ -479,13 +722,19 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 		Field(json, "copy", epoch->ref.copy);
 		json.EndObject();
 		Field(json, "framesWaited", epoch->ranSeal - epoch->askedSeal);
+		// Lists whose passes record other commands now than when the epoch's own recording was made.
+		Field(json, "otherLists", run.otherCommands);
 		Field(json, "batches", run.lists.size());
-		// Compared with the recording it stands in for, backing by backing and command by command: a different one is never submitted.
+		// Compared with the recording it stands in for, backing by backing: one with others is never submitted.
 		Field(json, "sameBackings", run.resources);
 		Field(json, "sameAliased", run.aliased);
 		json.Key("commands");
 		json.BeginObject();
 		Field(json, "lists", run.comparedLists);
+		json.Key("changedPasses");
+		json.BeginArray();
+		for (const auto& pass : run.changedPasses) json.WriteString(pass);
+		json.EndArray();
 		json.Key("notCompared");
 		json.BeginArray();
 		for (const auto batch : run.uncompared) json.WriteNumber(uint64_t{batch});
@@ -522,6 +771,7 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 						json.WriteString(left.why);
 						json.EndArray();
 						++record->left;
+						if (left.budget) record->overBudget.push_back(std::format("{}/{}: {}, {}", name(epoch->epoch), pass.name, left.name, left.why));
 					}
 					json.EndArray();
 				}
@@ -532,15 +782,22 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 					continue;
 				}
 				if (!mapped) continue;
-				for (const auto& copy : pass.copies) {
+				const auto write = [&](const ContentsList::Copy& copy, bool input) {
 					const auto* data = static_cast<const char*>(mapped) + copy.offset;
 					uint64_t size = copy.bytes;
+					ContentsRecord::Copy indexed{.epoch = epoch->epoch, .batch = list->batch, .position = index, .pass = pass.name, .name = copy.name,
+						.what = static_cast<ContentsRecord::What>(copy.what), .input = input, .kept = copy.kept, .integer = copy.integer, .format = copy.format,
+						.width = copy.width, .height = copy.height, .depth = copy.depth, .mip = copy.mip, .slice = copy.slice, .gridWidth = copy.gridWidth,
+						.gridHeight = copy.gridHeight, .x = copy.x, .y = copy.y, .columns = copy.footprint.width, .rows = copy.footprint.height,
+						.rowPitch = copy.footprint.rowPitch};
 					json.BeginObject();
 					Field(json, "kind", "copy");
 					Field(json, "epoch", epoch->epoch);
 					Field(json, "batch", list->batch);
 					Field(json, "pass", index);
 					Field(json, "what", WhatName(copy.what));
+					if (input) Flag(json, "input", true);
+					if (copy.kept) Flag(json, "kept", true);
 					Field(json, "resource", std::format("{}:{}", copy.handle.index, copy.handle.generation));
 					Field(json, "name", copy.name);
 					if (copy.aliasBytes) {
@@ -554,6 +811,7 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 						Field(json, "format", FormatName(static_cast<uint32_t>(copy.format)));
 						Field(json, "width", copy.width);
 						Field(json, "height", copy.height);
+						if (copy.depth > 1) Field(json, "depth", copy.depth);
 						Field(json, "mip", copy.mip);
 						Field(json, "slice", copy.slice);
 						if (copy.mips > 1) Field(json, "writtenMips", copy.mips);
@@ -562,11 +820,16 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 					if (copy.what == ContentsList::What::Full) {
 						Field(json, "rowPitch", copy.footprint.rowPitch);
 						Field(json, "rows", copy.footprint.height);
+						if (copy.footprint.width < copy.width || copy.footprint.height < copy.height) {
+							Field(json, "x", copy.x);
+							Field(json, "y", copy.y);
+							Field(json, "columns", copy.footprint.width);
+						}
 					} else if (copy.what == ContentsList::What::Reduced) {
 						Field(json, "gridWidth", copy.gridWidth);
 						Field(json, "gridHeight", copy.gridHeight);
 						if (copy.integer) Flag(json, "integer", true);
-						WriteRange(json, copy, reinterpret_cast<const uint32_t*>(data));
+						WriteRange(json, copy, reinterpret_cast<const uint32_t*>(data), indexed);
 						data += uint64_t{copy.GroupsWords()} * 4;
 						size -= uint64_t{copy.GroupsWords()} * 4;
 					}
@@ -574,9 +837,14 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 					Field(json, "bytes", size);
 					json.EndObject();
 					json.NextLine();
+					indexed.offset = bytes.size();
+					indexed.bytes = size;
+					record->index.push_back(std::move(indexed));
 					bytes.append(data, size);
 					++record->copies;
-				}
+				};
+				for (const auto& copy : pass.inputs) write(copy, true);
+				for (const auto& copy : pass.copies) write(copy, false);
 			}
 			if (mapped) list->host->GetAPIResource().Unmap(0, 0);
 		}
@@ -613,11 +881,20 @@ State StartBuilding() {
 
 }  // namespace
 
+void NoteContentsRun(uint32_t epoch, uint64_t ticket) noexcept {
+	if (!s_contents) return;
+	if (auto* entry = s_contents->Find(epoch)) {
+		if (!entry->gate->runs) entry->gate->order = s_contentsRuns++;
+		entry->gate->Run(ticket);
+	}
+}
+
 bool BeginContents(GraphHost& host, ContentsRequest request, std::string& refused) {
 	if (s_contents) return refused = "another request takes copies", false;
-	if (!request.worker || request.epochs.empty()) return refused = "the request names no worker or no epoch", false;
+	if (!request.worker) return refused = "the request names no worker", false;
 	auto session = std::make_shared<ContentsSession>();
 	for (const auto epoch : request.epochs) session->epochs.emplace_back(std::make_unique<ContentsSession::Epoch>())->epoch = epoch;
+	session->budget = std::make_shared<ContentsBudget>(request.hostBytes);
 	session->request = std::make_shared<const ContentsRequest>(std::move(request));
 	if (!host.PostContents(session)) return refused = "the host records nothing ahead (no async epochs)", false;
 	s_contentsFailure.clear();
@@ -626,6 +903,8 @@ bool BeginContents(GraphHost& host, ContentsRequest request, std::string& refuse
 }
 
 State PollContents(GraphHost&) {
+	using EpochState = ContentsSession::Epoch::State;
+	using Phase = ContentsSession::Phase;
 	if (!s_contents) return s_contentsFailure.empty() ? State::Idle : State::Failed;
 	auto& session = *s_contents;
 	const auto building = session.building.load(std::memory_order_acquire);
@@ -634,28 +913,51 @@ State PollContents(GraphHost&) {
 		CloseContents();
 	}
 	if (building != State::Taking) return building;
+	// What the frame that just ended did.
+	s_contentsRuns = 0;
+	if (session.phase == Phase::Preparing) {
+		bool any = false, all = true, unseen = false, failed = true;
+		for (const auto& epoch : session.epochs) {
+			auto& gate = *epoch->gate;
+			const bool fails = epoch->state.load(std::memory_order_acquire) == EpochState::Failed;
+			failed = failed && fails;
+			if (gate.runs) {
+				any = true;
+				all = all && (gate.Covered() || fails);
+				epoch->order.store(gate.order, std::memory_order_relaxed);
+				unseen = unseen || !epoch->seen.exchange(true, std::memory_order_release);
+			}
+			gate.runs = 0;
+		}
+		if (any && !unseen) session.settled.store(true, std::memory_order_release);
+		if (failed) return StartBuilding();
+		return any && all ? State::Prepared : State::Taking;
+	}
+	if (session.phase == Phase::Armed) {
+		for (const auto& epoch : session.epochs) {
+			auto& gate = *epoch->gate;
+			gate.armed = false;
+			epoch->absent = !gate.runs;
+			epoch->missed = gate.runs && !gate.claimed.load(std::memory_order_relaxed);
+		}
+		session.phase = Phase::Taken;
+	}
 	for (const auto& epoch : session.epochs) {
-		using EpochState = ContentsSession::Epoch::State;
+		if (epoch->absent || epoch->missed) continue;
 		const auto state = epoch->state.load(std::memory_order_acquire);
 		if (state == EpochState::Waiting || (state == EpochState::Submitted && !GpuPoint{epoch->points, {}}.Reached())) return State::Taking;
 	}
 	return StartBuilding();
 }
 
-void SettleContents(GraphHost&) {
-	if (!s_contents || s_contents->building.load(std::memory_order_acquire) != State::Taking) return;
+bool ArmContents(GraphHost&) {
+	if (!s_contents || s_contents->phase != ContentsSession::Phase::Preparing || s_contents->building.load(std::memory_order_acquire) != State::Taking) return false;
+	s_contents->phase = ContentsSession::Phase::Armed;
 	for (const auto& epoch : s_contents->epochs) {
-		using EpochState = ContentsSession::Epoch::State;
-		const auto state = epoch->state.load(std::memory_order_acquire);
-		if (state == EpochState::Failed || (state == EpochState::Submitted && GpuPoint{epoch->points, {}}.Reached())) continue;
-		// The claim, taken here, keeps later runs from taking copies. One already taken means the GPU still writes them.
-		if (state == EpochState::Submitted || epoch->claimed->exchange(true, std::memory_order_acq_rel)) {
-			s_contentsFailure = "a run with copies was still on the GPU";
-			CloseContents();
-			return;
-		}
+		epoch->gate->armed = true;
+		epoch->gate->runs = 0;
 	}
-	(void)StartBuilding();
+	return true;
 }
 
 std::shared_ptr<const ContentsRecord> TakeContents(GraphHost&) {

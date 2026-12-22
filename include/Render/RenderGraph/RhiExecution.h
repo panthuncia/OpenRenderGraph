@@ -1498,6 +1498,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
                 recordBarriers("before", passLabel, barriers);
             }
         }
+        if (recording.contents) recording.contents->RecordInputs(context.Commands(), static_cast<uint32_t>(passIndex));
         const int statisticsIndex = statistics ? statistics->passIndices[passIndex] : -1;
         const auto debugName = recording.passes[passIndex].DebugName();
         // Copy batches are recorded concurrently and already have explicit
