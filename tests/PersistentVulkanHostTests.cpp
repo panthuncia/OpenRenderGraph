@@ -16,6 +16,7 @@
 #include <array>
 #include "rhi.h"
 #include "TestSupport.h"
+#include "Render/Capture/Contents.h"
 #include "Render/RenderGraph/ScheduleTrace.h"
 #include "rhi_helpers.h"
 #include "rhi_interop_vulkan.h"
@@ -3880,21 +3881,28 @@ static int Run(int argc, char** argv) {
 					// Copies of what the passes write (capture::BeginContents): one run takes them, and every run before, with and after them
 					// writes what it would without. The copy holds that run's values, and a pass the revision turns off takes none.
 					{
-						uint32_t backings = 0, aliased = 0;
-						const auto difference = [&](const auto& x, const auto& y) { return org::RenderGraph::Impl::PersistentRecordingDifference(*x, *y, backings, aliased); };
-						REQUIRE(difference(slotted->copies[0], slotted->copies[0]).empty() && backings > 0, "a recording is the same as itself");
+						org::capture::ContentsRun compared({}, 0, {}, {}, {});
+						const auto difference = [&](const auto& x, const auto& y) { return org::RenderGraph::Impl::PersistentRecordingDifference(*x, *y, compared); };
+						REQUIRE(difference(slotted->copies[0], slotted->copies[0]).empty() && compared.resources > 0, "a recording is the same as itself");
 						const auto other = difference(slotted->copies[0], full->copies[0]);
 						REQUIRE(!other.empty(), "a recording on another version of a buffer is another one");
 						std::printf("contents: a recording that would not stand in for another: %s\n", other.c_str());
 					}
-					const auto open = [](org::capture::State state) { return state == org::capture::State::Taking || state == org::capture::State::Building; };
-					for (const bool off : {false, true}) {
+					const auto open = [](org::capture::State state) { return state == org::capture::State::Taking || state == org::capture::State::Prepared || state == org::capture::State::Building; };
+					// 0: the pass runs, 1: the revision turns it off (and no epoch is named), 2: there is no room for a copy, 3: no pass is
+					// expected to run, and this one does.
+					for (const int round : {0, 1, 2, 3}) {
+						const bool off = round == 1;
 						auto revisionRecording = off ? record(kCount, current, true) : slotted;
 						std::vector<uint32_t> written;
+						size_t before = 0;
+						bool armed = false;
 						std::string refused;
 						org::capture::ContentsRequest request;
 						request.worker = [](std::function<void()> work) { work(); return true; };
-						request.epochs = {0};
+						if (!off) request.epochs = {0};
+						if (round == 2) request.hostBytes = 16;
+						if (round == 3) request.idle = [](std::string_view) { return true; };
 						REQUIRE(org::capture::BeginContents(host, request, refused), "the host takes a contents request");
 						REQUIRE(!org::capture::BeginContents(host, request, refused) && !refused.empty(), "one contents request at a time");
 						auto state = org::capture::State::Taking;
@@ -3907,6 +3915,12 @@ static int Run(int argc, char** argv) {
 							host.SubmitEpoch(0, upload, {}, revisionRecording);
 							REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, off ? held : value), "a run writes the same with a contents request open");
 							state = org::capture::PollContents(host);
+							REQUIRE(!armed || state != org::capture::State::Prepared, "an armed request is not prepared again");
+							if (state == org::capture::State::Prepared && !armed) {
+								REQUIRE(org::capture::ArmContents(host) && !org::capture::ArmContents(host), "one frame is armed");
+								armed = true;
+								before = written.size();
+							}
 						}
 						REQUIRE(state == org::capture::State::Ready, "a run took the copies");
 						const auto taken = org::capture::TakeContents(host);
@@ -3919,8 +3933,10 @@ static int Run(int argc, char** argv) {
 						std::memcpy(words.data(), bytes.data(), words.size() * 4);
 						std::printf("contents: %u copies of %u passes after %zu runs, %llu bytes on the host\n", taken->copies, taken->passes, written.size(),
 							static_cast<unsigned long long>(taken->hostBytes));
-						if (!off) {
-							REQUIRE(words.size() >= kCount && std::ranges::find(written, words[0]) != written.end(), "the copy holds one run's value");
+						REQUIRE(taken->index.size() == taken->copies, "every copy is in the index");
+						REQUIRE(taken->overBudget.empty() == (round != 2) && (round != 2 || !taken->copies), "a copy without room is left out and listed");
+						if (round == 0 || round == 3) {
+							REQUIRE(words.size() >= kCount && before < written.size() && words[0] == written[before], "the copy holds the armed frame's value");
 							bool whole = true;
 							for (uint32_t i = 0; i < kCount; ++i) whole &= words[i] == words[0] + i;
 							REQUIRE(whole, "the copy holds everything the pass wrote in that run");
@@ -3959,6 +3975,18 @@ static int Run(int argc, char** argv) {
 						REQUIRE(waitIdle() == rhi::Result::Ok && Matches(first, value), "a run after a dropped request writes every element");
 						REQUIRE(org::capture::BeginContents(host, request, refused), "a dropped request leaves room for the next");
 						org::capture::CancelContents(host);
+					}
+					// Every submission of a run is noted, with no capture on.
+					{
+						uint64_t lost = 0;
+						const auto before = org::capture::SubmittedRuns(lost).size();
+						host.SetEpochCopy(0, 0);
+						host.SubmitEpoch(0, upload, {}, slotted);
+						REQUIRE(waitIdle() == rhi::Result::Ok, "the noted run");
+						const auto runs = org::capture::SubmittedRuns(lost);
+						REQUIRE(lost || runs.size() == before + 1, "one submission is one row");
+						REQUIRE(runs.back().epoch == 0 && runs.back().batches > 0 && runs.back().segments == 1 && runs.back().at > 0, "the row says what ran");
+						std::printf("submitted runs: %zu kept, the last with %u batches\n", runs.size(), runs.back().batches);
 					}
 					// A staged graph (StageEpochGraph): recorded for before it runs, while the attached graph's recordings still submit, then
 					// swapped in with its recordings at one point.

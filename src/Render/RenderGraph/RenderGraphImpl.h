@@ -207,8 +207,10 @@ struct RenderGraph::Impl {
 	std::shared_ptr<PersistentTicket> PreparePersistentTicket(rhi::Device device, uint32_t epoch, RunRef run, uint64_t hostFrame,
 		std::shared_ptr<const IHostExecutionData> hostData = {}, bool admissionOnly = false, capture::ContentsRun* contents = nullptr);
 	// How two recordings of one epoch differ in what they run on: the build, the versions, the batches and where each resource's memory
-	// is. Empty when they do not; then the resources compared, and those of them in shared memory.
-	static std::string PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, uint32_t& backings, uint32_t& aliased);
+	// is. Empty when they do not; then compared has the resources, those of them in shared memory, and the passes that would now be
+	// prepared from something else (RenderGraphPass::RevisionHash). That is no difference: an epoch recorded for a revision keeps the
+	// commands of the time it was made.
+	static std::string PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, capture::ContentsRun& compared);
 	// The ticket's recording (one segment), or null; the ticket keeps it.
 	static std::shared_ptr<const PersistentRecording> PersistentTicketRecording(const PersistentTicket& ticket) noexcept;
 	// Whether it may be submitted again and again (every pass replayable, recorded for resubmission).

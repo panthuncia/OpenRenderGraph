@@ -1,5 +1,7 @@
 #include "Render/Capture/Journal.h"
 
+#include "Render/Capture/RunRing.h"
+
 #include "Render/LatchBlock.h"
 #include "Render/Runtime/EventQueue.h"
 
@@ -162,6 +164,17 @@ Submissions& Submitted() {
 	return *submissions;
 }
 }  // namespace
+
+namespace {
+LastValues<SubmittedRun, 8192>& Runs() {
+	static auto* const runs = new LastValues<SubmittedRun, 8192>();
+	return *runs;
+}
+}  // namespace
+
+void NoteRun(const SubmittedRun& run) noexcept { Runs().Push(run); }
+
+std::vector<SubmittedRun> SubmittedRuns(uint64_t& lost) { return Runs().Read(lost); }
 
 bool Armed() noexcept { return s_armed.load(std::memory_order_acquire); }
 

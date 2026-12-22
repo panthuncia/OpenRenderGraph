@@ -259,8 +259,10 @@ struct GraphHost::Impl::Async {
 		std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 	};
 	std::vector<std::vector<ContentsRecording>> contentsRecordings;
+	bool contentsDecided = false;  // the budget knows what the epochs want
 	void DropContents() {
 		contents.reset();
+		contentsDecided = false;
 		contentsBound.assign(epochs.size(), {});
 		contentsRecordings.assign(epochs.size(), {});
 	}
@@ -4158,7 +4160,9 @@ void GraphHost::Impl::StartAsync() {
 									entry->ranSeal = message.seal;
 									entry->state.store(EpochState::Submitted, std::memory_order_release);
 								}
-							} else if (const auto copy = RenderGraph::Impl::PersistentTicketRun(*message.ticket).copy; copy != RunRef::kNoCopy) {
+							} else if (const auto copy = RenderGraph::Impl::PersistentTicketRun(*message.ticket).copy; copy == RunRef::kNoCopy) {
+								if (!entry->gate->claimed.load(std::memory_order_acquire)) entry->Fail("its runs have no published recording");
+							} else {
 								auto& bound = state->contentsBound[message.epochIndex];
 								std::erase_if(bound, [](const auto& weak) { return weak.expired(); });
 								for (const auto& weak : state->liveRecordings[message.epochIndex]) {
@@ -4542,6 +4546,8 @@ bool GraphHost::ReleaseEpochTicket(uint32_t epoch) {
 bool GraphHost::PostContents(std::shared_ptr<capture::ContentsSession> session) {
 	auto& queue = *m_impl->m_recordingQueue;
 	if (!queue.accepting.load(std::memory_order_acquire)) return false;
+	if (session->epochs.empty())
+		for (const auto epoch : m_impl->m_async->epochs) session->epochs.emplace_back(std::make_unique<capture::ContentsSession::Epoch>())->epoch = epoch;
 	auto* node = new Impl::RecordingQueue::Request{};
 	node->contents = std::move(session);
 	auto* head = queue.head.load(std::memory_order_relaxed);
@@ -4679,36 +4685,90 @@ void GraphHost::Impl::AdvanceContents(Async& state) {
 		state.DropContents();
 		return;
 	}
+	if (!DecideContents(state)) return;
 	for (auto& entry : state.contents->epochs) {
 		if (entry->state.load(std::memory_order_relaxed) != capture::ContentsSession::Epoch::State::Waiting) continue;
 		const auto index = static_cast<uint32_t>(std::ranges::find(state.epochs, entry->epoch) - state.epochs.begin());
 		const auto& ticket = state.outstanding[index];
 		if (!ticket || state.paused[index] || state.epochFailed[index].load(std::memory_order_relaxed)) continue;
-		// The one its last runs submitted, if it has the ticket's published copy. A host may record each copy apart.
+		// The ones its runs submitted since the request: a frame's history pairs may have a recording each. And the newest, which an
+		// epoch whose revisions change every few frames may first run with this ticket.
 		const auto copy = RenderGraph::Impl::PersistentTicketRun(*ticket).copy;
-		std::shared_ptr<const EpochRecording> next;
-		for (const auto& weak : state.contentsBound[index])
-			if (auto recording = weak.lock(); recording && copy < recording->copies.size() && recording->copies[copy]) next = std::move(recording);
-		if (next) RecordContents(state, index, *entry, next);
+		std::vector<std::shared_ptr<const EpochRecording>> wanted;
+		const auto want = [&](const auto& weak) {
+			if (auto recording = weak.lock(); recording && std::ranges::find(wanted, recording) == wanted.end()) wanted.push_back(std::move(recording));
+		};
+		for (const auto& weak : state.contentsBound[index]) want(weak);
+		for (auto it = state.liveRecordings[index].rbegin(); it != state.liveRecordings[index].rend(); ++it)
+			if (const auto recording = it->lock(); recording && copy < recording->copies.size() && recording->copies[copy]) {
+				want(*it);
+				break;
+			}
+		for (const auto& recording : wanted)
+			if (copy < recording->copies.size() && recording->copies[copy]) RecordContents(state, index, *entry, recording);
+		// Whether this ticket has them for each, and whether every published copy's next one will.
+		bool here = false, every = true;
+		uint32_t copies = 0;
+		for (const auto& recording : wanted)
+			for (uint32_t each = 0; each < recording->copies.size(); ++each) {
+				if (!recording->copies[each]) continue;
+				const bool made = std::ranges::any_of(state.contentsRecordings[index], [&](const auto& one) { return one.recording && one.copy == each && one.of.lock() == recording; });
+				if (each == copy) here = made && (here || !(copies & 1u << copy));
+				copies |= 1u << each;
+				every = every && made;
+			}
+		every = every && std::popcount(copies) >= static_cast<int>(state.copyCount);
+		entry->gate->every.store(every, std::memory_order_release);
+		entry->gate->ahead.store(here ? RenderGraph::Impl::PersistentTicketHostFrame(*ticket) + 1 : 0, std::memory_order_release);
 	}
+}
+
+bool GraphHost::Impl::DecideContents(Async& state) {
+	auto& session = *state.contents;
+	if (state.contentsDecided) return true;
+	if (!session.settled.load(std::memory_order_acquire)) return false;
+	using EpochState = capture::ContentsSession::Epoch::State;
+	std::vector<std::pair<uint32_t, std::shared_ptr<const RenderGraph::PersistentRecording>>> known;
+	for (const auto& entry : session.epochs) {
+		if (entry->state.load(std::memory_order_relaxed) == EpochState::Failed || !entry->seen.load(std::memory_order_acquire)) continue;
+		const auto index = static_cast<uint32_t>(std::ranges::find(state.epochs, entry->epoch) - state.epochs.begin());
+		std::shared_ptr<const RenderGraph::PersistentRecording> last;
+		for (const auto& weak : state.contentsBound[index])
+			if (const auto recording = weak.lock())
+				for (const auto& copy : recording->copies)
+					if (copy) last = copy;
+		// Its runs so far were before the request reached this thread: the next one's message comes.
+		if (!last) return false;
+		known.emplace_back(index, std::move(last));
+	}
+	BT_ZONE_SCOPE("ORG.Host.DecideContents");
+	std::ranges::sort(known, {}, [&](const auto& each) { return session.Find(state.epochs[each.first])->order.load(std::memory_order_relaxed); });
+	for (const auto& [index, recording] : known) session.budget->NoteUses(*session.request, state.epochs[index], *recording->snapshot);
+	std::vector<capture::ContentsBudget::Wish> wishes;
+	for (const auto& [index, recording] : known) {
+		const auto& queues = m_instances[state.instanceOf[index]].graph->GetQueueRegistry();
+		const auto copies = [&](uint32_t slot) { return queues.GetKind(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot))) == QueueKind::Copy; };
+		for (auto& wish : capture::ContentsRun::Wishes(*session.request, *session.budget, state.epochs[index], *recording->snapshot, persistent::RebindingsOf(recording->rebindings), copies, m_device))
+			wishes.push_back(std::move(wish));
+	}
+	session.budget->Decide(std::move(wishes));
+	return state.contentsDecided = true;
 }
 
 void GraphHost::Impl::RecordContents(Async& state, uint32_t epochIndex, capture::ContentsSession::Epoch& entry, const std::shared_ptr<const EpochRecording>& of) {
 	const auto& ticket = state.outstanding[epochIndex];
-	if (!ticket || entry.claimed->load(std::memory_order_acquire) || state.contents->closed.load(std::memory_order_acquire)) return;
+	if (!ticket || !state.contentsDecided || entry.gate->claimed.load(std::memory_order_acquire) || state.contents->closed.load(std::memory_order_acquire)) return;
 	const auto run = RenderGraph::Impl::PersistentTicketRun(*ticket);
 	if (!run.Published() || run.copy >= of->copies.size() || !of->copies[run.copy]) return;
 	auto& made = state.contentsRecordings[epochIndex];
 	std::erase_if(made, [](const auto& each) { return each.of.expired(); });
 	if (std::ranges::any_of(made, [&](const auto& each) { return each.copy == run.copy && each.of.lock() == of; })) return;
-	// One per published copy: a recording made for an older revision has no run left to come.
-	std::erase_if(made, [&](const auto& each) { return each.copy == run.copy; });
 	BT_ZONE_SCOPE("ORG.Host.RecordContents");
 	const auto begin = std::chrono::steady_clock::now();
 	auto& graph = *m_instances[state.instanceOf[epochIndex]].graph;
 	try {
 		runtime::ScopedActiveGraphServices services(graph.GetUploadService(), graph.GetDescriptorService());
-		auto contents = std::make_shared<capture::ContentsRun>(state.contents->request, entry.claimed, of->copies[run.copy]);
+		auto contents = std::make_shared<capture::ContentsRun>(state.contents->request, entry.epoch, state.contents->budget, entry.gate, of->copies[run.copy]);
 		std::shared_ptr<const RenderGraph::PersistentRecording> recording;
 		{
 			// The ticket holds the published copy's lease, so none of its runs is on the GPU.
@@ -4718,16 +4778,14 @@ void GraphHost::Impl::RecordContents(Async& state, uint32_t epochIndex, capture:
 			(void)graph.Internals().CompletePersistentTicket(*prepared, {});
 		}
 		auto difference = !recording || !RenderGraph::Impl::PersistentRecordingReplayable(*recording) ? std::string("a recording that cannot be kept")
-			: RenderGraph::Impl::PersistentRecordingDifference(*of->copies[run.copy], *recording, contents->resources, contents->aliased);
-		if (difference.empty()) {
-			contents->CompareCommands(*of->copies[run.copy], *recording);
-			if (contents->otherCommands) difference = std::to_string(contents->otherCommands) + " lists with other commands";
-		}
+			: RenderGraph::Impl::PersistentRecordingDifference(*of->copies[run.copy], *recording, *contents);
 		if (!difference.empty()) {
 			spdlog::warn("GraphHost: epoch {}'s recording with copies is not the one its runs submit ({}): it is not used", entry.epoch, difference);
 			made.push_back({of, run.copy, nullptr});
 			return;
 		}
+		// Other commands are a finding, not a reason against it: the epoch's own recording is older than what its passes would record now.
+		contents->CompareCommands(*of->copies[run.copy], *recording);
 		contents->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
 		recording->contents = std::move(contents);
 		made.push_back({of, run.copy, recording});
@@ -4735,7 +4793,7 @@ void GraphHost::Impl::RecordContents(Async& state, uint32_t epochIndex, capture:
 	} catch (const std::exception& e) {
 		// The epoch's own recording is untouched, and its runs go on with it.
 		spdlog::warn("GraphHost: epoch {} is not recorded with copies: {}", entry.epoch, e.what());
-		if (!entry.claimed->exchange(true, std::memory_order_acq_rel)) entry.Fail(std::string("it could not be recorded with copies: ") + e.what());
+		if (!entry.gate->claimed.exchange(true, std::memory_order_acq_rel)) entry.Fail(std::string("it could not be recorded with copies: ") + e.what());
 	}
 }
 
@@ -5644,6 +5702,7 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 		}
 		capture::NoteValues(async.epochs[index], run);
 	}
+	capture::NoteContentsRun(async.epochs[index], RenderGraph::Impl::PersistentTicketHostFrame(*ticket));
 	lap(m_lastTimings.beforePrepareUs);
 	// A revision-driven epoch: the revision's copy for this run, recorded ahead. Never prepared again: a recording that does not
 	// match the ticket is the caller's error. A live epoch takes none: it records every run.

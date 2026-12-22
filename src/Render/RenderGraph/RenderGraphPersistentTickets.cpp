@@ -3,6 +3,7 @@
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Render/Runtime/StagedUploadBatch.h"
 #include "PlacementUseCheck.h"
+#include "Render/Capture/RunRing.h"
 #include "Resources/Relocation.h"
 #include "Render/RenderGraph/LateRecording.h"
 #include "Render/Runtime/LateRecordingThread.h"
@@ -175,25 +176,30 @@ bool RenderGraph::Impl::PersistentRecordingReplayable(const PersistentRecording&
 	return recording.replayable;
 }
 
-std::string RenderGraph::Impl::PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, uint32_t& backings, uint32_t& aliased) {
+std::string RenderGraph::Impl::PersistentRecordingDifference(const PersistentRecording& a, const PersistentRecording& b, capture::ContentsRun& compared) {
 	const auto same = [](const auto& x, const auto& y) { return x.index == y.index && x.generation == y.generation; };
 	if (a.publication != b.publication) return "another build or other bindings";
 	if (a.bindings != b.bindings) return "other frozen bindings";
 	if (!same(a.resourceHeap, b.resourceHeap) || !same(a.samplerHeap, b.samplerHeap)) return "other descriptor heaps";
-	if (a.revisions != b.revisions) return "a pass of another revision";
+	if (!std::ranges::equal(a.revisions, b.revisions, {}, &std::pair<const RenderGraphPass*, uint64_t>::first, &std::pair<const RenderGraphPass*, uint64_t>::first))
+		return "other passes";
 	if (a.packets.size() != b.packets.size()) return "another number of batches";
 	const auto left = persistent::RebindingsOf(a.rebindings), right = persistent::RebindingsOf(b.rebindings);
 	if (!std::ranges::equal(left, right, [&](const auto& x, const auto& y) { return x.slot.index == y.slot.index && same(x.backing.resource, y.backing.resource); }))
 		return "other versions of its resources";
 	const auto &x = *a.snapshot->initialStates, &y = *b.snapshot->initialStates;
 	if (x.size() != y.size()) return "another number of resources";
-	backings = static_cast<uint32_t>(x.size());
-	aliased = 0;
+	compared.resources = static_cast<uint32_t>(x.size());
+	compared.aliased = 0;
 	for (size_t i = 0; i < x.size(); ++i) {
 		if (!same(x[i].resource, y[i].resource) || x[i].aliasPoolID != y[i].aliasPoolID || x[i].aliasOffset != y[i].aliasOffset || x[i].aliasSize != y[i].aliasSize)
 			return "'" + x[i].graphResourceKey + "' in another place";
-		aliased += x[i].aliasSize != 0;
+		compared.aliased += x[i].aliasSize != 0;
 	}
+	const bool named = a.snapshot->passes.size() == a.revisions.size();
+	for (size_t i = 0; i < a.revisions.size(); ++i)
+		if (a.revisions[i].second != b.revisions[i].second)
+			compared.changedPasses.push_back(named ? std::string(a.snapshot->passes[i].DebugName()) : std::string("?"));
 	return {};
 }
 
@@ -763,6 +769,22 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 		for (const auto& segment : ticket.segments) note->segments.push_back({segment.admission.publication, segment.admission.backings, segment.admission.rebound});
 		return note;
 	});
+	{
+		capture::SubmittedRun run{.hostFrame = ticket.hostFrame,
+			.at = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+			.epoch = ticket.epoch, .run = ticket.run, .segments = static_cast<uint32_t>(ticket.segments.size())};
+		for (const auto& segment : ticket.segments) {
+			if (!segment.recording) continue;
+			for (const auto& packet : segment.recording->packets) {
+				// An inline list may be recorded on another thread right now.
+				const auto* batch = RhiOf(packet);
+				const auto* lists = run.batches < capture::SubmittedRun::kLogs && batch && !batch->Inline() ? batch->RecordedLists() : nullptr;
+				if (lists && !lists->empty() && lists->front().log) run.logs[run.batches] = lists->front().log->serial;
+				++run.batches;
+			}
+		}
+		capture::NoteRun(run);
+	}
 	struct AbandonUncommitted {
 		Impl& graph;
 		PersistentTicket& ticket;

@@ -503,7 +503,7 @@ public:
         std::vector<std::vector<ExecutionTimelinePoint>>& incoming) const;
     void Commit(const Schedule& graph,
         std::span<const PreparedBackingState> resources,
-        const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX);
+        const GraphExecutionTimeline& execution, uint32_t batchCount = UINT32_MAX, std::span<const uint32_t> unmoved = {});
     bool RetireCompleted(const AliasHeapGeneration* heap, const std::weak_ptr<const AliasHeapGeneration>& owner,
         const std::map<uint64_t, uint64_t>& completed);
     // The backing went (GoneBackings), so its accesses completed. An occupant whose bytes it took over stays overwritten. A heap
