@@ -134,7 +134,8 @@ struct ContentsRequest {
 	// comes after everything else but the full copies with 1, and an earlier frame's texture is taken at the first read of a pass that is expected.
 	std::function<bool(std::string_view)> idle;
 	// The most host memory for the frame's copies. What it is spent on, in this order: indirect arguments and counts, full copies with 1,
-	// reduced pictures, buffers' first parts, the other full copies, and the rest of the buffers. What does not fit is left out and said so.
+	// each pass's first reduced picture, parts of textures, the pictures of what an epoch leaves in a texture or finds there, buffers' first
+	// parts, the other full copies, the rest of the buffers and the other pictures. What does not fit is left out and said so.
 	uint64_t hostBytes = 1ull << 30;
 	uint64_t bufferBytes = 1ull << 20;  // of one buffer: its first part
 	uint32_t slices = 6;  // of one array: the written slices with a picture of their own
