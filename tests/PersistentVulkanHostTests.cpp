@@ -3967,6 +3967,18 @@ static int Run(int argc, char** argv) {
 						REQUIRE(org::capture::BeginContents(host, request, refused), "a dropped request leaves room for the next");
 						org::capture::CancelContents(host);
 					}
+					// Every submission of a run is noted, with no capture on.
+					{
+						uint64_t lost = 0;
+						const auto before = org::capture::SubmittedRuns(lost).size();
+						host.SetEpochCopy(0, 0);
+						host.SubmitEpoch(0, upload, {}, slotted);
+						REQUIRE(waitIdle() == rhi::Result::Ok, "the noted run");
+						const auto runs = org::capture::SubmittedRuns(lost);
+						REQUIRE(lost || runs.size() == before + 1, "one submission is one row");
+						REQUIRE(runs.back().epoch == 0 && runs.back().batches > 0 && runs.back().segments == 1 && runs.back().at > 0, "the row says what ran");
+						std::printf("submitted runs: %zu kept, the last with %u batches\n", runs.size(), runs.back().batches);
+					}
 					// A staged graph (StageEpochGraph): recorded for before it runs, while the attached graph's recordings still submit, then
 					// swapped in with its recordings at one point.
 					{

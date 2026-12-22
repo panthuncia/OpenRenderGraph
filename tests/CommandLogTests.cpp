@@ -3,6 +3,7 @@
 
 #include "Render/Capture/CommandLog.h"
 #include "Render/Capture/Journal.h"
+#include "Render/Capture/RunRing.h"
 #include "Render/PassNotes.h"
 
 #include <algorithm>
@@ -189,6 +190,37 @@ void BackendSubmissions() {
 	if (events.size() != 2) return;
 	CHECK(events[0].what == "own" && events[1].what.empty() && events[1].queueKind == rhi::QueueKind::Copy);
 }
+
+// The ring keeps the newest values, whole and in each thread's order, while threads push and one reads.
+void Ring() {
+	struct Value {
+		uint64_t thread, number, sum;
+	};
+	static LastValues<Value, 64> ring;
+	uint64_t lost = 1;
+	CHECK(ring.Read(lost).empty() && lost == 0);
+	for (uint64_t i = 0; i < 100; ++i) ring.Push({ 9, i, 9 + i });
+	auto values = ring.Read(lost);
+	CHECK(lost == 36 && values.size() == 64 && values.front().number == 36 && values.back().number == 99);
+
+	std::atomic<bool> stop{ false };
+	std::vector<std::thread> threads;
+	for (uint64_t t = 0; t < 4; ++t)
+		threads.emplace_back([&, t] {
+			for (uint64_t i = 0; !stop.load(std::memory_order_relaxed); ++i) ring.Push({ t, i, t + i });
+		});
+	bool whole = true;
+	for (int read = 0; read < 2000; ++read)
+		for (const auto& value : ring.Read(lost)) whole &= value.sum == value.thread + value.number;
+	stop = true;
+	for (auto& thread : threads) thread.join();
+	CHECK(whole);
+	uint64_t next[10]{};
+	for (const auto& value : ring.Read(lost)) {
+		CHECK(value.number >= next[value.thread]);
+		next[value.thread] = value.number + 1;
+	}
+}
 }  // namespace
 
 int main() {
@@ -198,6 +230,7 @@ int main() {
 	OffUntilArmed();
 	JournalOrder();
 	BackendSubmissions();
+	Ring();
 	if (!failures) std::puts("CommandLogTests passed");
 	return failures ? 1 : 0;
 }
