@@ -1467,7 +1467,9 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 			auto& group = state.groups[groupIndex];
 			if (group.subscribers.empty() || !group.resolver) continue;
 			if (state.pending && std::find(state.pending->touchedGroups.begin(), state.pending->touchedGroups.end(), groupIndex) != state.pending->touchedGroups.end()) continue;
-			const auto hint = group.resolver->DeclarationVersionHint();
+			// The hint of the publication the capture below reads, which is the frame's or the staged build's.
+			const auto hint = m_resolverCaptureContext ? group.resolver->DeclarationVersionHint(*m_resolverCaptureContext)
+				: group.resolver->DeclarationVersionHint();
 			if (hint && hint == group.versionHint) continue;
 			std::shared_ptr<const ResolverDeclarationState> captured;
 			{
