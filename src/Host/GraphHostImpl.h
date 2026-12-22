@@ -440,6 +440,8 @@ struct GraphHost::Impl {
 	// Host thread: records the copies a capture asked for (capture::ContentsSession). For each epoch still without them, the recording its
 	// next run submits is recorded once more, with copies.
 	void AdvanceContents(Async& state);
+	// Spends the request's bytes on the epochs known to run. False until each has shown the recording it submits.
+	bool DecideContents(Async& state);
 	// The same for one recording, for the epoch's prepared ticket.
 	void RecordContents(Async& state, uint32_t epochIndex, capture::ContentsSession::Epoch& entry, const std::shared_ptr<const EpochRecording>& of);
 	// Host thread: admits the recording's copy for the ticket's run as one of the revision ticket's candidates.

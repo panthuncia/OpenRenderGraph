@@ -183,6 +183,9 @@ void WriteTrace(JsonWriter& json, const ScheduleTrace& trace) {
         json.Key("name"); json.WriteString(resource.name);
         json.Key("id"); json.WriteNumber(resource.id);
         json.Key("hasLayout"); json.WriteBool(resource.hasLayout);
+        if (resource.acrossFrames) {
+            json.Key("acrossFrames"); json.WriteBool(true);
+        }
         json.EndObject();
     }
     json.EndArray();
