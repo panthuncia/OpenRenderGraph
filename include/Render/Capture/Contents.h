@@ -116,6 +116,7 @@ public:
 		uint64_t sourceBytes = 0;  // a buffer's whole size
 		uint64_t offset = 0, bytes = 0;  // in the list's readback buffer
 		bool kept = false;  // an input with an earlier frame's contents
+		bool last = false;  // the epoch's last write of the texture
 		uint64_t restBytes = 0;  // of a buffer: what a copy of all of it needs besides
 		uint32_t order = 0, restOrder = 0;
 
