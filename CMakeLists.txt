@@ -226,6 +226,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphPersistentTickets.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/RenderGraphPersistentTrace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/PersistentLowering.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/AliasOrder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/AliasPacking.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FrameAliasArena.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RenderGraph/FramePlacement.cpp"
@@ -551,6 +552,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphReadOrderCheckTests PRIVATE cxx_std_23)
     target_include_directories(OpenRenderGraphReadOrderCheckTests PRIVATE include)
     add_test(NAME OpenRenderGraphReadOrderCheckTests COMMAND OpenRenderGraphReadOrderCheckTests)
+    # The alias order check against a plain transitive closure (no device).
+    add_executable(OpenRenderGraphAliasOrderTests tests/AliasOrderTests.cpp)
+    target_compile_features(OpenRenderGraphAliasOrderTests PRIVATE cxx_std_23)
+    target_include_directories(OpenRenderGraphAliasOrderTests PRIVATE src/Render/RenderGraph)
+    target_link_libraries(OpenRenderGraphAliasOrderTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphAliasOrderTests COMMAND OpenRenderGraphAliasOrderTests)
     add_executable(OpenRenderGraphAliasPackingTests tests/AliasPackingTests.cpp src/Render/RenderGraph/AliasPacking.cpp)
     target_compile_features(OpenRenderGraphAliasPackingTests PRIVATE cxx_std_23)
     add_test(NAME OpenRenderGraphAliasPackingTests COMMAND OpenRenderGraphAliasPackingTests)

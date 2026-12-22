@@ -1,5 +1,6 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/PreparedPass.h"
+#include "AliasOrder.h"
 #include <stdexcept>
 #include <format>
 #include <exception>
@@ -151,73 +152,65 @@ void RetireOwnership(const std::function<void(std::shared_ptr<const void>)>& sin
     }
 }
 void ValidateAliasOrder(const compiler::Schedule& graph, const BindingTable& bindings, const LogicalGraph* logical) {
-    const auto count = graph.structure->passes.size();
-    std::vector<uint8_t> ordered(count * count);
-    for (auto [from,to] : graph.schedulingEdges) ordered[from * count + to] = 1;
-    std::vector<uint32_t> last(graph.structure->queues.size(),UINT32_MAX);
-    for (const auto& batch : graph.batches) {
-        auto& previous = last.at(batch.queue);
-        for (auto pass : batch.passes) {
-            if (previous != UINT32_MAX) ordered[previous * count + pass] = 1;
-            previous = pass;
+    const auto& structure = *graph.structure;
+    const auto placementOf = [&](uint32_t resource) -> const auto& {
+        return bindings.At(bindings.CurrentSlot(static_cast<uint32_t>(structure.resourceIDs[resource]-1))).admission;
+    };
+    // Only the placed resources matter, a few of the many a large graph uses.
+    std::vector<AliasedRange> placed;
+    std::vector<uint32_t> placedIndex(structure.resourceIDs.size(),UINT32_MAX);
+    for (uint32_t resource = 0; resource < placedIndex.size(); ++resource) {
+        const auto& placement = placementOf(resource);
+        if (!placement || !placement->aliasSize) continue;
+        placedIndex[resource] = static_cast<uint32_t>(placed.size());
+        placed.push_back({resource,placement->aliasHeapIdentity,placement->aliasOffset,placement->aliasSize,{}});
+    }
+    const auto use = [&](uint32_t resource, uint32_t pass) {
+        const auto index = placedIndex.at(resource);
+        if (index == UINT32_MAX) return;
+        auto& passes = placed[index].passes;
+        if (passes.empty() || passes.back() != pass) passes.push_back(pass);
+    };
+    for (uint32_t pass = 0; pass < structure.passes.size(); ++pass) {
+        const auto& declaration = structure.passes[pass];
+        for (const auto& access : declaration.accesses) use(access.resourceIndex,pass);
+        for (const auto& state : declaration.entryStates) use(state.resource,pass);
+        for (const auto& state : declaration.exitStates) use(state.resource,pass);
+    }
+    const auto refused = FindUnorderedAliases(graph,placed);
+    if (!refused) return;
+    // Name the pair: their pool offsets match the alias plan's placement lines, and the
+    // users' prepared pass slots its rank lines.
+    // The resource and pass names come from the logical graph's declarations, when it kept them.
+    const auto resourceName = [&](uint32_t resource) -> std::string {
+        const auto slot = structure.resourceIDs[resource] - 1;
+        if (logical && slot < logical->declarations.diagnosticResourceNames.size()
+            && !logical->declarations.diagnosticResourceNames[slot].empty())
+            return "'" + logical->declarations.diagnosticResourceNames[slot] + "' ";
+        return {};
+    };
+    const auto passNames = [&](const std::vector<uint32_t>& passes) {
+        std::string out;
+        uint32_t previous = UINT32_MAX;
+        for (auto pass : passes) {
+            const auto prepared = structure.passes[pass].preparedPassIndex;
+            if (prepared == previous) continue;
+            previous = prepared;
+            out += std::to_string(prepared);
+            if (logical && prepared < logical->passSlots.size() && !logical->passSlots[prepared].debugName.empty())
+                out += " " + logical->passSlots[prepared].debugName;
+            out += ", ";
         }
-    }
-    for (size_t k = 0; k < count; ++k)
-        for (size_t i = 0; i < count; ++i)
-            if (ordered[i * count + k])
-                for (size_t j = 0; j < count; ++j) ordered[i * count + j] |= ordered[k * count + j];
-    std::vector<std::vector<uint32_t>> users(graph.structure->resourceIDs.size());
-    for (uint32_t pass = 0; pass < count; ++pass) {
-        const auto& declaration = graph.structure->passes[pass];
-        for (const auto& use : declaration.accesses) users.at(use.resourceIndex).push_back(pass);
-        for (const auto& use : declaration.entryStates) users.at(use.resource).push_back(pass);
-        for (const auto& use : declaration.exitStates) users.at(use.resource).push_back(pass);
-    }
-    for (uint32_t a = 0; a < users.size(); ++a) {
-        const auto& x = bindings.At(bindings.CurrentSlot(static_cast<uint32_t>(graph.structure->resourceIDs[a]-1))).admission;
-        if (!x || !x->aliasSize) continue;
-        for (uint32_t b = a + 1; b < users.size(); ++b) {
-            const auto& y = bindings.At(bindings.CurrentSlot(static_cast<uint32_t>(graph.structure->resourceIDs[b]-1))).admission;
-            if (!y || !y->aliasSize || x->aliasHeapIdentity != y->aliasHeapIdentity
-                || x->aliasOffset >= y->aliasOffset + y->aliasSize
-                || y->aliasOffset >= x->aliasOffset + x->aliasSize) continue;
-            bool before = true, after = true;
-            for (auto u : users[a]) for (auto v : users[b]) {
-                before &= bool(ordered[u * count + v]);
-                after &= bool(ordered[v * count + u]);
-            }
-            if (before || after) continue;
-            // Name the pair: their pool offsets match the alias plan's placement lines, and the
-            // users' prepared pass slots its rank lines.
-            // The resource and pass names come from the logical graph's declarations, when it kept them.
-            const auto resourceName = [&](uint32_t resource) -> std::string {
-                const auto slot = graph.structure->resourceIDs[resource] - 1;
-                if (logical && slot < logical->declarations.diagnosticResourceNames.size()
-                    && !logical->declarations.diagnosticResourceNames[slot].empty())
-                    return "'" + logical->declarations.diagnosticResourceNames[slot] + "' ";
-                return {};
-            };
-            const auto passNames = [&](const std::vector<uint32_t>& passes) {
-                std::string out;
-                uint32_t previous = UINT32_MAX;
-                for (auto pass : passes) {
-                    const auto prepared = graph.structure->passes[pass].preparedPassIndex;
-                    if (prepared == previous) continue;
-                    previous = prepared;
-                    out += std::to_string(prepared);
-                    if (logical && prepared < logical->passSlots.size() && !logical->passSlots[prepared].debugName.empty())
-                        out += " " + logical->passSlots[prepared].debugName;
-                    out += ", ";
-                }
-                if (!out.empty()) out.resize(out.size() - 2);
-                return out;
-            };
-            throw std::invalid_argument("Alias placement has overlapping unordered lifetimes: " + resourceName(a) + "offset "
-                + std::to_string(x->aliasOffset) + " size " + std::to_string(x->aliasSize) + " (pass slots " + passNames(users[a]) + ") and "
-                + resourceName(b) + "offset " + std::to_string(y->aliasOffset) + " size " + std::to_string(y->aliasSize) + " (pass slots "
-                + passNames(users[b]) + ")");
-        }
-    }
+        if (!out.empty()) out.resize(out.size() - 2);
+        return out;
+    };
+    const auto [a,b] = *refused;
+    const auto& x = placementOf(a);
+    const auto& y = placementOf(b);
+    throw std::invalid_argument("Alias placement has overlapping unordered lifetimes: " + resourceName(a) + "offset "
+        + std::to_string(x->aliasOffset) + " size " + std::to_string(x->aliasSize) + " (pass slots " + passNames(placed[placedIndex[a]].passes) + ") and "
+        + resourceName(b) + "offset " + std::to_string(y->aliasOffset) + " size " + std::to_string(y->aliasSize) + " (pass slots "
+        + passNames(placed[placedIndex[b]].passes) + ")");
 }
 }
 NativeBindingContract NativeBindingContract::Capture(const rhi::ResourceDesc& desc) {
