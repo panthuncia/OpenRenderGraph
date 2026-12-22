@@ -196,7 +196,7 @@ constexpr uint64_t kScratchBytes = (uint64_t{(ContentsRequest::kGridWidth + 7) /
 
 // The order the bytes are spent in. A full copy with n > 1 comes at kFull + n, and a pass's picture i at kPicture + i.
 // What a pass that is not expected to run writes comes at kIdle or later, except what was asked for first.
-constexpr uint32_t kArguments = 0, kFirst = 1, kReduced = 2, kBuffer = 3, kFull = 4, kPicture = kFull + 256, kIdle = 1u << 24;
+constexpr uint32_t kArguments = 0, kFirst = 1, kReduced = 2, kPart = 3, kEnds = 4, kBuffer = 5, kFull = 6, kPicture = kFull + 256, kIdle = 1u << 24;
 
 uint32_t FullOrder(uint8_t full) { return full == 1 ? kFirst : kFull + full; }
 
@@ -210,7 +210,7 @@ void OrderPictures(std::vector<ContentsList::Copy>& copies) {
 	for (auto& copy : copies)
 		if (copy.what == ContentsList::What::Reduced) {
 			const auto round = copy.order + pictures++;
-			copy.order = round ? kPicture + round : kReduced;
+			copy.order = !round ? kReduced : copy.last || copy.kept ? kEnds : kPicture + round;
 		}
 }
 
@@ -379,6 +379,7 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 				if (layout.count) {
 					full.bytes = layout.totalBytes;
 					if (part.width && part.height && !MayBeDepth(copy.format) && !rhi::helpers::IsBlockCompressed(copy.format) && part.x < copy.width && part.y < copy.height) {
+						if (full.order != kFirst) full.order = kPart;
 						full.x = part.x;
 						full.y = part.y;
 						full.footprint.width = (std::min)(part.width, copy.width - part.x);
@@ -398,6 +399,7 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 			if (!program.pipeline.valid() || (volume && read.integer)) return leave("no shader for its format");
 			copy.what = ContentsList::What::Reduced;
 			const auto before = writesBefore.find({passIndex, resource});
+			copy.last = info.last;
 			copy.order = info.last || before == writesBefore.end() ? 0 : before->second / kWritesARound;
 			copy.integer = read.integer;
 			copy.gridWidth = (std::min)(copy.width, ContentsRequest::kGridWidth);
