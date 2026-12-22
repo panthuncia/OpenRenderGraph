@@ -2170,7 +2170,7 @@ void SynchronousAdmission::Commit(const FrameAdmission& frame, const compiler::G
         m_sequencer->incomingRevisions.insert_or_assign((uint64_t{effect.resource.generation} << 32) | effect.resource.index,
             ResourceSequencer::IncomingRevision{effect.revision,effect.completion});
     m_sequencer->accesses.Commit(graph, frame.backings, receipt, count, frame.backings.Id(), frame.stream);
-    m_sequencer->aliases.Commit(graph, frame.backings, receipt, count);
+    m_sequencer->aliases.Commit(graph, frame.backings, receipt, count, frame.unmoved);
     for (const auto& [timeline, value] : rising) {
         auto& submitted = m_submitted[timeline];
         submitted = (std::max)(submitted, value);
