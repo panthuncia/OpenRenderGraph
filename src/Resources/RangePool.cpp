@@ -31,6 +31,7 @@ bool EnvironmentSwitch(const char* name) {
 // What fits into one buffer, one allocation and one view of the whole buffer.
 uint64_t DeviceLimit(rhi::Device device) {
     uint64_t limit = UINT32_MAX;
+#if BASICRHI_ENABLE_VULKAN
     if (const auto physical = rhi::vulkan::get_physical_device(device)) {
         VkPhysicalDeviceMaintenance4Properties buffers{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
         VkPhysicalDeviceMaintenance3Properties memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, &buffers};
@@ -38,7 +39,9 @@ uint64_t DeviceLimit(rhi::Device device) {
         vkGetPhysicalDeviceProperties2(physical, &properties);
         limit = (std::min)({limit, uint64_t{properties.properties.limits.maxStorageBufferRange}, uint64_t{memory.maxMemoryAllocationSize},
             uint64_t{buffers.maxBufferSize}});
-    } else {
+    } else
+#endif
+    {
         // What D3D12 promises: 128 MB, or a quarter of the video memory up to 2 GB.
         AdapterFeatureInfo adapter{};
         if (device.QueryFeatureInfo(&adapter.header) != rhi::Result::Ok) adapter.dedicatedVideoMemory = 0;

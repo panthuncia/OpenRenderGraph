@@ -29,13 +29,26 @@ set(OPENRENDERGRAPH_BASICRHI_ENABLE_PIX "" CACHE STRING "Override BASICRHI_ENABL
 set(OPENRENDERGRAPH_BASICRHI_STREAMLINE_HEADERS_DIR "" CACHE PATH "Override BASICRHI_STREAMLINE_HEADERS_DIR for submodule fallback.")
 set(OPENRENDERGRAPH_BASICRHI_PIX_HEADERS_DIR "" CACHE PATH "Override BASICRHI_PIX_HEADERS_DIR for submodule fallback.")
 
+# Where the fallback finds BasicRHI and BasicTelemetry when the host has neither the targets nor the packages: these folders, or the
+# ones beside this repository.
+set(ORG_BASICRHI_DIR "" CACHE PATH "BasicRHI source tree (empty: ../BasicRHI)")
+set(ORG_BASIC_TELEMETRY_DIR "" CACHE PATH "BasicTelemetry source tree (empty: ../BasicTelemetry)")
+set(_org_basicrhi_dir "${ORG_BASICRHI_DIR}")
+if(NOT _org_basicrhi_dir)
+    set(_org_basicrhi_dir "${CMAKE_CURRENT_LIST_DIR}/../BasicRHI")
+endif()
+set(_org_basic_telemetry_dir "${ORG_BASIC_TELEMETRY_DIR}")
+if(NOT _org_basic_telemetry_dir)
+    set(_org_basic_telemetry_dir "${CMAKE_CURRENT_LIST_DIR}/../BasicTelemetry")
+endif()
+
 find_package(BasicRHI CONFIG QUIET)
 if(TARGET BasicRHI AND NOT TARGET BasicRHI::BasicRHI)
     add_library(BasicRHI::BasicRHI ALIAS BasicRHI)
 endif()
 
 if(NOT TARGET BasicRHI::BasicRHI AND OPENRENDERGRAPH_ENABLE_SUBMODULE_FALLBACK)
-    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../BasicRHI/CMakeLists.txt")
+    if(EXISTS "${_org_basicrhi_dir}/CMakeLists.txt")
         if(OPENRENDERGRAPH_FORWARD_BASICRHI_DEP_OPTIONS)
             if(NOT OPENRENDERGRAPH_BASICRHI_ENABLE_STREAMLINE STREQUAL "")
                 set(BASICRHI_ENABLE_STREAMLINE "${OPENRENDERGRAPH_BASICRHI_ENABLE_STREAMLINE}" CACHE BOOL "" FORCE)
@@ -50,7 +63,7 @@ if(NOT TARGET BasicRHI::BasicRHI AND OPENRENDERGRAPH_ENABLE_SUBMODULE_FALLBACK)
                 set(BASICRHI_PIX_HEADERS_DIR "${OPENRENDERGRAPH_BASICRHI_PIX_HEADERS_DIR}" CACHE PATH "" FORCE)
             endif()
         endif()
-        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../BasicRHI" "${CMAKE_BINARY_DIR}/_deps/BasicRHI")
+        add_subdirectory("${_org_basicrhi_dir}" "${CMAKE_BINARY_DIR}/_deps/BasicRHI")
     endif()
 endif()
 
@@ -59,24 +72,44 @@ if(TARGET BasicRHI AND NOT TARGET BasicRHI::BasicRHI)
 endif()
 
 if(NOT TARGET BasicRHI::BasicRHI)
-    message(FATAL_ERROR "OpenRenderGraph requires BasicRHI::BasicRHI. Install BasicRHI package or provide BasicRHI as submodule.")
+    message(FATAL_ERROR "OpenRenderGraph needs BasicRHI::BasicRHI. Add BasicRHI to the build before OpenRenderGraph, set ORG_BASICRHI_DIR to its "
+        "source tree (https://github.com/panthuncia/BasicRHI), or install its package. Looked in \"${_org_basicrhi_dir}\".")
 endif()
 
 find_package(BasicTelemetry CONFIG QUIET)
 if(NOT TARGET BasicTelemetry::Core AND OPENRENDERGRAPH_ENABLE_SUBMODULE_FALLBACK)
-    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../BasicTelemetry/CMakeLists.txt")
+    if(EXISTS "${_org_basic_telemetry_dir}/CMakeLists.txt")
         set(BASICTELEMETRY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(BASICTELEMETRY_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
         add_subdirectory(
-            "${CMAKE_CURRENT_LIST_DIR}/../BasicTelemetry"
+            "${_org_basic_telemetry_dir}"
             "${CMAKE_BINARY_DIR}/_deps/BasicTelemetry")
     endif()
 endif()
 if(NOT TARGET BasicTelemetry::Core OR NOT TARGET BasicTelemetry::Tracy)
-    message(FATAL_ERROR "OpenRenderGraph requires BasicTelemetry::Core and BasicTelemetry::Tracy.")
+    message(FATAL_ERROR "OpenRenderGraph needs BasicTelemetry::Core and BasicTelemetry::Tracy. Add BasicTelemetry to the build before "
+        "OpenRenderGraph, set ORG_BASIC_TELEMETRY_DIR to its source tree (https://github.com/panthuncia/BasicTelemetry), or install its "
+        "package. Looked in \"${_org_basic_telemetry_dir}\".")
 endif()
 
 find_package(spdlog CONFIG REQUIRED)
+# vcpkg's fmt and spdlog, built with cl, pass cl's options (/Zc:...) on to whoever links them. clang++ with the GNU driver reads those as
+# file names, and behaves as they ask anyway. A host's own fmt or spdlog, built from source, is left alone.
+if(NOT MSVC AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    foreach(_package_target fmt::fmt fmt::fmt-header-only spdlog::spdlog spdlog::spdlog_header_only)
+        set(_package_imported FALSE)
+        if(TARGET ${_package_target})
+            get_target_property(_package_imported ${_package_target} IMPORTED)
+        endif()
+        if(_package_imported)
+            get_target_property(_package_options ${_package_target} INTERFACE_COMPILE_OPTIONS)
+            if(_package_options)
+                list(FILTER _package_options EXCLUDE REGEX "^/")
+                set_property(TARGET ${_package_target} PROPERTY INTERFACE_COMPILE_OPTIONS "${_package_options}")
+            endif()
+        endif()
+    endforeach()
+endif()
 # Must match the spdlog flavor the host links (spdlog::spdlog for SPDLOG_COMPILED_LIB hosts); defaults to
 # whatever BasicRHI was configured with.
 if(DEFINED BASICRHI_SPDLOG_TARGET)
@@ -86,6 +119,11 @@ else()
 endif()
 set(OPENRENDERGRAPH_SPDLOG_TARGET "${_org_default_spdlog_target}" CACHE STRING "spdlog target linked by OpenRenderGraph")
 find_package(flecs CONFIG REQUIRED)
+# A static flecs package exports only flecs::flecs_static (OpenRenderGraphConfig.cmake.in does the same for the installed package).
+if(NOT TARGET flecs::flecs AND TARGET flecs::flecs_static)
+    add_library(flecs::flecs INTERFACE IMPORTED)
+    set_property(TARGET flecs::flecs PROPERTY INTERFACE_LINK_LIBRARIES flecs::flecs_static)
+endif()
 # DirectXMath ships with the Windows SDK; elsewhere it comes from its package (vcpkg: directxmath).
 if(NOT WIN32)
     find_package(directxmath CONFIG REQUIRED)
