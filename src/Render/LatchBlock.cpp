@@ -405,6 +405,29 @@ void LatchBlock::VisitStableRuns(const RegionVisitor& visit, bool all) {
 	}
 }
 
+bool LatchBlock::TryVisitRun(const RunRef& run, const RunVisitor& visit) {
+	std::unique_lock registry(RegistryMutex(), std::try_to_lock);
+	if (!registry) return false;
+	if (run.lease >= kMaxStableLeases) return true;
+	if (run.Stable()) {
+		for (const auto& ref : Lease(run.lease).live) {
+			if (!Alive(ref)) continue;
+			const auto& hot = StableEntry{ref.chunk, run.lease % kStableChunk}.Hot();
+			if (const auto bytes = (std::min)(hot.high, hot.size)) visit(*ref.block, {hot.mapped, bytes});
+		}
+		return true;
+	}
+	for (const auto& slot : Registry()) {
+		if (!slot.block) continue;
+		auto* const chunk = slot.block->m_runChunks[run.lease / kStableChunk].load(std::memory_order_acquire);
+		if (!chunk) continue;
+		const auto& entry = (*chunk)[run.lease % kStableChunk];
+		if (entry.state.load(std::memory_order_acquire) != RunState(run.generation, kRunReady) || !entry.region.mapped) continue;
+		visit(*slot.block, {static_cast<const std::byte*>(entry.region.mapped), slot.block->m_stride});
+	}
+	return true;
+}
+
 void LatchBlock::MarkHostOnlyRun(uint32_t lease) {
 	if (lease < kMaxStableLeases) HostOnly()[lease].store(true, std::memory_order_relaxed);
 }

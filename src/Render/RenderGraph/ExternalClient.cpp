@@ -3,6 +3,7 @@
 #include "Render/Validation/Memcheck.h"
 #include "RenderGraphPersistentState.h"
 #include "Render/CommandListPool.h"
+#include "Render/Capture/Journal.h"
 
 #include <spdlog/spdlog.h>
 
@@ -498,6 +499,7 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		submit.signals = {signalPoints.data(), static_cast<uint32_t>(signalPoints.size())};
 		{
 		BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit");
+		const capture::Naming naming(m_desc.name.c_str());
 		if (const auto submitted = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, submit); submitted != rhi::Result::Ok) {
 			--slot.next; // Nothing will signal this value, and shutdown waits for the last one taken.
 			throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(submitted));
@@ -565,6 +567,7 @@ void ExternalClient::SubmitReleaseLocked(uint32_t queue, std::span<const rhi::Te
 	const rhi::TimelinePoint signal{from.timeline->GetHandle(), value};
 	rhi::SubmitDesc submit{};
 	submit.signals = {&signal, 1u};
+	const capture::Naming naming(m_desc.name.c_str());
 	if (from.queue.queue.Submit({&list, 1u}, submit) != rhi::Result::Ok)
 		throw std::runtime_error("ExternalClient release submission failed");
 	m_admission->ExtendSubmitted({from.identity, value});
@@ -762,6 +765,7 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 		submit.signals = {&signal, 1u};
 		{
 			BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit");
+			const capture::Naming naming(m_desc.name.c_str());
 			if (const auto submitted = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, submit); submitted != rhi::Result::Ok) {
 				--slot.next;  // Nothing will signal this value, and shutdown waits for the last one taken.
 				throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(submitted));

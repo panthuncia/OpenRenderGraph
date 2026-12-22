@@ -26,6 +26,7 @@ constexpr uint32_t kCopy = 3121;
 constexpr uint32_t kOwnerStaging = 3130;
 constexpr uint32_t kOwnerCopy = 3131;
 constexpr uint32_t kLeased = 3140;
+constexpr uint32_t kVisited = 3150;
 
 uint32_t Read(const org::LatchBlock& block, const org::RunRef& run, uint32_t offset) {
 	uint32_t value = 0;
@@ -221,6 +222,38 @@ int TestLeasedLocate() {
 	runtime->Arena()->ReleaseRun(kLeased, 2);
 	return 0;
 }
+
+// What a run holds, for a diagnostic: the bytes a stable run wrote, a leased run's whole region, and no other run's.
+int TestVisitRun() {
+	auto* runtime = org::Runtime::Current();
+	auto block = org::LatchBlock::Create("test.latch.visit", 256);
+	const auto bytesOf = [&](const org::RunRef& run) {
+		std::vector<uint32_t> words;
+		const bool visited = org::LatchBlock::TryVisitRun(run, [&](const org::LatchBlock& each, std::span<const std::byte> bytes) {
+			if (&each != block.get()) return;
+			words.resize(bytes.size() / 4);
+			std::memcpy(words.data(), bytes.data(), words.size() * 4);
+		});
+		return visited ? words : std::vector<uint32_t>{ 0xFFFFFFFF };
+	};
+	const auto stable = org::RunRef::Unleased(kVisited);
+	{
+		org::LatchBlock::WriteScope window(kVisited);
+		Put(*block, stable, 0, 11);
+		Put(*block, stable, 8, 13);
+		CHECK((bytesOf(stable) == std::vector<uint32_t>{ 11, 0, 13 }));
+	}
+	CHECK(bytesOf(org::RunRef::Unleased(kVisited + 1)).empty());
+	const org::RunRef leased{ kVisited + 2, 1, org::RunRef::kNoCopy };
+	{
+		org::LatchBlock::WriteScope window(leased.lease);
+		Put(*block, leased, 4, 17);
+		const auto words = bytesOf(leased);
+		CHECK(words.size() == 64 && words[1] == 17);
+	}
+	runtime->Arena()->ReleaseRun(leased.lease, 1);
+	return 0;
+}
 }
 
 int TestLatchBlocks() {
@@ -230,5 +263,6 @@ int TestLatchBlocks() {
 	if (const auto failure = TestLazyStagingClear()) return failure;
 	if (const auto failure = TestOwnersMove()) return failure;
 	if (const auto failure = TestLeasedLocate()) return failure;
+	if (const auto failure = TestVisitRun()) return failure;
 	return 0;
 }

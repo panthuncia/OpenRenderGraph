@@ -5,6 +5,18 @@ namespace org {
 
 namespace persistent_impl {
 
+std::vector<std::string> ScheduleTraceQueueNames(const QueueRegistry& registry) {
+	std::vector<std::string> names;
+	for (size_t slot = 0; slot < registry.SlotCount(); ++slot) {
+		const auto index = static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot));
+		const auto kind = registry.GetKind(index);
+		std::string name = kind == QueueKind::Graphics ? "graphics" : kind == QueueKind::Compute ? "compute" : "copy";
+		if (const auto instance = registry.GetInstance(index)) name += " " + std::to_string(instance);
+		names.push_back(std::move(name));
+	}
+	return names;
+}
+
 // Schedule introspection names: a pass by its logical slot's debug name (the main pass's name when it has none), a resource by
 // its slot's registry object, a queue by its kind and instance.
 ScheduleTraceNames ScheduleTraceNamesOf(const State& state, const persistent::SelectedPublication& selected, const QueueRegistry& registry) {
@@ -21,13 +33,7 @@ ScheduleTraceNames ScheduleTraceNamesOf(const State& state, const persistent::Se
 		const auto& entry = state.entries[slot];
 		return entry.resource && !entry.retired ? entry.resource->GetName() : std::string{};
 	};
-	for (size_t slot = 0; slot < registry.SlotCount(); ++slot) {
-		const auto index = static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot));
-		const auto kind = registry.GetKind(index);
-		std::string name = kind == QueueKind::Graphics ? "graphics" : kind == QueueKind::Compute ? "compute" : "copy";
-		if (const auto instance = registry.GetInstance(index)) name += " " + std::to_string(instance);
-		names.queues.push_back(std::move(name));
-	}
+	names.queues = ScheduleTraceQueueNames(registry);
 	return names;
 }
 

@@ -133,6 +133,9 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PreparedTablePublisher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RecordingContext.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/LatchBlock.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/CommandLog.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/FrameCapture.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/Journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RunGate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/FrameArena.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RunReadback.cpp"
@@ -507,6 +510,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_compile_features(OpenRenderGraphEventQueueTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphEventQueueTests PRIVATE OpenRenderGraph)
     add_test(NAME OpenRenderGraphEventQueueTests COMMAND OpenRenderGraphEventQueueTests)
+    add_executable(OpenRenderGraphCommandLogTests tests/CommandLogTests.cpp)
+    target_compile_features(OpenRenderGraphCommandLogTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphCommandLogTests PRIVATE OpenRenderGraph)
+    add_test(NAME OpenRenderGraphCommandLogTests COMMAND OpenRenderGraphCommandLogTests)
     add_executable(OpenRenderGraphPushStackTests tests/PushStackTests.cpp)
     target_compile_features(OpenRenderGraphPushStackTests PRIVATE cxx_std_23)
     target_link_libraries(OpenRenderGraphPushStackTests PRIVATE OpenRenderGraph)

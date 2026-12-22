@@ -200,6 +200,11 @@ public:
 	// between runs. visit must not use the blocks.
 	using RegionVisitor = std::function<void(const LatchBlock& block, uint32_t lease, std::span<const std::byte> bytes)>;
 	static void VisitStableRuns(const RegionVisitor& visit, bool all = false);
+	// Diagnostic. What one run holds in every arena block: a stable run's written bytes, a leased run's whole regions. On the run's
+	// writing thread, while its window is open. It never waits: it returns false, having visited nothing, while another thread makes
+	// or destroys a block. visit must not make or destroy blocks.
+	using RunVisitor = std::function<void(const LatchBlock& block, std::span<const std::byte> bytes)>;
+	static bool TryVisitRun(const RunRef& run, const RunVisitor& visit);
 	// A dedicated block's buffer, its view and its bytes (null, 0 and empty for an arena block).
 	const std::shared_ptr<Buffer>& Resource() const noexcept { return m_buffer; }
 	uint32_t SrvIndex() const noexcept { return m_srvIndex; }

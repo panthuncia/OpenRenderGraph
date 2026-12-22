@@ -83,6 +83,8 @@ inline bool StagedRevisionDiagnostics() {
 }
 
 namespace persistent_impl {
+// The queues' names by slot: the kind, and the instance after the first.
+std::vector<std::string> ScheduleTraceQueueNames(const QueueRegistry& registry);
 // The bytes a transient texture or buffer takes where an alias plan places it.
 uint64_t AliasBytesOf(Resource& resource);
 
@@ -793,6 +795,7 @@ struct RenderGraph::Impl::PersistentExecutionsState {
 		std::shared_ptr<const compiler::PreparedExecutionBarrierPlan> plan;
 		bool external = false;
 		std::vector<rhi::CommandList> handoff, streamHandoff;  // per batch
+		std::vector<capture::LogRef> handoffLogs;  // per batch, what its handoff list records (empty: none was logged)
 		std::vector<uint32_t> targets;  // per batch, the batch whose handoff list holds its entry barriers
 		uint64_t untouched = 0;  // the untouched resources' signature (compiler::UntouchedResources): their entry barriers are left out
 		uint64_t leftOut = 0;    // how many entry barriers on untouched resources the lists leave out (diagnostics)
