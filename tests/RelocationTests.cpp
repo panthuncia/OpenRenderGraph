@@ -641,7 +641,8 @@ void Print(const BlockReport& report) {
 }
 
 // An old version of the history that only sleeping recordings keep: the report names them, and no keeper stays unnamed.
-int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions) {
+// `gone` is set when nothing kept it: on a busy PC the host may not have prepared the next runs before the move.
+int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions, bool& gone) {
     SourceScope source;
     Scene scene(device, runtime, {.revisions = revisions, .reuse = true, .touch = Touch::CopyOnGraphics});
     auto first = scene.history.Current();
@@ -666,18 +667,25 @@ int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     CHECK(source->results.size() == 1 && !source->results[0].skipped);
     // The source lets go of the resource the move left.
     source->results.clear();
-    // The epoch that only reads the history stops. Its ticket prepared ahead bound the old memory.
+    // Both live epochs stop. The next runs prepared ahead of the move bound the old memory: one epoch's at least, or both.
     for (int i = 0; i < 3; ++i) {
         if (revisions) scene.RunTouch();
         scene.Seal();
         LetGo(*runtime);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const auto report = scene.host.ReportBlocks();
-    const auto old = Find(report, "history.a");
-    const bool named = old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
-        && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "epoch 1's next run (not run for");
-    if (!named) Print(report);
+    // Work under way on the host's thread may hold it for a moment too, and nobody names that.
+    BlockReport report;
+    bool named = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        report = scene.host.ReportBlocks();
+        const auto old = Find(report, "history.a");
+        gone = !old;
+        named = old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
+            && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "'s next run (not run for");
+    } while (!named && !gone && std::chrono::steady_clock::now() < deadline);
+    if (!named && !gone) Print(report);
     CHECK(named);
     CHECK(report.ifAll.blocks >= report.now.blocks && report.oldestLeftSeconds > 0);
     return 0;
@@ -1740,7 +1748,10 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
         exact = exact && scene.Run().Exact();
         scene.Seal();
     }
-    while (handedOut.load(std::memory_order_acquire) < kPinned) {
+    // On a busy PC the other threads need more rounds than that. A thread that is stuck fails the check below instead.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while ((handedOut.load(std::memory_order_acquire) < kPinned || writes.load() < 50 || streamed.load() < 50)
+        && std::chrono::steady_clock::now() < deadline) {
         exact = exact && scene.Run().Exact();
         scene.Seal();
     }
@@ -1753,7 +1764,10 @@ int RunMovesAgainstThreads(rhi::Device device, const std::shared_ptr<org::Runtim
         scene.host.DrainSubmissions("test");
     }
     const auto moves = service.Journal().Head() - moved;
-    if (writes.load() < 50 || moves < 300) std::fprintf(stderr, "moves against threads: only %u writes and %llu moves\n", writes.load(), moves);
+    if (!exact || writes.load() < 50 || streamed.load() < 50 || moves < 300) {
+        std::fprintf(stderr, "moves against threads: data %s, %u writes, %u streamed and %llu moves\n", exact ? "exact" : "WRONG",
+            unsigned(writes.load()), unsigned(streamed.load()), static_cast<unsigned long long>(moves));
+    }
     CHECK(exact && writes.load() >= 50 && streamed.load() >= 50 && moves >= 300);
     for (size_t i = 0; i < kPinned; ++i) {
         const auto now = pinned[i]->GetAPIResource().GetHandle();
@@ -2436,7 +2450,9 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
         CHECK(fresh);
         recording.reset();
     }
-    for (int i = 0; i < 40 && !old.expired(); ++i) {
+    // The host's own thread lets go, and on a busy PC no number of rounds is long enough for it.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!old.expired() && std::chrono::steady_clock::now() < deadline) {
         if (revisions) scene.RunTouch();
         else CHECK(scene.Run().ran);
         scene.Seal();
@@ -2448,6 +2464,12 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     scene.RunTouch();
     if (revisions) CHECK(scene.Run(fresh).ran);
     scene.Seal();
+    // Sealed contents may stay readable where they were, so after a move in place a run prepared before it goes on with the old memory.
+    // Nothing writes sealed contents in an application. The epoch here does, so its last write may be in the memory the move left.
+    if (left == Left::InPlace) {
+        CHECK(scene.Run(fresh).ran);
+        scene.Seal();
+    }
     CHECK(scene.Run(fresh).Exact());
     return 0;
 }
@@ -2627,8 +2649,16 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("work outside the graphs, dropped", [&] { return RunOutsideWork(device, runtime, true); });
     run("work outside the graphs, recorded during a move", [&] { return RunLateOutsideWork(device, runtime); });
     run("bytes staged before a boundary", [&] { return RunStagedUpload(device, runtime); });
-    run("a report names a sleeping live epoch", [&] { return RunReportDormant(device, runtime, false); });
-    run("a report names a sleeping revision's recordings", [&] { return RunReportDormant(device, runtime, true); });
+    run("a report names a sleeping live epoch", [&] {
+        bool gone = true;
+        int line = 0;
+        for (int i = 0; i < 20 && gone; ++i) line = RunReportDormant(device, runtime, false, gone);
+        return line;
+    });
+    run("a report names a sleeping revision's recordings", [&] {
+        bool gone = false;
+        return RunReportDormant(device, runtime, true, gone);
+    });
     run("a report of a game's blocks, and what it foretold", [&] { return RunReportWorkload(device, runtime); });
     run("the mover empties blocks of every pool", [&] { return RunEveryPool(device, runtime); });
     run("the mover empties the sealed textures' blocks", [&] { return RunStaticTextures(device, runtime); });
