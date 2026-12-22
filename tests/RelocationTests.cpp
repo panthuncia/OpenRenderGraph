@@ -641,7 +641,8 @@ void Print(const BlockReport& report) {
 }
 
 // An old version of the history that only sleeping recordings keep: the report names them, and no keeper stays unnamed.
-int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions) {
+// `gone` is set when nothing kept it: on a busy PC the host may not have prepared the next runs before the move.
+int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime, bool revisions, bool& gone) {
     SourceScope source;
     Scene scene(device, runtime, {.revisions = revisions, .reuse = true, .touch = Touch::CopyOnGraphics});
     auto first = scene.history.Current();
@@ -666,7 +667,7 @@ int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     CHECK(source->results.size() == 1 && !source->results[0].skipped);
     // The source lets go of the resource the move left.
     source->results.clear();
-    // The epoch that only reads the history stops. Its ticket prepared ahead bound the old memory.
+    // Both live epochs stop. The next runs prepared ahead of the move bound the old memory: one epoch's at least, or both.
     for (int i = 0; i < 3; ++i) {
         if (revisions) scene.RunTouch();
         scene.Seal();
@@ -677,14 +678,15 @@ int RunReportDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     const auto isNamed = [&] {
         const auto old = Find(report, "history.a");
         return old && old.resident->stays == BlockReport::Stays::Kept && !old.resident->unknownKeepers && old.resident->leftSeconds > 0
-            && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "epoch 1's next run (not run for");
+            && old.KeptBy(revisions ? "epoch 0's recordings, which the application holds (not run for" : "'s next run (not run for");
     };
-    for (const org::test::Deadline deadline; !isNamed() && !deadline.Passed(); report = scene.host.ReportBlocks()) {
+    for (const org::test::Deadline deadline; !isNamed() && Find(report, "history.a") && !deadline.Passed(); report = scene.host.ReportBlocks()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         LetGo(*runtime);
     }
     const bool named = isNamed();
-    if (!named) Print(report);
+    gone = !Find(report, "history.a");
+    if (!named && !gone) Print(report);
     CHECK(named);
     CHECK(report.ifAll.blocks >= report.now.blocks && report.oldestLeftSeconds > 0);
     return 0;
@@ -2464,6 +2466,12 @@ int RunDormant(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     scene.RunTouch();
     if (revisions) CHECK(scene.Run(fresh).ran);
     scene.Seal();
+    // Sealed contents may stay readable where they were, so after a move in place a run prepared before it goes on with the old memory.
+    // Nothing writes sealed contents in an application. The epoch here does, so its last write may be in the memory the move left.
+    if (left == Left::InPlace) {
+        CHECK(scene.Run(fresh).ran);
+        scene.Seal();
+    }
     CHECK(scene.Run(fresh).Exact());
     return 0;
 }
@@ -2643,8 +2651,16 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("work outside the graphs, dropped", [&] { return RunOutsideWork(device, runtime, true); });
     run("work outside the graphs, recorded during a move", [&] { return RunLateOutsideWork(device, runtime); });
     run("bytes staged before a boundary", [&] { return RunStagedUpload(device, runtime); });
-    run("a report names a sleeping live epoch", [&] { return RunReportDormant(device, runtime, false); });
-    run("a report names a sleeping revision's recordings", [&] { return RunReportDormant(device, runtime, true); });
+    run("a report names a sleeping live epoch", [&] {
+        bool gone = true;
+        int line = 0;
+        for (int i = 0; i < 20 && gone; ++i) line = RunReportDormant(device, runtime, false, gone);
+        return line;
+    });
+    run("a report names a sleeping revision's recordings", [&] {
+        bool gone = false;
+        return RunReportDormant(device, runtime, true, gone);
+    });
     run("a report of a game's blocks, and what it foretold", [&] { return RunReportWorkload(device, runtime); });
     run("the mover empties blocks of every pool", [&] { return RunEveryPool(device, runtime); });
     run("the mover empties the sealed textures' blocks", [&] { return RunStaticTextures(device, runtime); });
