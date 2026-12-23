@@ -2243,7 +2243,9 @@ int main() {
         CompilePass onSecondQueue; onSecondQueue.compatibleQueueSlots = {1}; onSecondQueue.preferredQueueSlot = 1;
         const auto a = edit.AddPass({}); edit.Declare(a,x,{0,1,0,1},write);
         const auto b = edit.AddPass(onSecondQueue); edit.Declare(b,y,{0,1,0,1},write);
-        CHECK(Rejects([&] { edit.Build(workspace,cancelled); }));
+        std::string refusal;
+        try { (void)edit.Build(workspace,cancelled); } catch (const std::exception& e) { refusal = e.what(); }
+        CHECK(refusal == "Alias placement has overlapping unordered lifetimes: offset 0 size 256 (pass slots 0) and offset 128 size 256 (pass slots 1)");
         auto scheduled = edit.Build(workspace,cancelled,false);
         CHECK(scheduled && scheduled->executable->graph->batches.size() == 2);
         edit.AddPlacementOrdering(a,b);
