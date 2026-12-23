@@ -118,8 +118,12 @@ ExternalClient::~ExternalClient() {
 			m_desc.runtime->NoteTimelineDestroyed(slot->timeline.Get());
 		}
 	// The queued timelines were signalled with the slots' submissions (or on their queues after a failure), waited for above.
-	for (size_t slot = 0; slot < m_queuedTimelines.size(); ++slot)
-		if (m_queuedTimelines[slot] && m_queuedValues[slot]) (void)m_queuedTimelines[slot]->HostWait(m_queuedValues[slot]);
+	// Callers may still hold points on them (a readback polled after its graph went), which count as reached from here on.
+	for (size_t slot = 0; slot < m_queuedTimelines.size(); ++slot) {
+		if (!m_queuedTimelines[slot]) continue;
+		if (m_queuedValues[slot]) (void)m_queuedTimelines[slot]->HostWait(m_queuedValues[slot]);
+		m_desc.runtime->NoteTimelineDestroyed(m_queuedTimelines[slot].Get());
+	}
 }
 
 std::shared_ptr<ExternalSubmitRouter> ExternalClient::Router() {
@@ -216,6 +220,59 @@ struct ExternalClient::Recorded {
 	std::vector<std::pair<rhi::ResourceHandle, std::string>> exclusive;
 };
 
+// One submission's value on its slot, and what is kept until the GPU reaches it. All of it is noted before the queue gets the
+// work, so once the queue has it nothing can fail that would free it. Work the queue refused gives its value and lists back.
+struct ExternalClient::Submission {
+	ExternalClient& client;
+	SlotState& slot;
+	const uint32_t index;
+	const uint64_t value;
+	bool taken = false;  // the queue has the work, and signals its values
+
+	Submission(ExternalClient& owner, uint32_t slotIndex, SlotState& state) noexcept
+		: client(owner), slot(state), index(slotIndex), value(state.next++) {}
+	Submission(const Submission&) = delete;
+	Submission& operator=(const Submission&) = delete;
+	~Submission() {
+		if (taken) return;
+		while (!slot.running.empty() && slot.running.back().first == value) {
+			slot.pool->Recycle(std::move(slot.running.back().second), 0);
+			slot.running.pop_back();
+		}
+		while (!slot.held.empty() && slot.held.back().first == value) slot.held.pop_back();
+		auto& inFlight = client.m_inFlight;
+		if (!inFlight.empty() && inFlight.back().slot == index && inFlight.back().value == value) inFlight.pop_back();
+		--slot.next;  // Nothing will signal this value, and shutdown waits for the last one taken.
+	}
+	rhi::TimelinePoint Point() const { return {slot.timeline->GetHandle(), value}; }
+	void Keep(CommandListPair&& lists) {
+		if (lists.list) slot.running.emplace_back(value, std::move(lists));
+	}
+	void Hold(std::shared_ptr<const void> object) {
+		if (object) slot.held.emplace_back(value, std::move(object));
+	}
+	void NoteInFlight() { client.m_inFlight.push_back({index, value}); }
+	void Submit(std::span<const rhi::CommandList> lists, const rhi::SubmitDesc& desc) {
+		const capture::Naming naming(client.m_desc.name.c_str());
+		const auto result = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, desc);
+		if (result != rhi::Result::Ok) throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(result));
+		taken = true;
+	}
+};
+
+void ExternalClient::FinishUnnotedLocked(SlotState& slot, uint64_t value, const char* what) noexcept {
+	// Bounded: the work may wait for a point that another thread submits, and that thread may need the sequencer held here.
+	constexpr uint32_t kTimeoutMs = 5000;
+	const auto waited = slot.timeline->HostWait(value, kTimeoutMs);
+	try {
+		spdlog::error("ExternalClient {}: the queue has a submission that the ledgers could not note ({}). {}. The states they hold of its "
+			"resources may be wrong", m_desc.name, what, waited == rhi::Result::Ok ? "Waited for the GPU to finish it" : "It did not finish in time");
+		if (m_admission->Submitted(slot.identity) < value) m_admission->ExtendSubmitted({slot.identity, value});
+	} catch (...) {
+	}
+	basic_telemetry::AddCounter("ORG.ExternalClient.Unnoted");
+}
+
 ExternalClient::Signal ExternalClient::Submit(uint32_t slotIndex, std::span<const Access> accesses,
 	const std::function<void(rhi::CommandList&)>& record, std::span<const rhi::TimelinePoint> signals,
 	std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits, bool cachePublication) {
@@ -251,13 +308,19 @@ ExternalClient::Signal ExternalClient::Submit(uint32_t slotIndex, std::span<cons
 	}
 	// The thread takes no more work (the host's end): submitted here, still in value order (the lock is held).
 	m_queuedPending.fetch_sub(1, std::memory_order_acq_rel);
-	(void)SubmitRecorded(recorded);
+	try {
+		(void)SubmitRecorded(recorded);
+	} catch (...) {
+		--m_queuedValues[slotIndex];  // Nothing will signal it, and shutdown waits for the last one reserved.
+		throw;
+	}
 	return result;
 }
 
 void ExternalClient::SubmitQueued(const std::shared_ptr<Recorded>& recorded) {
 	BT_ZONE_SCOPE("ORG.ExternalClient.SubmitQueued");
-	// The caller has returned, so a failure cannot throw to it. It is reported instead:
+	// The caller has returned, so a failure cannot throw to it. A throw here means that the queue never got the work, so nothing has
+	// signalled its values. It is reported instead:
 	// - the Signal's failed flag is set,
 	// - then the values are signalled anyway, without the work, so no wait on them hangs.
 	const auto slot = recorded->slot;
@@ -288,6 +351,8 @@ std::shared_ptr<ExternalClient::Recorded> ExternalClient::Record(uint32_t slotIn
 	const std::function<void(rhi::CommandList&)>& record, std::span<const rhi::TimelinePoint> signals,
 	std::shared_ptr<const void> keepAlive, std::span<const rhi::TimelinePoint> extraWaits, bool cachePublication) {
 	BT_ZONE_SCOPE("ORG.ExternalClient.RecordWork");
+	for (const auto& signal : signals)
+		if (!signal.value || signal.value == UINT64_MAX) throw std::invalid_argument("ExternalClient: a signal has no value a queue can signal");
 	std::lock_guard lock(m_mutex);
 	auto recorded = std::make_shared<Recorded>();
 	recorded->holds.reserve(accesses.size());
@@ -491,37 +556,43 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 		auto waitPoints = WaitPointsLocked(slot, waits);
 		// The caller's own waits, already on this queue's device.
 		waitPoints.insert(waitPoints.end(), extraWaits.begin(), extraWaits.end());
-		const auto value = slot.next++;
-		std::vector<rhi::TimelinePoint> signalPoints{{slot.timeline->GetHandle(), value}};
+		Submission submission(*this, slotIndex, slot);
+		const auto value = submission.value;
+		std::vector<rhi::TimelinePoint> signalPoints{submission.Point()};
 		signalPoints.insert(signalPoints.end(), signals.begin(), signals.end());
-		rhi::SubmitDesc submit{};
-		submit.waits = {waitPoints.data(), static_cast<uint32_t>(waitPoints.size())};
-		submit.signals = {signalPoints.data(), static_cast<uint32_t>(signalPoints.size())};
-		{
-		BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit");
-		const capture::Naming naming(m_desc.name.c_str());
-		if (const auto submitted = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, submit); submitted != rhi::Result::Ok) {
-			--slot.next; // Nothing will signal this value, and shutdown waits for the last one taken.
-			throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(submitted));
-		}
-		}
 		compiler::GraphExecutionTimeline receipt;
 		receipt.batches.resize(1);
 		receipt.batches[0].signal = {slot.identity, value};
-		{ BT_ZONE_SCOPE("ORG.ExternalClient.Commit"); m_admission->Commit(admission, receipt); }
+		submission.Keep(std::move(entryPair));
+		submission.Keep(std::move(exitPair));
+		submission.Keep(std::move(body));
+		submission.Hold(std::move(keepAlive));
+		submission.NoteInFlight();
+		rhi::SubmitDesc submit{};
+		submit.waits = {waitPoints.data(), static_cast<uint32_t>(waitPoints.size())};
+		submit.signals = {signalPoints.data(), static_cast<uint32_t>(signalPoints.size())};
+		{ BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit"); submission.Submit(lists, submit); }
+		// From here on the work runs and signals its values: nothing below may reach the handler of a failed submission.
+		const auto unnoted = [&](const char* what) {
+			FinishUnnotedLocked(slot, value, what);
+			try { m_admission->Abandon(admission); } catch (...) {}  // The commit may have got past it.
+		};
+		try {
+			BT_ZONE_SCOPE("ORG.ExternalClient.Commit");
+			m_admission->Commit(admission, receipt);
+		} catch (const std::exception& error) {
+			unnoted(error.what());
+		} catch (...) {
+			unnoted("unknown error");
+		}
 		// The ledgers order a later move behind this work now, whoever keeps `recorded`.
 		recorded->holds.clear();
-		if (entryPair.list) slot.running.emplace_back(value, std::move(entryPair));
-		if (exitPair.list) slot.running.emplace_back(value, std::move(exitPair));
-		slot.running.emplace_back(value, std::move(body));
-		if (keepAlive) slot.held.emplace_back(value, std::move(keepAlive));
-		m_inFlight.push_back({slotIndex, value});
 		basic_telemetry::AddCounter("ORG.ExternalClient.Submissions");
 		return {slot.timeline.Get(), value};
 	} catch (...) {
 		recorded->holds.clear();
 		m_admission->Abandon(admission);
-		slot.pool->Recycle(std::move(body), 0);
+		if (body.list) slot.pool->Recycle(std::move(body), 0);
 		throw;
 	}
 }
@@ -563,16 +634,14 @@ void ExternalClient::SubmitReleaseLocked(uint32_t queue, std::span<const rhi::Te
 	list.Barriers(barriers);
 	if (list.EndChecked() != rhi::Result::Ok) throw std::runtime_error("ExternalClient release list close failed");
 	pair.EndRecording();
-	const auto value = from.next++;
-	const rhi::TimelinePoint signal{from.timeline->GetHandle(), value};
+	Submission submission(*this, queue, from);
+	const auto signal = submission.Point();
 	rhi::SubmitDesc submit{};
 	submit.signals = {&signal, 1u};
-	const capture::Naming naming(m_desc.name.c_str());
-	if (from.queue.queue.Submit({&list, 1u}, submit) != rhi::Result::Ok)
-		throw std::runtime_error("ExternalClient release submission failed");
-	m_admission->ExtendSubmitted({from.identity, value});
-	from.running.emplace_back(value, std::move(pair));
-	waits.push_back({from.identity, value});
+	submission.Keep(std::move(pair));
+	waits.push_back({from.identity, submission.value});
+	submission.Submit({&list, 1u}, submit);
+	m_admission->ExtendSubmitted({from.identity, submission.value});
 	basic_telemetry::AddCounter("ORG.ExternalClient.HandoffReleases");
 }
 
@@ -758,20 +827,19 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 		auto waitPoints = WaitPointsLocked(slot, waits);
 		waitPoints.insert(waitPoints.end(), extraWaits.begin(), extraWaits.end());
 		const std::array<rhi::CommandList, 2> lists{entryList, bodyList};
-		const auto value = slot.next++;
-		const rhi::TimelinePoint signal{slot.timeline->GetHandle(), value};
+		Submission submission(*this, slotIndex, slot);
+		const auto value = submission.value;
+		const auto signal = submission.Point();
+		submission.Keep(std::move(entry));
+		submission.Keep(std::move(body));
+		submission.Hold(std::move(keepAlive));
+		submission.NoteInFlight();
 		rhi::SubmitDesc submit{};
 		submit.waits = {waitPoints.data(), static_cast<uint32_t>(waitPoints.size())};
 		submit.signals = {&signal, 1u};
-		{
-			BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit");
-			const capture::Naming naming(m_desc.name.c_str());
-			if (const auto submitted = slot.queue.queue.Submit({lists.data(), static_cast<uint32_t>(lists.size())}, submit); submitted != rhi::Result::Ok) {
-				--slot.next;  // Nothing will signal this value, and shutdown waits for the last one taken.
-				throw std::runtime_error(std::string("ExternalClient submission failed: ") + rhi::ResultName(submitted));
-			}
-		}
-		{
+		{ BT_ZONE_SCOPE("ORG.ExternalClient.QueueSubmit"); submission.Submit(lists, submit); }
+		// As in SubmitRecorded: the work runs from here on.
+		try {
 			BT_ZONE_SCOPE("ORG.ExternalClient.Commit");
 			const auto common = LowerState({rhi::ResourceAccessType::Common, rhi::ResourceLayout::Common, rhi::ResourceSyncState::All});
 			m_admission->ExtendSubmitted({slot.identity, value});
@@ -781,11 +849,11 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 				sequencer.accesses.CommitWholeWrite(resource.handle, resource.shape, {slot.identity, value});
 			}
 			sequencer.RetireGone();
+		} catch (const std::exception& error) {
+			FinishUnnotedLocked(slot, value, error.what());
+		} catch (...) {
+			FinishUnnotedLocked(slot, value, "unknown error");
 		}
-		slot.running.emplace_back(value, std::move(entry));
-		slot.running.emplace_back(value, std::move(body));
-		if (keepAlive) slot.held.emplace_back(value, std::move(keepAlive));
-		m_inFlight.push_back({slotIndex, value});
 		basic_telemetry::AddCounter("ORG.ExternalClient.Submissions");
 		return {slot.timeline.Get(), value};
 	} catch (...) {

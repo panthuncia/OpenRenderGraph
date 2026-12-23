@@ -5,6 +5,7 @@
 #include <rhi_helpers.h>
 #include <memory>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 #include <spdlog/spdlog.h>
@@ -126,6 +127,8 @@ public:
         // Between the release below and the new backing the buffer has none: a concurrent capture must not see that.
         RequireBackingMutationAllowed("ResizeBytes", newBufferSize);
 
+        // Held until the new backing stands: a capture on another thread waits for it instead of finding none.
+        std::scoped_lock backingLock(*BackingMutex());
         const bool wasMaterialized = IsMaterialized();
         if (wasMaterialized) {
             Dematerialize();
@@ -161,6 +164,8 @@ public:
             params.unorderedAccessCounter);
         RequireBackingMutationAllowed("ResizeStructured", layout.bufferSize);
 
+        // Held until the new backing stands: a capture on another thread waits for it instead of finding none.
+        std::scoped_lock backingLock(*BackingMutex());
         const bool wasMaterialized = IsMaterialized();
         if (wasMaterialized) {
             Dematerialize();

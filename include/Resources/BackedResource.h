@@ -138,6 +138,9 @@ public:
     virtual BackingAllocationSnapshot CaptureBackingAllocation(bool /*retain*/ = true) { return {}; }
     // The lock every change of the backing or its views holds. A capture holds it throughout: a commit moves the backing on the
     // render thread while the host's thread captures, and another graph of the arena can re-place it on its own thread.
+    // Order: after an owner's allocation lock and an external client's lock. Before the publication lock and those of the descriptor
+    // manager, the allocator, the deletion manager and the relocation journal: a holder of one of these must not take it. No thread
+    // holds two resources' at once, and no holder waits for the GPU or for another thread's work.
     virtual std::recursive_mutex* BackingMutex() noexcept { return nullptr; }
     // The current backing's version and views, both of one backing. The version is made at the first capture of its generation, and a
     // stable backing generation returns the same version. Empty without a backing. Any thread.

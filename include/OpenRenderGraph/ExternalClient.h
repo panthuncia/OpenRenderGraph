@@ -127,8 +127,8 @@ public:
 	// `accesses` lists every resource the work uses, with its range and state. Each resource must already have a backing.
 	// `record` records the work. It runs on the calling thread before the barriers are computed, so it must not depend on
 	// the state a resource is in beforehand. The barriers are recorded into a separate list that runs first.
-	// Throws if the submission fails. Nothing is recorded in the ledgers in that case.
-	// `signals` are extra timeline points the submission signals when it finishes.
+	// Throws if the submission fails. Nothing is recorded in the ledgers in that case. It never throws once the queue has the work.
+	// `signals` are extra timeline points the submission signals when it finishes. Throws for one no queue can signal (0, UINT64_MAX).
 	// `keepAlive` is held until the submission finishes (for example the staging memory its commands read).
 	// `waits` are extra timeline points on this queue's device that the submission waits for before it runs.
 	// `cachePublication`: keep what was built from these accesses for a later submission with the same ones. The cache holds
@@ -202,6 +202,7 @@ public:
 private:
 	struct SlotState;
 	struct PublicationCache;
+	struct Submission;
 	void RetireLocked();
 	SlotState& Slot(uint32_t slot);
 	std::shared_ptr<ExternalSubmitRouter> Router();
@@ -209,6 +210,9 @@ private:
 	void SubmitQueued(const std::shared_ptr<Recorded>& recorded);
 	// Submits a list of a texture's releases on `queue` with a signal of its own, which is added to `waits`.
 	void SubmitReleaseLocked(uint32_t queue, std::span<const rhi::TextureBarrier> textures, std::vector<compiler::ExecutionTimelinePoint>& waits);
+	// The queue has the work of `value`, but noting it in the ledgers failed with `what`: nothing would order later work behind it.
+	// Waits for the GPU to finish it instead.
+	void FinishUnnotedLocked(SlotState& slot, uint64_t value, const char* what) noexcept;
 	// The points a submission on `slot` gives its queue to wait for: those on another device relayed, those on its own timeline left out.
 	std::vector<rhi::TimelinePoint> WaitPointsLocked(SlotState& slot, const std::vector<compiler::ExecutionTimelinePoint>& waits);
 	// The exclusive-access check (SetExclusiveCheck). Caller holds the sequencer.

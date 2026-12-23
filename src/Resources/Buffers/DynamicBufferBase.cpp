@@ -696,6 +696,7 @@ void BufferBase::Dematerialize() {
 }
 
 void BufferBase::SetDescriptorRequirements(const DescriptorRequirements& requirements) {
+    std::scoped_lock lock(m_materializationMutex);
     m_descriptorRequirements = requirements;
 
     EnsureVirtualDescriptorSlotsAllocated();
@@ -709,6 +710,9 @@ bool BufferBase::HasDescriptorRequirements() const {
 }
 
 void BufferBase::EnsureVirtualDescriptorSlotsAllocated() {
+    // A graph built on another thread calls this for a buffer that a running graph captures: a capture between two view setters
+    // would keep an incomplete set of views, or none.
+    std::scoped_lock lock(m_materializationMutex);
     if (!m_descriptorRequirements.has_value() || HasAnyDescriptorSlots()) {
         return;
     }
@@ -730,6 +734,7 @@ void BufferBase::EnsureVirtualDescriptorSlotsAllocated() {
 }
 
 void BufferBase::RefreshDescriptorContents() {
+    std::scoped_lock lock(m_materializationMutex);
     if (!m_descriptorRequirements.has_value() || !m_dataBuffer) {
         return;
     }
@@ -820,6 +825,8 @@ void BufferBase::UnregisterUploadPolicyClient() {
 
 void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t bufferSize) {
 	ClearAPIRepresentations();
+    // A graph built on another thread may capture the buffer meanwhile: it sees the old backing with its views, or the new one.
+    std::scoped_lock lock(m_materializationMutex);
     if (m_dataBuffer && !IsBackingMutationAllowedOnThisThread()) {
         std::ostringstream threadId;
         threadId << std::this_thread::get_id();
@@ -839,14 +846,15 @@ void BufferBase::SetBacking(std::unique_ptr<GpuBufferBacking> backing, uint64_t 
         throw std::runtime_error(message.str());
     }
 
-    if (m_dataBuffer) {
+    // Swapped, so a reader that takes no lock (GetAPIResource, IsMaterialized) never finds the buffer without a backing.
+    std::swap(m_dataBuffer, backing);
+    m_bufferSize = bufferSize;
+    if (backing) {
         if (HasAnyDescriptorSlots()) {
             DescriptorHeapManager::GetInstance().RetireDescriptorSlots(DetachDescriptorSlotsForDeferredRelease());
         }
-        DescriptorHeapManager::GetInstance().RetireBufferBacking(std::move(m_dataBuffer));
+        DescriptorHeapManager::GetInstance().RetireBufferBacking(std::move(backing));
     }
-    m_dataBuffer = std::move(backing);
-    m_bufferSize = bufferSize;
     RefreshDescriptorContents();
     ApplyRelocationClass(GetGlobalResourceID());
     ++m_backingGeneration;

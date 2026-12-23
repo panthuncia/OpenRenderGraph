@@ -6,6 +6,9 @@
 #include "TestSupport.h"
 
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <stdexcept>
 
 // Two external client submissions on different queues, ordered through the runtime's ledgers:
 // 1. a copy into a buffer on the graphics queue,
@@ -136,6 +139,45 @@ int TestExternalClient(rhi::Device device) {
             peak = (std::max)(peak, tracked());
         }
         CHECK(peak <= before + 8);
+    }
+    // A signal no queue can signal is refused before the work is submitted: no value is used up, and the next submission gets the
+    // one after the last.
+    {
+        const auto last = client.Submit(0, upload, {});
+        const std::array<rhi::TimelinePoint, 1> invalid{{{rhi::Timeline(last.timeline).GetHandle(), 0}}};
+        bool refused = false;
+        try {
+            (void)client.Submit(0, upload, {}, invalid);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        CHECK(refused);
+        const auto next = client.Submit(0, upload, {});
+        CHECK(next.value == last.value + 1);
+        CHECK(rhi::Timeline(next.timeline).HostWait(next.value) == rhi::Result::Ok);
+    }
+    // A client that goes takes its timelines with it, those of queued submissions too. A point a caller still holds is then
+    // answered as reached, without reading the destroyed timeline.
+    {
+        struct Router final : org::ExternalSubmitRouter {
+            bool MustQueue() const override { return true; }
+            bool Queue(std::function<void()> submit) override { submit(); return true; }
+            bool OnThread() const override { return false; }
+        };
+        org::ExternalClient::Signal queued{};
+        {
+            org::ExternalClient brief({.runtime = runtime->shared_from_this(),
+                .queues = {{device.GetQueue(rhi::QueueKind::Graphics), rhi::QueueKind::Graphics}},
+                .name = "test.external.queued",
+                .router = std::make_shared<Router>()});
+            queued = brief.Submit(0, upload, [&](rhi::CommandList& list) {
+                list.CopyBufferRegion(target->GetAPIResource().GetHandle(), 0, source->GetAPIResource().GetHandle(), 0, kBytes);
+            });
+            CHECK(queued.value == 1 && queued.failed && !runtime->TimelineDestroyed(queued.timeline));
+        }
+        CHECK(!queued.failed->load());
+        CHECK(runtime->TimelineDestroyed(queued.timeline));
+        CHECK(runtime->Reached({queued.timeline, queued.value}));
     }
     return 0;
 }
