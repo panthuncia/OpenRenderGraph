@@ -686,6 +686,43 @@ int RunGoneWhileMoving(rhi::Device device) {
     return 0;
 }
 
+// Objects written again, and one handed out, while their move is under way, in each state: they stay where they are, with the written
+// bytes and a new number, and readers hear of it.
+int RunWritten(rhi::Device device) {
+    for (const auto state : {BatchState::Ready, BatchState::Queued, BatchState::Submitted}) {
+        Moving moving(device);
+        auto& world = moving.world;
+        std::optional<Block> block;
+        CHECK(moving.Bring(state, block));
+        const auto before = moving.Ranges();
+        uint64_t cursor = world.pool->MovesEnd();
+        std::vector<uint64_t> names, heard;
+        for (size_t i = 0; i < moving.objects.size(); i += 2) {
+            auto& object = moving.objects[i];
+            names.push_back(object.item->Contents());
+            object.seed += 1000;
+            RangePool::Write(object.item, 0, BytesOf(object.seed, object.bytes).data(), object.bytes, world.Uploads());
+        }
+        const auto handed = moving.objects[1].item->HandOut();
+        block.reset();
+        CHECK(world.Until([&] {
+            (void)world.pool->ReadMoves(cursor, [&](const org::RangeMoves& moves) { heard.insert(heard.end(), moves.contents.begin(), moves.contents.end()); });
+            return world.pool->GetBatchState() == BatchState::None
+                && std::ranges::all_of(names, [&](uint64_t name) { return std::ranges::find(heard, name) != heard.end(); });
+        }));
+        size_t moved = 0;
+        for (size_t i = 0; i < moving.objects.size(); ++i) {
+            const auto& item = moving.objects[i].item;
+            if (i % 2) moved += item->Current() != before[i];
+            else CHECK(item->Current() == before[i] && item->Contents() != names[i / 2]);
+        }
+        CHECK(moved && moving.objects[1].item->Current() == handed && handed == before[1]);
+        CHECK(moving.AllRight());
+        CHECK(!world.pool->Misses());
+    }
+    return 0;
+}
+
 // The copies can't be submitted, or are never run: the objects stay where they are, and both ranges of each move come back.
 int RunFailedBatch(rhi::Device device) {
     for (const int how : {0, 1, 2}) {
@@ -833,7 +870,7 @@ struct Test {
 constexpr Test kTests[] = {
     {"choice", RunChoice}, {"sizes", RunSizes}, {"device limit", RunDeviceLimit}, {"own buffers only", RunOwnOnly}, {"pages ahead", RunPagesAhead},
     {"large among small", RunLargeAmongSmall}, {"unmapped tail", RunUnmappedTail}, {"dropped upload", RunDroppedUpload}, {"drain", RunDrain},
-    {"moves", RunMoves}, {"settles", RunSettles}, {"gone while moving", RunGoneWhileMoving}, {"failed batch", RunFailedBatch},
+    {"moves", RunMoves}, {"settles", RunSettles}, {"gone while moving", RunGoneWhileMoving}, {"written", RunWritten}, {"failed batch", RunFailedBatch},
     {"rebuilt", RunRebuilt}, {"torn down", RunTornDown}, {"closed while recording", RunClosedWhileRecording},
 };
 

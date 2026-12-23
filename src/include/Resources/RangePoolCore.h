@@ -67,10 +67,52 @@ struct CompactionRule {
 // - What objects left behind in a page counts as a hole, since it goes by itself.
 std::vector<uint32_t> PagesToEmpty(std::span<const PageLoad> pages, const CompactionRule& rule);
 
+// ---- writes into an object ----
+
+// Held for a few instructions by whoever chooses a range of the object for a write or an outsider, and by who switches it. The owner
+// thread doesn't wait for it: it only tries, and drops the move otherwise.
+struct Door {
+    explicit Door(RangeItem& a_item) noexcept : item(a_item), held(true) {
+        while (item.m_door.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+    }
+    Door(RangeItem& a_item, std::try_to_lock_t) noexcept : item(a_item), held(!item.m_door.test_and_set(std::memory_order_acquire)) {}
+    ~Door() {
+        if (held) item.m_door.clear(std::memory_order_release);
+    }
+    Door(const Door&) = delete;
+    Door& operator=(const Door&) = delete;
+
+    RangeItem& item;
+    const bool held;
+};
+
+// An object whose bytes have changed, by the number they had.
+struct Rewritten {
+    uint64_t contents = 0;
+    Rewritten* next = nullptr;
+};
+
+// One write, from the choice of its range until the GPU is past its copy, or until the batch it was staged in is dropped.
+struct Rewrite final : runtime::StagedOwner {
+    explicit Rewrite(std::shared_ptr<RangeItem> item);
+    ~Rewrite() override;
+    Rewrite(const Rewrite&) = delete;
+    Rewrite& operator=(const Rewrite&) = delete;
+    // The batch lets go of its owners right after it told them.
+    void Copied() const noexcept override {}
+
+    std::shared_ptr<const Range> range;
+
+private:
+    std::shared_ptr<RangeItem> m_item;
+    std::unique_ptr<Rewritten> m_note;
+};
+
 // ---- a batch of moves ----
 
 struct Move {
     std::weak_ptr<RangeItem> item;
+    uint64_t writes = 0;  // the object's, when the move was chosen
     // Both ranges are held until the switch, also when the object goes meanwhile.
     std::shared_ptr<const Range> from, to;
     std::unique_ptr<PageHost::Note> note;  // for the new page's list
@@ -178,6 +220,7 @@ struct Core : std::enable_shared_from_this<Core> {
     static constexpr size_t kKeptMoves = 64;
     std::array<std::atomic<std::shared_ptr<const RangeMoves>>, kKeptMoves> events;
     std::atomic<uint64_t> eventsEnd{0};
+    std::atomic<Rewritten*> rewritten{nullptr};  // since the last commit, the newest first
 
     void Work(std::stop_token stop);
     static bool OnWorker() noexcept;
@@ -186,6 +229,10 @@ struct Core : std::enable_shared_from_this<Core> {
     void Wake() noexcept;
     size_t Commit(const relocation::CommitContext& context);
     size_t Switch(Batch& done);
+    void Publish(std::shared_ptr<RangeMoves> moves);
+    // Any thread.
+    void NoteRewritten(std::unique_ptr<Rewritten> note) noexcept;
+    void PublishRewritten();
 
     // Ranges that went, for the next batch to fill, and filled ones that stay for some commits more, so that somebody who reads them
     // without holding them is seen.
