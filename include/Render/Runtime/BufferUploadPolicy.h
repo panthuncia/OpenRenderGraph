@@ -158,6 +158,12 @@ public:
         return m_lastFlushStats;
     }
 
+    // The buffer's data ends at `size` now (elements were removed): staged ranges end there too.
+    void TrimPendingWork(size_t size) {
+        std::erase_if(m_coalescedDirtyRanges, [size](const DirtyRange& range) { return range.begin >= size; });
+        for (auto& range : m_coalescedDirtyRanges) range.end = std::min(range.end, size);
+    }
+
     bool HasPendingWork() const {
         if (m_config.tag != UploadPolicyTag::Coalesced) {
             return false;

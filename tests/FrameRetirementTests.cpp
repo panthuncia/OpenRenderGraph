@@ -96,6 +96,10 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
         CHECK(!ownedViewWeak.expired()); // GPU completion alone cannot release a CPU-retained owner.
         cpuLease.reset();
         CHECK(ownedViewWeak.expired());
+        // The next publication forgets the reached point (a destroyed timeline's counts as reached).
+        retirement.PublishQueueFenceSnapshot({});
+        for (const auto& point : retirement.GetQueueFenceSnapshot())
+            CHECK(point.timeline.GetHandle().index != descriptorDone.Get().GetHandle().index);
         // The service's range: consecutive slots of the shader-visible heap, each retired on its own.
         const auto range = retirement.AllocateDescriptorRange(rhi::DescriptorHeapType::CbvSrvUav, true, 3);
         CHECK(range.size() == 3);

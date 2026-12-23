@@ -329,6 +329,13 @@ void DescriptorHeapManager::PublishQueueFenceSnapshot(std::vector<QueueFenceSnap
                 return !point.timeline.IsValid() || point.value == 0 || point.value == UINT64_MAX;
             }),
         fenceSnapshot.end());
+    // A reached point holds no release back, and the runtime counts a destroyed timeline's as reached. Dropping them keeps the
+    // list to the timelines in use.
+    if (m_reached) {
+        std::erase_if(m_latestQueueFenceSnapshot, [this](const QueueFenceSnapshotPoint& point) {
+            return m_reached({ point.timeline, point.value });
+        });
+    }
     // Callers publish only values that were actually submitted. Keep the last
     // known signal for queues that were idle this frame. Otherwise a queue that
     // is idle for one frame would drop its earlier in-flight work from the set

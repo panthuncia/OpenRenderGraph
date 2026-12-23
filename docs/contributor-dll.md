@@ -175,7 +175,7 @@ Other limits:
 - There is one `ContributorHost` per process, and its extension serves one graph at a time.
 - Exports are resolved at each structural build. A host whose target changes from frame to frame exports a resource that
   follows it.
-- Named slots will have the native cap. The module ABI gives a pipeline 64 slots
+- Named slots will have the native cap. The module ABI gives a pipeline 96 slots
   (`NumResourceDescriptorIndicesRootConstants`, ORGModuleServices' `ModuleRootAbi.h`) after unused names are removed per entry
   point. The number of accesses a pass declares is not capped. A larger cap is a change of the module ABI, not of this one.
 - A pass with an `invocationRevision` must not return `submitted`, `completed` or `abandoned`. The host refuses the packet.

@@ -579,8 +579,27 @@ void RenderGraph::Impl::CompileStructural() {
 	}
 
 	if (topo.size() != nodes.size()) {
-		spdlog::error("Structural merge has a cycle (extension anchors/chains impossible).");
-		throw std::runtime_error("RenderGraph structural merge cycle");
+		// Every node left over waits for another one left over: going back from any of them reaches the cycle.
+		std::vector<size_t> waitsFor(nodes.size(), SIZE_MAX);
+		size_t current = SIZE_MAX;
+		for (size_t n = 0; n < nodes.size(); ++n) {
+			if (indeg[n] == 0) continue;
+			current = n;
+			for (size_t next : nodes[n].out) {
+				if (indeg[next] != 0) waitsFor[next] = n;
+			}
+		}
+		std::vector<bool> visited(nodes.size(), false);
+		while (!visited[current]) {
+			visited[current] = true;
+			current = waitsFor[current];
+		}
+		std::string cycle = nodes[current].key;
+		for (size_t n = waitsFor[current]; ; n = waitsFor[n]) {
+			cycle = nodes[n].key + " -> " + cycle;
+			if (n == current) break;
+		}
+		throw std::runtime_error("RenderGraph structural merge cycle: " + cycle);
 	}
 
 	spdlog::debug("RenderGraph structural merge: topological sort complete nodes={}", topo.size());
