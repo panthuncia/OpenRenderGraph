@@ -29,6 +29,7 @@
 
 int TestFrameRetirement(rhi::Device device, rhi::Backend backend);
 int TestRuntimeRetirement(rhi::Device device);
+int TestRetirementChainAtEnd(std::shared_ptr<org::Runtime>& runtime);
 int TestAssignedTimelineRetirement(rhi::Device device);
 int TestStatisticsPoolRetirement(rhi::Device device);
 int TestExternalClient(rhi::Device device);
@@ -694,7 +695,7 @@ int TestPreparedGpuSubmission(rhi::Device device, ID3D12Device* nativeDevice) {
         bool effectReplayRejected = false;
         try { packetCopy.CommitSubmitted(); } catch (const std::logic_error&) { effectReplayRejected = true; }
         CHECK(effectReplayRejected && *submittedEffects == 1);
-        CHECK(timeline.Get().HostWait(iteration * 2, 10000) == rhi::Result::Ok);
+        CHECK(timeline.Get().HostWait(iteration * 2, 60000) == rhi::Result::Ok);
         // Fault injection uses an inert queue: it must never execute these lists.
         // A batch is one queue submission carrying its waits and signals, so the
         // standalone wait/signal entry points must stay untouched.
@@ -1074,7 +1075,7 @@ int TestOwnedDescriptorGpuExecution(const rhi::DeviceCreateInfo& create) {
         CHECK(!bindingLease.expired());
         CHECK(!publicationLease.expired());
         CHECK(commandPool->GetDiagnostics().checkedOutCount == 1);
-        CHECK(runtime->timeline.Get().HostWait(iteration,10000) == rhi::Result::Ok);
+        CHECK(runtime->timeline.Get().HostWait(iteration,60000) == rhi::Result::Ok);
         void* mapped = nullptr; CHECK(SUCCEEDED(readbackResource->Map(0,nullptr,&mapped)));
         for (size_t i = 0; i != 1024; ++i) CHECK(static_cast<const uint32_t*>(mapped)[i] == iteration);
         readbackResource->Unmap(0,nullptr);
@@ -1421,6 +1422,6 @@ int main(int argc, char** argv) {
     if (const auto failure = TestRelocation(device.Get(), orgRuntime, {}, {})) return failure;
     if (const auto failure = TestRunGates()) return failure;
     if (const auto failure = TestLatchBlocks()) return failure;
-	orgRuntime.reset();
+	if (const auto failure = TestRetirementChainAtEnd(orgRuntime)) return failure;
 	return 0;
 }

@@ -3802,6 +3802,14 @@ void GraphHost::HurryEpoch(uint32_t epoch) {
 	(void)async.completionWake->Notify();
 }
 
+bool GraphHost::EpochTicketReady(uint32_t epoch) const noexcept {
+	if (!m_impl->m_async) return false;
+	const auto& async = *m_impl->m_async;
+	const auto found = std::ranges::find(async.epochs, epoch);
+	if (found == async.epochs.end()) return false;
+	return async.queues[static_cast<size_t>(found - async.epochs.begin())].count.load(std::memory_order_acquire) != 0;
+}
+
 RunRef GraphHost::EpochCopyRun(uint32_t epoch, uint32_t copy) const {
 	for (const auto& [owner, copies] : m_impl->m_copyLeases)
 		if (owner == epoch) {

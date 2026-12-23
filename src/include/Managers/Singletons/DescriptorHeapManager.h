@@ -97,8 +97,8 @@ public:
 	DeferredReleaseStats GetDeferredReleaseStats();
 	// The caller must have waited for the device to become idle. Releases every
 	// pending object and forgets queue-fence snapshots before their owning queue
-	// registry destroys and recreates its timelines.
-	void DrainDeferredReleasesAfterDeviceIdle();
+	// registry destroys and recreates its timelines. Returns how many releases it processed.
+	uint64_t DrainDeferredReleasesAfterDeviceIdle();
 
 	rhi::DescriptorHeap GetSRVDescriptorHeap(BackendInstanceId backendInstance = BackendInstanceId::Primary) const;
 	rhi::DescriptorHeap GetSamplerDescriptorHeap(BackendInstanceId backendInstance = BackendInstanceId::Primary) const;

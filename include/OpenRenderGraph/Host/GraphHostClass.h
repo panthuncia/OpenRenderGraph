@@ -667,6 +667,9 @@ public:
 	// host's thread (abandoned, its run lease freed, a new one prepared). False when no ticket was ready (or the mailbox is full: it
 	// stays).
 	bool ReleaseEpochTicket(uint32_t epoch);
+	// Render thread: whether the async epoch's next ticket is prepared, so SubmitEpoch would not wait for it. False for an epoch
+	// without tickets.
+	bool EpochTicketReady(uint32_t epoch) const noexcept;
 	/**
 	 * @brief Render thread: CurrentRun() is `run` from now until EndHeldRun, outside a ticket's beforeSubmit. For a staging run
 	 * (EpochStagingRun): what is written for CurrentRun() meanwhile goes to its regions.

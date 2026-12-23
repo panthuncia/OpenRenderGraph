@@ -227,10 +227,10 @@ const DescriptorHeapManager::BackendHeaps* DescriptorHeapManager::FindBackendHea
 void DescriptorHeapManager::Cleanup() {
     // Destroying an owner can retire other owners in turn, so there can be more
     // than one final wave of descriptor slots. Cleanup on an idle device must
-    // repeat until nothing more is released.
-    DrainDeferredReleasesAfterDeviceIdle();
-    if (m_resourceCleanup) m_resourceCleanup->Drain();
-    DrainDeferredReleasesAfterDeviceIdle();
+    // repeat until nothing more is released, by this thread or the cleanup queue's.
+    do {
+        if (m_resourceCleanup) m_resourceCleanup->Drain();
+    } while (DrainDeferredReleasesAfterDeviceIdle() || (m_resourceCleanup && m_resourceCleanup->Pending()));
     m_backendHeaps.clear();
 	m_indexedSamplerDescriptions.clear();
     m_cbvSrvUavHeap.reset();
@@ -466,6 +466,8 @@ DescriptorHeapManager::DeferredReleaseStats DescriptorHeapManager::GetDeferredRe
                 blocked = true;
                 continue;
             }
+            // The runtime also answers for the points of timelines that are gone, whose handles must not be read.
+            if (m_reached && m_reached({ point.timeline, point.value })) continue;
             const uint64_t completed = point.timeline.GetCompletedValue();
             if (completed == UINT64_MAX) {
                 stats.deviceErrorTimelineCount++;
@@ -481,7 +483,7 @@ DescriptorHeapManager::DeferredReleaseStats DescriptorHeapManager::GetDeferredRe
     return stats;
 }
 
-void DescriptorHeapManager::DrainDeferredReleasesAfterDeviceIdle() {
+uint64_t DescriptorHeapManager::DrainDeferredReleasesAfterDeviceIdle() {
     // Timeline values stored by this manager are deliberately non-owning. Once
     // the device is idle they are no longer needed for safety, and they must be
     // discarded before a render-graph rebuild destroys the timelines owned by
@@ -514,7 +516,8 @@ void DescriptorHeapManager::DrainDeferredReleasesAfterDeviceIdle() {
         // descriptor slots. Loop until that wave has also been released.
         releases.clear();
     }
-    spdlog::info("ORG retirement drain: releases={} waves={} remaining=0", drained, waves);
+    if (drained) spdlog::info("ORG retirement drain: releases={} waves={} remaining=0", drained, waves);
+    return drained;
 }
 
 void DescriptorHeapManager::AssignDescriptorSlots(

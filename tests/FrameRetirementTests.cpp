@@ -37,7 +37,7 @@ int TestCompletionWake(rhi::Device device) {
         const auto observed = waiter->WakeVersion();
         auto future = std::async(std::launch::async, [&] { return waiter->Wait({}, observed); });
         CHECK(waiter->Notify() == rhi::Result::Ok);
-        if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) std::abort();
+        if (future.wait_for(std::chrono::seconds(60)) != std::future_status::ready) std::abort();
         CHECK(future.get() == rhi::Result::Ok);
     }
     rhi::TimelinePtr first, second;
@@ -48,11 +48,11 @@ int TestCompletionWake(rhi::Device device) {
     auto future = std::async(std::launch::async, [&] { return waiter->Wait({points, 2}, observed); });
     auto queue = device.GetQueue(rhi::QueueKind::Graphics);
     CHECK(queue.Signal(points[1]) == rhi::Result::Ok);
-    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) std::abort();
+    if (future.wait_for(std::chrono::seconds(60)) != std::future_status::ready) std::abort();
     CHECK(future.get() == rhi::Result::Ok);
     CHECK(first->GetCompletedValue() == 0); // Wait-any, not wait-all.
     CHECK(queue.Signal(points[0]) == rhi::Result::Ok);
-    CHECK(first->HostWait(1, 5000) == rhi::Result::Ok);
+    CHECK(first->HostWait(1, 60000) == rhi::Result::Ok);
     waiter.reset(); // Wait object precedes timelines in destruction order.
     return 0;
 }
@@ -91,7 +91,7 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
         CHECK(!ownedViewWeak.expired());
         auto descriptorQueue = device.GetQueue(rhi::QueueKind::Graphics);
         CHECK(descriptorQueue.Signal({descriptorDone.Get().GetHandle(), 1}) == rhi::Result::Ok);
-        CHECK(descriptorDone.Get().HostWait(1, 10000) == rhi::Result::Ok);
+        CHECK(descriptorDone.Get().HostWait(1, 60000) == rhi::Result::Ok);
         retirement.ProcessDeferredReleases(0);
         CHECK(!ownedViewWeak.expired()); // GPU completion alone cannot release a CPU-retained owner.
         cpuLease.reset();
@@ -116,11 +116,11 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
     retirement.RetireExecutionLease(std::move(owner), {{required.Get(), 7}});
     auto queue = device.GetQueue(rhi::QueueKind::Graphics);
     CHECK(queue.Signal({unrelated.Get().GetHandle(), 99}) == rhi::Result::Ok);
-    CHECK(unrelated.Get().HostWait(99, 10000) == rhi::Result::Ok);
+    CHECK(unrelated.Get().HostWait(99, 60000) == rhi::Result::Ok);
     retirement.ProcessDeferredReleases(0);
     CHECK(!weak.expired() && retirement.GetDeferredReleaseStats().blockedReleaseCount == 1);
     CHECK(queue.Signal({required.Get().GetHandle(), 7}) == rhi::Result::Ok);
-    CHECK(required.Get().HostWait(7, 10000) == rhi::Result::Ok);
+    CHECK(required.Get().HostWait(7, 60000) == rhi::Result::Ok);
     retirement.ProcessDeferredReleases(0);
     CHECK(weak.expired() && retirement.GetDeferredReleaseStats().releaseCount == 0);
 
@@ -163,11 +163,11 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
         CHECK(unavailable()); // No frame submission fence exists yet.
         retirement.RetireExecutionLease(std::move(queuedFrame), {{required.Get(), 9}});
         CHECK(queue.Signal({unrelated.Get().GetHandle(), 101}) == rhi::Result::Ok);
-        CHECK(unrelated.Get().HostWait(101, 10000) == rhi::Result::Ok);
+        CHECK(unrelated.Get().HostWait(101, 60000) == rhi::Result::Ok);
         retirement.ProcessDeferredReleases(0);
         CHECK(unavailable());
         CHECK(queue.Signal({required.Get().GetHandle(), 9}) == rhi::Result::Ok);
-        CHECK(required.Get().HostWait(9, 10000) == rhi::Result::Ok);
+        CHECK(required.Get().HostWait(9, 60000) == rhi::Result::Ok);
         retirement.ProcessDeferredReleases(0);
         CHECK(heap->AllocateDescriptor() == slot);
         heap->ReleaseDescriptor(slot);

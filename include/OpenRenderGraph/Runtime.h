@@ -104,6 +104,8 @@ public:
 	// external client's slot timeline). Points on it read as reached from now on, as an unregistered queue's do: a
 	// destroyed timeline would read as never reached.
 	void NoteTimelineDestroyed(const rhi::Timeline& timeline);
+	// Whether NoteTimelineDestroyed or UnregisterQueue named it: its handle must not be read any more. Any thread.
+	bool TimelineDestroyed(const rhi::Timeline& timeline) const;
 	// Another device: its queues join the frontier, and with its API given, other devices' work can wait on its timelines
 	// (RelayWaits).
 	void RegisterDevice(rhi::Device device, rhi::Backend backend = rhi::Backend::Null);

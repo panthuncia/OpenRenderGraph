@@ -5,6 +5,7 @@
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/ECSManager.h"
 #include "Managers/Singletons/UploadManager.h"
+#include "Render/Runtime/Deleter.h"
 #include "Resources/RangePool.h"
 
 namespace org::runtime {
@@ -19,6 +20,23 @@ void InitializeRuntimeDevice(rhi::Device device)
 	DescriptorHeapManager::GetInstance().Initialize();
 }
 
+namespace {
+
+// Frees everything retired on an idle device. The three queues feed each other: a descriptor release drops an owner the deleter
+// thread destroys, that owner drops a buffer whose descriptors and memory are retired in turn. It ends after a round that freed
+// nothing, so no free is left on the deleter's thread when the device goes.
+void DrainRetired(Deleter& deleter)
+{
+	auto& descriptors = DescriptorHeapManager::GetInstance();
+	auto& deletions = DeletionManager::GetInstance();
+	do {
+		deleter.Drain();
+		deletions.DrainAll();
+	} while (descriptors.DrainDeferredReleasesAfterDeviceIdle() || deleter.Pending() || !deletions.Empty());
+}
+
+} // namespace
+
 void ShutdownRuntimeDevice() noexcept
 {
 	// Callers have joined CPU work and completed GPU work before shutdown.
@@ -29,9 +47,10 @@ void ShutdownRuntimeDevice() noexcept
 	//   Left to static destruction, they would outlive the device and wait on its destroyed timelines.
 	if (auto* ranges = RangePool::Active()) ranges->Close();
 	UploadManager::GetInstance().Cleanup();
-	DeletionManager::GetInstance().DrainAll();
+	const auto deleter = Deleter::Shared();
+	DrainRetired(*deleter);
 	DescriptorHeapManager::GetInstance().Cleanup();
-	DeletionManager::GetInstance().DrainAll();
+	DrainRetired(*deleter);
 	DeletionManager::GetInstance().Cleanup();
 	DeviceManager::GetInstance().Cleanup();
 	TrackedEntityToken::ResetHooks();

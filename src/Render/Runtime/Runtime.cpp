@@ -70,9 +70,10 @@ void ReportSlowFree(const DeletionManager::Retired& retired, const DeletionManag
 	if (slow.batch) {
 		for (const auto& point : slow.batch->frontier) {
 			auto timeline = point.timeline;
-			const uint64_t completed = timeline.IsValid() ? timeline.GetCompletedValue() : UINT64_MAX;
+			// A destroyed timeline's points count as reached, and its handle is not read.
+			const bool counted = runtime && runtime->TimelineDestroyed(timeline);
+			const uint64_t completed = !counted && timeline.IsValid() ? timeline.GetCompletedValue() : UINT64_MAX;
 			const bool reached = completed != UINT64_MAX && completed >= point.value;
-			const bool counted = !reached && runtime && runtime->Reached(point);
 			gap = gap || (!reached && !counted);
 			sealed += (sealed.empty() ? "" : "; ") + DescribePoint(point) + " sealed " + std::to_string(point.value) + " completed " +
 				(completed == UINT64_MAX ? std::string("lost") : std::to_string(completed)) +
@@ -204,7 +205,6 @@ Runtime::~Runtime() {
 	if (g_current.load() != this) return;  // Create failed before publishing it
 	// Drops what the deleter still holds while the device and the services are alive.
 	if (m_deleter) m_deleter->Drain();
-	m_deleter.reset();
 	{
 		std::scoped_lock lock(m_relaysMutex);
 		m_relays.clear(); // Their last signals were waited for with the queues that consumed them.
@@ -219,7 +219,8 @@ Runtime::~Runtime() {
 	m_statistics.reset();
 	m_descriptors.reset();
 	m_settings.reset();
-	runtime::ShutdownRuntimeDevice();
+	runtime::ShutdownRuntimeDevice();  // drains the deleter again, with what the services dropped
+	m_deleter.reset();
 	GoneBackings::Process().Listen(nullptr);
 	{
 		std::scoped_lock lock(m_queuesMutex);
@@ -310,14 +311,17 @@ rhi::TimelineHandle Runtime::TimelineHandleOf(uint64_t identity) const {
 	return found == m_handles.end() ? rhi::TimelineHandle{} : found->second;
 }
 
+bool Runtime::TimelineDestroyed(const rhi::Timeline& timeline) const {
+	const auto handle = timeline.GetHandle();
+	std::scoped_lock lock(m_queuesMutex);
+	return std::ranges::any_of(m_retiredTimelines, [&](const auto& entry) {
+		const auto& [impl, retired] = entry;
+		return impl == timeline.impl && retired.index == handle.index && retired.generation == handle.generation;
+	});
+}
+
 bool Runtime::Reached(const runtime::SubmittedPoint& point) const {
-	if (!point.timeline.IsValid()) return true;
-	{
-		std::scoped_lock lock(m_queuesMutex);
-		const auto handle = point.timeline.GetHandle();
-		for (const auto& [impl, retired] : m_retiredTimelines)
-			if (impl == point.timeline.impl && retired.index == handle.index && retired.generation == handle.generation) return true;
-	}
+	if (!point.timeline.IsValid() || TimelineDestroyed(point.timeline)) return true;
 	return runtime::TimelineReached(point);
 }
 

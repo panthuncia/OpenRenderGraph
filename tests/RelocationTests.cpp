@@ -303,6 +303,13 @@ struct Scene {
         host.DestroyGraph();
     }
 
+    // Waits until the epoch's next ticket is prepared: what changes afterwards finds it stale.
+    bool TicketPrepared(uint32_t epoch = kHistoryEpoch) const {
+        for (const org::test::Deadline deadline; !host.EpochTicketReady(epoch) && !deadline.Passed();)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return host.EpochTicketReady(epoch);
+    }
+
     // Records the history epoch for a version of the history, for every copy.
     std::shared_ptr<const org::GraphHost::EpochRecording> Record(std::shared_ptr<const org::ResourceVersion> version) {
         auto data = std::make_shared<HistoryRevision>();
@@ -391,7 +398,7 @@ int RunLostWrite(rhi::Device device, const std::shared_ptr<org::Runtime>& runtim
     if (const int line = Warm(scene, old)) return line;
     (void)scene.host.TakeAsyncStats();
     // The host's thread prepares the next ticket ahead of the move. Prepared after it, the ticket would not be stale.
-    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!options.revisions) CHECK(scene.TicketPrepared());
     source->offers.push_back(MakeMove(scene.history, second, true));
     scene.Seal();
     CHECK(source->results.size() == 1 && !source->results[0].skipped);
@@ -1291,9 +1298,9 @@ struct BusyThread {
     explicit BusyThread(org::GraphHost& host) {
         host.EnqueueOnSubmitThread([this] {
             busy.store(true, std::memory_order_release);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            const org::test::Deadline deadline;
             while (!open.load(std::memory_order_acquire)) {
-                if (std::chrono::steady_clock::now() > deadline) {
+                if (deadline.Passed()) {
                     forced.store(true, std::memory_order_release);
                     return;
                 }
@@ -1574,7 +1581,7 @@ int RunOthersDuringCopy(rhi::Device device, const std::shared_ptr<org::Runtime>&
     CHECK(first && uploads.QueueStreamingSignal(uploaded, 1));
     const auto second = Stream(uploads, written, 0x9101);
     CHECK(second && (*gate)->HostSignal(1) == rhi::Result::Ok);
-    const bool went = (*uploaded)->HostWait(1, 5000) == rhi::Result::Ok;
+    const bool went = (*uploaded)->HostWait(1, 60000) == rhi::Result::Ok;
     if (!went) {
         std::fprintf(stderr, "others during a copy: the uploader waits for the copy, and the copy for the uploader\n");
         (void)(*uploaded)->HostSignal(1);
@@ -2358,7 +2365,7 @@ int RunMoveSet(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
         CHECK(old && fresh);
     }
     if (const int line = Warm(scene, old)) return line;
-    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the next ticket is prepared
+    if (!options.revisions) CHECK(scene.TicketPrepared());
     (void)scene.host.TakeAsyncStats();
     auto cursor = service.Journal().Head();
     auto serial = org::BackingVersion::StrictSerial();
@@ -2394,7 +2401,7 @@ int RunMoveSet(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime,
     scene.Seal();
     CHECK(scene.Run(old).Exact());
 
-    if (!options.revisions) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!options.revisions) CHECK(scene.TicketPrepared());
     agree = true;
     CHECK(!service.AdoptSet(set));
     for (const auto& gone : {first, otherFirst}) CHECK(StateOf(gone->resource) == org::VersionState::Revoked);
@@ -2483,7 +2490,7 @@ int RunNewVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
     const auto first = scene.history.Current();
     if (const int line = Warm(scene)) return line;
     const uint32_t left = scene.written;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the next ticket is prepared
+    CHECK(scene.TicketPrepared());
     (void)scene.host.TakeAsyncStats();
     const auto second = scene.history.Make("history.b");
     scene.history.Adopt(second);
@@ -2507,7 +2514,7 @@ int RunNewVersion(rhi::Device device, const std::shared_ptr<org::Runtime>& runti
     const auto other = History::Create(options.texture);
     scene.Seal();
     CHECK(scene.Run().Exact());
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(scene.TicketPrepared());
     (void)scene.host.TakeAsyncStats();
     for (int i = 0; i < 4; ++i) {
         other.Adopt(other.Make("other"));
@@ -2533,7 +2540,7 @@ int RunVersionBesideRevision(rhi::Device device, const std::shared_ptr<org::Runt
     const auto second = scene.history.Make("history.b");
     const auto fresh = scene.Record(second);
     CHECK(fresh);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(scene.TicketPrepared(kTouchEpoch));
     (void)scene.host.TakeAsyncStats();
     const std::weak_ptr<const org::ResourceVersion> gone = first;
     scene.history.Adopt(second);

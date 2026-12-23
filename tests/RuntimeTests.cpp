@@ -1,13 +1,18 @@
 #include "OpenRenderGraph/Runtime.h"
 #include "Managers/Singletons/DeletionManager.h"
+#include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Managers/Singletons/StatisticsManager.h"
+#include "Render/Runtime/ResourceCleanupQueue.h"
 #include "TestSupport.h"
 
 #include <rhi_helpers.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <memory>
+#include <thread>
+#include <utility>
 
 // Tests retirement by submission frontier. An object released while earlier GPU work is still pending outlives that
 // work. It is destroyed at the first Retire after the work completes. This holds whichever queue the work and the
@@ -67,6 +72,36 @@ int DrainRetirement(org::Runtime& runtime) {
 }
 }
 
+namespace {
+// An owner the deleter thread destroys, slowly, and whose end retires the next one.
+struct RetiredLink {
+    std::shared_ptr<org::runtime::ResourceCleanupQueue> cleanup;
+    std::shared_ptr<std::atomic<int>> freed;
+    int next = 0;
+    RetiredLink(std::shared_ptr<org::runtime::ResourceCleanupQueue> a_cleanup, std::shared_ptr<std::atomic<int>> a_freed, int a_next)
+        : cleanup(std::move(a_cleanup)), freed(std::move(a_freed)), next(a_next) {}
+    ~RetiredLink() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (next > 0) org::DeletionManager::GetInstance().MarkForRelease(cleanup->Make<RetiredLink>(cleanup, freed, next - 1));
+        freed->fetch_add(1);
+    }
+};
+}
+
+// Tests that the runtime's end waits for all that retired objects retire in turn, on the deleter's thread too: what is still
+// alive then outlives the device. Ends the caller's runtime.
+int TestRetirementChainAtEnd(std::shared_ptr<org::Runtime>& runtime) {
+    auto freed = std::make_shared<std::atomic<int>>(0);
+    {
+        auto cleanup = org::runtime::ResourceCleanupQueue::Create();
+        org::DeletionManager::GetInstance().MarkForRelease(cleanup->Make<RetiredLink>(cleanup, freed, 4));
+    }
+    runtime.reset();
+    CHECK(!org::Runtime::Current());
+    CHECK(freed->load() == 5);
+    return 0;
+}
+
 // Tests the frontier of a timeline whose values are given out before the work that signals them reaches an ORG queue.
 // A graph host's in-stream epochs work so: the host's own stream signals them, at its own submission. An object released
 // after such a value was given out waits for it.
@@ -97,9 +132,21 @@ int TestAssignedTimelineRetirement(rhi::Device device) {
     runtime->Retire();
     CHECK(deletions.GetStats().objectCount == before);
 
+    // A descriptor release waiting for a value the timeline never reaches is blocked. Once the timeline is gone, its points
+    // count as reached, in the statistics as in the processing.
+    auto& descriptors = org::DescriptorHeapManager::GetInstance();
+    descriptors.ProcessDeferredReleases(0);
+    const auto releasesBefore = descriptors.GetDeferredReleaseStats();
+    descriptors.RetireExecutionLease(std::make_shared<int>(1), {{fence->Get(), 1000}});
+    CHECK(descriptors.GetDeferredReleaseStats().blockedReleaseCount == releasesBefore.blockedReleaseCount + 1);
+    CHECK(!runtime->TimelineDestroyed(fence->Get()));
+
     runtime->UnregisterAssignedTimeline(fence);
     runtime->NoteTimelineDestroyed(fence->Get());
+    CHECK(runtime->TimelineDestroyed(fence->Get()));
     fence->Reset();
+    CHECK(descriptors.GetDeferredReleaseStats().blockedReleaseCount == releasesBefore.blockedReleaseCount);
+    descriptors.ProcessDeferredReleases(0);
     return 0;
 }
 
