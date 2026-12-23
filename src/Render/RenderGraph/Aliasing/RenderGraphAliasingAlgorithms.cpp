@@ -8,11 +8,13 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <sstream>
 #include <BasicTelemetry/Tracy.h>
 #include <tuple>
+#include <unordered_map>
 
 #include <rhi_helpers.h>
 #include <spdlog/spdlog.h>
@@ -201,12 +203,49 @@ rhi::ResourceDesc org::alias::AliasBufferResourceDesc(uint64_t sizeBytes, bool u
 }
 
 rhi::HeapFlags org::alias::AliasClassHeapFlags(uint8_t memoryClass) {
-	switch (memoryClass) {
+	switch (AliasClassKind(memoryClass)) {
 	case 1: return rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
 	case 2: return rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyNonRtDsTextures;
 	case 3: return rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyRtDsTextures;
 	default: return rhi::HeapFlags::None;
 	}
+}
+
+namespace {
+// The sets of system memory types textures can live in, in the order they were first seen; a class holds the index. The types follow
+// from the format alone (Vulkan gives all colour formats the same ones), so each format is asked for once.
+struct SystemMemoryTypeSets {
+	std::mutex mutex;
+	std::vector<uint32_t> sets;
+	std::unordered_map<uint32_t, uint8_t> byFormat;
+};
+SystemMemoryTypeSets& TypeSets() {
+	static SystemMemoryTypeSets sets;
+	return sets;
+}
+}  // namespace
+
+uint8_t org::alias::AliasTextureClass(uint8_t kind, const rhi::ResourceDesc& desc) {
+	auto& state = TypeSets();
+	const auto format = static_cast<uint32_t>(desc.texture.format);
+	std::lock_guard lock(state.mutex);
+	auto found = state.byFormat.find(format);
+	if (found == state.byFormat.end()) {
+		rhi::ResourceAllocationInfo info{};
+		DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info);
+		auto set = std::ranges::find(state.sets, info.systemMemoryTypes);
+		if (set == state.sets.end()) set = state.sets.insert(set, info.systemMemoryTypes);
+		found = state.byFormat.emplace(format, static_cast<uint8_t>(set - state.sets.begin())).first;
+	}
+	return static_cast<uint8_t>(kind | found->second << 2);
+}
+
+uint32_t org::alias::AliasClassSystemMemoryTypes(uint8_t memoryClass) {
+	if (AliasClassKind(memoryClass) < 2) return 0;
+	auto& state = TypeSets();
+	std::lock_guard lock(state.mutex);
+	const size_t set = memoryClass >> 2;
+	return set < state.sets.size() ? state.sets[set] : 0;
 }
 
 rhi::ma::AllocationFlags org::alias::AliasBlockAllocationFlags() {
