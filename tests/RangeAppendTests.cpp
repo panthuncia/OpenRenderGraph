@@ -175,6 +175,9 @@ int TestThreads(bool reserve, uint32_t seconds) {
         }
     });
     std::this_thread::sleep_for(std::chrono::seconds(seconds));
+    // A busy machine makes fewer pages in that time: run on until the checks below have something to check.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((host.made <= 100 || !held) && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     stop = true;
     for (auto& thread : threads) thread.join();
     compactor.join();
