@@ -315,6 +315,11 @@ public:
 	/** @brief Any thread: the staged graph's build generation (0 with none). BuildsOf(epoch).staged. */
 	uint64_t StagedGeneration(uint32_t epoch) const noexcept;
 	/**
+	 * @brief Owner thread: whether the epoch has a staged graph that was built before the host's or the epoch's configuration last
+	 * changed. Its attach would be refused. The change also asked for a rebuild, whose graph replaces it.
+	 */
+	bool StagedOutdated(uint32_t epoch) const noexcept;
+	/**
 	 * @brief Owner thread, at a frame boundary: swaps the staged graphs of several epochs in as one step (frame revisions, rule R3).
 	 *
 	 * Every epoch is checked before anything changes:
