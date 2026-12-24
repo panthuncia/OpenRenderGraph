@@ -31,6 +31,7 @@ uint32_t OversizeCapacity(uint32_t bytes) noexcept {
 
 struct FrameArena::Chunk {
 	std::shared_ptr<Buffer> buffer;
+	std::unique_ptr<ConstantViews> constants;  // of buffer, so it goes first
 	std::byte* mapped = nullptr;
 	uint32_t srvIndex = 0;
 	uint32_t capacity = 0;
@@ -96,6 +97,7 @@ std::unique_ptr<FrameArena::Chunk> FrameArena::MakeChunk(uint32_t bytes, Kind ki
 	if (!mapped) throw std::runtime_error("A frame arena chunk could not be mapped");
 	chunk->mapped = static_cast<std::byte*>(mapped);
 	chunk->srvIndex = chunk->buffer->GetSRVInfo(0).slot.index;
+	chunk->constants = std::make_unique<ConstantViews>(*chunk->buffer, chunk->capacity);
 	return chunk;
 }
 
@@ -147,6 +149,7 @@ FrameArena::Region FrameArena::TakeLocked(bool pinned, uint32_t bytes, Chunk** t
 	region.offset = chunk.used;
 	region.mapped = chunk.mapped + chunk.used;
 	region.size = bytes;
+	region.constants = chunk.constants.get();
 	chunk.used += bytes;
 	chunk.live += 1;
 	std::memset(region.mapped, 0, bytes);
@@ -278,6 +281,7 @@ std::shared_ptr<const FrameArena::Region> FrameArena::AcquireOversize(uint64_t b
 		region.offset = 0;
 		region.mapped = chunk.mapped;
 		region.size = size;
+		region.constants = chunk.constants.get();
 		chunk.used = size;
 		chunk.live = 1;
 		chunk.lastTaken = ++m_takes;

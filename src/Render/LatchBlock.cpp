@@ -534,6 +534,7 @@ LatchBlock::LatchBlock(DedicatedTag, std::string name, uint32_t bytes)
 	m_mapped = static_cast<std::byte*>(mapped);
 	std::memset(m_mapped, 0, m_stride);
 	m_srvIndex = m_buffer->GetSRVInfo(0).slot.index;
+	m_constants = std::make_unique<ConstantViews>(*m_buffer, m_stride);
 }
 
 std::shared_ptr<LatchBlock> LatchBlock::CreateDedicated(std::string name, uint32_t bytes) {
@@ -608,7 +609,7 @@ LatchBlock::StableEntry LatchBlock::MakeStable(uint32_t lease) const {
 
 LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 	// A dedicated block has one region, which every run names.
-	if (m_buffer) return Region{m_buffer.get(), m_srvIndex, 0, m_mapped, m_stride};
+	if (m_buffer) return Region{m_buffer.get(), m_srvIndex, 0, m_mapped, m_stride, m_constants.get()};
 	if (run.Stable()) {
 		const auto region = Stable(run.lease).Cold().region;
 		// A host-only run's region has no view: a recording that binds it reads view 0 at an offset of host memory.
@@ -633,6 +634,14 @@ LatchBlock::Region LatchBlock::At(const RunRef& run) const {
 	const uint64_t state = entry.state.load(std::memory_order_acquire);
 	if (state == RunState(run.generation, kRunReady)) return entry.region;
 	return MakeRun(entry, run, state);
+}
+
+uint32_t LatchBlock::ConstantView(const RunRef& run, uint32_t offset) const {
+	const auto region = At(run);
+	// A host-only run's region has no view. At reports it.
+	if (!region.constants) return 0;
+	if (offset >= region.size) throw std::out_of_range("Latch block '" + m_name + "' constant view past its region");
+	return region.ConstantView(offset);
 }
 
 LatchBlock::RunEntry& LatchBlock::RunSlot(uint32_t lease) const {

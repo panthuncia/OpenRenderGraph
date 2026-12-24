@@ -76,8 +76,8 @@ class Buffer;
 //    the writes available.
 //  - The graph's state tracking ignores the block. It is not a graph resource, and it needs no declaration, barriers
 //    or transitions.
-//  - Shaders read a region as a ByteAddressBuffer through its view (Region::srvIndex) at its offset. A region is also
-//    valid as an indirect-argument buffer and as a copy source (Region::buffer).
+//  - Shaders read a region as a ByteAddressBuffer through its view (Region::srvIndex) at its offset, or as a constant buffer
+//    through ConstantView. A region is also valid as an indirect-argument buffer and as a copy source (Region::buffer).
 //  - A run reference is valid until its lease retires. Never ask for the region of a run whose lease retired.
 //  - Writes and the stable-run walks (ZeroStableRun, ResetStableRun, CopyStableRun) take no block's lock, because of the rule
 //    above. A stable region, once made, never moves, so writes to other leases of the same block, and recorders locating regions
@@ -113,6 +113,9 @@ public:
 	Region At(const RunRef& run) const;
 	uint64_t Offset(const RunRef& run) const { return At(run).offset; }
 	uint32_t SrvIndex(const RunRef& run) const { return At(run).srvIndex; }
+	// The heap index of a constant buffer view that starts at `offset` (a multiple of ConstantViews::kAlignment) of the run's
+	// region, for a shader's CBUFFER entry. The view belongs to the region's memory, so it stays valid as long as the region.
+	uint32_t ConstantView(const RunRef& run, uint32_t offset = 0) const;
 	// The run's region for the host to write. The whole region counts as written. ORG_LATCH_WRITE_CHECK checks it as a write.
 	std::span<std::byte> Bytes(const RunRef& run) const { return Bytes(run, 0, m_stride); }
 	// `size` bytes at `offset` of the run's region for the host to write; they count as written. Throws if they do not fit.
@@ -308,6 +311,7 @@ private:
 	// A dedicated block's buffer.
 	uint32_t m_srvIndex = 0;
 	std::shared_ptr<Buffer> m_buffer;
+	std::unique_ptr<ConstantViews> m_constants;  // of m_buffer, so it goes first
 	std::byte* m_mapped = nullptr;
 };
 

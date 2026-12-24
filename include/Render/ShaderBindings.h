@@ -22,7 +22,7 @@
 //     list.PushConstants(stages, 0, binding, 0, words, org::shader_bindings::Data(block).data());
 //
 // Per-execution values go in a LATCH entry, a region of an org::LatchBlock, so the recording does not depend on them and
-// can be prepared ahead.
+// can be prepared ahead. A CBUFFER entry can read the same region as a constant buffer (ConstantsOf).
 //
 // A shader that reads more resources than the push block holds keeps their handles in a handle table: one Handle per
 // resource, in a buffer the pass writes, read through one LATCH entry. The C++ table lists the same names in the same
@@ -54,6 +54,13 @@ struct Latch {
 inline Latch LatchOf(const LatchBlock& block, const RunRef& run, std::uint32_t offset = 0) {
 	const auto region = block.At(run);
 	return { region.srvIndex, static_cast<std::uint32_t>(region.offset) + offset };
+}
+
+// A CBUFFER entry for constants in a latch block's region of a run: the heap index of a constant buffer view `offset` bytes in.
+// The offset must be a multiple of ConstantViews::kAlignment. The shader reads constants without a load per use, so prefer it
+// to a LATCH entry for a struct a pass reads often. The struct's C++ and cbuffer layouts must match.
+inline Handle ConstantsOf(const LatchBlock& block, const RunRef& run, std::uint32_t offset = 0) {
+	return block.ConstantView(run, offset);
 }
 
 // The block as the words a push takes.
