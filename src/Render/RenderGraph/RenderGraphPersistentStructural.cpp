@@ -38,7 +38,7 @@ uint8_t AliasResourceClass(Resource& concrete) {
 	const auto* texture = dynamic_cast<PixelBuffer*>(&concrete);
 	if (!texture) return 1u;
 	const auto& desc = texture->GetDescription();
-	return (desc.hasRTV || desc.hasDSV) ? 2u : 3u;
+	return alias::AliasTextureClass((desc.hasRTV || desc.hasDSV) ? 2u : 3u, alias::AliasTextureResourceDesc(desc));
 }
 
 // What a placed texture or buffer is created from.
@@ -1744,7 +1744,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 				heapDesc.sizeBytes = (capacity + 65535ull) / 65536ull * 65536ull;
 				heapDesc.alignment = 64ull * 1024ull;
 				heapDesc.memory = rhi::HeapType::DeviceLocal;
-				heapDesc.flags = rhi::HeapFlags::Shared | (candidates[members.front()].resourceClass == 1u
+				heapDesc.flags = rhi::HeapFlags::Shared | (alias::AliasClassKind(candidates[members.front()].resourceClass) == 1u
 					? rhi::HeapFlags::AllowOnlyBuffers : rhi::HeapFlags::AllowOnlyNonRtDsTextures);
 				heapDesc.debugName = "RenderGraph shared alias pool";
 				auto heaps = std::make_shared<SharedAliasHeaps>();
@@ -1771,6 +1771,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 			rhi::ResourceAllocationInfo allocInfo{};
 			allocInfo.alignment = poolAlignment;
 			allocInfo.sizeInBytes = capacity;
+			allocInfo.systemMemoryTypes = alias::AliasClassSystemMemoryTypes(candidates[members.front()].resourceClass);
 			TrackedHandle fresh;
 			AllocationTrackDesc trackDesc(0);
 			trackDesc.attach

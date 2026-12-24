@@ -177,6 +177,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/FrameCapture.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Capture/Journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RunGate.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/ConstantViews.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/FrameArena.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RunReadback.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/StagedUploadBatch.cpp"

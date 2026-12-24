@@ -98,6 +98,14 @@ rhi::ResourceDesc AliasBufferResourceDesc(uint64_t sizeBytes, bool unorderedAcce
 // heap tier 1 heaps hold one class only, so each class gets its own heaps. None for any other value.
 rhi::HeapFlags AliasClassHeapFlags(uint8_t memoryClass);
 
+// Memory classes also tell apart textures that no one system memory type can hold: NVIDIA cards before Turing have a type for colour
+// images and one for each depth format, and a block may be put in system memory when the card is full. The low two bits are the
+// kind above, the rest number the sets of system memory types seen. One set everywhere (D3D12, newer cards) leaves the kind alone.
+constexpr uint8_t AliasClassKind(uint8_t memoryClass) { return memoryClass & 3u; }
+uint8_t AliasTextureClass(uint8_t kind, const rhi::ResourceDesc& desc);
+// ResourceAllocationInfo::systemMemoryTypes for a block of the class.
+uint32_t AliasClassSystemMemoryTypes(uint8_t memoryClass);
+
 // The allocation flags of an alias block: a frame placement block, a frame alias arena block or a graph's alias pool. With the
 // ORG_ALIAS_CLASS_HEAPS switch on, each block is a heap of its own that holds only its class. Otherwise, on D3D12 resource heap
 // tier 2, a block is a range of a heap the allocator shares with other memory, buffers included.

@@ -122,6 +122,7 @@ std::shared_ptr<FrameAliasArena::Reservation> FrameAliasArena::ReserveRange(uint
 		rhi::ResourceAllocationInfo allocInfo{};
 		allocInfo.alignment = block.alignment;
 		allocInfo.sizeInBytes = block.capacity;
+		allocInfo.systemMemoryTypes = alias::AliasClassSystemMemoryTypes(resourceClass);
 		AllocationTrackDesc trackDesc(0);
 		trackDesc.attach
 			.Set<MemoryStatisticsComponents::ResourceName>({"RenderGraph Frame Alias Arena"})
@@ -217,7 +218,7 @@ std::vector<std::shared_ptr<FrameAliasArena::Reservation>> FrameAliasArena::Rese
 		const auto resourceDesc = alias::AliasTextureResourceDesc(desc);
 		rhi::ResourceAllocationInfo info{};
 		device.GetResourceAllocationInfo(&resourceDesc, 1, &info);
-		byClass[(desc.hasRTV || desc.hasDSV) ? 2u : 3u].push_back({texture.get(), info.sizeInBytes, (std::max<uint64_t>)(info.alignment, 1)});
+		byClass[alias::AliasTextureClass((desc.hasRTV || desc.hasDSV) ? 2u : 3u, alias::AliasTextureResourceDesc(desc))].push_back({texture.get(), info.sizeInBytes, (std::max<uint64_t>)(info.alignment, 1)});
 	}
 	std::vector<std::shared_ptr<Reservation>> kept;
 	for (auto& [resourceClass, members] : byClass) {

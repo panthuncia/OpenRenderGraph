@@ -68,16 +68,24 @@ void Range::HandOut() const noexcept {
     m_core->PageOf(*this).handedOut.fetch_add(1, std::memory_order_relaxed);
 }
 
+static uint64_t NewContents() noexcept {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 RangeItem::RangeItem(std::shared_ptr<const Range> range, uint64_t bytes, const char* kind)
-    : m_current(std::move(range)), m_bytes(bytes), m_contents([] {
-          static std::atomic<uint64_t> next{1};
-          return next.fetch_add(1, std::memory_order_relaxed);
-      }()),
-      m_kind(kind) {
+    : m_current(std::move(range)), m_bytes(bytes), m_contents(NewContents()), m_kind(kind) {
     ranges::Core::Enter(*Current());
 }
 
 RangeItem::~RangeItem() { ranges::Core::Leave(*Current()); }
+
+std::shared_ptr<const Range> RangeItem::HandOut() noexcept {
+    const ranges::Door door(*this);
+    auto range = Current();
+    range->HandOut();
+    return range;
+}
 
 // ---- the core ----
 
@@ -88,7 +96,26 @@ Core::Core(RangePool::Desc a_desc, const SizeRule& rule)
       poisoned(desc.poison.value_or(EnvironmentSwitch("ORG_RELOCATION_POISON"))), table(host, rule),
       device(DeviceManager::GetInstance().GetDevice()), deleter(runtime::Deleter::Shared()), extras(std::make_unique<Extra[]>(Table::kEntries)) {}
 
-Core::~Core() = default;
+Core::~Core() {
+    for (auto* note = rewritten.load(std::memory_order_acquire); note;) delete std::exchange(note, note->next);
+}
+
+Rewrite::Rewrite(std::shared_ptr<RangeItem> item) : m_item(std::move(item)), m_note(std::make_unique<Rewritten>()) {
+    const Door door(*m_item);
+    ++m_item->m_writes;
+    ++m_item->m_writing;
+    range = m_item->Current();
+}
+
+Rewrite::~Rewrite() {
+    {
+        const Door door(*m_item);
+        --m_item->m_writing;
+    }
+    // Before the note, so that who reads it finds the new number.
+    m_note->contents = m_item->m_contents.exchange(NewContents(), std::memory_order_acq_rel);
+    range->m_core->NoteRewritten(std::move(m_note));
+}
 
 PageHost::Storage PageHost::MakeStorage(uint32_t index) {
     const int64_t start = Now();
@@ -331,6 +358,14 @@ std::shared_ptr<RangeItem> RangePool::Create(const void* data, uint64_t bytes, c
     auto range = Allocate(bytes, kind);
     uploads.UploadOwned(data, bytes, range->Size(), runtime::UploadTarget::FromShared(range->Resource()), range->Offset(), range);
     return MakeItem(std::move(range), bytes, kind);
+}
+
+void RangePool::Write(const std::shared_ptr<RangeItem>& item, uint64_t offset, const void* data, uint64_t bytes, runtime::IUploadService& uploads) {
+    if (!item || !data || !bytes || offset > item->Bytes() || bytes > item->Bytes() - offset)
+        throw std::invalid_argument("A write needs bytes that lie in the object");
+    const auto write = std::make_shared<ranges::Rewrite>(item);
+    const auto& range = *write->range;
+    uploads.UploadOwned(data, bytes, bytes, runtime::UploadTarget::FromShared(range.Resource()), range.Offset() + offset, write);
 }
 
 uint64_t RangePool::Largest() const noexcept { return m_core->table.Rule().largest; }

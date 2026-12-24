@@ -16,6 +16,7 @@
 // queues the batch, the thread that submits records the copies, and a later boundary switches the objects to their new ranges.
 // - Nobody waits for anybody. Copies only read ranges nobody writes any more, and write ranges nobody knows yet.
 // - An object is switched only after its copy was submitted and every queue was told to wait for it.
+// - An object that was written or handed out since its move was chosen isn't switched: the copy may miss the write.
 namespace org::ranges {
 
 namespace {
@@ -129,6 +130,7 @@ void Core::Gather(Table::Page& page, Batch& into) {
     struct Found {
         std::weak_ptr<RangeItem> item;
         std::shared_ptr<const Range> range;
+        uint64_t writes = 0;
     };
     std::vector<Found> found;
     for (const auto* note = page.notes.load(std::memory_order_acquire); note; note = note->next) {
@@ -136,7 +138,13 @@ void Core::Gather(Table::Page& page, Batch& into) {
         if (!item) continue;
         auto range = item->Current();
         if (range->m_page != &page || !range->Settled() || range->HandedOut()) continue;
-        found.push_back({note->item, std::move(range)});
+        uint64_t writes = 0;
+        {
+            const Door door(*item);
+            if (item->m_writing) continue;  // the copy could run ahead of the upload
+            writes = item->m_writes;
+        }
+        found.push_back({note->item, std::move(range), writes});
     }
     // Neighbours stay neighbours, and their copies become one.
     std::ranges::sort(found, {}, [](const Found& entry) { return entry.range->m_offset; });
@@ -150,7 +158,7 @@ void Core::Gather(Table::Page& page, Batch& into) {
             Miss("a move would stay in its page", *to);
             break;
         }
-        into.moves.push_back({std::move(entry.item), std::move(entry.range), std::move(to), std::move(note)});
+        into.moves.push_back({std::move(entry.item), entry.writes, std::move(entry.range), std::move(to), std::move(note)});
         into.bytes += bytes;
     }
 }
@@ -278,6 +286,7 @@ size_t Core::Commit(const relocation::CommitContext& context) {
     } timer{desc.committed};
     if (desc.committed) timer.start = Now();
     if (closed.load(std::memory_order_relaxed)) return 0;
+    PublishRewritten();
     if (!filled.empty()) AgePoisoned();
     if (!busy.load(std::memory_order_acquire)) return 0;
     size_t switched = 0;
@@ -328,8 +337,13 @@ size_t Core::Switch(Batch& done) {
         move.to->Copied();
         const auto item = move.item.lock();
         if (!item) continue;
-        Enter(*move.to);
-        item->m_current.store(move.to, std::memory_order_release);
+        {
+            const Door door(*item, std::try_to_lock);
+            // The new range goes with the batch, and the page is chosen again later.
+            if (!door.held || item->m_writes != move.writes || move.from->HandedOut()) continue;
+            Enter(*move.to);
+            item->m_current.store(move.to, std::memory_order_release);
+        }
         Leave(*move.from);
         move.from->m_leftAt.store(now, std::memory_order_relaxed);
         ExtraOf(*move.from).leftAt.store(now, std::memory_order_relaxed);
@@ -341,14 +355,34 @@ size_t Core::Switch(Batch& done) {
     batches.fetch_add(1, std::memory_order_relaxed);
     moved.fetch_add(count, std::memory_order_relaxed);
     movedBytes.fetch_add(bytes, std::memory_order_relaxed);
-    if (count) {
-        // After the switches: who hears of a move finds the new range.
-        const uint64_t sequence = eventsEnd.load(std::memory_order_relaxed);
-        done.events->sequence = sequence;
-        events[sequence % kKeptMoves].store(std::move(done.events), std::memory_order_release);
-        eventsEnd.store(sequence + 1, std::memory_order_release);
-    }
+    // After the switches: who hears of a move finds the new range.
+    if (count) Publish(std::move(done.events));
     return count;
+}
+
+void Core::Publish(std::shared_ptr<RangeMoves> moves) {
+    const uint64_t sequence = eventsEnd.load(std::memory_order_relaxed);
+    moves->sequence = sequence;
+    events[sequence % kKeptMoves].store(std::move(moves), std::memory_order_release);
+    eventsEnd.store(sequence + 1, std::memory_order_release);
+}
+
+void Core::NoteRewritten(std::unique_ptr<Rewritten> note) noexcept {
+    auto* const raw = note.release();
+    raw->next = rewritten.load(std::memory_order_relaxed);
+    while (!rewritten.compare_exchange_weak(raw->next, raw, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+void Core::PublishRewritten() {
+    if (!rewritten.load(std::memory_order_relaxed)) return;
+    auto moves = std::make_shared<RangeMoves>();
+    for (auto* note = rewritten.exchange(nullptr, std::memory_order_acquire); note;) {
+        const std::unique_ptr<Rewritten> taken(note);
+        note = taken->next;
+        moves->contents.push_back(taken->contents);
+    }
+    Publish(std::move(moves));
 }
 
 void Core::AgePoisoned() {

@@ -74,7 +74,7 @@ const PlacementSwitches& Switches() {
 // Why the diagnostic switches leave an entry out, or null.
 const char* ExcludedBy(const FramePlacementVersion::Entry& entry) {
 	const auto& switches = Switches();
-	if ((switches.excludeMask >> entry.memoryClass) & 1) return "excluded by class (ORG_FRAME_PLACEMENT_EXCLUDE)";
+	if ((switches.excludeMask >> alias::AliasClassKind(entry.memoryClass)) & 1) return "excluded by class (ORG_FRAME_PLACEMENT_EXCLUDE)";
 	if ((switches.excludeMask & 16) && entry.versioned) return "excluded as versioned (ORG_FRAME_PLACEMENT_EXCLUDE)";
 	if ((switches.excludeMask & 32) && entry.MultiEpoch()) return "excluded as used by several epochs (ORG_FRAME_PLACEMENT_EXCLUDE)";
 	for (const auto& name : switches.excludeNames)
@@ -570,7 +570,7 @@ uint64_t FramePlacementVersion::Bytes() const noexcept {
 uint64_t FramePlacementVersion::BytesOfClass(uint8_t memoryClass) const noexcept {
 	uint64_t bytes = 0;
 	for (const auto& block : m_blocks)
-		if (block.memoryClass == memoryClass) bytes += block.capacity;
+		if (alias::AliasClassKind(block.memoryClass) == memoryClass) bytes += block.capacity;
 	return bytes;
 }
 
@@ -606,6 +606,7 @@ std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(const F
 	rhi::ResourceAllocationInfo allocInfo{};
 	allocInfo.alignment = block.alignment;
 	allocInfo.sizeInBytes = block.capacity;
+	allocInfo.systemMemoryTypes = alias::AliasClassSystemMemoryTypes(block.memoryClass);
 	AllocationTrackDesc trackDesc(0);
 	trackDesc.attach
 		.Set<MemoryStatisticsComponents::ResourceName>({"RenderGraph Frame Placement"})

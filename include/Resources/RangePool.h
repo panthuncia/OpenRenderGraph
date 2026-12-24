@@ -27,17 +27,19 @@ struct CommitContext;
 }
 namespace ranges {
 struct Core;
+struct Door;
 struct PageHost;
+struct Rewrite;
 }
 
-// Storage for many small objects that are written once and then only read, such as meshes. They lie one after the other in large
-// device-local buffers (pages), so thousands of them are a few buffers to the device and the allocator.
+// Storage for many small objects that are written once and then nearly always only read, such as meshes. They lie one after the other
+// in large device-local buffers (pages), so thousands of them are a few buffers to the device and the allocator.
 //
 // Three things to know:
-// - A Range is bytes at a place. It never changes and never moves. Whoever keeps its ref or address keeps the range as well. Its
-//   bytes are used again only after the last holder let go and the GPU is past everything that was submitted until then.
+// - A Range is a place. It never moves. Whoever keeps its ref or address keeps the range as well. Its bytes are used again only after
+//   the last holder let go and the GPU is past everything that was submitted until then.
 // - A RangeItem is an object. It has one range at a time (Current), and gets another one when the compactor moves it. The old range
-//   stays right for those who hold it.
+//   stays right for those who hold it, until the object is written again (RangePool::Write).
 // - New ranges only go to the end of a page. A worker moves what is left in pages with many holes to the end as well, so that whole
 //   pages become empty. The moves are switched at the frame boundary (GraphHost::CommitRelocations).
 //
@@ -73,6 +75,7 @@ private:
     friend class RangeItem;
     friend class RangePool;
     friend struct ranges::Core;
+    friend struct ranges::Rewrite;
     Range() = default;
 
     std::shared_ptr<Buffer> m_buffer;
@@ -100,21 +103,32 @@ public:
     // The size the object was made with.
     uint64_t Bytes() const noexcept { return m_bytes; }
     const char* Kind() const noexcept { return m_kind; }
-    // Names the bytes: no two objects ever have the same number, and a move doesn't change it.
-    uint64_t Contents() const noexcept { return m_contents; }
+    // Names the bytes: no two objects ever have the same number, and a move doesn't change it. RangePool::Write gives the object a new
+    // one as soon as the GPU is past the write, so what is read under the new number has the written bytes.
+    uint64_t Contents() const noexcept { return m_contents.load(std::memory_order_acquire); }
+    // Current, for somebody outside who keeps the native buffer or address (Range::HandOut). A move under way is dropped, so the
+    // object keeps this range. Any thread.
+    std::shared_ptr<const Range> HandOut() noexcept;
 
 private:
     friend class RangePool;
     friend struct ranges::Core;
+    friend struct ranges::Door;
+    friend struct ranges::Rewrite;
     RangeItem(std::shared_ptr<const Range> range, uint64_t bytes, const char* kind);
 
     std::atomic<std::shared_ptr<const Range>> m_current;
     const uint64_t m_bytes;
-    const uint64_t m_contents;
+    std::atomic<uint64_t> m_contents;
     const char* const m_kind;
+    // What makes a switch and a write, or a hand-out, exclude each other: ranges::Door.
+    std::atomic_flag m_door;
+    uint64_t m_writes = 0;   // that were begun. Behind the door
+    uint32_t m_writing = 0;  // of them, those the GPU isn't past yet. Behind the door
 };
 
-// The objects one commit moved, by RangeItem::Contents.
+// The objects one commit moved, or that were written since the commit before, by RangeItem::Contents. A written object is named by the
+// number it had, since that is the one a reader knows.
 struct RangeMoves {
     uint64_t sequence = 0;
     std::vector<uint64_t> contents;
@@ -161,7 +175,10 @@ public:
     // Any thread. An object with a copy of `bytes` bytes of `data`, which the next upload brings to the GPU. `kind` is a static string
     // for reports. Throws for a size of 0, for one above Largest, and when the memory can't be had.
     std::shared_ptr<RangeItem> Create(const void* data, uint64_t bytes, const char* kind, runtime::IUploadService& uploads);
-    // The two parts of it, for a caller that stages the bytes itself (StagedUploadBatch::StageOwned with the range as the owner).
+    // Any thread. Writes `bytes` bytes at `offset` of an object, which the next upload brings to the GPU. A move of the object that is
+    // under way is dropped, since its copy may miss them. Readers hear of it through ReadMoves. Throws when they don't lie in the object.
+    static void Write(const std::shared_ptr<RangeItem>& item, uint64_t offset, const void* data, uint64_t bytes, runtime::IUploadService& uploads);
+    // The two parts of Create, for a caller that stages the bytes itself (StagedUploadBatch::StageOwned with the range as the owner).
     std::shared_ptr<const Range> Allocate(uint64_t bytes, const char* kind = "");
     std::shared_ptr<RangeItem> MakeItem(std::shared_ptr<const Range> range, uint64_t bytes, const char* kind);
     uint64_t Largest() const noexcept;
@@ -175,8 +192,9 @@ public:
     // No more batches for now, for example while a capture runs. One that is under way is finished.
     void SetPaused(bool paused) noexcept;
 
-    // Who keeps refs of objects asks here what moved. The cursor starts at MovesEnd, read before the first Current. False when moves
-    // were missed because the reader was away for more than 64 of them: then anything may have moved. Any thread.
+    // Who keeps refs of objects, or something made from their bytes, asks here what moved and what was written. The cursor starts at
+    // MovesEnd, read before the first Current. False when some were missed because the reader was away for more than 64 commits with
+    // news: then anything may have moved or been written. Any thread.
     uint64_t MovesEnd() const noexcept;
     bool ReadMoves(uint64_t& cursor, const std::function<void(const RangeMoves&)>& each) const;
 

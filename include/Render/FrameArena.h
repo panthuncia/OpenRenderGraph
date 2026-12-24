@@ -10,6 +10,7 @@
 
 #include <rhi.h>
 
+#include "Render/ConstantViews.h"
 #include "Render/RunRef.h"
 #include "Render/Runtime/SubmissionFrontier.h"
 
@@ -18,7 +19,8 @@ namespace org {
 class Buffer;
 
 // The memory every LatchBlock region lives in: one arena per runtime (Runtime::Arena), host-visible and persistently
-// mapped. Shaders read it as a ByteAddressBuffer, and it is also valid as an indirect-argument buffer and a copy source.
+// mapped. Shaders read it as a ByteAddressBuffer or, at kAlignment offsets, as a constant buffer (Region::ConstantView). It is also
+// valid as an indirect-argument buffer and a copy source.
 //
 // The arena is made of chunks. A chunk never moves and has one shader resource view, so a region's {view, offset} stays
 // valid for its whole life. The arena grows by a chunk when the runs in flight need more, and frees chunks that stayed
@@ -71,7 +73,10 @@ public:
 		uint64_t offset = 0;       // the region's first byte in the chunk
 		std::byte* mapped = nullptr;
 		uint32_t size = 0;
+		ConstantViews* constants = nullptr;  // the chunk's constant buffer views
 		explicit operator bool() const noexcept { return mapped != nullptr; }
+		// The heap index of a constant buffer view that starts `at` bytes into the region (ConstantViews::At).
+		uint32_t ConstantView(uint32_t at) const { return constants->At(offset + at); }
 	};
 
 	struct Stats {

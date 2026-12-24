@@ -2499,6 +2499,15 @@ uint64_t GraphHost::StagedGeneration(uint32_t epoch) const noexcept {
 	return BuildsOf(epoch).staged;
 }
 
+bool GraphHost::StagedOutdated(uint32_t epoch) const noexcept {
+	m_impl->CheckOwner("StagedOutdated");
+	const auto index = m_impl->InstanceOf(epoch);
+	if (index == Impl::kNoInstance || !m_impl->m_instances[index].staged) return false;
+	const auto& instance = m_impl->m_instances[index];
+	return instance.staged->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire)
+		|| instance.staged->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire);
+}
+
 bool GraphHost::Impl::BuildDueInstances(bool all) {
 	std::vector<size_t> due;
 	for (size_t index = 0; index < m_instances.size(); ++index) {
