@@ -2,6 +2,7 @@
 #include "OpenRenderGraph/ExternalClient.h"
 #include "Render/Validation/Memcheck.h"
 #include "RenderGraphPersistentState.h"
+#include "Managers/Singletons/DeletionManager.h"
 #include "Render/CommandListPool.h"
 #include "Render/Capture/Journal.h"
 
@@ -112,10 +113,15 @@ ExternalClient::~ExternalClient() {
 		slot->timeline->HostWait(slot->next - 1);
 	}
 	RetireLocked();
+	// A timeline reads its last value a moment before the submission that signals it counts as complete. Vulkan allows a
+	// semaphore to be destroyed only after that, and other queues may still run work that waited on it. So the timelines go
+	// to the deferred deletions, which destroy them once every queue is past all of that work.
+	auto& deletions = DeletionManager::GetInstance();
 	for (auto& slot : m_slots)
 		if (slot && slot->timeline) {
 			m_desc.runtime->Sequencer()->RetireTimeline(slot->identity);
 			m_desc.runtime->NoteTimelineDestroyed(slot->timeline.Get());
+			deletions.MarkForDelete(rhi::helpers::AnyObjectPtr(std::move(slot->timeline)), m_desc.name + " timeline");
 		}
 	// The queued timelines were signalled with the slots' submissions (or on their queues after a failure), waited for above.
 	// Callers may still hold points on them (a readback polled after its graph went), which count as reached from here on.
@@ -123,6 +129,7 @@ ExternalClient::~ExternalClient() {
 		if (!m_queuedTimelines[slot]) continue;
 		if (m_queuedValues[slot]) (void)m_queuedTimelines[slot]->HostWait(m_queuedValues[slot]);
 		m_desc.runtime->NoteTimelineDestroyed(m_queuedTimelines[slot].Get());
+		deletions.MarkForDelete(rhi::helpers::AnyObjectPtr(std::move(m_queuedTimelines[slot])), m_desc.name + " queued timeline");
 	}
 }
 
