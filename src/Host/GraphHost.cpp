@@ -816,12 +816,15 @@ bool GraphHost::HasExtension(std::string_view id) const noexcept {
 	m_impl->CheckOwner("HasExtension");
 	return std::ranges::any_of(m_impl->m_extensions, [&](const Impl::Registered& entry) { return entry.id == id; });
 }
-void GraphHost::SetRecordingTimestampMode(RecordingTimestampMode mode) noexcept {
-	if (m_impl->m_recordingTimestamps.exchange(mode, std::memory_order_acq_rel) == mode) return;
-	RequestRebuild("recording timestamps switched");
+void GraphHost::SetRecordingTimestampMode(RecordingTimestampMode mode, RecordingTimestampSwitch how) noexcept {
+	if (m_impl->m_recordingTimestamps->exchange(mode, std::memory_order_acq_rel) == mode) return;
+	if (how == RecordingTimestampSwitch::Rebuild) RequestRebuild("recording timestamps switched");
+}
+RecordingTimestampMode GraphHost::CurrentRecordingTimestampMode() const noexcept {
+	return m_impl->m_recordingTimestamps->load(std::memory_order_acquire);
 }
 bool GraphHost::RecordingTimestamps() const noexcept {
-	return m_impl->m_recordingTimestamps.load(std::memory_order_acquire) != RecordingTimestampMode::Off;
+	return CurrentRecordingTimestampMode() != RecordingTimestampMode::Off;
 }
 void GraphHost::SetQueueBoundary(ExternalQueueBoundary boundary) noexcept {
 	m_impl->m_boundaryEntry.store(boundary.entry, std::memory_order_release);
@@ -1167,6 +1170,12 @@ bool GraphHost::EpochRecordingCurrent(const EpochRecording& recording) const noe
 
 bool GraphHost::EpochRecordingBackingsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept {
 	return copy < recording.copies.size() && recording.copies[copy] && RenderGraph::Impl::PersistentRecordingBackingsCurrent(*recording.copies[copy]);
+}
+
+bool GraphHost::EpochRecordingTimestampsCurrent(const EpochRecording& recording) const noexcept {
+	const auto mode = CurrentRecordingTimestampMode();
+	return std::ranges::all_of(recording.copies,
+		[mode](const auto& copy) { return !copy || RenderGraph::Impl::PersistentRecordingTimestampsCurrent(*copy, mode); });
 }
 
 GraphHost::Builds GraphHost::BuildsOf(uint32_t epoch) const noexcept {
@@ -1614,8 +1623,8 @@ struct GraphHost::Impl::BuildInputs {
 	uint32_t framePosition = alias::FrameSpans::kNoPosition;
 	bool frameTransients = false;  // the host has frame transients: the graph reports what its passes use
 	std::shared_ptr<rhi::TimelinePtr> frameWaitTimeline;
-	// The kept recordings' timestamps (SetRecordingTimestampMode). The graph keeps the mode it was built with.
-	RenderGraph::RecordingTimestampMode recordingTimestamps = RenderGraph::RecordingTimestampMode::Off;
+	// The host's mode for the kept recordings' timestamps (SetRecordingTimestampMode), which the graph follows.
+	std::shared_ptr<const std::atomic<RecordingTimestampMode>> recordingTimestamps;
 	RenderGraph::GpuPassRangeBegin gpuPassRangeBegin;
 	RenderGraph::GpuPassRangeEnd gpuPassRangeEnd;
 	uint64_t hostConfiguration = 0, epochConfiguration = 0, requests = 0, serial = 0;
@@ -1655,7 +1664,7 @@ GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index, 
 	}
 	inputs.frameTransients = static_cast<bool>(m_frameTransients);
 	inputs.frameWaitTimeline = m_frameWaitTimeline;
-	inputs.recordingTimestamps = m_recordingTimestamps.load(std::memory_order_acquire);
+	inputs.recordingTimestamps = m_recordingTimestamps;
 	inputs.gpuPassRangeBegin = m_gpuPassRangeBegin;
 	inputs.gpuPassRangeEnd = m_gpuPassRangeEnd;
 	inputs.hostConfiguration = m_hostConfiguration.load(std::memory_order_acquire);
@@ -1757,7 +1766,7 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 			});
 		}
 		graph->Internals().SetPersistentRecordingReuse(m_desc.reuseRecordings);
-		graph->Internals().SetPersistentRecordingTimestampMode(inputs.recordingTimestamps);
+		graph->Internals().FollowPersistentRecordingTimestampMode(inputs.recordingTimestamps);
 		graph->SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
 		{
 			auto boundary = m_desc.queueBoundary;

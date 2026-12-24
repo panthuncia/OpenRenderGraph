@@ -321,6 +321,7 @@ void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 	const size_t slotCount = run.slotCount;
 	const bool keepable = run.keepable;
 	const bool external = run.external;
+	run.timestampMode = PersistentRecordingTimestampMode();
 	auto* const ticketTarget = run.execution.options.ticket;
 	// A kept copy of a synchronous epoch has no ticket: its graph runs one epoch.
 	const uint32_t keptEpoch = ticketTarget ? ticketTarget->epoch : m_passEpochFilter;
@@ -454,8 +455,8 @@ void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 			// its readback buffers as passes register (a resubmitted list would resolve into the freed ones), and its slots are
 			// frame-indexed. With recording timestamps it owns its own instead: a range per pass, per barrier batch around one
 			// (before and after it) and for the list's entry and exit barriers.
-			const bool listTimestamps = m_persistentRecordingTimestamps == RecordingTimestampMode::Lists;
-			statistics->gpuQueries = queueKind != QueueKind::Copy && (!batchKeepable || m_persistentRecordingTimestamps != RecordingTimestampMode::Off)
+			const bool listTimestamps = run.timestampMode == RecordingTimestampMode::Lists;
+			statistics->gpuQueries = queueKind != QueueKind::Copy && (!batchKeepable || run.timestampMode != RecordingTimestampMode::Off)
 				&& m_queueRegistry.GetBackendInstance(index) == BackendInstanceId::Primary;
 			for (const auto& pass : job.recording.passes) {
 				const auto found = run.statisticsIndices->find(pass.DebugName());
@@ -643,6 +644,7 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 			recording->snapshot = recorded.Snapshot();
 			recording->packets = recorded.Packets();
 			recording->statistics = std::move(run.recordingStatistics);
+			recording->timestampMode = run.timestampMode;
 			recording->replayable = keepable && std::ranges::all_of(recording->packets, [](const auto& packet) { return packet->Replayable(); });
 			recording->ahead = run.ahead;
 			m_recordingsRecorded.fetch_add(1, std::memory_order_relaxed);
@@ -671,6 +673,7 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 			keep->snapshot = recorded.Snapshot();
 			keep->packets = recorded.Packets();
 			keep->statistics = run.recordingStatistics;
+			keep->timestampMode = run.timestampMode;
 			if (!run.batchKeepable.empty()) {
 				batchReusable.assign(keep->packets.size(), 0);
 				batchWhy.assign(keep->packets.size(), {});
@@ -1113,6 +1116,7 @@ bool RenderGraph::Impl::RecordStagedCopy(rhi::Device device, const UpdateExecuti
 		keep->snapshot = recorded.Snapshot();
 		keep->packets = recorded.Packets();
 		keep->statistics = run.recordingStatistics;
+		keep->timestampMode = run.timestampMode;
 		keep->replayable = std::ranges::all_of(keep->packets, [](const auto& packet) { return packet->Replayable(); });
 		if (!keep->replayable) {
 			why = "a packet is not replayable (a pass's lifecycle effect or callback)";

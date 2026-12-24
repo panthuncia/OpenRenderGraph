@@ -407,6 +407,10 @@ bool RenderGraph::Impl::PersistentRecordingBackingsCurrent(const PersistentRecor
 	}
 }
 
+bool RenderGraph::Impl::PersistentRecordingTimestampsCurrent(const PersistentRecording& recording, RecordingTimestampMode mode) noexcept {
+	return recording.timestampMode == mode;
+}
+
 bool RenderGraph::Impl::PersistentRecordingSuperseded(const PersistentRecording& recording) noexcept {
 	return !PersistentRecordingBackingsCurrent(recording) || (recording.versions && recording.versions->Replaced());
 }

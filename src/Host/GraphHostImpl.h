@@ -281,7 +281,9 @@ struct GraphHost::Impl {
 	// (the newest submission retirement knows of) when there is none. With m_leaseMutex held.
 	uint64_t RetiredSubmissionsLocked(uint64_t seen) const;
 	uint64_t m_retiredReported = 0;
-	std::atomic<RecordingTimestampMode> m_recordingTimestamps{RecordingTimestampMode::Off};
+	// Every graph follows it, staged and detached ones too (RenderGraph::Impl::FollowPersistentRecordingTimestampMode).
+	const std::shared_ptr<std::atomic<RecordingTimestampMode>> m_recordingTimestamps =
+		std::make_shared<std::atomic<RecordingTimestampMode>>(RecordingTimestampMode::Off);
 	std::atomic<bool> m_boundaryOverridden{false}, m_boundaryEntry{false}, m_boundaryExit{false};
 	std::atomic<bool> m_scheduleTrace{false};
 	bool m_explicitBuilds = false;

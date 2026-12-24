@@ -20,6 +20,11 @@ struct PersistentRecording;
 
 // Timestamps in recordings kept for resubmission (GraphHost::SetRecordingTimestampMode).
 enum class RecordingTimestampMode : uint8_t { Off, Passes, Lists };
+// How a change of that mode reaches the recordings made before it.
+enum class RecordingTimestampSwitch : uint8_t {
+	Rebuild,      // every graph is built again, which drops them
+	RecordAgain,  // the graphs stay: synchronous kept copies record again by themselves, and the caller asks for its own again
+};
 
 // GPU ranges around every pass a graph records (a GPU profiler's, e.g. Telemetry/NvPerfCapture).
 using GpuPassRangeBegin = std::function<void(rhi::CommandList, rhi::Queue, const char* queueName, const char* passName)>;

@@ -671,7 +671,9 @@ effect). Pipelines and other objects a recording binds are retained by the recor
 -   **Published recordings** are a revision-driven epoch's (below): recorded once, submitted many times.
 -   **What a replayable recording leaves out.** Profiler GPU zones and GPU statistics queries the statistics service owns.
     With `GraphHost::SetRecordingTimestamps` a replayable list owns its timestamp queries instead
-    (`IStatisticsService::CreateOwnedTimestamps`), read when its run retires.
+    (`IStatisticsService::CreateOwnedTimestamps`), read when its run retires. A recording keeps the mode it was made with.
+    Switching the mode builds the graphs again, or with `RecordingTimestampSwitch::RecordAgain` leaves them: the caller then
+    asks for its recordings again (`EpochRecordingTimestampsCurrent`) and submits the old ones until the new are ready.
 -   **Statistics.** `AsyncStats::recorded`.
 
 ## Revision-driven epochs

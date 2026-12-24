@@ -263,16 +263,26 @@ struct RenderGraph::Impl {
 	bool PersistentRecordingReuse() const noexcept { return m_persistentRecordingReuse; }
 	// Pass and barrier-batch timestamps in recordings kept for resubmission (off by default): each such list records into
 	// queries it owns (IStatisticsService::CreateOwnedTimestamps), resolved by every submission and read when its frame slot
-	// completes (IStatisticsService::GetCompletedTimestamps). Read when a list is recorded: set it before the graph records
-	// (GraphHost::SetRecordingTimestamps rebuilds the graph for it).
+	// completes (IStatisticsService::GetCompletedTimestamps). Read once per recording, which keeps the mode it was made with
+	// (PersistentRecordingTimestampsCurrent): set it before the graph records, or follow the host's.
 	// Lists: one range per kept list (its entry barriers to its exit), no pass or barrier ranges: a stage's GPU time at about
 	// one drain per list instead of one per range.
-	void SetPersistentRecordingTimestamps(bool enabled) noexcept {
-		m_persistentRecordingTimestamps = enabled ? RecordingTimestampMode::Passes : RecordingTimestampMode::Off;
+	void SetPersistentRecordingTimestamps(bool enabled) {
+		SetPersistentRecordingTimestampMode(enabled ? RecordingTimestampMode::Passes : RecordingTimestampMode::Off);
 	}
-	void SetPersistentRecordingTimestampMode(RecordingTimestampMode mode) noexcept { m_persistentRecordingTimestamps = mode; }
-	bool PersistentRecordingTimestamps() const noexcept { return m_persistentRecordingTimestamps != RecordingTimestampMode::Off; }
-	RecordingTimestampMode PersistentRecordingTimestampMode() const noexcept { return m_persistentRecordingTimestamps; }
+	void SetPersistentRecordingTimestampMode(RecordingTimestampMode mode) {
+		m_persistentRecordingTimestamps = std::make_shared<const std::atomic<RecordingTimestampMode>>(mode);
+	}
+	// The host's mode, which it changes from any thread while the graph records.
+	void FollowPersistentRecordingTimestampMode(std::shared_ptr<const std::atomic<RecordingTimestampMode>> mode) noexcept {
+		m_persistentRecordingTimestamps = std::move(mode);
+	}
+	bool PersistentRecordingTimestamps() const noexcept { return PersistentRecordingTimestampMode() != RecordingTimestampMode::Off; }
+	RecordingTimestampMode PersistentRecordingTimestampMode() const noexcept {
+		return m_persistentRecordingTimestamps ? m_persistentRecordingTimestamps->load(std::memory_order_acquire) : RecordingTimestampMode::Off;
+	}
+	/** @brief Any thread: whether the recording was made with this timestamp mode. */
+	static bool PersistentRecordingTimestampsCurrent(const PersistentRecording& recording, RecordingTimestampMode mode) noexcept;
 	struct PersistentRecordingStats {
 		uint64_t recorded = 0;    // tickets recorded (owner thread)
 		// Tickets admitted at submission with their prediction's plan (the ledger held what the executable found last), and those
@@ -658,7 +668,7 @@ struct RenderGraph::Impl {
 	std::vector<std::shared_ptr<CommandListPool>> m_externalSecondaryPools;
 	bool m_persistentRecordingReuse = false;
 	SharingChangePolicy m_sharingChangePolicy = SharingChangePolicy::Inline;
-	RecordingTimestampMode m_persistentRecordingTimestamps = RecordingTimestampMode::Off;
+	std::shared_ptr<const std::atomic<RecordingTimestampMode>> m_persistentRecordingTimestamps;  // null: Off
 	std::atomic<uint64_t> m_recordingsRecorded{0};
 	uint32_t m_persistentEpoch = UINT32_MAX;
 	PersistentExecuteTimings m_lastPersistentExecuteTimings{};

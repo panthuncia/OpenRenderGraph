@@ -272,6 +272,7 @@ struct PersistentRecording {
 	std::shared_ptr<const compiler::RenderFrameSnapshot> snapshot;
 	std::vector<std::shared_ptr<const compiler::IPreparedExecutionBatch>> packets;
 	std::vector<std::shared_ptr<compiler::OwnedRecordingStatistics>> statistics;
+	RecordingTimestampMode timestampMode = RecordingTimestampMode::Off;  // what its lists time
 	bool replayable = false;
 	// The resources every use of which is skipped ahead: its lists left their barriers out, so every execution of it leaves them
 	// unmoved (FindUntouched's ahead). Null for none.
@@ -901,6 +902,7 @@ struct RenderGraph::Impl::PersistentSegmentRun {
 	// An open ticket's resources every use of which is skipped ahead: its lists leave out their barriers (compiler::UntouchedResources).
 	std::shared_ptr<const compiler::UntouchedResources> ahead;
 	std::vector<std::shared_ptr<compiler::OwnedRecordingStatistics>> recordingStatistics;
+	RecordingTimestampMode timestampMode = RecordingTimestampMode::Off;  // read once, so every batch has the same
 	std::optional<compiler::RecordedFrame> recorded;
 };
 

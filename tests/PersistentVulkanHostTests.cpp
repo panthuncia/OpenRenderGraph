@@ -4767,9 +4767,24 @@ static int Run(int argc, char** argv) {
 						REQUIRE(!windowFailed, "timestamps: frames with recording timestamps write their values");
 						host.SetRecordingTimestamps(false);
 						(void)window(copies + 2, 39980u);
+						uint32_t rebuilt = 0;
+						{
+							std::scoped_lock lock(timedMutex);
+							rebuilt = std::exchange(replayed, 0u);
+						}
+						std::printf("timestamps: %u kept recording timestamps read back\n", rebuilt);
+						REQUIRE(rebuilt > 0, "timestamps: kept recordings' timestamps read back from their slices");
+						// The same without a build: the kept copies record again by themselves.
+						const auto builtBefore = host.BuildGeneration();
+						host.SetRecordingTimestampMode(org::RecordingTimestampMode::Passes, org::RecordingTimestampSwitch::RecordAgain);
+						(void)window(copies + 6, 39990u);
+						REQUIRE(!windowFailed, "timestamps: frames after a switch without a build write their values");
+						host.SetRecordingTimestampMode(org::RecordingTimestampMode::Off, org::RecordingTimestampSwitch::RecordAgain);
+						(void)window(copies + 2, 40020u);
 						host.SetCompletedFrameCallback({});
-						std::printf("timestamps: %u kept recording timestamps read back\n", replayed);
-						REQUIRE(replayed > 0, "timestamps: kept recordings' timestamps read back from their slices");
+						std::printf("timestamps: %u kept recording timestamps read back without a build\n", replayed);
+						REQUIRE(replayed > 0, "timestamps: kept recordings record again for a new mode");
+						REQUIRE(host.BuildGeneration() == builtBefore, "timestamps: a switch without a build builds nothing");
 					}
 				}
 			}

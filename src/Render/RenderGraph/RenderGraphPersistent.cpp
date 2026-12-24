@@ -1901,6 +1901,7 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
 				|| recording.samplerHeap.index != samplerHeap.index || recording.samplerHeap.generation != samplerHeap.generation)
 				return "descriptor heaps";
 			if (!PersistentRecordingBackingsCurrent(recording)) return "backing moved: " + PersistentRecordingStaleBacking(recording);
+			if (!PersistentRecordingTimestampsCurrent(recording, PersistentRecordingTimestampMode())) return "recording timestamps";
 			// Batch reuse: the passes' revisions and skip answers are checked per batch, below. A staged recording is confirmed whole.
 			if (m_keptBatchReuse && !kept->staged) return {};
 			std::string firstStale;

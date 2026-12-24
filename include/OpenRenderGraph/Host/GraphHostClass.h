@@ -164,14 +164,18 @@ public:
 	size_t RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason = {}) noexcept;
 	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::Impl::SetPersistentRecordingTimestamps),
 	// off by default: read back with the other pass timestamps (IStatisticsService::GetCompletedTimestamps, in the completed
-	// frame callback). A change requests a rebuild, so every kept recording (a revision's epochs) is recorded again with them,
-	// or without; until that build, kept recordings stay as they were recorded. The mode is a build input, not host
-	// configuration: a graph built, staged or attached with the old mode stays valid and runs until its rebuild replaces it.
+	// frame callback). Every recording made after a change has the new mode. A change requests a rebuild, so the kept
+	// recordings (a revision's epochs) are recorded again with them, or without; until that build they stay as they were
+	// recorded, and a graph built or staged before the change stays valid.
+	// With RecordingTimestampSwitch::RecordAgain nothing is built. A recording from RequestEpochRecording stays valid and is
+	// submitted as before; the caller asks for another when EpochRecordingTimestampsCurrent says it is of the old mode.
 	void SetRecordingTimestamps(bool enabled) noexcept {
 		SetRecordingTimestampMode(enabled ? RecordingTimestampMode::Passes : RecordingTimestampMode::Off);
 	}
 	// Per pass (Passes) or one range per kept list (Lists; RenderGraph::Impl::SetPersistentRecordingTimestampMode).
-	void SetRecordingTimestampMode(RecordingTimestampMode mode) noexcept;
+	void SetRecordingTimestampMode(RecordingTimestampMode mode, RecordingTimestampSwitch how = RecordingTimestampSwitch::Rebuild) noexcept;
+	/** @brief Any thread: the mode new recordings are made with. */
+	RecordingTimestampMode CurrentRecordingTimestampMode() const noexcept;
 	bool RecordingTimestamps() const noexcept;
 	// Diagnostics: the external queue boundary's entry and exit barriers in place of Desc::queueBoundary's, from the next build
 	// (dropping them is unsafe: the graphs' first and last accesses are then unordered against the host's work).
@@ -721,6 +725,9 @@ public:
 	// whose backing moved still holds the old backing, so submitting it stays safe while the application records it again. The
 	// application switches to the new recording once it is ready. False for a copy it does not have.
 	bool EpochRecordingBackingsCurrent(const EpochRecording& recording, uint32_t copy) const noexcept;
+	// Any thread: whether every copy the recording has was made with the timestamp mode set now (SetRecordingTimestampMode). One that
+	// was not stays safe to submit, and reports the timings of its own mode.
+	bool EpochRecordingTimestampsCurrent(const EpochRecording& recording) const noexcept;
 	// Any thread: the versioned slot that makes copy `copy` of the recording not current, by name (empty when none).
 	std::string EpochRecordingStaleVersion(const EpochRecording& recording, uint32_t copy) const;
 	using AsyncStats = org::HostAsyncStats;
