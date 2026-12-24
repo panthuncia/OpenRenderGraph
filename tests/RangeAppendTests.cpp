@@ -64,7 +64,8 @@ struct TestHost {
             default: break;
             }
         }
-        if (onStep) onStep(step);
+        // Call a copy. A test may clear onStep from inside the call, and that destroys the stored function while it runs.
+        if (const auto call = onStep) call(step);
     }
     void Fault(const char* what) {
         ++wrong;
