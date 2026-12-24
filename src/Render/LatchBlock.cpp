@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -12,10 +14,21 @@
 #include <utility>
 
 #include "OpenRenderGraph/Runtime.h"
+#include "OpenRenderGraph/ThreadIdentity.h"
 #include "Resources/Buffers/Buffer.h"
 
 #include <rhi_feature_info.h>
 #include <spdlog/spdlog.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 namespace org {
 
@@ -133,10 +146,12 @@ std::mutex& OwnerReportMutex() {
 	return mutex;
 }
 
+// The thread's number, and its name where the platform gives it.
 std::string ThreadText(uint32_t id) {
 	if (!id) return "none";
 	std::string name;
-	const bool self = id == GetCurrentThreadId();
+#if defined(_WIN32)
+	const bool self = id == CurrentThreadNumber();
 	HANDLE thread = self ? GetCurrentThread() : OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
 	if (thread) {
 		PWSTR wide = nullptr;
@@ -150,10 +165,13 @@ std::string ThreadText(uint32_t id) {
 		}
 		if (!self) CloseHandle(thread);
 	}
+#endif
 	return std::format("{} '{}'", id, name);
 }
 
+// The module and offset of an address, or the plain address where the platform doesn't name its module.
 std::string AddressText(void* address) {
+#if defined(_WIN32)
 	HMODULE module = nullptr;
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &module) || !module)
 		return std::format("{}", address);
@@ -161,6 +179,19 @@ std::string AddressText(void* address) {
 	GetModuleFileNameA(module, path, MAX_PATH);
 	const char* name = std::strrchr(path, '\\');
 	return std::format("{}+{:#x}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module));
+#else
+	return std::format("{}", address);
+#endif
+}
+
+// Fills frames with the caller's stack and returns how many it filled. 0 where the platform has no stack walk here.
+size_t CallerStack(void* (&frames)[16]) {
+#if defined(_WIN32)
+	return CaptureStackBackTrace(2, 16, frames, nullptr);
+#else
+	(void)frames;
+	return 0;
+#endif
 }
 
 // One owner-check event: logged at level 1 for the first 64, at level 2 once per distinct place (what, block, holder kind and
@@ -168,23 +199,23 @@ std::string AddressText(void* address) {
 void ReportOwner(uint32_t lease, const char* what, const char* block, bool leased, uint32_t holder, const char* problem) {
 	const char* kind = leased ? "leased" : IsHostOnly(lease) ? "staging" : "stable";
 	void* frames[16]{};
-	const USHORT depth = CaptureStackBackTrace(2, 16, frames, nullptr);
+	const size_t depth = CallerStack(frames);
 	const auto events = g_ownerEvents.fetch_add(1, std::memory_order_relaxed) + 1;
 	std::scoped_lock lock(OwnerReportMutex());
 	if (g_ownerCheckLevel == 1) {
 		if (events > 64) return;
 		spdlog::error("[ORG] latch owner: {} on {} lease {} (block '{}') from thread {}: {}; holder {} (event {}, logged 64 times)", what, kind, lease,
-			block ? block : "", ThreadText(GetCurrentThreadId()), problem, ThreadText(holder), events);
+			block ? block : "", ThreadText(CurrentThreadNumber()), problem, ThreadText(holder), events);
 		return;
 	}
 	static std::unordered_set<uint64_t> seen;
 	uint64_t key = std::hash<std::string_view>{}(what) ^ (std::hash<std::string_view>{}(block ? block : "") << 1) ^ (holder ? 0x9e3779b97f4a7c15ull : 0);
-	for (USHORT i = 0; i < depth && i < 8; ++i) key = key * 1099511628211ull ^ reinterpret_cast<uintptr_t>(frames[i]);
+	for (size_t i = 0; i < depth && i < 8; ++i) key = key * 1099511628211ull ^ reinterpret_cast<uintptr_t>(frames[i]);
 	if (!seen.insert(key).second) return;
 	std::string stack;
-	for (USHORT i = 0; i < depth; ++i) stack += std::format("{}{}", i ? " " : "", AddressText(frames[i]));
+	for (size_t i = 0; i < depth; ++i) stack += std::format("{}{}", i ? " " : "", AddressText(frames[i]));
 	spdlog::error("[ORG] latch owner: {} on {} lease {} (block '{}') from thread {}: {}; holder {} (event {}, distinct {}); stack: {}", what, kind, lease,
-		block ? block : "", ThreadText(GetCurrentThreadId()), problem, ThreadText(holder), events, seen.size(), stack);
+		block ? block : "", ThreadText(CurrentThreadNumber()), problem, ThreadText(holder), events, seen.size(), stack);
 	if (g_ownerCheckLevel >= 3) {
 		spdlog::critical("[ORG] latch owner: ORG_LATCH_OWNER_CHECK=3 ends the process");
 		spdlog::default_logger()->flush();
@@ -194,7 +225,8 @@ void ReportOwner(uint32_t lease, const char* what, const char* block, bool lease
 
 // Once a minute while the check is on: how much it saw.
 void OwnerSummary() {
-	const uint64_t now = GetTickCount64();
+	const auto now = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 	uint64_t at = g_ownerSummaryAt.load(std::memory_order_relaxed);
 	if (now < at || !g_ownerSummaryAt.compare_exchange_strong(at, now + 60000, std::memory_order_relaxed)) return;
 	if (!at) return;
@@ -207,7 +239,7 @@ void CheckWriter(uint32_t lease, const char* what, const char* block, bool lease
 	if (lease >= LatchBlock::kMaxStableLeases) return;
 	g_ownerChecks.fetch_add(1, std::memory_order_relaxed);
 	const uint32_t holder = g_leaseWriter[lease].load(std::memory_order_acquire);
-	if (holder == GetCurrentThreadId()) return;
+	if (holder == CurrentThreadNumber()) return;
 	ReportOwner(lease, what, block, leased, holder, holder ? "another thread holds the lease's write window" : "no write window is open on the lease");
 }
 }
@@ -216,7 +248,7 @@ int LatchBlock::OwnerCheckLevel() noexcept { return g_ownerCheckLevel; }
 
 void LatchBlock::OpenWrites(uint32_t lease) noexcept {
 	if (!g_ownerCheckLevel || lease >= kMaxStableLeases) return;
-	const uint32_t self = GetCurrentThreadId();
+	const uint32_t self = CurrentThreadNumber();
 	auto& writer = g_leaseWriter[lease];
 	uint32_t holder = writer.load(std::memory_order_acquire);
 	if (holder == self) {
@@ -239,7 +271,7 @@ void LatchBlock::CloseWrites(uint32_t lease) noexcept {
 	if (!g_ownerCheckLevel || lease >= kMaxStableLeases) return;
 	auto& writer = g_leaseWriter[lease];
 	const uint32_t holder = writer.load(std::memory_order_acquire);
-	if (holder != GetCurrentThreadId()) {
+	if (holder != CurrentThreadNumber()) {
 		// Taken over (reported then), or never opened here.
 		return;
 	}
@@ -248,7 +280,7 @@ void LatchBlock::CloseWrites(uint32_t lease) noexcept {
 
 void LatchBlock::TransferWrites(uint32_t lease) noexcept {
 	if (!g_ownerCheckLevel || lease >= kMaxStableLeases) return;
-	g_leaseWriter[lease].store(GetCurrentThreadId(), std::memory_order_release);
+	g_leaseWriter[lease].store(CurrentThreadNumber(), std::memory_order_release);
 	g_leaseDepth[lease] = 1;
 }
 

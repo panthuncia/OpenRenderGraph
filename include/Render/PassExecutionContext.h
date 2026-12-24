@@ -1,5 +1,7 @@
 #pragma once
 
+// <chrono> and <functional> before DirectXMath: off Windows its sal.h defines __valid, which libstdc++ uses as a name in them.
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
