@@ -183,6 +183,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/StagedUploadBatch.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/LateBackings.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/VersionedResource.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/KeptSlots.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/PreparedTablePublisher.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/DeclaredTableLayout.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/ResourceUseDeclaration.h"
@@ -204,6 +205,7 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/DefaultRenderGraphSettingsService.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/RuntimeDevice.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/Runtime.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/DriverWorkarounds.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/GpuMemoryLedger.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/GpuLedgerSelfTest.cpp"
     
@@ -676,6 +678,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     endif()
     if(BASICRHI_ENABLE_D3D12)
         add_test(NAME OpenRenderGraphGpuMemoryLedgerTests.D3D12 COMMAND OpenRenderGraphGpuMemoryLedgerTests --device d3d12)
+        add_test(NAME OpenRenderGraphGpuMemoryLedgerTests.Slots COMMAND OpenRenderGraphGpuMemoryLedgerTests --slots)
     endif()
     endif()
     if(_org_d3d12_tests)

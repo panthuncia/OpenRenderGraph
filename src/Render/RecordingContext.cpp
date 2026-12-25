@@ -79,7 +79,8 @@ void RecordingContext::NoteDeclaredViews() {
     // The views declared through a resolver group come after the pass's own.
     const auto& named = m_declaredScope->layout->namedViews;
     for (size_t i = 0; i < m_declaredScope->namedGroupViews.size() && i < named.size(); ++i)
-        if (named[i].resolverGroup != UINT32_MAX) note(m_declaredScope->namedGroupViews[i], named[i].request.kind, 0, flat + static_cast<uint32_t>(i));
+        if (named[i].resolverGroup != UINT32_MAX) 
+            note(m_declaredScope->namedGroupViews[i].slot, named[i].request.kind, m_declaredScope->namedGroupViews[i].object, flat + static_cast<uint32_t>(i));
     rhi::NoteDescriptors(m_commands, {reads.data(), static_cast<uint32_t>(reads.size())});
 #endif
 }
@@ -101,7 +102,7 @@ std::vector<uint32_t> RecordingContext::DescriptorSlotIndices(const PipelineStat
                     return View(DeclaredViewToken{m_declaredScope->layout, named->use, named->view}).index;
                 const auto ordinal = static_cast<size_t>(named - layout->namedViews.data());
                 const auto& groupViews = m_declaredScope->namedGroupViews;
-                if (ordinal < groupViews.size() && groupViews[ordinal].heap.valid()) return groupViews[ordinal].index;
+                if (ordinal < groupViews.size() && groupViews[ordinal].slot.heap.valid()) return groupViews[ordinal].slot.index;
                 if (optional) return UINT32_MAX;
                 throw std::invalid_argument("Pipeline " + payload.label + " uses " + name.name
                     + ", which its pass declared through a resolver with no member this frame");

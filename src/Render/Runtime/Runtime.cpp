@@ -1,4 +1,5 @@
 #include "OpenRenderGraph/Runtime.h"
+#include "OpenRenderGraph/DriverWorkarounds.h"
 
 #include <BasicTelemetry/Tracy.h>
 #include <spdlog/spdlog.h>
@@ -164,6 +165,7 @@ void Runtime::Initialize() {
 	runtime::SetOpenRenderGraphSettings(settings);
 
 	runtime::InitializeRuntimeDevice(m_desc.device);
+	m_keepsSlots = runtime::KeepsSlotsAcrossSizeChange(m_desc.device, m_desc.backend);
 	GoneBackings::Process().Listen(m_desc.device.impl);
 	m_sequencer->gone = &GoneBackings::Process();
 	// ORG has no thread pool of its own. The host brings its job system.
@@ -402,6 +404,28 @@ runtime::AssignmentGate Runtime::Gate() {
 			return m_openAssignments.empty() || *m_openAssignments.begin() >= a_mark;
 		},
 	};
+}
+
+void Runtime::WaitForShaderQueues() const {
+	std::vector<rhi::QueueProgress> points;
+	{
+		std::scoped_lock lock(m_queuesMutex);
+		for (const auto& queue : m_queues) {
+			if (queue.GetKind() == rhi::QueueKind::Copy) continue;
+			if (const auto progress = queue.Progress(); progress.timeline && progress.submitted) points.push_back(progress);
+		}
+	}
+	// The wait is for the GPU alone. A long one is logged, so that a stopped GPU is not taken for a stopped host.
+	for (auto& point : points)
+		while (true) {
+			const auto result = point.timeline.HostWait(point.submitted, 2000);
+			if (result == rhi::Result::Ok) break;
+			if (result != rhi::Result::WaitTimeout) {
+				spdlog::error("[ORG] the wait for the shader queues ended early: {}", rhi::ResultName(result));
+				return;
+			}
+			spdlog::error("[ORG] still waiting for the GPU to finish what was submitted (value {}, completed {})", point.submitted, point.timeline.GetCompletedValue());
+		}
 }
 
 runtime::SubmissionFrontier Runtime::Frontier() const {

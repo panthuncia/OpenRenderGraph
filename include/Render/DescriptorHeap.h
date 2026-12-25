@@ -34,6 +34,12 @@ public:
      * @throws std::runtime_error when the tail has fewer than `count` slots left.
      */
     UINT AllocateDescriptorRange(UINT count);
+    /**
+     * @brief Adds an owner to an allocated slot, which is then free again after one more ReleaseDescriptor. False when the slot is not
+     * allocated (any more). For a resource that takes the slots of the one it replaces (Resources/KeptSlots.h).
+     */
+    bool ShareDescriptor(UINT index);
+    /** @brief Releases one owner's use of a slot. The last one frees it. `owner` is kept as long as a lease holds the slot. */
     void ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner = {});
     /**
      * @brief Allocates two adjacent slots and returns the first, or 0 when the heap has no room.
@@ -62,6 +68,7 @@ private:
     std::queue<UINT> m_freeIndices;
     struct SlotState {
         bool allocated = false;
+        uint32_t sharers = 0;  // owners besides the first (ShareDescriptor)
         bool awaitingLease = false;
         uint64_t leaseGeneration = 0;
         std::weak_ptr<const void> lease;

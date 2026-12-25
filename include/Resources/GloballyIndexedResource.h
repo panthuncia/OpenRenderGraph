@@ -5,6 +5,7 @@
 #include "spdlog/spdlog.h"
 #include "Resources/HeapIndexInfo.h"
 #include "Render/BindlessResourceViews.h"
+#include "Resources/KeptSlots.h"
 #include "Resources/RelocationRecord.h"
 
 
@@ -256,6 +257,10 @@ public:
         m_bindlessCaptureValid = true;
         return m_capturedBindlessViews;
     }
+    /** @brief The slots this resource shares with the one it replaced (Resources/KeptSlots.h), or null when it shares none. */
+    KeptSlots* SharedSlots() const noexcept { return m_sharedSlots.get(); }
+    /** @brief Set by whoever reserves the slots, before the views are written. */
+    void SetSharedSlots(std::unique_ptr<KeptSlots> slots) noexcept { m_sharedSlots = std::move(slots); }
     // Begin publication of descriptors for a different concrete allocation.
     // Future readers will receive fresh physical indices; prior frames keep
     // the detached slots alive through their captured descriptor leases.
@@ -273,6 +278,7 @@ protected:
 
 	std::vector<std::pair<std::shared_ptr<DescriptorHeap>, UINT>> DetachDescriptorSlotsForDeferredRelease() {
 		InvalidateDescriptorCapture();
+		m_sharedSlots.reset();
 		std::vector<std::pair<std::shared_ptr<DescriptorHeap>, UINT>> slots;
 
 		auto collectShaderVisibleGrid = [&slots](const std::shared_ptr<DescriptorHeap>& heap, auto& infos) {
@@ -380,6 +386,7 @@ private:
 	std::vector<std::vector<NonShaderVisibleIndexInfo>> m_DSVInfos;
 	std::shared_ptr<DescriptorHeap> m_pDSVHeap = nullptr;
 	size_t m_counterOffset = 0;
+	std::unique_ptr<KeptSlots> m_sharedSlots;
 
 	SRVViewType m_primaryViewType = SRVViewType::Invalid;
 	mutable bool m_descriptorCaptureValid = false;

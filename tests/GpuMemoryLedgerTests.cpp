@@ -609,6 +609,36 @@ int TestDeadHandleOtherResource() {
     return 0;
 }
 
+// A texture's next version took over its slot. A kept list still made for the old one is found at each submission, also when its pass
+// did not say which resource it declared. A list first submitted after the change reads the new one, and is right.
+int TestDeadHandleSlotTakenOver() {
+    auto ledger = MakeLedger(kHandles);
+    const uint64_t old = Object(1), next = Object(2);
+    PlaceOwn(*ledger, old, "Depth");
+    PlaceOwn(*ledger, next, "Depth");
+    const auto kept = RecordRead(old, old), undeclared = RecordRead(old, 0), ahead = RecordRead(next, next);
+    Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { kept, undeclared });
+    CHECK(Findings(*ledger, {}));
+    const auto submitAgain = [&](uint64_t seq, const rhi::MemoryRecordingRef& list) {
+        const rhi::MemorySlotChange change{ list->number, 42, next };
+        rhi::MemorySubmission submission;
+        submission.queue = rhi::QueueKind::Graphics;
+        submission.point = submission.seq = seq;
+        submission.backend = "d3d12";
+        submission.lists = { &list, 1 };
+        submission.slotChanges = { &change, 1 };
+        ledger->Submitted(submission);
+    };
+    Submit(*ledger, { rhi::QueueKind::Graphics, 2, 2 }, { ahead });
+    CHECK(Findings(*ledger, {}));
+    submitAgain(3, kept);
+    CHECK(Findings(*ledger, { { Check::DeadHandle, 1 } }));
+    submitAgain(4, kept);
+    submitAgain(5, undeclared);
+    CHECK(Findings(*ledger, { { Check::DeadHandle, 3 } }));
+    return 0;
+}
+
 // The texture goes after the list's last submission completed. A null descriptor and an unknown resource say nothing.
 int TestDeadHandleLegal() {
     auto ledger = MakeLedger(kHandles);
@@ -842,7 +872,8 @@ rhi::MemoryRecordingRef RecordPush(uint64_t object, uint32_t slot, uint32_t push
     recording->BeginLabel("sky.apply");
     recording->Use(rhi::MemoryUse::DescriptorRead(object, recording->OpenLabel(), { slot, 3, object, false }));
     const uint32_t words[] = { pushed, 7 };
-    recording->Push(recording->OpenLabel(), 9, words, 2, [&](uint32_t s) { return s == pushed ? pushedObject : 0; });
+    recording->Push(recording->OpenLabel(), 9, words, 2);
+    recording->ResolveSlots([&](uint32_t s) { return s == pushed ? pushedObject : 0; });
     recording->EndLabel();
     return recording;
 }
@@ -963,6 +994,63 @@ int WordsOnDevice() {
     return 0;
 }
 
+// A slot written between a list's recording and its submission, and again afterwards, on a D3D12 device. No draw reads it.
+int SlotsOnDevice() {
+    org::runtime::SetSwitchSource([](std::string_view name) -> std::optional<std::string> {
+        return name == "ORG_GPU_LEDGER" ? std::optional<std::string>("2") :
+            name == "ORG_GPU_LEDGER_HANDLES" ? std::optional<std::string>("1") : std::nullopt;
+    });
+    CHECK(GpuMemoryLedger::Install());
+    rhi::DeviceCreateInfo info{};
+    info.backend = rhi::Backend::D3D12;
+    rhi::DevicePtr devicePtr;
+    CHECK(rhi::IsOk(rhi::CreateD3D12Device(info, devicePtr)));
+    rhi::Device device = devicePtr.Get();
+    rhi::DescriptorHeapPtr heap;
+    CHECK(rhi::IsOk(device.CreateDescriptorHeap({ rhi::DescriptorHeapType::CbvSrvUav, 8, true, "Slots" }, heap)));
+    rhi::ResourcePtr textures[2];
+    for (auto& texture : textures)
+        CHECK(rhi::IsOk(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Persistent, rhi::Format::R8G8B8A8_UNorm,
+            rhi::HeapType::DeviceLocal, 4, 4, 1, 1, 1, rhi::ResourceLayout::Common, nullptr, rhi::RF_None, "Slots texture"), texture)));
+    const auto write = [&](const rhi::ResourcePtr& texture) {
+        rhi::SrvDesc view{};
+        view.dimension = rhi::SrvDim::Texture2D;
+        view.formatOverride = rhi::Format::R8G8B8A8_UNorm;
+        view.tex2D.mipLevels = 1;
+        return rhi::IsOk(device.CreateShaderResourceView({ heap->GetHandle(), 5 }, texture->GetHandle(), view));
+    };
+    const auto idOf = [](const rhi::ResourcePtr& texture) { return rhi::MemoryObjectId(texture->GetHandle().index, texture->GetHandle().generation); };
+    rhi::CommandAllocatorPtr allocators[2];
+    rhi::CommandListPtr lists[2];
+    const auto record = [&](uint32_t which, uint64_t declared) {
+        CHECK(rhi::IsOk(device.CreateCommandAllocator(rhi::QueueKind::Graphics, allocators[which])));
+        CHECK(rhi::IsOk(device.CreateCommandList(rhi::QueueKind::Graphics, allocators[which].Get(), lists[which])));
+        lists[which]->SetDescriptorHeaps(heap->GetHandle(), std::nullopt);
+        const rhi::MemoryDescriptor read{ 5, 0, declared, false };
+        rhi::NoteDescriptors(lists[which].Get(), { &read, 1 });
+        lists[which]->End();
+        return 0;
+    };
+    const auto submit = [&](uint32_t which) {
+        const rhi::CommandList submitted[] = { lists[which].Get() };
+        return rhi::IsOk(device.GetQueue(rhi::QueueKind::Graphics).Submit(submitted, {})) && rhi::IsOk(device.WaitIdle());
+    };
+    const auto findings = [] {
+        GpuMemoryLedger::Get()->Drain();
+        return GpuMemoryLedger::Get()->GetCensus().findings[static_cast<size_t>(Check::DeadHandle)];
+    };
+    CHECK(write(textures[0]));
+    CHECK(record(0, idOf(textures[0])) == 0);
+    CHECK(submit(0) && submit(0));
+    CHECK(record(1, idOf(textures[1])) == 0);  // recorded ahead: the slot still names the old texture
+    CHECK(write(textures[1]));
+    CHECK(submit(1) && submit(1));
+    CHECK(findings() == 0);
+    CHECK(submit(0));  // the old list, again
+    CHECK(findings() == 1);
+    return 0;
+}
+
 // What the hot threads pay: a list that touches 100 objects of 2000, with 160 uses, over and over, with the checker thread on.
 int Cost() {
     auto ledger = MakeLedger({ .level = 2 });
@@ -1019,6 +1107,7 @@ constexpr Test kTests[] = {
     { "StaleBakeAfterHeap", TestStaleBakeAfterHeap },
     { "DeadHandle", TestDeadHandle },
     { "DeadHandleOtherResource", TestDeadHandleOtherResource },
+    { "DeadHandleSlotTakenOver", TestDeadHandleSlotTakenOver },
     { "DeadHandleLegal", TestDeadHandleLegal },
     { "DeadHandleInFlight", TestDeadHandleInFlight },
     { "OwnMemory", TestOwnMemory },
@@ -1044,6 +1133,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && !std::strcmp(argv[1], "--end")) return End(argv[2]);
     if (argc == 2 && !std::strcmp(argv[1], "--cost")) return Cost();
     if (argc == 2 && !std::strcmp(argv[1], "--words")) return WordsOnDevice() ? 1 : 0;
+    if (argc == 2 && !std::strcmp(argv[1], "--slots")) return SlotsOnDevice() ? 1 : 0;
     if (argc == 3 && !std::strcmp(argv[1], "--device")) {
         spdlog::set_level(spdlog::level::info);
         return RunOnDevice(argv[2]) ? 1 : 0;

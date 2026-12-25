@@ -2227,12 +2227,15 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
             // A name declared through a resolver: a group's first member bound this frame, in capture order, or the version of a
             // versioned resource bound this frame.
             passPreparation.resolveResolverView = [&pass, &state, bindings = passPreparation.bindings](
-                uint32_t resolverGroup, BindlessViewRequest request) -> rhi::DescriptorSlot {
+                uint32_t resolverGroup, BindlessViewRequest request) -> ResolvedGroupView {
                 if (!pass.preparedResourceUses || resolverGroup >= pass.preparedResourceUses->resolverViews.size() || !bindings) return {};
                 const auto& identity = pass.preparedResourceUses->resolverViews[resolverGroup].identity;
-                const auto translate = [&](rhi::DescriptorSlot slot) {
-                    return pass.device == BackendInstanceId::Primary ? slot
-                        : DescriptorHeapManager::GetInstance().TranslateDescriptorSlot(slot, pass.device);
+                const auto resolve = [&](PreparedResourceReference reference) -> ResolvedGroupView {
+                    const auto slot = bindings->Views(reference).Resolve(request);
+                    // Another device's heap names that device's own resource, which the bindings don't give here.
+                    if (pass.device != BackendInstanceId::Primary) return {DescriptorHeapManager::GetInstance().TranslateDescriptorSlot(slot, pass.device)};
+                    const auto handle = bindings->Resolve(reference).GetHandle();
+                    return {slot, handle.valid() ? rhi::MemoryObjectId(handle.index, handle.generation) : 0};
                 };
                 for (const auto groupIndex : pass.groups) {
                     const auto& group = state.groups[groupIndex];
@@ -2240,13 +2243,13 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
                     for (const auto entryIndex : group.memberEntries) {
                         const auto& entry = state.entries[entryIndex];
                         if (!entry.resource || !entry.isBound || entry.slot.index >= bindings->Size()) continue;
-                        return translate(bindings->Views(PreparedResourceReference{entry.slot.index}).Resolve(request));
+                        return resolve(PreparedResourceReference{entry.slot.index});
                     }
                 }
                 if (const auto entryIndex = VersionedEntry(state, pass, identity.get()); entryIndex != UINT32_MAX) {
                     const auto& entry = state.entries[entryIndex];
                     if (entry.slot.index < bindings->Size())
-                        return translate(bindings->Views(PreparedResourceReference{entry.slot.index}).Resolve(request));
+                        return resolve(PreparedResourceReference{entry.slot.index});
                 }
                 return {};
             };

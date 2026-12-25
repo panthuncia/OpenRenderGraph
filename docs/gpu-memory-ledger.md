@@ -116,7 +116,8 @@ reads. A stale index reads freed memory: D3D12 may remove the device much later,
 
 With `ORG_GPU_LEDGER_HANDLES`, a pass's recording context gives the backend the slots of all the views the pass declared, with the
 resource each one should name (`rhi::NoteDescriptors`). The backend looks up which resource each slot's view was made for and puts
-both into the recording. The ledger checks them at every submission of the list. A finding reads:
+both into the recording. D3D12 looks it up at the list's first submission, and again at every later one. Vulkan looks it up at the
+recording. The ledger checks them at every submission of the list. A finding reads:
 
 ```
 [GPULEDGER] handle of a dead resource #1: pass 'sky.apply' in list 'Main' (recording 812, submitted before) submission #4031 q0
@@ -130,9 +131,14 @@ the live resource of that name: 'Depth' 0x8000000800000123 ...
 - The resource's id has the handle's generation in its upper half, so two versions of one texture differ there.
 - "the pass declared ..." follows when the slot was made for another resource than the pass's.
 
+The resource is compared, never only the slot's number. That matters for the driver workaround in
+`OpenRenderGraph/DriverWorkarounds.h`, where a texture's next version takes over its slots: an old list would then read a live
+texture through a slot number that is still right, and it is a finding all the same. A list that is recorded before the slots are
+written is no finding, because D3D12 looks the slots up at the submission.
+
 The check does not see handles that a pass gets from elsewhere and pushes as plain numbers, descriptors that a shader reads from a
-buffer, passes that are not typed passes, or a descriptor that is overwritten after the recording while its resource lives on. It
-says what the CPU asked for, not what the GPU read.
+buffer, or passes that are not typed passes. On Vulkan it does not see a descriptor that is overwritten after the recording while its
+resource lives on. It says what the CPU asked for, not what the GPU read.
 
 The choice is made once, when the ledger is installed. A recorded pass and, on D3D12, each push of root constants then test one
 flag; a kept list that is only submitted again tests nothing, and no draw does. Builds without the ledger have none of it.

@@ -558,19 +558,36 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
         throw std::runtime_error("DescriptorHeapManager::ReserveDescriptorSlots called before DescriptorHeapManager::Initialize");
     }
 
+    // The shader-visible slot of a view: the one of the resource this one replaces when there is one (Resources/KeptSlots.h), else a
+    // new one.
+    const auto* replaced = ScopedSlotKeeping::Current();
+    auto shared = replaced ? std::make_unique<KeptSlots>() : nullptr;
+    const auto shaderVisibleSlot = [&](BindlessViewKind kind, uint32_t variant, uint32_t mip, uint32_t slice) {
+        ShaderVisibleIndexInfo info{};
+        info.slot.heap = m_cbvSrvUavHeap->GetHeap().GetHandle();
+        if (replaced) {
+            for (const auto& view : replaced->views) {
+                if (view.kind != kind || view.variant != variant || view.mip != mip || view.slice != slice) continue;
+                if (view.descriptor.heap.index != info.slot.heap.index || view.descriptor.heap.generation != info.slot.heap.generation) break;
+                if (!m_cbvSrvUavHeap->ShareDescriptor(view.descriptor.index)) break;
+                info.slot.index = view.descriptor.index;
+                shared->NoteKept(info.slot.index);
+                return info;
+            }
+            shared->NoteFresh();
+        }
+        info.slot.index = m_cbvSrvUavHeap->AllocateDescriptor();
+        return info;
+    };
+
     if (const auto* tex = std::get_if<ViewRequirements::TextureViews>(&req.views)) {
         RequireValidMultisampledViews(*tex);
-        auto makeShaderVisibleGrid = [&](uint32_t slices, uint32_t mips, const std::shared_ptr<DescriptorHeap>& heap) {
+        auto makeShaderVisibleGrid = [&](BindlessViewKind kind, uint32_t variant, uint32_t slices, uint32_t mips) {
             std::vector<std::vector<ShaderVisibleIndexInfo>> infos;
             infos.resize(slices);
             for (uint32_t slice = 0; slice < slices; ++slice) {
                 infos[slice].resize(mips);
-                for (uint32_t mip = 0; mip < mips; ++mip) {
-                    ShaderVisibleIndexInfo info{};
-                    info.slot.index = heap->AllocateDescriptor();
-                    info.slot.heap = heap->GetHeap().GetHandle();
-                    infos[slice][mip] = info;
-                }
+                for (uint32_t mip = 0; mip < mips; ++mip) infos[slice][mip] = shaderVisibleSlot(kind, variant, mip, slice);
             }
             return infos;
         };
@@ -590,6 +607,10 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
             return infos;
         };
 
+        const auto setSrvGrid = [&](SRVViewType type, uint32_t slices, uint32_t mips) {
+            target.SetSRVView(type, m_cbvSrvUavHeap, makeShaderVisibleGrid(BindlessViewKind::ShaderResource, static_cast<uint32_t>(type), slices, mips));
+        };
+
         const uint32_t srvSlices = (tex->isArray || tex->isCubemap) ? tex->arraySize : 1u;
         const uint32_t uavSlices = (tex->isArray || tex->isCubemap) ? tex->totalArraySlices : 1u;
 
@@ -597,32 +618,33 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
 
         if (tex->createSRV) {
             target.SetDefaultSRVViewType(srvViewType);
-            target.SetSRVView(srvViewType, m_cbvSrvUavHeap, makeShaderVisibleGrid(srvSlices, tex->mipLevels, m_cbvSrvUavHeap));
+            setSrvGrid(srvViewType, srvSlices, tex->mipLevels);
 
             if (IsMultisampled(*tex)) {
                 if (tex->isArray) {
-                    target.SetSRVView(SRVViewType::Texture2DMSArrayFull, m_cbvSrvUavHeap, makeShaderVisibleGrid(1u, 1u, m_cbvSrvUavHeap));
+                    setSrvGrid(SRVViewType::Texture2DMSArrayFull, 1u, 1u);
                 }
             }
             else if (tex->isArray && !tex->isCubemap) {
-                target.SetSRVView(SRVViewType::Texture2DArrayFull, m_cbvSrvUavHeap, makeShaderVisibleGrid(1u, tex->mipLevels, m_cbvSrvUavHeap));
+                setSrvGrid(SRVViewType::Texture2DArrayFull, 1u, tex->mipLevels);
             }
             else if (tex->isCubemap && tex->isArray) {
-                target.SetSRVView(SRVViewType::TextureCubeArrayFull, m_cbvSrvUavHeap, makeShaderVisibleGrid(1u, tex->mipLevels, m_cbvSrvUavHeap));
+                setSrvGrid(SRVViewType::TextureCubeArrayFull, 1u, tex->mipLevels);
             }
 
             if (tex->createCubemapAsArraySRV && tex->isCubemap) {
-                target.SetSRVView(SRVViewType::Texture2DArray, m_cbvSrvUavHeap, makeShaderVisibleGrid(6u, tex->mipLevels, m_cbvSrvUavHeap));
+                setSrvGrid(SRVViewType::Texture2DArray, 6u, tex->mipLevels);
             }
             if (WantsStencilSrv(*tex)) {
-                target.SetSRVView(SRVViewType::Texture2DStencil, m_cbvSrvUavHeap, makeShaderVisibleGrid(1u, tex->mipLevels, m_cbvSrvUavHeap));
+                setSrvGrid(SRVViewType::Texture2DStencil, 1u, tex->mipLevels);
             }
         }
 
         if (tex->createUAV) {
-            target.SetUAVGPUDescriptors(m_cbvSrvUavHeap, makeShaderVisibleGrid(uavSlices, tex->mipLevels, m_cbvSrvUavHeap));
+            target.SetUAVGPUDescriptors(m_cbvSrvUavHeap, makeShaderVisibleGrid(BindlessViewKind::UnorderedAccess, UINT32_MAX, uavSlices, tex->mipLevels));
             if (tex->isArray || tex->isCubemap) {
-                target.SetUAVView(UAVViewType::Texture2DArrayFull, m_cbvSrvUavHeap, makeShaderVisibleGrid(1u, tex->mipLevels, m_cbvSrvUavHeap));
+                target.SetUAVView(UAVViewType::Texture2DArrayFull, m_cbvSrvUavHeap,
+                    makeShaderVisibleGrid(BindlessViewKind::UnorderedAccess, static_cast<uint32_t>(UAVViewType::Texture2DArrayFull), 1u, tex->mipLevels));
             }
         }
 
@@ -638,28 +660,23 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
             target.SetDSVDescriptors(m_dsvHeap, makeNonShaderVisibleGrid(uavSlices, tex->mipLevels, m_dsvHeap));
         }
 
+        if (shared) target.SetSharedSlots(std::move(shared));
         return;
     }
 
     if (const auto* buf = std::get_if<ViewRequirements::BufferViews>(&req.views)) {
         if (buf->createCBV) {
-            ShaderVisibleIndexInfo cbvInfo{};
-            cbvInfo.slot.index = m_cbvSrvUavHeap->AllocateDescriptor();
-            cbvInfo.slot.heap = m_cbvSrvUavHeap->GetHeap().GetHandle();
+            const auto cbvInfo = shaderVisibleSlot(BindlessViewKind::ConstantBuffer, UINT32_MAX, 0, 0);
             target.SetCBVDescriptor(m_cbvSrvUavHeap, cbvInfo);
         }
 
         if (buf->createSRV) {
-            ShaderVisibleIndexInfo srvInfo{};
-            srvInfo.slot.index = m_cbvSrvUavHeap->AllocateDescriptor();
-            srvInfo.slot.heap = m_cbvSrvUavHeap->GetHeap().GetHandle();
+            const auto srvInfo = shaderVisibleSlot(BindlessViewKind::ShaderResource, static_cast<uint32_t>(SRVViewType::Buffer), 0, 0);
             target.SetSRVView(SRVViewType::Buffer, m_cbvSrvUavHeap, { { srvInfo } });
         }
 
         if (buf->createUAV) {
-            ShaderVisibleIndexInfo uavInfo{};
-            uavInfo.slot.index = m_cbvSrvUavHeap->AllocateDescriptor();
-            uavInfo.slot.heap = m_cbvSrvUavHeap->GetHeap().GetHandle();
+            const auto uavInfo = shaderVisibleSlot(BindlessViewKind::UnorderedAccess, UINT32_MAX, 0, 0);
             target.SetUAVGPUDescriptors(m_cbvSrvUavHeap, { { uavInfo } }, buf->uavCounterOffset);
         }
 
@@ -670,6 +687,7 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
             target.SetUAVCPUDescriptors(m_nonShaderVisibleHeap, { { uavInfo } });
         }
 
+        if (shared) target.SetSharedSlots(std::move(shared));
         return;
     }
 
@@ -710,6 +728,21 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
         spdlog::error("DescriptorHeapManager::UpdateDescriptorContents called before DescriptorHeapManager::Initialize");
         throw std::runtime_error("DescriptorHeapManager::UpdateDescriptorContents called before DescriptorHeapManager::Initialize");
     }
+
+    // A slot shared with the resource this one replaces is written later (WriteKeptSlots).
+    auto* const shared = target.SharedSlots();
+    const auto writeSrv = [&](uint32_t index, const rhi::SrvDesc& desc) {
+        const rhi::DescriptorSlot slot{ shaderHeap, index };
+        if (!shared || !shared->KeepBack(device, slot, apiResource.GetHandle(), desc)) device.CreateShaderResourceView(slot, apiResource.GetHandle(), desc);
+    };
+    const auto writeUav = [&](uint32_t index, const rhi::UavDesc& desc) {
+        const rhi::DescriptorSlot slot{ shaderHeap, index };
+        if (!shared || !shared->KeepBack(device, slot, apiResource.GetHandle(), desc)) device.CreateUnorderedAccessView(slot, apiResource.GetHandle(), desc);
+    };
+    const auto writeCbv = [&](uint32_t index, const rhi::CbvDesc& desc) {
+        const rhi::DescriptorSlot slot{ shaderHeap, index };
+        if (!shared || !shared->KeepBack(device, slot, apiResource.GetHandle(), desc)) device.CreateConstantBufferView(slot, apiResource.GetHandle(), desc);
+    };
 
     if (const auto* tex = std::get_if<ViewRequirements::TextureViews>(&req.views)) {
         RequireValidMultisampledViews(*tex);
@@ -776,7 +809,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     }
 
                     const auto& slot = target.GetSRVInfo(srvViewType, mip, slice).slot;
-                    device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                    writeSrv(slot.index, srvDesc);
                 }
             }
 
@@ -788,7 +821,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     srvDesc.tex2DMSArray.firstArraySlice = 0u;
                     srvDesc.tex2DMSArray.arraySize = tex->arraySize;
                     const auto& slot = target.GetSRVInfo(SRVViewType::Texture2DMSArrayFull, 0u, 0u).slot;
-                    device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                    writeSrv(slot.index, srvDesc);
                 }
             }
             else if (tex->isArray && !tex->isCubemap) {
@@ -810,7 +843,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     srvDesc.tex2DArray.planeSlice = 0u;
 
                     const auto& slot = target.GetSRVInfo(SRVViewType::Texture2DArrayFull, mip, 0u).slot;
-                    device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                    writeSrv(slot.index, srvDesc);
                 }
             }
             else if (tex->isCubemap && tex->isArray) {
@@ -831,7 +864,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     srvDesc.cubeArray.numCubes = tex->arraySize;
 
                     const auto& slot = target.GetSRVInfo(SRVViewType::TextureCubeArrayFull, mip, 0u).slot;
-                    device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                    writeSrv(slot.index, srvDesc);
                 }
             }
 
@@ -843,7 +876,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     srvDesc.tex2D.mipLevels = 1u;
                     srvDesc.tex2D.planeSlice = 1u;
                     const auto& slot = target.GetSRVInfo(SRVViewType::Texture2DStencil, mip, 0u).slot;
-                    device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                    writeSrv(slot.index, srvDesc);
                 }
             }
 
@@ -867,7 +900,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                         srvDesc.tex2DArray.planeSlice = 0;
 
                         const auto& slot = target.GetSRVInfo(SRVViewType::Texture2DArray, mip, slice).slot;
-                        device.CreateShaderResourceView({ shaderHeap, slot.index }, apiResource.GetHandle(), srvDesc);
+                        writeSrv(slot.index, srvDesc);
                     }
                 }
             }
@@ -882,7 +915,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                 for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
                     rhi::UavDesc uavDesc = TextureUav(*tex, uavFormat, mip, slice);
                     const auto& slot = target.GetUAVShaderVisibleInfo(mip, slice).slot;
-                    device.CreateUnorderedAccessView({ shaderHeap, slot.index }, apiResource.GetHandle(), uavDesc);
+                    writeUav(slot.index, uavDesc);
                 }
             }
 
@@ -897,7 +930,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                     uavDesc.texture2DArray.planeSlice = 0u;
 
                     const auto& slot = target.GetUAVShaderVisibleInfo(UAVViewType::Texture2DArrayFull, mip, 0u).slot;
-                    device.CreateUnorderedAccessView({ shaderHeap, slot.index }, apiResource.GetHandle(), uavDesc);
+                    writeUav(slot.index, uavDesc);
                 }
             }
         }
@@ -969,26 +1002,17 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
     if (const auto* buf = std::get_if<ViewRequirements::BufferViews>(&req.views)) {
         if (buf->createCBV) {
             const auto& slot = target.GetCBVInfo().slot;
-            device.CreateConstantBufferView(
-                { shaderHeap, slot.index },
-                apiResource.GetHandle(),
-                buf->cbvDesc);
+            writeCbv(slot.index, buf->cbvDesc);
         }
 
         if (buf->createSRV) {
             const auto& slot = target.GetSRVInfo(SRVViewType::Buffer, 0, 0).slot;
-            device.CreateShaderResourceView(
-                { shaderHeap, slot.index },
-                apiResource.GetHandle(),
-                buf->srvDesc);
+            writeSrv(slot.index, buf->srvDesc);
         }
 
         if (buf->createUAV) {
             const auto& slot = target.GetUAVShaderVisibleInfo(0, 0).slot;
-            device.CreateUnorderedAccessView(
-                { shaderHeap, slot.index },
-                apiResource.GetHandle(),
-                buf->uavDesc);
+            writeUav(slot.index, buf->uavDesc);
         }
 
         if (buf->createNonShaderVisibleUAV) {

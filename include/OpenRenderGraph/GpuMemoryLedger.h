@@ -243,7 +243,8 @@ private:
 	uint32_t OwnerLocked(std::string&& name);
 	std::string DescribeLocked(uint64_t object) const;
 	// first: the recording's first submission.
-	void CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first);
+	// now: what the slot names at this submission.
+	void CheckHandleLocked(const rhi::MemoryUse& use, uint64_t now, const rhi::MemoryRecording& recording, const Event& submission, bool first);
 	// The stuck pass's root constants beside the descriptors it declared, each with the slots the same binding had before, as JSON.
 	std::string PushedWordsLocked(const rhi::MemoryRecording& recording, std::string_view pass) const;
 	// Whether an object is known to be gone: freed, or forgotten and its handle's index given to a newer resource.

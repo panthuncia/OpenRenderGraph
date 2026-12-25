@@ -93,7 +93,9 @@ public:
     // The new version holds no data. Its maker fills it, and the old version is untouched. It is made without an ECS
     // entity, as a pooled backing is (Resource::ScopedECSRegistrationSuppression), because a producer's thread may not
     // touch the host's world.
-    std::shared_ptr<const BufferVersion> MakeStructured(uint32_t elements);
+    // With keepSlots, the new version takes the current one's descriptor slots. Whoever adopts it must first call WriteKeptSlots, once
+    // no submitted list can read the current version (Resources/KeptSlots.h).
+    std::shared_ptr<const BufferVersion> MakeStructured(uint32_t elements, bool keepSlots = false);
     std::shared_ptr<const BufferVersion> MakeBytes(uint64_t bytes);
     std::shared_ptr<const BufferVersion> GrowStructured(uint32_t elements);
     std::shared_ptr<const BufferVersion> GrowBytes(uint64_t bytes);

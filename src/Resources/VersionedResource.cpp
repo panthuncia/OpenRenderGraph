@@ -4,6 +4,7 @@
 
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Resources/VersionedTexture.h"
+#include "Resources/KeptSlots.h"
 
 #include <algorithm>
 #include <mutex>
@@ -172,9 +173,11 @@ std::shared_ptr<const BufferVersion> VersionedBuffer::Make(std::shared_ptr<Buffe
     return version;
 }
 
-std::shared_ptr<const BufferVersion> VersionedBuffer::MakeStructured(uint32_t elements) {
+std::shared_ptr<const BufferVersion> VersionedBuffer::MakeStructured(uint32_t elements, bool keepSlots) {
     Resource::ScopedECSRegistrationSuppression suppressECS;
-    auto next = Get()->UnmaterializedLike();
+    const auto replaced = Get();
+    const ScopedSlotKeeping keeping(keepSlots ? replaced.get() : nullptr);
+    auto next = replaced->UnmaterializedLike();
     next->ResizeStructured(elements);
     next->Materialize();
     return Make(std::move(next));

@@ -123,6 +123,7 @@ struct GpuMemoryLedger::Event {
 	Points progress{};
 	std::string text;  // the resource's or owner's name, or the space's backend
 	std::vector<rhi::MemoryRecordingRef> lists;
+	std::vector<rhi::MemorySlotChange> slotChanges;
 };
 
 const char* GpuMemoryLedger::CheckName(Check check) noexcept {
@@ -309,6 +310,7 @@ void GpuMemoryLedger::Submitted(const rhi::MemorySubmission& submission) noexcep
 		event->point = submission.point;
 		event->d3d12 = submission.backend && submission.backend[0] == 'd';
 		event->lists.assign(submission.lists.begin(), submission.lists.end());
+		event->slotChanges.assign(submission.slotChanges.begin(), submission.slotChanges.end());
 		Push(event.release());
 		m_tapNanoseconds.fetch_add(NowNs() - start, std::memory_order_relaxed);
 	} catch (...) {
@@ -616,7 +618,12 @@ void GpuMemoryLedger::SubmittedLocked(Event& event) {
 		}
 		if (m_settings.handles)
 			for (const auto& use : recording.uses)
-				if (use.kind == rhi::MemoryUseKind::Descriptor) CheckHandleLocked(use, recording, event, first);
+				if (use.kind == rhi::MemoryUseKind::Descriptor) {
+					const auto change = std::ranges::find_if(event.slotChanges, [&](const rhi::MemorySlotChange& changed) {
+						return changed.recording == recording.number && changed.slot == use.DescriptorSlot();
+					});
+					CheckHandleLocked(use, change != event.slotChanges.end() ? change->object : use.object, recording, event, first);
+				}
 	}
 	if (m_settings.level >= 2)
 		for (const auto& ref : entry.lists)
@@ -735,7 +742,7 @@ std::string GpuMemoryLedger::PushedWordsLocked(const rhi::MemoryRecording& recor
 	return out + "]";
 }
 
-void GpuMemoryLedger::CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first) {
+void GpuMemoryLedger::CheckHandleLocked(const rhi::MemoryUse& use, uint64_t now, const rhi::MemoryRecording& recording, const Event& submission, bool first) {
 	++m_census.handles;
 	if (first) {
 		auto& handles = m_handles[{ std::string(recording.Label(use.label)), use.DescriptorBinding() }];
@@ -745,23 +752,26 @@ void GpuMemoryLedger::CheckHandleLocked(const rhi::MemoryUse& use, const rhi::Me
 			handles.push_back({ use.DescriptorSlot(), use.object });
 		}
 	}
-	const auto expected = use.DescriptorExpected();
-	const bool gone = GoneLocked(use.object);
-	// What the descriptor named does not change after the recording, so another resource there is told once.
-	const bool other = expected && use.object != expected;
-	if (!gone && !(other && first)) return;
+	const bool changed = now != use.object;
+	// Without a declared resource, the list means the one its first submission read.
+	const auto expected = use.DescriptorExpected() ? use.DescriptorExpected() : changed ? use.object : 0;
+	const bool gone = GoneLocked(now);
+	// Another resource in the slot is told once, and again at each submission after the slot was written again: the slot's number is
+	// still right then, but the list was recorded for a resource that is no longer behind it.
+	const bool other = expected && now != expected;
+	if (!gone && !(other && (first || changed))) return;
 	// Naming the live resource takes a walk over the table, which only the findings that are logged are worth.
 	std::string live;
 	if (m_census.findings[static_cast<size_t>(Check::DeadHandle)] < kLoggedPerCheck) {
-		const auto* dead = gone ? FindLocked(use.object) : nullptr;
+		const auto* dead = gone ? FindLocked(now) : nullptr;
 		if (const auto* current = dead ? LiveNamedLocked(dead->name) : nullptr) live = "; the live resource of that name: " + DescribeLocked(current->object);
 	}
 	FindingLocked(Check::DeadHandle,
 		std::format("pass '{}' in list '{}' (recording {}, {}) submission #{} q{} {} binding {} through slot {}, which named {}{}{}{}", recording.Label(use.label),
 			recording.name, recording.number, first ? "first submission" : "submitted before", submission.seq, submission.queue,
-			(use.flags & rhi::MemoryUseWrites) ? "writes" : "reads", use.DescriptorBinding(), use.DescriptorSlot(), DescribeLocked(use.object),
+			(use.flags & rhi::MemoryUseWrites) ? "writes" : "reads", use.DescriptorBinding(), use.DescriptorSlot(), DescribeLocked(now),
 			gone ? ", released before this submission" : "", other ? "; the pass declared " + DescribeLocked(expected) : std::string(), live),
-		use.object, expected);
+		now, expected);
 }
 
 void GpuMemoryLedger::CheckerMain() {

@@ -124,11 +124,22 @@ std::shared_ptr<const void> DescriptorHeap::CaptureDescriptorLease(UINT index) {
     return lease;
 }
 
+bool DescriptorHeap::ShareDescriptor(UINT index) {
+    std::lock_guard lock(m_allocationMutex);
+    if (index >= m_slots.size() || !m_slots[index].allocated) return false;
+    ++m_slots[index].sharers;
+    return true;
+}
+
 void DescriptorHeap::ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner) {
     std::lock_guard lock(m_allocationMutex);
     if (index >= m_slots.size() || !m_slots[index].allocated)
         throw std::logic_error("Descriptor slot released more than once or out of range");
     auto& slot = m_slots[index];
+    if (slot.sharers) {
+        --slot.sharers;
+        return;
+    }
     slot.allocated = false;
     if (slot.lease.expired()) m_freeIndices.push(index);
     else {

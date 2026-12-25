@@ -158,6 +158,19 @@ public:
 	// scope open then has closed. Any thread.
 	runtime::AssignmentGate Gate();
 
+	/**
+	 * @brief Whether a resource made again for another size takes the descriptor slots of the one it replaces. A driver workaround, on
+	 * only with NVIDIA's D3D12 driver (DriverWorkarounds.h). The host then makes the new resource inside a ScopedSlotKeeping, and calls
+	 * WaitForShaderQueues and WriteKeptSlots when it takes over (Resources/KeptSlots.h).
+	 */
+	bool KeepsSlotsAcrossSizeChange() const noexcept { return m_keepsSlots; }
+	/**
+	 * @brief Blocks until the GPU has finished everything submitted to the graphics and compute queues so far. Then no submitted list
+	 * can read a shader-visible descriptor. Copy queues read none, and are not waited for. Returns early when the device is lost.
+	 * Work that a host has not submitted yet is not covered: call GraphHost::DrainSubmissions first.
+	 */
+	void WaitForShaderQueues() const;
+
 	// Every registered queue's progress now.
 	runtime::SubmissionFrontier Frontier() const;
 	// Whether the GPU reached a point of a frontier, including the points of queues unregistered since (reached: they were
@@ -225,6 +238,7 @@ private:
 	void Initialize();
 
 	Desc m_desc;
+	bool m_keepsSlots = false;  // KeepsSlotsAcrossSizeChange
 	std::shared_ptr<runtime::IUploadService> m_uploads;
 	std::shared_ptr<runtime::IDescriptorService> m_descriptors;
 	std::shared_ptr<runtime::IStatisticsService> m_statistics;

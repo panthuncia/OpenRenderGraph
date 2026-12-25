@@ -253,6 +253,13 @@ private:
     std::vector<std::pair<uint32_t, ResourceBinding>> m_overrides;
 };
 
+// A view declared through a resolver group: its slot, and the resource it is a view of (rhi::MemoryObjectId, 0 when not known), which the
+// memory ledger compares with what the slot names.
+struct ResolvedGroupView {
+    rhi::DescriptorSlot slot{};
+    uint64_t object = 0;
+};
+
 struct FramePreparationContext {
     std::shared_ptr<const ResourceUseLayout> resourceUses;
     // The declaration to prepare against. In a persistent graph, this is the declaration the selected executable was
@@ -264,7 +271,7 @@ struct FramePreparationContext {
     std::function<rhi::Resource(uint32_t)> resolveDeclaredResource;
     // Returns the view of a resolver group's first bound member this frame. The group is a
     // ResourceUseLayout::resolverViews ordinal. Returns an invalid slot when the group has no bound member.
-    std::function<rhi::DescriptorSlot(uint32_t resolverGroup, BindlessViewRequest)> resolveResolverView;
+    std::function<ResolvedGroupView(uint32_t resolverGroup, BindlessViewRequest)> resolveResolverView;
     std::shared_ptr<PreparedInvocationArena> invocationArena;
     std::function<void(std::shared_ptr<const void>)> retireOwnership;
     rhi::Device device; // Host-owned device; valid through frame retirement.
@@ -394,8 +401,8 @@ struct FramePreparationContext {
     }
     // The views of the pass's names that were declared through a resolver group, parallel to
     // ResourceUseLayout::namedViews. An entry is invalid for the other names, and for a group without a bound member.
-    std::vector<rhi::DescriptorSlot> ResolveNamedGroupViews() const {
-        std::vector<rhi::DescriptorSlot> views;
+    std::vector<ResolvedGroupView> ResolveNamedGroupViews() const {
+        std::vector<ResolvedGroupView> views;
         if (!resourceUses || !resolveResolverView) return views;
         views.resize(resourceUses->namedViews.size());
         for (size_t i = 0; i < views.size(); ++i) {
@@ -492,7 +499,7 @@ private:
 struct DeclaredRecordingScope {
     std::shared_ptr<const ResourceUseLayout> layout;
     std::vector<rhi::DescriptorSlot> views;  // ResourceUseLayout::FlatView order
-    std::vector<rhi::DescriptorSlot> namedGroupViews;  // parallel to ResourceUseLayout::namedViews
+    std::vector<ResolvedGroupView> namedGroupViews;  // parallel to ResourceUseLayout::namedViews
     BackendInstanceId backendInstance = BackendInstanceId::Primary;
 };
 
