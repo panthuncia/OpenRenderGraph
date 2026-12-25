@@ -66,6 +66,7 @@ cannot say when a range was last used, which only the observing part knows. The 
 | Switch | Values |
 |---|---|
 | `ORG_GPU_LEDGER` | 0 (default) off. 1: the table, the last uses and the loss/stall report. 2: adds the use stream and the checks (cs-test's default for runs that are not timing runs) |
+| `ORG_GPU_LEDGER_HANDLES` | with level 2: recordings also note every descriptor their passes declared, for the `DeadHandle` check. Off by default |
 | `ORG_GPU_LEDGER_FATAL` | the first finding writes a report and ends the process |
 | `ORG_GPU_LEDGER_STRICT_CREATE` | a resource made over bytes whose previous occupant may still be in use on the GPU writes a report and ends the process |
 | `ORG_GPU_LEDGER_HISTORY` | submissions kept per queue for the report (default 64) |
@@ -93,6 +94,7 @@ on its own.
 | `Interleave` | a barrier that keeps contents after another occupant used the bytes since this one's last use |
 | `FreedInFlight` | a resource, range or heap given back while its last use is in flight, or a heap released under a live occupant |
 | `StaleBake` | a submitted list that touches a resource already freed, or whose heap is gone, also a kept list recorded before the free |
+| `DeadHandle` | with `ORG_GPU_LEDGER_HANDLES`: a submitted list reads a descriptor whose resource is freed, or that named another resource than the pass declared |
 
 A `CreatedInFlight` resource is followed to its first use, which logs a line naming both resources (names are set after
 creation, so the finding itself may not have them) and says whether one queue orders the two: the new resource is first used on
@@ -106,6 +108,34 @@ cs-test reads the last one into the run's result (`gpu_ledger`) and summary line
 
 A heap released under a live occupant is not a finding by itself: a D3D12 placed resource keeps its heap alive, and Vulkan only
 forbids using an object whose memory is gone. The occupant is marked, and a later use of it is a `StaleBake` finding.
+
+### Dead handles
+
+A shader finds its textures by descriptor indices in its constants, so neither the API nor the backend can say which ones a list
+reads. A stale index reads freed memory: D3D12 may remove the device much later, and Vulkan may say nothing at all.
+
+With `ORG_GPU_LEDGER_HANDLES`, a pass's recording context gives the backend the slots of all the views the pass declared, with the
+resource each one should name (`rhi::NoteDescriptors`). The backend looks up which resource each slot's view was made for and puts
+both into the recording. The ledger checks them at every submission of the list. A finding reads:
+
+```
+[GPULEDGER] handle of a dead resource #1: pass 'sky.apply' in list 'Main' (recording 812, submitted before) submission #4031 q0
+reads binding 3 through slot 19745, which named 'Depth' 0x8000000700000123 ... FREED ..., released before this submission;
+the live resource of that name: 'Depth' 0x8000000800000123 ...
+```
+
+- The binding is the view's place among the pass's declared views, from 0. The views declared through a resolver group follow.
+- "submitted before" is a kept list whose texture went away; "first submission" is a list that was stale when it was recorded, or
+  whose texture went between its recording and its submission.
+- The resource's id has the handle's generation in its upper half, so two versions of one texture differ there.
+- "the pass declared ..." follows when the slot was made for another resource than the pass's.
+
+The check does not see handles that a pass gets from elsewhere and pushes as plain numbers, descriptors that a shader reads from a
+buffer, passes that are not typed passes, or a descriptor that is overwritten after the recording while its resource lives on. It
+says what the CPU asked for, not what the GPU read.
+
+The choice is made once, when the ledger is installed. A recorded pass then tests one flag; a kept list that is only submitted again
+tests nothing, and no index or draw does. Builds without the ledger have none of it.
 
 ## Reports
 

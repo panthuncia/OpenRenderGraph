@@ -38,6 +38,16 @@ void SelfTestIfAsked(rhi::Device& device);
 inline void SelfTestIfAsked(rhi::Device&) noexcept {}
 #endif
 
+/**
+ * @brief Whether recordings tell the ledger which descriptors their passes read (ORG_GPU_LEDGER_HANDLES). Install decides it, before
+ * anything is recorded, and it never changes. Without the ledger it is the constant false, so what it guards is not compiled in.
+ */
+#if ORG_ENABLE_GPU_LEDGER
+inline bool NotesHandles() noexcept { return GpuMemoryLedger::NotesHandles(); }
+#else
+constexpr bool NotesHandles() noexcept { return false; }
+#endif
+
 /** @brief Names the owner of an allocation's bytes, for reports. name: returns the text, and runs only while the ledger is on. */
 template<class Name>
 void NoteOwner([[maybe_unused]] rhi::ma::Allocation* allocation, [[maybe_unused]] Name&& name) {

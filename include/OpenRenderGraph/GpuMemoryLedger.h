@@ -48,6 +48,8 @@ namespace org {
  * - Interleave: any occupant that keeps its contents through a barrier while another occupant used its bytes since its last use.
  * - FreedInFlight: a resource, heap or allocator range freed while the GPU may still use it.
  * - StaleBake: a submitted list touches a resource that was freed since it was recorded.
+ * - DeadHandle (ORG_GPU_LEDGER_HANDLES): a submitted list reads a descriptor whose resource was freed, or that named another
+ *   resource than the pass declared when it was recorded.
  *
  * With ORG_GPU_LEDGER_FATAL=1 a finding ends the process after the report. With ORG_GPU_LEDGER_STRICT_CREATE=1 a CreatedInFlight
  * finding does, whatever ORG_GPU_LEDGER_FATAL says.
@@ -59,7 +61,7 @@ namespace org {
  */
 class GpuMemoryLedger final : public rhi::MemoryTap {
 public:
-	enum class Check : uint8_t { CreatedInFlight, SameCall, FirstUseUninitialized, StaleContents, Interleave, FreedInFlight, StaleBake, Count };
+	enum class Check : uint8_t { CreatedInFlight, SameCall, FirstUseUninitialized, StaleContents, Interleave, FreedInFlight, StaleBake, DeadHandle, Count };
 	static constexpr size_t kChecks = static_cast<size_t>(Check::Count);
 	static const char* CheckName(Check check) noexcept;
 
@@ -68,6 +70,7 @@ public:
 		bool fatal = false;            // ORG_GPU_LEDGER_FATAL
 		uint32_t history = 64;         // ORG_GPU_LEDGER_HISTORY: submissions kept per queue
 		bool strictCreate = false;     // ORG_GPU_LEDGER_STRICT_CREATE
+		bool handles = false;          // ORG_GPU_LEDGER_HANDLES: recordings note the descriptors they read. Level 2 only
 		bool checkerThread = true;     // false: the checks run when Drain is called (tests)
 	};
 	// The switches' settings (ORG's switch source).
@@ -80,6 +83,8 @@ public:
 	static GpuMemoryLedger* Install();
 	// The process's ledger, or null.
 	static GpuMemoryLedger* Get() noexcept;
+	// Whether the process's ledger asks recordings for the descriptors they read. Install sets it, before anything is recorded.
+	static bool NotesHandles() noexcept { return s_notesHandles; }
 	// Where reports are written (GpuLedger-<n>.json). The host's log folder, so a capture carries them. Any thread.
 	static void SetReportDirectory(std::filesystem::path directory);
 
@@ -110,6 +115,7 @@ public:
 		uint64_t createsOrdered = 0, createsCrossQueue = 0;
 		std::array<uint64_t, kChecks> findings{};
 		uint64_t uses = 0;                       // uses the checks processed
+		uint64_t handles = 0;                    // descriptor reads the DeadHandle check looked at
 		uint64_t recordings = 0, recordedUses = 0;  // lists seen for the first time, and the uses they recorded
 		uint64_t tapNanoseconds = 0;             // time the submitting threads spent in Submitted
 		uint64_t checkerNanoseconds = 0;
@@ -141,6 +147,7 @@ public:
 	void Report(const rhi::MemoryReport& report) noexcept override;
 
 private:
+	inline static bool s_notesHandles = false;
 	static constexpr size_t kQueues = GpuRangeTable::kQueues;
 	using Points = GpuRangeTable::Points;
 
@@ -234,6 +241,12 @@ private:
 	static void Unshare(Occupant& occupant);
 	uint32_t OwnerLocked(std::string&& name);
 	std::string DescribeLocked(uint64_t object) const;
+	// first: the recording's first submission.
+	void CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first);
+	// Whether an object is known to be gone: freed, or forgotten and its handle's index given to a newer resource.
+	bool GoneLocked(uint64_t object) const noexcept;
+	// The newest live resource of a name, for reports. Looks at every occupant.
+	const Occupant* LiveNamedLocked(const std::string& name) const noexcept;
 	void FindingLocked(Check check, std::string text, uint64_t a, uint64_t b);
 	void Fail(Check check);
 	void CheckerMain();

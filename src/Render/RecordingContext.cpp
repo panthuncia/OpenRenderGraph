@@ -52,6 +52,38 @@ rhi::DescriptorSlot RecordingContext::View(ResourceBindingToken resource, Bindle
     return m_bindings->Views(PreparedResourceReference{found->second}).Resolve(request);
 }
 
+void RecordingContext::NoteDeclaredViews() {
+#if ORG_ENABLE_GPU_LEDGER
+    if (!m_declaredScope || !m_declaredScope->layout) return;
+    thread_local std::vector<rhi::MemoryDescriptor> reads;
+    reads.clear();
+    const auto note = [&](const rhi::DescriptorSlot& slot, BindlessViewKind kind, uint64_t expected, uint32_t binding) {
+        if (kind != BindlessViewKind::ShaderResource && kind != BindlessViewKind::UnorderedAccess && kind != BindlessViewKind::ConstantBuffer) return;
+        // A slot of another heap than the bound one is not what the list reads, and View reports it.
+        if (!slot.heap.valid() || (m_resourceHeap.valid() && (slot.heap.index != m_resourceHeap.index || slot.heap.generation != m_resourceHeap.generation))) return;
+        reads.push_back({slot.index, binding, expected, kind == BindlessViewKind::UnorderedAccess});
+    };
+    uint32_t flat = 0;
+    for (const auto& use : m_declaredScope->layout->uses) {
+        uint64_t expected = 0;
+        if (!use.requiredViews.empty())
+            try {
+                const auto handle = Resolve(use.binding).GetHandle();
+                if (handle.valid()) expected = rhi::MemoryObjectId(handle.index, handle.generation);
+            } catch (const std::exception&) {}  // no backing this frame: the slot alone says what is read
+        for (const auto& view : use.requiredViews) {
+            if (flat < m_declaredScope->views.size()) note(m_declaredScope->views[flat], view.kind, expected, flat);
+            ++flat;
+        }
+    }
+    // The views declared through a resolver group come after the pass's own.
+    const auto& named = m_declaredScope->layout->namedViews;
+    for (size_t i = 0; i < m_declaredScope->namedGroupViews.size() && i < named.size(); ++i)
+        if (named[i].resolverGroup != UINT32_MAX) note(m_declaredScope->namedGroupViews[i], named[i].request.kind, 0, flat + static_cast<uint32_t>(i));
+    rhi::NoteDescriptors(m_commands, {reads.data(), static_cast<uint32_t>(reads.size())});
+#endif
+}
+
 void RecordingContext::Retain(std::shared_ptr<const void> owner) {
     if (!m_retention) m_retention = std::make_shared<RecordingRetention>();
     m_retention->Retain(std::move(owner));

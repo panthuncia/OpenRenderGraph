@@ -551,6 +551,82 @@ int TestStaleBakeAfterHeap() {
     return 0;
 }
 
+// ---- DeadHandle ----
+
+// What a pass reads through a descriptor slot: the object the slot's view names, and the one the pass declared.
+rhi::MemoryRecordingRef RecordRead(uint64_t named, uint64_t declared) {
+    rhi::MemoryRecordingRef recording;
+    recording.Renew(true);
+    recording->name = "Kept";
+    recording->BeginLabel("sky.apply");
+    recording->Use(rhi::MemoryUse::DescriptorRead(named, recording->OpenLabel(), { 42, 3, declared, false }));
+    recording->EndLabel();
+    return recording;
+}
+
+void PlaceOwn(GpuMemoryLedger& ledger, uint64_t object, const char* name) {
+    rhi::MemoryPlacement placement;
+    placement.object = object;
+    placement.kind = rhi::MemoryObjectKind::Texture;
+    placement.name = name;
+    ledger.Placed(placement);
+}
+
+const GpuMemoryLedger::Settings kHandles{ .level = 2, .handles = true, .checkerThread = false };
+
+// A kept list goes on reading a texture that was replaced: found once per submission, by this check only.
+int TestDeadHandle() {
+    auto ledger = MakeLedger(kHandles);
+    const uint64_t old = Object(1), next = rhi::MemoryObjectId(1, 2);
+    PlaceOwn(*ledger, old, "Depth");
+    const auto kept = RecordRead(old, old);
+    Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { kept });
+    ledger->Freed(old, Completed(1));
+    PlaceOwn(*ledger, next, "Depth");
+    CHECK(Findings(*ledger, {}));
+    Submit(*ledger, { rhi::QueueKind::Graphics, 2, 2 }, { kept });
+    CHECK(Findings(*ledger, { { Check::DeadHandle, 1 } }));
+    CHECK(Census(*ledger).handles == 2);
+    // The report has the finding's text: the pass, the binding, the slot, and both versions of the resource.
+    const std::string json = ledger->BuildReport({ .why = "stall" });
+    CHECK(json.find("pass 'sky.apply'") != std::string::npos);
+    CHECK(json.find("reads binding 3 through slot 42, which named 'Depth'") != std::string::npos);
+    CHECK(json.find("the live resource of that name: 'Depth'") != std::string::npos);
+    return 0;
+}
+
+// The slot was given to another live resource before the list was recorded. Told once, however often the list is submitted.
+int TestDeadHandleOtherResource() {
+    auto ledger = MakeLedger(kHandles);
+    PlaceOwn(*ledger, Object(1), "Depth");
+    PlaceOwn(*ledger, Object(2), "Streamed");
+    const auto kept = RecordRead(Object(2), Object(1));
+    Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { kept });
+    Submit(*ledger, { rhi::QueueKind::Graphics, 2, 2 }, { kept });
+    CHECK(Findings(*ledger, { { Check::DeadHandle, 1 } }));
+    return 0;
+}
+
+// The texture goes after the list's last submission completed. A null descriptor and an unknown resource say nothing.
+int TestDeadHandleLegal() {
+    auto ledger = MakeLedger(kHandles);
+    PlaceOwn(*ledger, Object(1), "Depth");
+    Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { RecordRead(Object(1), Object(1)), RecordRead(0, Object(1)), RecordRead(0, 0), RecordRead(Object(9), 0) });
+    ledger->Freed(Object(1), Completed(1));
+    CHECK(Findings(*ledger, {}));
+    return 0;
+}
+
+// The texture goes while a list that reads it is in flight.
+int TestDeadHandleInFlight() {
+    auto ledger = MakeLedger(kHandles);
+    PlaceOwn(*ledger, Object(1), "Depth");
+    Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, { RecordRead(Object(1), Object(1)) });
+    ledger->Freed(Object(1), Completed(4));
+    CHECK(Findings(*ledger, { { Check::FreedInFlight, 1 } }));
+    return 0;
+}
+
 // Memory of its own is followed for its free and its uses, although it shares bytes with nobody.
 int TestOwnMemory() {
     auto ledger = MakeLedger();
@@ -758,7 +834,8 @@ int TestReport() {
 // Every kind of mistake, made on a device with BasicRHI's tap in between.
 int RunOnDevice(const char* backend) {
     org::runtime::SetSwitchSource([](std::string_view name) -> std::optional<std::string> {
-        return name == "ORG_GPU_LEDGER" ? std::optional<std::string>("2") : std::nullopt;
+        return name == "ORG_GPU_LEDGER" ? std::optional<std::string>("2") :
+            name == "ORG_GPU_LEDGER_HANDLES" ? std::optional<std::string>("1") : std::nullopt;
     });
     CHECK(GpuMemoryLedger::Install());
     rhi::DeviceCreateInfo info{};
@@ -824,6 +901,10 @@ constexpr Test kTests[] = {
     { "StaleBake", TestStaleBake },
     { "StaleBakeLegal", TestStaleBakeLegal },
     { "StaleBakeAfterHeap", TestStaleBakeAfterHeap },
+    { "DeadHandle", TestDeadHandle },
+    { "DeadHandleOtherResource", TestDeadHandleOtherResource },
+    { "DeadHandleLegal", TestDeadHandleLegal },
+    { "DeadHandleInFlight", TestDeadHandleInFlight },
     { "OwnMemory", TestOwnMemory },
     { "RecordingHeld", TestRecordingHeld },
     { "RecordingRun", TestRecordingRun },
