@@ -94,6 +94,28 @@ static_assert(!org::runtime::KeepsSlotsAcrossSizeChange(rhi::Backend::D3D12, kIn
 static_assert(!org::runtime::KeepsSlotsAcrossSizeChange(rhi::Backend::D3D12, kMicrosoft, false));
 static_assert(!org::runtime::KeepsSlotsAcrossSizeChange(rhi::Backend::Vulkan, kAmd, false));
 
+// Which moves to a new frame placement keep their slots: the ones that a size change causes, and no other.
+constexpr bool TestSizeChangeMoves() {
+    org::runtime::SizeChangeMoves moves;
+    // In play, without a size change: passes come and go, and gaps are closed.
+    for (const bool gaps : { false, true, false }) {
+        if (moves.Follows(gaps)) return false;
+        moves.PlacementAdopted(gaps);
+    }
+    // The first placement after a size change, whatever made it, also after two changes in a row. Then the gaps that it left.
+    moves.SizeAdopted();
+    moves.SizeAdopted();
+    if (!moves.Follows(false) || !moves.Follows(true)) return false;
+    moves.PlacementAdopted(false);
+    if (moves.Follows(false) || !moves.Follows(true)) return false;
+    moves.PlacementAdopted(true);
+    if (moves.Follows(false) || !moves.Follows(true)) return false;
+    // A placement for another reason ends it: the gaps after that one are not the size change's.
+    moves.PlacementAdopted(false);
+    return !moves.Follows(false) && !moves.Follows(true);
+}
+static_assert(TestSizeChangeMoves());
+
 std::shared_ptr<org::PixelBuffer> MakeTexture(uint32_t size, uint32_t mips = 1, uint32_t slices = 1) {
     org::TextureDescription description{};
     description.contentLifetime = rhi::ContentLifetime::Transient;

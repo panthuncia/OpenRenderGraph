@@ -7,9 +7,11 @@
 // - a recording made against the destination before its copy ran, from every state the source can be left in,
 // - a relaxed move: the old recordings keep running,
 // - a commit whose queue waits cannot be installed: nothing it copied is adopted.
+// Also here, for its scene: a resource takes the descriptor slots of another one while the submission thread and the GPU are busy.
 
 #include "OpenRenderGraph/ExternalClient.h"
 #include "OpenRenderGraph/GraphHost.h"
+#include "OpenRenderGraph/Host/HostAccess.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Render/PassBuilders.h"
@@ -24,6 +26,7 @@
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/Buffers/VersionedBuffer.h"
 #include "Resources/ExternalBufferResource.h"
+#include "Resources/KeptSlots.h"
 #include "Resources/Mover.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Relocation.h"
@@ -1491,6 +1494,66 @@ int RunUploadRoutes(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     return 0;
 }
 
+// A resource takes over the slots of the one it replaces (TakeOverSlots) while a run is queued on a busy submission thread, and then
+// while the GPU has not started that run. The slots are written after the run has finished.
+int RunBusyTakeover(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    Scene scene(device, runtime, {.submissionThread = true, .queuedSeals = true});
+    if (const int line = Warm(scene)) return line;
+    const auto make = [] {
+        auto buffer = org::Buffer::CreateUnmaterializedStructuredBuffer(rhi::ContentLifetime::Persistent, kCount, sizeof(uint32_t), true);
+        buffer->Materialize();
+        return buffer;
+    };
+    const auto old = make();
+    std::shared_ptr<org::Buffer> next;
+    {
+        const org::ScopedSlotKeeping keeping(old.get());
+        next = make();
+    }
+    CHECK(next->SharedSlots() && next->SharedSlots()->Count().kept == 2);
+    // The GPU waits for `gate` before the run, and the submission thread for `open`.
+    rhi::TimelinePtr gate;
+    CHECK(device.CreateTimeline(gate, 0, "test.gate") == rhi::Result::Ok);
+    auto& registry = scene.host.Graph()->GetQueueRegistry();
+    auto graphics = registry.GetQueue(registry.FindGraphicsSlot());
+    const rhi::TimelinePoint stall{gate->GetHandle(), 1};
+    CHECK(graphics.Submit({}, {.waits = {&stall, 1}}) == rhi::Result::Ok);
+    std::atomic<bool> open{false}, submitted{false}, calling{false}, over{false};
+    scene.host.EnqueueOnSubmitThread([&] { while (!open.load(std::memory_order_acquire)) std::this_thread::yield(); });
+    const uint32_t value = scene.written + 1;
+    CHECK(Write(*scene.counter, value));
+    scene.host.SubmitEpoch(kHistoryEpoch, {}, {}, {});
+    scene.host.EnqueueOnSubmitThread([&] { submitted.store(true, std::memory_order_release); });
+    bool beforeThread = false, beforeGpu = false;
+    std::thread opener([&] {
+        const auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); };
+        while (!calling.load(std::memory_order_acquire)) std::this_thread::yield();
+        pause();
+        beforeThread = over.load(std::memory_order_acquire);
+        open.store(true, std::memory_order_release);
+        while (!submitted.load(std::memory_order_acquire)) std::this_thread::yield();
+        pause();
+        beforeGpu = over.load(std::memory_order_acquire);
+        (void)gate->HostSignal(1);
+    });
+    org::Resource* const resources[]{next.get()};
+    calling.store(true, std::memory_order_release);
+    const auto result = org::host::TakeOverSlots(scene.host, resources);
+    over.store(true, std::memory_order_release);
+    // Read before anything else waits for the GPU.
+    const uint32_t read = Read(*scene.readback);
+    opener.join();
+    CHECK(!beforeThread && !beforeGpu);
+    CHECK(result.blocked && result.submissionMs > 50 && result.gpuMs > 50);
+    CHECK(read == scene.written);
+    scene.written = value;
+    // With nothing queued it returns at once, and the scene goes on.
+    CHECK(!org::host::TakeOverSlots(scene.host, resources).blocked);
+    scene.Seal();
+    CHECK(scene.Run().Exact());
+    return 0;
+}
+
 // Uploads one value into a whole buffer through the copy-queue uploader's thread.
 std::shared_ptr<org::TrackedUploadTicket> Stream(org::runtime::IUploadService& uploads, const std::shared_ptr<org::Buffer>& buffer, uint32_t value) {
     std::array<uint32_t, kCount> words;
@@ -2676,6 +2739,7 @@ int TestRelocation(rhi::Device device, const std::shared_ptr<org::Runtime>& runt
     run("moves queued on a busy submission thread", [&] { return RunQueuedMoves(device, runtime); });
     run("an upload by each route, sealed and moved", [&] { return RunUploadRoutes(device, runtime); });
     run("uploads and reads during a move's copy", [&] { return RunOthersDuringCopy(device, runtime); });
+    run("slots taken over behind a busy submission thread and GPU", [&] { return RunBusyTakeover(device, runtime); });
     run("a queued ticket keeps the memory a move left", [&] { return RunQueuedReader(device, runtime); });
     run("moves submitted by the owner thread", [&] { return RunOwnerThreadMove(device, runtime); });
     run("the graphs go with a move queued", [&] { return RunDestroyedWithMove(device, runtime); });

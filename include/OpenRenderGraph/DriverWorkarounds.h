@@ -29,9 +29,12 @@ constexpr uint32_t kNvidiaVendorId = 0x10DE;
  * - The slots are written when the new resources take over. Before that, the host waits until the GPU has finished everything
  *   submitted (Runtime::WaitForShaderQueues), because frames in flight read the old resources through the same slots.
  *
- * What it costs: one drained GPU per size change.
+ * - A size change is usually followed by a new frame placement, which makes some of the same textures again at new places. That move
+ *   keeps the slots in the same way (SizeChangeMoves).
  *
- * What it does not cover: slots that change without a size change, and other values that the driver may build in.
+ * What it costs: one drained GPU per size change, and one per move that follows from it.
+ *
+ * What it does not cover: slots that change for another reason, and other values that the driver may build in.
  *
  * To test a later driver: set ORG_NV_STABLE_SLOTS=0, change the size or the upscaler quality many times on a GPU that is under
  * load, and see whether the device survives. If it does, delete this function and what depends on it.
@@ -43,7 +46,32 @@ constexpr bool KeepsSlotsAcrossSizeChange(rhi::Backend backend, uint32_t vendorI
 	return backend == rhi::Backend::D3D12 && vendorId == kNvidiaVendorId && !switchedOff;
 }
 
-/** @brief The same for a device, with its adapter's vendor and the switch ORG_NV_STABLE_SLOTS (on unless it is 0). */
+/**
+ * @brief Tells which moves to a new frame placement follow from a size change, and so keep their slots and wait for the GPU.
+ *
+ * It goes by what caused the move, not by time:
+ * - The first placement adopted after a size change. The new size left its textures outside the old placement.
+ * - The placements after it that close gaps, as long as no other placement comes between. The gaps are the size change's.
+ *
+ * A placement also changes in play, when a pass starts or stops using a texture. Those moves would each stall a frame, so they take new
+ * slots and don't wait. One owner thread.
+ */
+class SizeChangeMoves {
+public:
+	constexpr void SizeAdopted() noexcept { m_sizeChanged = true; }
+	/** @brief Whether the next placement follows from a size change. closesGaps: FramePlacementVersion::Emptied is not empty. */
+	constexpr bool Follows(bool closesGaps) const noexcept { return m_sizeChanged || (m_followed && closesGaps); }
+	constexpr void PlacementAdopted(bool closesGaps) noexcept {
+		m_followed = Follows(closesGaps);
+		m_sizeChanged = false;
+	}
+
+private:
+	bool m_sizeChanged = false;  // no placement was adopted since
+	bool m_followed = false;     // the last placement followed from a size change
+};
+
+/** @brief KeepsSlotsAcrossSizeChange for a device, with its adapter's vendor and the switch ORG_NV_STABLE_SLOTS (on unless it is 0). */
 bool KeepsSlotsAcrossSizeChange(rhi::Device device, rhi::Backend backend) noexcept;
 
 } // namespace org::runtime

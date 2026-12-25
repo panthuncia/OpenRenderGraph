@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include <rhi.h>
 
@@ -21,6 +22,7 @@ namespace org {
 
 class GraphHost;
 class RenderGraph;
+class Resource;
 class Runtime;
 struct EpochBuilds;
 struct GpuPoint;
@@ -42,6 +44,22 @@ GpuPoint SubmittedPoint(const GraphHost& host);
 GpuPoint SealedPoint(const GraphHost& host);
 // Host/EpochBuilds.h defines the builds.
 EpochBuilds BuildsOf(const GraphHost& host, uint32_t epoch) noexcept;
+
+
+/** @brief What TakeOverSlots waited for, in milliseconds. */
+struct SlotTakeover {
+	bool blocked = false;     // the submission thread still had work
+	double submissionMs = 0;  // until the submission thread was empty
+	double gpuMs = 0;         // until the GPU had finished
+	double writeMs = 0;       // writing the views
+};
+/**
+ * @brief Writes the views that `resources` kept back into the slots they share with the resources they replace
+ * (Resources/KeptSlots.h). Before that it empties the submission thread, whose lists have not reached a queue yet, and waits until
+ * the GPU has finished every submitted list. Afterwards the GPU is idle, so the new resources need no barrier against the old ones.
+ * Owner thread, before anything that reads the new resources is submitted.
+ */
+SlotTakeover TakeOverSlots(GraphHost& host, std::span<Resource* const> resources);
 
 }  // namespace host
 
