@@ -18,6 +18,7 @@
 #include <vector>
 #include <string>
 #include <rhi.h>
+#include "OpenRenderGraph/GpuLedger.h"
 #include "RenderPasses/Base/PassReturn.h"
 #include "Render/ExternalBindings.h"
 #include "Render/PipelineState.h"
@@ -616,6 +617,7 @@ public:
         result.m_bindings = std::move(bindings);
         result.m_declaredResourceSlots = std::move(slots);
         result.m_declaredScope = std::move(scope);
+        if (gpu_ledger::NotesHandles()) result.NoteDeclaredViews();
         return result;
     }
     void SetRetention(std::shared_ptr<RecordingRetention> retention) noexcept { m_retention = std::move(retention); }
@@ -635,6 +637,8 @@ public:
         m_dependencies = std::move(dependencies);
     }
 private:
+    // Tells the GPU memory ledger every descriptor the pass declared, which are the ones its commands may read.
+    void NoteDeclaredViews();
     void BindPayload(std::shared_ptr<const PipelineStatePayload> payload, rhi::ShaderStage stages, BindOptions options);
     struct PersistentTag {};
     RecordingContext(rhi::CommandList commands, std::shared_ptr<const persistent::SelectedPublication> publication, PersistentTag);

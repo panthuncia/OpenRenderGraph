@@ -5,10 +5,12 @@
 #include <format>
 #include <string>
 
+#include <rhi_debug.h>
 #include <rhi_helpers.h>
 #include <spdlog/spdlog.h>
 
 #include "OpenRenderGraph/Switches.h"
+#include "Render/PreparedPass.h"
 
 namespace org::gpu_ledger {
 
@@ -56,6 +58,39 @@ bool MakeMistakes(rhi::Device& device) {
 		!rhi::IsOk(device.CreateCommandList(rhi::QueueKind::Graphics, allocator.Get(), list)) || !rhi::IsOk(device.CreateTimeline(gate, 0, "GpuLedger self-test gate")))
 		return false;
 	list->SetName("GpuLedger self-test");
+	// A texture of its own memory that a pass reads through a descriptor, and that goes before the list is submitted again.
+	rhi::DescriptorHeapPtr descriptors;
+	rhi::ResourcePtr read;
+	if (!rhi::IsOk(device.CreateDescriptorHeap({ rhi::DescriptorHeapType::CbvSrvUav, 4, true, "GpuLedger self-test descriptors" }, descriptors)) ||
+		!rhi::IsOk(device.CreateCommittedResource(ResourceDesc::Tex2D(rhi::ContentLifetime::Persistent, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal,
+													  64, 64, 1, 1, 1, rhi::ResourceLayout::Common, nullptr, rhi::RF_None, "GpuLedger self-test read texture"),
+			read)))
+		return false;
+	rhi::SrvDesc view{};
+	view.dimension = rhi::SrvDim::Texture2D;
+	view.formatOverride = rhi::Format::R8G8B8A8_UNorm;
+	view.tex2D.mipLevels = 1;
+	const rhi::DescriptorSlot slot{ descriptors->GetHandle(), 1 };
+	if (!rhi::IsOk(device.CreateShaderResourceView(slot, read->GetHandle(), view))) return false;
+	list->SetDescriptorHeaps(descriptors->GetHandle(), std::nullopt);
+	{
+		// The recording context of a pass that declares the texture as its only view, made as a typed pass's is.
+		auto layout = std::make_shared<ResourceUseLayout>();
+		auto& use = layout->uses.emplace_back();
+		use.binding.globalResourceID = 1;
+		use.requiredViews.push_back({ .kind = BindlessViewKind::ShaderResource });
+		auto scope = std::make_shared<DeclaredRecordingScope>();
+		scope->layout = std::move(layout);
+		scope->views.push_back(slot);
+		const auto bindings = std::make_shared<const FrozenExecutionBindings>(std::vector<FrozenExecutionBindings::ResourceBinding>{ { .resource = read.Get() } },
+			std::vector<FrozenExecutionBindings::DescriptorBinding>{}, FrozenExecutionBindings::OwnershipPolicy::Borrowed);
+		const auto slots = std::make_shared<const FramePreparationContext::ResourceSlots>(FramePreparationContext::ResourceSlots{ { 1, 0 } });
+		rhi::debug::Begin(list.Get(), rhi::colors::Gray, "GpuLedger self-test pass");
+		RecordingContext context(list.Get(), bindings);
+		context.SetDescriptorHeaps(descriptors->GetHandle(), {});
+		static_cast<void>(context.WithDeclaredResources(bindings, slots, std::move(scope)));
+		rhi::debug::End(list.Get());
+	}
 	const auto barriers = [&](std::initializer_list<rhi::BufferBarrier> buffers) {
 		list->Barriers(rhi::BarrierBatch{ .buffers = { buffers.begin(), static_cast<uint32_t>(buffers.size()) } });
 	};
@@ -85,7 +120,8 @@ bool MakeMistakes(rhi::Device& device) {
 	a.Reset();
 	const bool placed = place(rhi::ContentLifetime::Transient, "GpuLedger self-test C", c);
 	if (!rhi::IsOk(gate->HostSignal(1)) || !rhi::IsOk(device.WaitIdle()) || !placed) return false;
-	// The list still names A.
+	read.Reset();
+	// The list still names A, and the texture's descriptor.
 	return rhi::IsOk(queue.Submit(lists, {})) && rhi::IsOk(device.WaitIdle());
 }
 
@@ -102,13 +138,15 @@ uint32_t RunSelfTest(rhi::Device& device) {
 	if (!MakeMistakes(device)) spdlog::critical("[GPULEDGER] the self-test could not make its mistakes on this device");
 	ledger->Drain();
 	const auto after = ledger->GetCensus().findings;
+	// Without ORG_GPU_LEDGER_HANDLES nothing looks for dead handles.
+	const size_t kinds = GpuMemoryLedger::kChecks - (ledger->GetSettings().handles ? 0 : 1);
 	uint32_t found = 0;
 	std::string missed;
-	for (size_t i = 0; i < GpuMemoryLedger::kChecks; ++i) {
+	for (size_t i = 0; i < kinds; ++i) {
 		if (after[i] > before[i]) ++found;
 		else missed += std::format("{}{}", missed.empty() ? "; missed: " : ", ", GpuMemoryLedger::CheckName(static_cast<GpuMemoryLedger::Check>(i)));
 	}
-	spdlog::critical("[GPULEDGER] the self-test found {} of {} kinds of mistakes{}", found, GpuMemoryLedger::kChecks, missed);
+	spdlog::critical("[GPULEDGER] the self-test found {} of {} kinds of mistakes{}", found, kinds, missed);
 	return found;
 }
 

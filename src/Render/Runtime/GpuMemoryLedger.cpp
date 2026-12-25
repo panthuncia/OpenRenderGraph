@@ -91,9 +91,13 @@ const char* KindName(rhi::MemoryUseKind kind) noexcept {
 	case rhi::MemoryUseKind::IndirectArguments: return "indirect arguments";
 	case rhi::MemoryUseKind::IndirectCount: return "indirect count";
 	case rhi::MemoryUseKind::ConstantBuffer: return "constant buffer";
+	case rhi::MemoryUseKind::Descriptor: return "descriptor";
 	}
 	return "?";
 }
+
+constexpr size_t kHandlesKept = 8;   // different descriptors remembered per pass and binding
+constexpr size_t kPushesShown = 64;  // of one pass, in a report
 
 template<class Occupant>
 bool InFlight(const Occupant& occupant, const std::array<uint64_t, 3>& completed) noexcept {
@@ -130,6 +134,7 @@ const char* GpuMemoryLedger::CheckName(Check check) noexcept {
 	case Check::Interleave: return "interleaved occupants";
 	case Check::FreedInFlight: return "freed while in flight";
 	case Check::StaleBake: return "stale bake";
+	case Check::DeadHandle: return "handle of a dead resource";
 	case Check::Count: break;
 	}
 	return "?";
@@ -141,6 +146,7 @@ GpuMemoryLedger::Settings GpuMemoryLedger::SettingsFromSwitches() {
 	settings.fatal = runtime::SwitchOn("ORG_GPU_LEDGER_FATAL");
 	settings.history = static_cast<uint32_t>(std::clamp<uint64_t>(runtime::SwitchNumber("ORG_GPU_LEDGER_HISTORY").value_or(64), 4, 4096));
 	settings.strictCreate = runtime::SwitchOn("ORG_GPU_LEDGER_STRICT_CREATE");
+	settings.handles = settings.level >= 2 && runtime::SwitchOn("ORG_GPU_LEDGER_HANDLES");
 	return settings;
 }
 
@@ -153,9 +159,10 @@ GpuMemoryLedger* GpuMemoryLedger::Install() {
 		return nullptr;
 	}
 	g_ledger = std::make_unique<GpuMemoryLedger>(settings);
+	s_notesHandles = settings.handles;
 	g_current.store(g_ledger.get(), std::memory_order_release);
 	rhi::SetMemoryTap(g_ledger.get(), settings.level >= 2 ? rhi::MemoryTapLevel::Stream : rhi::MemoryTapLevel::Bakes);
-	spdlog::info("[GPULEDGER] level {}{}{}, history {} submissions per queue", settings.level, settings.level >= 2 ? " (checks on)" : "",
+	spdlog::info("[GPULEDGER] level {}{}{}{}, history {} submissions per queue", settings.level, settings.level >= 2 ? " (checks on)" : "", settings.handles ? ", descriptors checked" : "",
 		settings.fatal ? ", findings end the process" : settings.strictCreate ? ", creates over in-flight bytes end the process" : "", settings.history);
 	return g_ledger.get();
 }
@@ -565,7 +572,8 @@ void GpuMemoryLedger::SubmittedLocked(Event& event) {
 	for (const auto& ref : entry.lists) {
 		if (!ref) continue;
 		auto& recording = *ref;
-		if (!recording.sorted) {
+		const bool first = !recording.sorted;
+		if (first) {
 			++m_census.recordings;
 			m_census.recordedUses += recording.uses.size();
 		}
@@ -574,7 +582,11 @@ void GpuMemoryLedger::SubmittedLocked(Event& event) {
 			if (!occupant) continue;
 			if (occupant->state == State::Freed || occupant->orphaned) {
 				++m_census.staleBakes;
-				if (m_settings.level >= 2)
+				// One it reads through a descriptor is DeadHandle's finding, which names the pass.
+				const bool read = m_settings.handles && occupant->state == State::Freed && std::ranges::any_of(recording.uses, [&](const auto& use) {
+					return use.object == object && use.kind == rhi::MemoryUseKind::Descriptor;
+				});
+				if (m_settings.level >= 2 && !read)
 					FindingLocked(Check::StaleBake,
 						std::format("list '{}' (recording {}) submitted #{} touches a resource whose {} was released: {}", recording.name, recording.number,
 							event.seq, occupant->state == State::Freed ? "object" : "heap", DescribeLocked(object)),
@@ -602,11 +614,15 @@ void GpuMemoryLedger::SubmittedLocked(Event& event) {
 			}
 			occupant->pendingCreates.clear();
 		}
+		if (m_settings.handles)
+			for (const auto& use : recording.uses)
+				if (use.kind == rhi::MemoryUseKind::Descriptor) CheckHandleLocked(use, recording, event, first);
 	}
 	if (m_settings.level >= 2)
 		for (const auto& ref : entry.lists)
 			if (ref)
-				for (const auto& use : ref->uses) CheckUseLocked(use, *ref, event);
+				for (const auto& use : ref->uses)
+					if (use.kind != rhi::MemoryUseKind::Descriptor) CheckUseLocked(use, *ref, event);
 	auto& history = m_history[q];
 	history.push_back(std::move(entry));
 	while (history.size() > m_settings.history) history.pop_front();
@@ -661,6 +677,93 @@ void GpuMemoryLedger::CheckUseLocked(const rhi::MemoryUse& use, const rhi::Memor
 	}
 }
 
+bool GpuMemoryLedger::GoneLocked(uint64_t object) const noexcept {
+	if (!object) return false;
+	if (const auto* occupant = FindLocked(object)) return occupant->state == State::Freed;
+	const auto index = rhi::MemoryObjectIndex(object);
+	return index < m_byIndex.size() && m_byIndex[index] &&
+		rhi::MemoryObjectGeneration(m_byIndex[index]->object) > rhi::MemoryObjectGeneration(object);
+}
+
+const GpuMemoryLedger::Occupant* GpuMemoryLedger::LiveNamedLocked(const std::string& name) const noexcept {
+	const Occupant* newest = nullptr;
+	if (!name.empty())
+		for (const auto* occupant : m_byIndex)
+			if (occupant && occupant->state == State::Occupied && occupant->name == name && (!newest || occupant->placedSeq > newest->placedSeq)) newest = occupant;
+	return newest;
+}
+
+std::string GpuMemoryLedger::PushedWordsLocked(const rhi::MemoryRecording& recording, std::string_view pass) const {
+	const auto describe = [&](uint64_t object) {
+		return std::format("\"object\":{},\"resource\":{},\"gone\":{}", Quote(Hex(object)), Quote(object ? DescribeLocked(object) : std::string()),
+			GoneLocked(object) ? "true" : "false");
+	};
+	std::string out = "\"pushes\":[";
+	size_t shown = 0;
+	for (const auto& push : recording.pushes) {
+		if (recording.Label(push.label) != pass || shown >= kPushesShown) continue;
+		out += std::format("{}{{\"first\":{},\"words\":[", shown++ ? "," : "", push.first);
+		for (uint32_t w = 0; w < push.count; ++w) {
+			const auto word = recording.pushWords[push.start + w];
+			out += std::format("{}{{\"word\":{},\"value\":{}", w ? "," : "", push.first + w, word);
+			for (const auto& use : recording.uses)
+				if (use.kind == rhi::MemoryUseKind::Descriptor && use.DescriptorSlot() == word && recording.Label(use.label) == pass) {
+					out += std::format(",\"binding\":{}", use.DescriptorBinding());
+					break;
+				}
+			// Any small number is some slot's, so a word without a binding may be a sampler, an offset or a count.
+			if (const auto object = recording.pushObjects[push.start + w]) out += "," + describe(object);
+			out += "}";
+		}
+		out += "]}";
+	}
+	out += "],\"declared\":[";
+	bool firstUse = true;
+	for (const auto& use : recording.uses) {
+		if (use.kind != rhi::MemoryUseKind::Descriptor || recording.Label(use.label) != pass) continue;
+		out += std::format("{}{{\"binding\":{},\"slot\":{},{},\"others\":[", firstUse ? "" : ",", use.DescriptorBinding(), use.DescriptorSlot(), describe(use.object));
+		firstUse = false;
+		bool firstOther = true;
+		if (const auto known = m_handles.find(std::pair{ std::string(pass), use.DescriptorBinding() }); known != m_handles.end())
+			for (const auto& handle : known->second) {
+				if (handle.slot == use.DescriptorSlot() && handle.object == use.object) continue;
+				out += std::format("{}{{\"slot\":{},{}}}", firstOther ? "" : ",", handle.slot, describe(handle.object));
+				firstOther = false;
+			}
+		out += "]}";
+	}
+	return out + "]";
+}
+
+void GpuMemoryLedger::CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first) {
+	++m_census.handles;
+	if (first) {
+		auto& handles = m_handles[{ std::string(recording.Label(use.label)), use.DescriptorBinding() }];
+		const auto same = [&](const Handle& handle) { return handle.slot == use.DescriptorSlot() && handle.object == use.object; };
+		if (std::ranges::none_of(handles, same)) {
+			if (handles.size() >= kHandlesKept) handles.erase(handles.begin());
+			handles.push_back({ use.DescriptorSlot(), use.object });
+		}
+	}
+	const auto expected = use.DescriptorExpected();
+	const bool gone = GoneLocked(use.object);
+	// What the descriptor named does not change after the recording, so another resource there is told once.
+	const bool other = expected && use.object != expected;
+	if (!gone && !(other && first)) return;
+	// Naming the live resource takes a walk over the table, which only the findings that are logged are worth.
+	std::string live;
+	if (m_census.findings[static_cast<size_t>(Check::DeadHandle)] < kLoggedPerCheck) {
+		const auto* dead = gone ? FindLocked(use.object) : nullptr;
+		if (const auto* current = dead ? LiveNamedLocked(dead->name) : nullptr) live = "; the live resource of that name: " + DescribeLocked(current->object);
+	}
+	FindingLocked(Check::DeadHandle,
+		std::format("pass '{}' in list '{}' (recording {}, {}) submission #{} q{} {} binding {} through slot {}, which named {}{}{}{}", recording.Label(use.label),
+			recording.name, recording.number, first ? "first submission" : "submitted before", submission.seq, submission.queue,
+			(use.flags & rhi::MemoryUseWrites) ? "writes" : "reads", use.DescriptorBinding(), use.DescriptorSlot(), DescribeLocked(use.object),
+			gone ? ", released before this submission" : "", other ? "; the pass declared " + DescribeLocked(expected) : std::string(), live),
+		use.object, expected);
+}
+
 void GpuMemoryLedger::CheckerMain() {
 	uint64_t pass = 0;
 	uint64_t logged = 0;
@@ -677,9 +780,9 @@ void GpuMemoryLedger::CheckerMain() {
 		if (findings == logged && pass % 2500 != 0) continue;
 		logged = findings;
 		spdlog::info("[GPULEDGER] stats: {} submissions, {} stamps, {} uses checked, {} findings {}, {} stale bakes, created-in-flight first uses {} "
-					 "ordered {} cross-queue; tap {:.3f} ms, checks {:.3f} ms in total; {} recordings with {} uses",
+					 "ordered {} cross-queue; tap {:.3f} ms, checks {:.3f} ms in total; {} recordings with {} uses, {} descriptors checked",
 			census.submissions, census.stamps, census.uses, findings, Array(census.findings), census.staleBakes, census.createsOrdered,
-			census.createsCrossQueue, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6, census.recordings, census.recordedUses);
+			census.createsCrossQueue, census.tapNanoseconds / 1e6, census.checkerNanoseconds / 1e6, census.recordings, census.recordedUses, census.handles);
 	}
 }
 
@@ -774,6 +877,14 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 					}
 				}
 				stuckJson += "]";
+				// A stopped list's pass: the marker it began, and the one it finished last when that is another.
+				if (stuck.started && m_settings.handles) {
+					stuckJson += ",\"passes\":[";
+					const std::string_view passes[] = { stuck.finished ? stuck.finished : "", stuck.began ? stuck.began : "" };
+					for (size_t p = passes[0] == passes[1] ? 1 : 0; p < 2; ++p)
+						stuckJson += std::format("{}{{\"pass\":{},{}}}", stuckJson.back() == '[' ? "" : ",", Quote(passes[p]), PushedWordsLocked(*list, passes[p]));
+					stuckJson += "]";
+				}
 				// The stuck pass's indirect arguments and constants: those under the marker it began, else all of the list's.
 				const std::string_view began = stuck.began ? stuck.began : "";
 				const bool any = !began.empty() && std::ranges::any_of(list->reads, [&](const auto& kept) { return list->Label(kept.label) == began; });
