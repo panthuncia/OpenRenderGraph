@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -243,6 +244,8 @@ private:
 	std::string DescribeLocked(uint64_t object) const;
 	// first: the recording's first submission.
 	void CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first);
+	// The stuck pass's root constants beside the descriptors it declared, each with the slots the same binding had before, as JSON.
+	std::string PushedWordsLocked(const rhi::MemoryRecording& recording, std::string_view pass) const;
 	// Whether an object is known to be gone: freed, or forgotten and its handle's index given to a newer resource.
 	bool GoneLocked(uint64_t object) const noexcept;
 	// The newest live resource of a name, for reports. Looks at every occupant.
@@ -273,6 +276,12 @@ private:
 	uint64_t m_useSeq = 0;
 	Census m_census;
 	std::deque<Finding> m_findings;  // the newest, for the report
+	struct Handle {
+		uint32_t slot = 0;
+		uint64_t object = 0;
+	};
+	// Per pass and binding, the newest different descriptors it declared, oldest first.
+	std::map<std::pair<std::string, uint32_t>, std::vector<Handle>, std::less<>> m_handles;
 
 	mutable std::mutex m_publishedMutex;
 	Census m_published;

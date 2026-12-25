@@ -96,6 +96,9 @@ const char* KindName(rhi::MemoryUseKind kind) noexcept {
 	return "?";
 }
 
+constexpr size_t kHandlesKept = 8;   // different descriptors remembered per pass and binding
+constexpr size_t kPushesShown = 64;  // of one pass, in a report
+
 template<class Occupant>
 bool InFlight(const Occupant& occupant, const std::array<uint64_t, 3>& completed) noexcept {
 	for (size_t q = 0; q < completed.size(); ++q)
@@ -690,8 +693,58 @@ const GpuMemoryLedger::Occupant* GpuMemoryLedger::LiveNamedLocked(const std::str
 	return newest;
 }
 
+std::string GpuMemoryLedger::PushedWordsLocked(const rhi::MemoryRecording& recording, std::string_view pass) const {
+	const auto describe = [&](uint64_t object) {
+		return std::format("\"object\":{},\"resource\":{},\"gone\":{}", Quote(Hex(object)), Quote(object ? DescribeLocked(object) : std::string()),
+			GoneLocked(object) ? "true" : "false");
+	};
+	std::string out = "\"pushes\":[";
+	size_t shown = 0;
+	for (const auto& push : recording.pushes) {
+		if (recording.Label(push.label) != pass || shown >= kPushesShown) continue;
+		out += std::format("{}{{\"first\":{},\"words\":[", shown++ ? "," : "", push.first);
+		for (uint32_t w = 0; w < push.count; ++w) {
+			const auto word = recording.pushWords[push.start + w];
+			out += std::format("{}{{\"word\":{},\"value\":{}", w ? "," : "", push.first + w, word);
+			for (const auto& use : recording.uses)
+				if (use.kind == rhi::MemoryUseKind::Descriptor && use.DescriptorSlot() == word && recording.Label(use.label) == pass) {
+					out += std::format(",\"binding\":{}", use.DescriptorBinding());
+					break;
+				}
+			// Any small number is some slot's, so a word without a binding may be a sampler, an offset or a count.
+			if (const auto object = recording.pushObjects[push.start + w]) out += "," + describe(object);
+			out += "}";
+		}
+		out += "]}";
+	}
+	out += "],\"declared\":[";
+	bool firstUse = true;
+	for (const auto& use : recording.uses) {
+		if (use.kind != rhi::MemoryUseKind::Descriptor || recording.Label(use.label) != pass) continue;
+		out += std::format("{}{{\"binding\":{},\"slot\":{},{},\"others\":[", firstUse ? "" : ",", use.DescriptorBinding(), use.DescriptorSlot(), describe(use.object));
+		firstUse = false;
+		bool firstOther = true;
+		if (const auto known = m_handles.find(std::pair{ std::string(pass), use.DescriptorBinding() }); known != m_handles.end())
+			for (const auto& handle : known->second) {
+				if (handle.slot == use.DescriptorSlot() && handle.object == use.object) continue;
+				out += std::format("{}{{\"slot\":{},{}}}", firstOther ? "" : ",", handle.slot, describe(handle.object));
+				firstOther = false;
+			}
+		out += "]}";
+	}
+	return out + "]";
+}
+
 void GpuMemoryLedger::CheckHandleLocked(const rhi::MemoryUse& use, const rhi::MemoryRecording& recording, const Event& submission, bool first) {
 	++m_census.handles;
+	if (first) {
+		auto& handles = m_handles[{ std::string(recording.Label(use.label)), use.DescriptorBinding() }];
+		const auto same = [&](const Handle& handle) { return handle.slot == use.DescriptorSlot() && handle.object == use.object; };
+		if (std::ranges::none_of(handles, same)) {
+			if (handles.size() >= kHandlesKept) handles.erase(handles.begin());
+			handles.push_back({ use.DescriptorSlot(), use.object });
+		}
+	}
 	const auto expected = use.DescriptorExpected();
 	const bool gone = GoneLocked(use.object);
 	// What the descriptor named does not change after the recording, so another resource there is told once.
@@ -824,6 +877,14 @@ std::string GpuMemoryLedger::BuildReport(const rhi::MemoryReport& report) {
 					}
 				}
 				stuckJson += "]";
+				// A stopped list's pass: the marker it began, and the one it finished last when that is another.
+				if (stuck.started && m_settings.handles) {
+					stuckJson += ",\"passes\":[";
+					const std::string_view passes[] = { stuck.finished ? stuck.finished : "", stuck.began ? stuck.began : "" };
+					for (size_t p = passes[0] == passes[1] ? 1 : 0; p < 2; ++p)
+						stuckJson += std::format("{}{{\"pass\":{},{}}}", stuckJson.back() == '[' ? "" : ",", Quote(passes[p]), PushedWordsLocked(*list, passes[p]));
+					stuckJson += "]";
+				}
 				// The stuck pass's indirect arguments and constants: those under the marker it began, else all of the list's.
 				const std::string_view began = stuck.began ? stuck.began : "";
 				const bool any = !began.empty() && std::ranges::any_of(list->reads, [&](const auto& kept) { return list->Label(kept.label) == began; });

@@ -134,8 +134,8 @@ The check does not see handles that a pass gets from elsewhere and pushes as pla
 buffer, passes that are not typed passes, or a descriptor that is overwritten after the recording while its resource lives on. It
 says what the CPU asked for, not what the GPU read.
 
-The choice is made once, when the ledger is installed. A recorded pass then tests one flag; a kept list that is only submitted again
-tests nothing, and no index or draw does. Builds without the ledger have none of it.
+The choice is made once, when the ledger is installed. A recorded pass and, on D3D12, each push of root constants then test one
+flag; a kept list that is only submitted again tests nothing, and no draw does. Builds without the ledger have none of it.
 
 ## Reports
 
@@ -156,6 +156,9 @@ The report holds:
 - the newest point submitted to each queue;
 - for each stuck list, the resources it touches with every occupant's range, generation and state, then the other occupants of those
   ranges over the history, with their findings;
+- with `ORG_GPU_LEDGER_HANDLES` on D3D12, the root constants that the stuck pass set (`passes`): each word, beside the pass's declared
+  views with their slots and the up to 8 newest other slots each view had. Constants set inside a bundle or a secondary list are
+  missing. A word that equals a slot may still be an offset or a count;
 - GPU readbacks of the stuck pass's indirect arguments, constant buffers and push-index blocks. The readbacks are made on the copy
   queue and wait at most two seconds. A backend that cannot read back says so in the report.
 

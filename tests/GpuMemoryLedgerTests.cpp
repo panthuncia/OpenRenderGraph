@@ -27,6 +27,8 @@
 #include <vector>
 
 #include <rhi.h>
+#include <rhi_debug.h>
+#include <rhi_helpers.h>
 #include <spdlog/spdlog.h>
 
 #include "OpenRenderGraph/GpuLedger.h"
@@ -831,6 +833,55 @@ int TestReport() {
     return 0;
 }
 
+// A pass whose texture was replaced stops on the GPU: the report has its words, what each names, and the slot of the old version.
+rhi::MemoryRecordingRef RecordPush(uint64_t object, uint32_t slot, uint32_t pushed, uint64_t pushedObject) {
+    rhi::MemoryRecordingRef recording;
+    recording.Renew(true);
+    recording->name = "Stopped";
+    recording->keepsPushes = true;
+    recording->BeginLabel("sky.apply");
+    recording->Use(rhi::MemoryUse::DescriptorRead(object, recording->OpenLabel(), { slot, 3, object, false }));
+    const uint32_t words[] = { pushed, 7 };
+    recording->Push(recording->OpenLabel(), 9, words, 2, [&](uint32_t s) { return s == pushed ? pushedObject : 0; });
+    recording->EndLabel();
+    return recording;
+}
+
+int TestReportWords() {
+    const uint64_t old = Object(1), next = rhi::MemoryObjectId(1, 2);
+    for (const bool stale : { false, true }) {
+        auto ledger = MakeLedger(kHandles);
+        PlaceOwn(*ledger, old, "OldDepth");
+        Submit(*ledger, { rhi::QueueKind::Graphics, 1, 1 }, { RecordPush(old, 42, 42, old) });
+        ledger->Freed(old, Completed(1));
+        PlaceOwn(*ledger, next, "NewDepth");
+        Submit(*ledger, { rhi::QueueKind::Graphics, 2, 2 }, { RecordPush(next, 50, stale ? 42 : 50, stale ? old : next) });
+        rhi::MemoryStuck stuck;
+        stuck.seq = 2;
+        stuck.list = "Stopped";
+        stuck.began = stuck.finished = "sky.apply";
+        stuck.started = true;
+        rhi::MemoryReport report;
+        report.why = "stall";
+        report.stuck = { &stuck, 1 };
+        const std::string json = ledger->BuildReport(report);
+        const auto passes = json.find("\"passes\":[{\"pass\":\"sky.apply\",\"pushes\":[{\"first\":9,");
+        const auto declared = json.find("\"declared\":[{\"binding\":3,\"slot\":50,");
+        CHECK(passes != std::string::npos && declared != std::string::npos && declared > passes);
+        const std::string pushes = json.substr(passes, declared - passes);
+        // The word of the declared binding says so. An old one names the resource that is gone instead.
+        CHECK((pushes.find("{\"word\":9,\"value\":50,\"binding\":3,") != std::string::npos) == !stale);
+        CHECK((pushes.find("{\"word\":9,\"value\":42,\"object\"") != std::string::npos) == stale);
+        CHECK((pushes.find("OldDepth") != std::string::npos) == stale);
+        CHECK((pushes.find("\"gone\":true") != std::string::npos) == stale);
+        CHECK(pushes.find("{\"word\":10,\"value\":7}") != std::string::npos);
+        const std::string rest = json.substr(declared);
+        const auto others = rest.find("\"others\":[{\"slot\":42,");
+        CHECK(others != std::string::npos && rest.find("OldDepth", others) != std::string::npos);
+    }
+    return 0;
+}
+
 // Every kind of mistake, made on a device with BasicRHI's tap in between.
 int RunOnDevice(const char* backend) {
     org::runtime::SetSwitchSource([](std::string_view name) -> std::optional<std::string> {
@@ -844,6 +895,71 @@ int RunOnDevice(const char* backend) {
     rhi::DevicePtr device;
     CHECK(rhi::IsOk(d3d12 ? rhi::CreateD3D12Device(info, device) : rhi::CreateVulkanDevice(info, device)));
     CHECK(org::gpu_ledger::RunSelfTest(device.Get()) == GpuMemoryLedger::kChecks);
+    return 0;
+}
+
+// The words of a list a D3D12 device recorded and finished, reported as if it had stopped. The list only sets constants: no draw reads them.
+int WordsOnDevice() {
+    org::runtime::SetSwitchSource([](std::string_view name) -> std::optional<std::string> {
+        return name == "ORG_GPU_LEDGER" ? std::optional<std::string>("2") :
+            name == "ORG_GPU_LEDGER_HANDLES" ? std::optional<std::string>("1") : std::nullopt;
+    });
+    CHECK(GpuMemoryLedger::Install());
+    rhi::DeviceCreateInfo info{};
+    info.backend = rhi::Backend::D3D12;
+    info.enableCrashMarkers = true;  // a stopped list is known by the markers' submission number
+    rhi::DevicePtr devicePtr;
+    CHECK(rhi::IsOk(rhi::CreateD3D12Device(info, devicePtr)));
+    rhi::Device device = devicePtr.Get();
+    rhi::DescriptorHeapPtr heap;
+    CHECK(rhi::IsOk(device.CreateDescriptorHeap({ rhi::DescriptorHeapType::CbvSrvUav, 8, true, "Words" }, heap)));
+    rhi::ResourcePtr texture;
+    CHECK(rhi::IsOk(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Persistent, rhi::Format::R8G8B8A8_UNorm,
+        rhi::HeapType::DeviceLocal, 4, 4, 1, 1, 1, rhi::ResourceLayout::Common, nullptr, rhi::RF_None, "Words texture"), texture)));
+    rhi::SrvDesc view{};
+    view.dimension = rhi::SrvDim::Texture2D;
+    view.formatOverride = rhi::Format::R8G8B8A8_UNorm;
+    view.tex2D.mipLevels = 1;
+    CHECK(rhi::IsOk(device.CreateShaderResourceView({ heap->GetHandle(), 5 }, texture->GetHandle(), view)));
+    rhi::PushConstantRangeDesc range{ .visibility = rhi::ShaderStage::AllGraphics, .num32BitValues = 4 };
+    rhi::PipelineLayoutPtr layout;
+    CHECK(rhi::IsOk(device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .pushConstants = { &range, 1 } }, layout)));
+    rhi::CommandAllocatorPtr allocator;
+    rhi::CommandListPtr list;
+    CHECK(rhi::IsOk(device.CreateCommandAllocator(rhi::QueueKind::Graphics, allocator)));
+    CHECK(rhi::IsOk(device.CreateCommandList(rhi::QueueKind::Graphics, allocator.Get(), list)));
+    list->SetName("Words list");
+    list->SetDescriptorHeaps(heap->GetHandle(), std::nullopt);
+    rhi::debug::Begin(list.Get(), rhi::colors::Gray, "words.pass");
+    const rhi::MemoryDescriptor read{ 5, 2, 0, false };
+    rhi::NoteDescriptors(list.Get(), { &read, 1 });
+    list->BindLayout(layout->GetHandle());
+    const uint32_t words[] = { 5, 123456 };
+    list->PushConstants(rhi::ShaderStage::AllGraphics, 0, 0, 1, 2, words);
+    rhi::debug::End(list.Get());
+    list->End();
+    auto queue = device.GetQueue(rhi::QueueKind::Graphics);
+    const rhi::CommandList lists[] = { list.Get() };
+    CHECK(rhi::IsOk(queue.Submit(lists, {})) && rhi::IsOk(device.WaitIdle()));
+    std::string json;
+    for (uint64_t seq = 0; seq < 4 && json.find("words.pass") == std::string::npos; ++seq) {
+        rhi::MemoryStuck stuck;
+        stuck.seq = seq;
+        stuck.list = "Words list";
+        stuck.began = stuck.finished = "words.pass";
+        stuck.started = true;
+        rhi::MemoryReport report;
+        report.why = "test";
+        report.stuck = { &stuck, 1 };
+        json = GpuMemoryLedger::Get()->BuildReport(report);
+        if (json.find("\"inHistory\":true") == std::string::npos) json.clear();
+    }
+    const auto at = json.find("\"passes\":");
+    CHECK(at != std::string::npos);
+    std::printf("%.700s\n", json.c_str() + at);
+    CHECK(json.find("\"pushes\":[{\"first\":1,\"words\":[{\"word\":1,\"value\":5,\"binding\":2,") != std::string::npos);
+    CHECK(json.find("Words texture", at) != std::string::npos);
+    CHECK(json.find("{\"word\":2,\"value\":123456}") != std::string::npos);
     return 0;
 }
 
@@ -913,6 +1029,7 @@ constexpr Test kTests[] = {
     { "Ends", TestEnds },
     { "RangeTable", TestRangeTable },
     { "Report", TestReport },
+    { "ReportWords", TestReportWords },
 };
 
 } // namespace
@@ -926,6 +1043,7 @@ int main(int argc, char** argv) {
     spdlog::set_level(spdlog::level::off);
     if (argc == 3 && !std::strcmp(argv[1], "--end")) return End(argv[2]);
     if (argc == 2 && !std::strcmp(argv[1], "--cost")) return Cost();
+    if (argc == 2 && !std::strcmp(argv[1], "--words")) return WordsOnDevice() ? 1 : 0;
     if (argc == 3 && !std::strcmp(argv[1], "--device")) {
         spdlog::set_level(spdlog::level::info);
         return RunOnDevice(argv[2]) ? 1 : 0;
