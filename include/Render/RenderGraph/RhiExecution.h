@@ -1541,7 +1541,7 @@ inline size_t RecordOwnedRecordingCommands(RecordingContext& context, const Owne
             runtime::RecordingRangeScope subRangeScope(ownedQueries || ranges ? &subRanges : nullptr);
             const bool timed = recording.inlineAtExecution && diagnostics::InlineRecordTimingEnabled();
             const auto timedStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const PassNotes::Scope notes(passLabel, a_atExecution, a_keptList);
+            const PassNotes::Scope notes(context.Commands(), passLabel, a_atExecution, a_keptList);
             if (a_again) recording.passes[passIndex].RecordAgain(context);
             else recording.passes[passIndex].Record(context);
             if (timed) {
