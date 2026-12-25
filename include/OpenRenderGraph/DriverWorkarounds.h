@@ -51,18 +51,20 @@ constexpr bool KeepsSlotsAcrossSizeChange(rhi::Backend backend, uint32_t vendorI
  *
  * It goes by what caused the move, not by time:
  * - The first placement adopted after a size change. The new size left its textures outside the old placement.
- * - The placements after it that close gaps, as long as no other placement comes between. The gaps are the size change's.
+ * - The placements after it that only continue it (FramePlacementVersion::ContinuesBase), as long as no other placement comes between.
+ *   They close the gaps it left, or place what graphs had reported by the time it was adopted.
  *
  * A placement also changes in play, when a pass starts or stops using a texture. Those moves would each stall a frame, so they take new
- * slots and don't wait. One owner thread.
+ * slots and don't wait. A pass that starts because of the size change, but reports after the first placement was adopted, can't be told
+ * from those. One owner thread.
  */
 class SizeChangeMoves {
 public:
 	constexpr void SizeAdopted() noexcept { m_sizeChanged = true; }
-	/** @brief Whether the next placement follows from a size change. closesGaps: FramePlacementVersion::Emptied is not empty. */
-	constexpr bool Follows(bool closesGaps) const noexcept { return m_sizeChanged || (m_followed && closesGaps); }
-	constexpr void PlacementAdopted(bool closesGaps) noexcept {
-		m_followed = Follows(closesGaps);
+	/** @brief Whether the next placement follows from a size change. continues: FramePlacementVersion::ContinuesBase. */
+	constexpr bool Follows(bool continues) const noexcept { return m_sizeChanged || (m_followed && continues); }
+	constexpr void PlacementAdopted(bool continues) noexcept {
+		m_followed = Follows(continues);
 		m_sizeChanged = false;
 	}
 

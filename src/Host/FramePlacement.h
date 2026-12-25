@@ -127,6 +127,8 @@ private:
 	std::map<std::pair<uint32_t, uint64_t>, PlacementUse> m_versionedUses;
 	uint64_t m_changes = 0;    // summary or setting changes so far
 	uint64_t m_computed = 0;   // the changes the last computation saw
+	uint64_t m_reports = 0;    // of the changes, those that came from outside: summaries and settings
+	uint64_t m_reportsAtAdoption = 0;  // m_reports when the current version was adopted
 	std::chrono::steady_clock::time_point m_lastChange{};
 	std::chrono::steady_clock::time_point m_lastAdoption{};  // when the current version was adopted
 	std::vector<uint32_t> m_frameEpochs;                    // SetFrameEpochs

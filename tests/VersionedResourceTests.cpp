@@ -97,12 +97,12 @@ static_assert(!org::runtime::KeepsSlotsAcrossSizeChange(rhi::Backend::Vulkan, kA
 // Which moves to a new frame placement keep their slots: the ones that a size change causes, and no other.
 constexpr bool TestSizeChangeMoves() {
     org::runtime::SizeChangeMoves moves;
-    // In play, without a size change: passes come and go, and gaps are closed.
-    for (const bool gaps : { false, true, false }) {
-        if (moves.Follows(gaps)) return false;
-        moves.PlacementAdopted(gaps);
+    // In play, without a size change: passes come and go, and some placements only continue the one before.
+    for (const bool continues : { false, true, false }) {
+        if (moves.Follows(continues)) return false;
+        moves.PlacementAdopted(continues);
     }
-    // The first placement after a size change, whatever made it, also after two changes in a row. Then the gaps that it left.
+    // The first placement after a size change, whatever made it, also after two changes in a row. Then those that only continue it.
     moves.SizeAdopted();
     moves.SizeAdopted();
     if (!moves.Follows(false) || !moves.Follows(true)) return false;
@@ -110,7 +110,7 @@ constexpr bool TestSizeChangeMoves() {
     if (moves.Follows(false) || !moves.Follows(true)) return false;
     moves.PlacementAdopted(true);
     if (moves.Follows(false) || !moves.Follows(true)) return false;
-    // A placement for another reason ends it: the gaps after that one are not the size change's.
+    // A placement for another reason ends it: what continues that one is not the size change's.
     moves.PlacementAdopted(false);
     return !moves.Follows(false) && !moves.Follows(true);
 }

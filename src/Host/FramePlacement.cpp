@@ -83,6 +83,7 @@ void FramePlacement::SetSettings(Settings settings) {
 			KeepBlocksLocked();
 		}
 		++m_changes;
+		++m_reports;
 		m_lastChange = std::chrono::steady_clock::now();
 		if (!m_summaries.empty()) m_working = true;
 		WakeLocked();
@@ -104,6 +105,7 @@ void FramePlacement::SetFrameEpochs(std::vector<uint32_t> epochs) {
 		std::lock_guard lock(m_mutex);
 		m_frameEpochs = std::move(epochs);
 		++m_changes;
+		++m_reports;
 		m_lastChange = std::chrono::steady_clock::now();
 		WakeLocked();
 	}
@@ -163,6 +165,7 @@ void FramePlacement::Publish(PlacementSummary summary) {
 	for (const auto& use : kept->uses)
 		if (use.versioned && use.objectId) m_versionedUses[{kept->epoch, use.objectId}] = use;
 	++m_changes;
+	++m_reports;
 	m_lastChange = std::chrono::steady_clock::now();
 	m_working = true;
 	WakeLocked();
@@ -192,6 +195,7 @@ void FramePlacement::Adopt(std::shared_ptr<const FramePlacementVersion> version)
 	m_building.reset();
 	m_emptied.clear();
 	m_lastAdoption = std::chrono::steady_clock::now();
+	m_reportsAtAdoption = m_reports;
 	KeepBlocksLocked();
 	spdlog::info("Frame placement {}: adopted{} (layout change {}): {:.2f} MB in {} blocks, {:.2f} MB before", m_current->Id(),
 		compacts ? " to close gaps" : "", ++m_adoptions, MB(m_current->Bytes()), m_current->Blocks().size(), MB(before));
@@ -434,13 +438,17 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(s
 		const auto inputs = InputsLocked(summaries);
 		const auto changes = m_changes;
 		const auto base = m_current;
+		const bool onlyOlderReports = base && m_reports == m_reportsAtAdoption;
 		const bool detailed = m_settings.logLifetimes;
 		const auto id = m_nextId++;
 		lock.unlock();
 		std::shared_ptr<const FramePlacementVersion> version;
 		try {
 			auto computed = FramePlacementVersion::Compute(inputs, id);
-			if (computed) computed->SetMemory(m_memory);
+			if (computed) {
+				computed->SetMemory(m_memory);
+				computed->SetOnlyOlderReports(onlyOlderReports);
+			}
 			version = std::move(computed);
 		} catch (const std::exception& error) {
 			spdlog::error("Frame placement: the computation failed: {}", error.what());

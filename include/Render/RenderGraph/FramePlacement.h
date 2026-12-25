@@ -271,6 +271,13 @@ public:
 	/** @brief The blocks Compact emptied (FramePlacementInputs::emptied). Empty for any other layout. */
 	const std::vector<uint64_t>& Emptied() const noexcept { return m_emptied; }
 	/**
+	 * @brief Whether this layout only finishes what the one before it began: it closes gaps, or no graph reported other uses since
+	 * that one was adopted. Then its cause is older than that adoption. The host's FramePlacement tells (SetOnlyOlderReports).
+	 */
+	bool ContinuesBase() const noexcept { return !m_emptied.empty() || m_onlyOlderReports; }
+	/** @brief Before the version is shared. */
+	void SetOnlyOlderReports(bool only) noexcept { m_onlyOlderReports = only; }
+	/**
 	 * @brief The epochs that have a resource in another place here than in `from` (null: no layout), in ascending order. Placed or no
 	 * longer placed counts, and so does sharing it with other epochs or no longer. A graph of any other epoch runs the same on both.
 	 */
@@ -313,6 +320,7 @@ private:
 	bool SamePlace(const Entry& entry, const FramePlacementVersion& other, const Entry& there) const;
 	uint64_t m_id = 0;
 	uint64_t m_baseId = 0;
+	bool m_onlyOlderReports = false;  // SetOnlyOlderReports
 	std::vector<uint64_t> m_emptied;
 	uint64_t m_layoutHash = 0;
 	uint64_t m_placementHash = 0;

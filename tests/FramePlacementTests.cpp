@@ -289,18 +289,20 @@ int TestFramePlacementCompute() {
 		placement.Publish(*Summary(2, 6, {Use(9, 200, 2, 5), Use(10, 201, 0, 5, 80 * kMB)}));
 		const auto second = proposed(2000);
 		ENSURE(second && second->BaseId() == first->Id() && second->ChangedEpochs(first.get()) == std::vector<uint32_t>{2} && placement.Current() == first);
-		placement.Adopt(second);
+		ENSURE(!second->ContinuesBase());  // the first layout was in use when epoch 2 reported this
 		// Without the large resources there are gaps, and with time to close them a layout that does is proposed.
 		placement.Publish(*Summary(1, 4, {Use(8, 101, 0, 3)}));
 		placement.Publish(*Summary(2, 6, {Use(9, 200, 2, 5)}));
+		placement.Adopt(second);
 		const auto third = proposed(2000);
 		ENSURE(third && third->Emptied().empty() && third->Fragmented());
+		ENSURE(third->ContinuesBase());  // both reports came before the second layout was adopted
 		placement.Adopt(third);
 		ENSURE(!proposed(150));
 		settings.compactAfter = std::chrono::milliseconds(30);
 		placement.SetSettings(settings);
 		const auto compact = proposed(2000);
-		ENSURE(compact && !compact->Emptied().empty() && compact->Bytes() == 4 * kMB);
+		ENSURE(compact && !compact->Emptied().empty() && compact->ContinuesBase() && compact->Bytes() == 4 * kMB);
 		// A summary that changes nothing about the places leaves that proposal as it is.
 		placement.Publish(*Summary(2, 7, {Use(9, 200, 2, 5)}));
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -317,7 +319,7 @@ int TestFramePlacementCompute() {
 		placement.Publish(*Summary(1, 4, {Use(8, 101, 0, 3), versioned(Use(11, 300, 2, 3))}));
 		placement.Publish(*Summary(2, 7, {Use(9, 200, 2, 5), versioned(Use(12, 300, 0, 1))}));
 		const auto both = proposed(2000);
-		ENSURE(both && both->FindObject(300)->placed && both->FindObject(300)->MultiEpoch());
+		ENSURE(both && both->FindObject(300)->placed && both->FindObject(300)->MultiEpoch() && !both->ContinuesBase());
 		placement.Adopt(both);
 		placement.Publish(*Summary(2, 7, {Use(9, 200, 2, 5)}));
 		ENSURE(!proposed(150) && placement.Latest()->FindObject(300)->UseIn(2));
