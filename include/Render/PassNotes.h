@@ -16,7 +16,7 @@ namespace org {
 class PassNotes {
 public:
 	// The list the next Begin's pass is recorded into, in the state the pass finds it. An observer may add to it here and in End.
-	virtual void List(const rhi::CommandList&) noexcept {}
+	virtual void Into(const rhi::CommandList&) noexcept {}
 	// A pass is about to be recorded on this thread. live: at execution, so it may skip runs. kept: the recording may be submitted
 	// again for later runs. Returns the sink of its commands, or null to leave this recording out.
 	virtual rhi::notes::Sink* Begin(std::string_view pass, bool live, bool kept) noexcept = 0;
@@ -51,7 +51,7 @@ public:
 			const auto observers = Observers();
 			if (observers.empty()) return;
 			for (auto* observer : observers) {
-				observer->List(commands);
+				observer->Into(commands);
 				if (auto* sink = observer->Begin(pass, live, kept)) {
 					m_owners[m_count] = observer;
 					m_tee.sinks[m_count++] = sink;
