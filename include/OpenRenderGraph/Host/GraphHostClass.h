@@ -691,6 +691,7 @@ public:
 	// if a pass would now prepare differently; records the uploads queued since the last submission; and
 	// hands both to the queue - timeline values are assigned here, in submission order. Throws when the
 	// graph failed (on either thread): EpochFailedError when only this epoch's did, and nothing was submitted.
+	// What beforeSubmit throws comes out of here, with nothing submitted: the epoch's next submission gets another ticket.
 	// resourceOwner pins immutable descriptors/imports named by this execution
 	// until all accepted queue submissions complete.
 	// recording: a revision-driven epoch's (RequestEpochRecording), whose copy for the ticket's run is submitted; it must be one

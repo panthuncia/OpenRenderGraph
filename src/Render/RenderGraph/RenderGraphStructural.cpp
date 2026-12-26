@@ -146,28 +146,13 @@ void RenderGraph::Impl::RegisterExternalPassName(const ExternalPassDesc& d, AnyP
 void RenderGraph::Impl::CompileStructural() {
 	// Register resource providers from pass builders
 
-	std::vector<unsigned int> empty;
 	{
 	BT_ZONE_SCOPE("RenderGraph::CompileStructural::FinalizeBasePasses");
-	// Go backwards to build skip list
-	for (int i = static_cast<int>(m_passBuilderOrder.size()) - 1; i >= 0; i--) {
-		auto ptr = m_passBuilderOrder[i];
-		auto prov = ptr->ResourceProvider();
-		if (!prov) {
-			empty.push_back(i); // This pass was not built
-			continue;
-		}
-		m_graph.EnsureProviderRegistered(prov);
-	}
-	unsigned int i = 0;
-	for (auto ptr : m_passBuilderOrder) {
-		if (!empty.empty() && empty.back() == i) {
-			empty.pop_back();
-			continue;
-		}
-		ptr->Finalize();
-		i++;
-	}
+	// A builder without a provider has no pass (it was not built).
+	for (auto it = m_passBuilderOrder.rbegin(); it != m_passBuilderOrder.rend(); ++it)
+		if (auto* provider = (*it)->ResourceProvider()) m_graph.EnsureProviderRegistered(provider);
+	for (auto* builder : m_passBuilderOrder)
+		if (builder->ResourceProvider()) builder->Finalize();
 	}
 
 

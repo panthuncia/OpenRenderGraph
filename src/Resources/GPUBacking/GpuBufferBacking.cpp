@@ -48,7 +48,8 @@ GpuBufferBacking::GpuBufferBacking(
     auto device = DeviceManager::GetInstance().GetDevice();
 
     rhi::ResourceAllocationInfo allocInfo;
-    device.GetResourceAllocationInfo(&desc, 1, &allocInfo);
+    if (rhi::Failed(device.GetResourceAllocationInfo(&desc, 1, &allocInfo)))
+        throw std::runtime_error(std::string("The device gives no size for buffer '") + (name ? name : "(unnamed)") + "'");
 
     AllocationTrackDesc trackDesc(owningResourceID);
     EntityComponentBundle allocationBundle;

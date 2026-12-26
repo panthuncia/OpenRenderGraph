@@ -229,6 +229,9 @@ private:
             }
 
             tail.begin = std::min(tail.begin, incoming.begin);
+            // It may now begin before the ranges ahead of it.
+            if (const size_t count = m_coalescedDirtyRanges.size(); count > 1 && tail.begin < m_coalescedDirtyRanges[count - 2].begin)
+                m_coalescedDirtyRangesSorted = false;
             tail.end = std::max(tail.end, incoming.end);
             tail.file = file;
             tail.line = line;

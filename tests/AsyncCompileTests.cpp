@@ -840,13 +840,15 @@ int main() {
         .beforePass[consumerPosition].textures.front().beforeSync == rhi::ResourceSyncState::All);
     // Queue-family ownership travels with the pair: the producer (slot 0,
     // graphics) releases to the consumer's family (slot 1, compute) and the
-    // consumer acquires from graphics, at its batch's entry, with the release's
+    // consumer acquires from graphics, ahead of its pass's barrier, with the release's
     // own layouts; the pass's barrier then takes it on from Common.
     const auto& crossQueueRelease = crossQueueBarriers.batches[crossQueueStep->previousBatch]
         .afterPass[producerPosition].textures.front();
     ENSURE(crossQueueRelease.queueOwnership == rhi::QueueOwnership::Release);
     ENSURE(crossQueueRelease.ownershipPeer == rhi::QueueKind::Compute);
-    const auto& crossQueueAcquire = crossQueueBarriers.batches[crossQueueStep->batch].textures.front();
+    // The body has it: the entry barriers are for what an earlier execution left, and a ticket's entry plan has no other.
+    ENSURE(crossQueueBarriers.batches[crossQueueStep->batch].beforePass[consumerPosition].acquires.size() == 1);
+    const auto& crossQueueAcquire = crossQueueBarriers.batches[crossQueueStep->batch].beforePass[consumerPosition].acquires.front();
     ENSURE(crossQueueAcquire.queueOwnership == rhi::QueueOwnership::Acquire);
     ENSURE(crossQueueAcquire.ownershipPeer == rhi::QueueKind::Graphics);
     ENSURE(crossQueueAcquire.beforeLayout == crossQueueRelease.beforeLayout

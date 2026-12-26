@@ -305,6 +305,9 @@ public:
     // ordered and transitioned as users of the same memory. A binding-only edit that changes which slots share a
     // backing therefore needs a new schedule, and Build compiles one. SharingChanges lists the slots whose set of
     // sharing slots differs from the base publication's. Empty for an edit that is already structural.
+    // The new schedule keeps the placement orderings, which were made for the old one. They can contradict the new
+    // dependencies, or not cover a merged slot's new users: then Build throws. The transaction stays usable: clear the
+    // placement orderings, build a schedule (validateAliasOrder=false), place again and build.
     std::vector<uint32_t> SharingChanges() const;
     // The binding this transaction has for a slot index. Null for a retired slot.
     const BindingVersion* BindingAt(uint32_t index) const noexcept { return m_bindings.TryAt(index); }

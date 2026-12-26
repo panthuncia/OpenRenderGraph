@@ -20,6 +20,7 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/RenderGraph/RenderGraph.h"
 #include "Render/RenderGraph/ScheduleTrace.h"
+#include "Render/Runtime/OpenRenderGraphSettings.h"
 #include "Render/PassBuilders.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
 #include "Resources/Buffers/Buffer.h"
@@ -813,6 +814,94 @@ int RunVersionedScenario(rhi::Device device, const std::shared_ptr<org::Runtime>
     return 0;
 }
 
+// A swap that merges two slots against the alias placement's order. By level, the short chain (y, then `early`, then the
+// readback) runs before the long one reaches `late`, so the two transients share memory with `early` first. Pointing the short
+// chain's source at the long chain's result makes it wait for `late`'s passes: the graph has to place again in that frame.
+int RunMergeAgainstPlacementScenario(rhi::Device device, const std::shared_ptr<org::Runtime>& runtime) {
+    struct Settings {
+        org::runtime::OpenRenderGraphSettings before = org::runtime::GetOpenRenderGraphSettings();
+        ~Settings() { org::runtime::SetOpenRenderGraphSettings(before); }
+    } settings;
+    auto byLevel = settings.before;
+    byLevel.passOrder = org::runtime::PassOrder::ByLevel;
+    byLevel.passShuffleSeed = 0;
+    org::runtime::SetOpenRenderGraphSettings(byLevel);
+    const auto make = [](const char* name, rhi::HeapType heap) {
+        auto buffer = org::Buffer::CreateShared(rhi::ContentLifetime::Transient, heap, kBytes);
+        buffer->SetName(name);
+        return buffer;
+    };
+    const auto makeTransient = [](const char* name) {
+        auto buffer = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, kBytes);
+        buffer->SetName(name);
+        buffer->SetAllowAlias(true);
+        buffer->SetAliasingPool(0xC1);
+        return buffer;
+    };
+    Buffers buffers;
+    buffers.value = make("merge.value", rhi::HeapType::Upload);
+    buffers.fill = make("merge.fill-source", rhi::HeapType::Upload);
+    buffers.x = make("merge.x", rhi::HeapType::DeviceLocal);
+    buffers.y = make("merge.y", rhi::HeapType::DeviceLocal);
+    buffers.readback = make("merge.readback", rhi::HeapType::Readback);
+    const auto step1 = make("merge.step1", rhi::HeapType::DeviceLocal), step2 = make("merge.step2", rhi::HeapType::DeviceLocal),
+        step3 = make("merge.step3", rhi::HeapType::DeviceLocal);
+    const auto late = makeTransient("merge.late"), early = makeTransient("merge.early");
+    CHECK(Write(*buffers.fill, kFill));
+    buffers.readSource = std::make_shared<org::DynamicResource>(buffers.y);
+    buffers.readSource->SetName("merge.read-source");
+    {
+        org::GraphHost host({.runtime = runtime});
+        const auto copy = [](std::shared_ptr<org::Resource> source, std::shared_ptr<org::Resource> destination) {
+            return std::make_shared<CopyPass>(std::move(source), std::move(destination), org::QueueKind::Graphics);
+        };
+        host.AddExtension("test.merge", [&] {
+            return std::make_unique<VersionedExtension>(std::vector<std::pair<const char*, std::shared_ptr<org::RenderPass>>>{
+                {"merge.long1", copy(buffers.value, step1)},
+                {"merge.long2", copy(step1, step2)},
+                {"merge.long3", copy(step2, step3)},
+                {"merge.late-write", copy(step3, late)},
+                {"merge.late-read", copy(late, buffers.x)},
+                {"merge.fill", copy(buffers.fill, buffers.y)},
+                {"merge.early-write", copy(buffers.readSource, early)},
+                {"merge.early-read", copy(early, buffers.readback)}});
+        });
+        Run run{device, host, buffers, org::RenderGraph::SharingChangePolicy::Inline};
+        const auto shareMemory = [&] {
+            const auto a = org::PublicationBindingBundle::Capture(*late), b = org::PublicationBindingBundle::Capture(*early);
+            return a && b && a->aliasSize && b->aliasSize && a->aliasPoolID == b->aliasPoolID && a->aliasOffset == b->aliasOffset;
+        };
+        // Where a pass runs: its batch, and its position there.
+        const auto place = [&](std::string_view name) {
+            const auto snapshot = host.Graph()->GetPersistentScheduleSnapshot();
+            ENSURE(snapshot && !snapshot->executables.empty());
+            for (const auto& pass : snapshot->executables.front()->passes)
+                if (std::string_view(pass.name).find(name) != std::string_view::npos) return std::pair{pass.batch, pass.position};
+            return std::pair{UINT32_MAX, UINT32_MAX};
+        };
+        for (int i = 0; i < 4; ++i) CHECK(run.Frame().read == kFill);
+        // The case under test: shared memory, and the pass authored later first.
+        CHECK(shareMemory());
+        CHECK(place("merge.early-read") < place("merge.late-write"));
+        buffers.readSource->SetResource(buffers.x);
+        {
+            const auto frame = run.Frame();
+            CHECK(frame.read == frame.value && frame.rebuilt);
+        }
+        CHECK(place("merge.late-read") < place("merge.early-write"));
+        for (int i = 0; i < 4; ++i) {
+            const auto frame = run.Frame();
+            CHECK(frame.read == frame.value && !frame.rebuilt);
+        }
+        CHECK(shareMemory());
+        // And away again.
+        buffers.readSource->SetResource(buffers.y);
+        for (int i = 0; i < 4; ++i) CHECK(run.Frame().read == kFill);
+    }
+    CHECK(device.WaitIdle() == rhi::Result::Ok);
+    return 0;
+}
+
 struct ArrayFrame { uint32_t slices = 0; };
 // Copies a buffer into every slice of a versioned array texture (fill), or its last slice into a buffer (read back). The slice
 // count is the bound version's, so the copies follow a version of another slice count.
@@ -1131,6 +1220,7 @@ int TestRebindingGpu(rhi::Device device, const std::shared_ptr<org::Runtime>& ru
     org::persistent::SetSharingValidation(true);
     if (const int line = RunScenario(device, runtime, org::RenderGraph::SharingChangePolicy::Inline)) return line;
     if (const int line = RunScenario(device, runtime, org::RenderGraph::SharingChangePolicy::Deferred)) return line;
+    if (const int line = RunMergeAgainstPlacementScenario(device, runtime)) return line;
     if (const int line = RunRelowerScenario(device, runtime, false)) return line;
     if (const int line = RunRelowerScenario(device, runtime, true)) return line;
     if (const int line = RunRelowerScenario(device, runtime, std::nullopt)) return line;

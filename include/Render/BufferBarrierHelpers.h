@@ -13,6 +13,17 @@ inline bool NeedsWholeBufferBarrier(rhi::ResourceAccessType beforeAccess,
         & static_cast<uint64_t>(rhi::ResourceAccessType::UnorderedAccess)) != 0;
 }
 
+// Whether two uses in one state, with no other use in between, need a barrier because they write. Both APIs order sequential
+// writes to a subresource only by a barrier, also where the writes do not overlap. The exception is D3D12's render target access.
+// renderTargets: order those too (compiler::CompileQueue::orderRenderTargets).
+inline bool RepeatedWriteNeedsBarrier(rhi::ResourceAccessType access, bool renderTargets) noexcept {
+    using A = rhi::ResourceAccessType;
+    constexpr uint64_t targets = uint64_t{A::RenderTarget} | A::RenderTargetClear;
+    constexpr uint64_t others = uint64_t{A::UnorderedAccess} | A::UnorderedAccessClear | A::DepthReadWrite | A::DepthStencilClear
+        | A::CopyDest | A::RaytracingAccelerationStructureWrite;
+    return (static_cast<uint64_t>(access) & (renderTargets ? others | targets : others)) != 0;
+}
+
 // Common encoding for a whole-buffer state transition. Admission supplies
 // concrete backing and resolved states; this helper never consults trackers.
 inline rhi::BufferBarrier MakeWholeBufferBarrier(rhi::ResourceHandle buffer,

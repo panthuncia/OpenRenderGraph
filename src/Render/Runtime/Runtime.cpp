@@ -128,16 +128,14 @@ std::shared_ptr<Runtime> Runtime::Create(Desc desc) {
 	if (desc.backend == rhi::Backend::Null) throw std::invalid_argument("Runtime requires a device backend");
 	if (desc.slots == 0 || desc.slots > kMaxSlots)
 		throw std::invalid_argument("Runtime slots must be 1-" + std::to_string(kMaxSlots) + ", not " + std::to_string(desc.slots));
+	// ORG has no thread pool of its own. The host brings its job system.
+	if (!desc.tasks) throw std::invalid_argument("org::Runtime needs a task service (Desc::tasks)");
 	Runtime* expected = nullptr;
 	std::shared_ptr<Runtime> runtime(new Runtime(std::move(desc)));
 	if (!g_current.compare_exchange_strong(expected, runtime.get()))
 		throw std::logic_error("Runtime: one runtime per process (its services are still process-wide)");
-	try {
-		runtime->Initialize();
-	} catch (...) {
-		g_current.store(nullptr);
-		throw;
-	}
+	// If it throws, ~Runtime takes down what it had set up, as the runtime is current already.
+	runtime->Initialize();
 	return runtime;
 }
 
@@ -168,8 +166,6 @@ void Runtime::Initialize() {
 	m_keepsSlots = runtime::KeepsSlotsAcrossSizeChange(m_desc.device, m_desc.backend);
 	GoneBackings::Process().Listen(m_desc.device.impl);
 	m_sequencer->gone = &GoneBackings::Process();
-	// ORG has no thread pool of its own. The host brings its job system.
-	if (!m_desc.tasks) throw std::invalid_argument("org::Runtime needs a task service (Desc::tasks)");
 	runtime::SetDefaultTaskService(m_desc.tasks);
 	{
 		std::scoped_lock lock(m_relaysMutex);
@@ -205,6 +201,7 @@ void Runtime::Initialize() {
 
 Runtime::~Runtime() {
 	if (g_current.load() != this) return;  // Create failed before publishing it
+	// Initialize may have thrown anywhere, so any member below may be unset.
 	// Drops what the deleter still holds while the device and the services are alive.
 	if (m_deleter) m_deleter->Drain();
 	{

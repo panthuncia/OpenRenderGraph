@@ -3,6 +3,8 @@
 #include "Resources/Sampler.h"
 
 #include <cstdio>
+#include <optional>
+#include <utility>
 
 namespace {
 
@@ -57,6 +59,15 @@ int main() {
     CHECK(first.created == 1);
     CHECK(sampler->GetDescriptorIndex(second) == 20u); // another service is another descriptor heap
     CHECK(second.created == 1);
+
+    // A device restarted in the process: its service lies where the first one's did, and its heap has no sampler yet.
+    std::optional<CountingService> reused(std::in_place, 30u);
+    const void* const address = &*reused;
+    CHECK(sampler->GetDescriptorIndex(*reused) == 30u);
+    reused.emplace(40u);
+    CHECK(&*reused == address);
+    CHECK(sampler->GetDescriptorIndex(*reused) == 40u);
+    CHECK(reused->created == 1);
 
     if (g_failures == 0) std::printf("sampler tests passed\n");
     return g_failures == 0 ? 0 : 1;

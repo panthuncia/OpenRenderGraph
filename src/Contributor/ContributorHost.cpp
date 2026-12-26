@@ -780,7 +780,10 @@ ORGStatus ORG_RG_CALL QueueBufferUpload(const ORGPrepareContext* context, const 
 	const auto found = std::ranges::find(accesses, upload->destination, &ContributorRegistry::Access::binding);
 	if (found == accesses.end()) return ORG_RG_E_STALE_HANDLE;
 	const auto& resource = scope->source->resources[static_cast<size_t>(found - accesses.begin())];
-	if (resource->GetMipLevels() != 1 || !std::dynamic_pointer_cast<Buffer>(resource)) return ORG_RG_E_INCOMPATIBLE_RESOURCE;
+	const auto buffer = std::dynamic_pointer_cast<Buffer>(resource);
+	if (resource->GetMipLevels() != 1 || !buffer) return ORG_RG_E_INCOMPATIBLE_RESOURCE;
+	const uint64_t size = buffer->GetSize();
+	if (upload->destinationOffset > size || upload->dataSize > size - upload->destinationOffset) return ORG_RG_E_INVALID_ARGUMENT;
 	const auto* bytes = static_cast<const std::byte*>(upload->data);
 	scope->uploads->push_back({runtime::UploadTarget::FromShared(resource), upload->destinationOffset,
 		std::vector<std::byte>(bytes, bytes + upload->dataSize)});

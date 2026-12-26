@@ -90,8 +90,8 @@ public:
     // - the call makes one intake push and one wake,
     // - one copy region is recorded per range. A range larger than a page is split the way QueueBufferUpload splits.
     // The bytes are staged before it returns. The batch gets one ticket, on the last entry, since batches complete in
-    // order. Zero-sized ranges are skipped. Returns null when the service is not initialized, the arguments are invalid,
-    // or there is nothing to copy.
+    // order. Zero-sized ranges are skipped, and the others must not overlap each other. Returns null when the service is not
+    // initialized, the arguments are invalid, or there is nothing to copy.
     std::shared_ptr<TrackedUploadTicket> QueueBufferUploadRanges(
         std::span<const StreamingUploadRange> ranges, org::WorkerOwnedDestination destination);
 
@@ -246,7 +246,8 @@ private:
     rhi::Queue m_copyQueue{};
     Config m_config{};
     std::atomic<bool> m_initialized{ false };
-    std::atomic<uint64_t> m_epoch{ 1 };
+    // Of the thread slots that may serve this service. Unique in the process, as a slot is shared by every service.
+    std::atomic<uint64_t> m_epoch{ 0 };
 
     std::shared_ptr<rhi::TimelinePtr> m_timeline;
     std::atomic<uint64_t> m_nextTimelineValue{ 0 };
@@ -254,7 +255,7 @@ private:
 
     // Lock-free MPSC intake: producers push, the submitter pops.
     EventQueue<PendingCopy, 1024> m_intake;
-    // Owned by the submitter. The entry that ended the last batch because of a read/write hazard. It goes first in the
+    // Owned by the submitter. The entry that ended the last batch because of a hazard (CollectBatch). It goes first in the
     // next batch.
     std::optional<PendingCopy> m_carried;
     // For WaitIdle: set before the submitter takes an entry from the intake, cleared once it holds none, carried or in flight.

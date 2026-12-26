@@ -201,8 +201,7 @@ std::shared_ptr<const ScheduleTrace> RenderGraph::TraceSelectedSchedule(uint32_t
 		} else if (auto* texture = dynamic_cast<PixelBuffer*>(concrete)) {
 			const auto desc = alias::AliasTextureResourceDesc(texture->GetDescription());
 			rhi::ResourceAllocationInfo info{};
-			DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info);
-			facts.bytes = info.sizeInBytes;
+			if (!rhi::Failed(DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info))) facts.bytes = info.sizeInBytes;
 		}
 		return facts;
 	};

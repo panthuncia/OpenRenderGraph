@@ -198,7 +198,8 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 	}
 
 	rhi::ResourceAllocationInfo allocInfo;
-	device.GetResourceAllocationInfo(&textureDesc, 1, &allocInfo);
+	if (rhi::Failed(device.GetResourceAllocationInfo(&textureDesc, 1, &allocInfo)))
+		throw std::runtime_error(std::string("The device gives no size for texture '") + (name ? name : "(unnamed)") + "'");
 	if (placement) {
 		m_aliasHeap = placement->heap;
 		m_aliasPoolID = placement->poolID.value_or(0);

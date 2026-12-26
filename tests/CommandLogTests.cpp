@@ -108,7 +108,7 @@ void SeveralObservers() {
 	ListRecording recording(list, org::RunRef::Unleased(3), true);
 	CHECK(recording.Log() != nullptr);
 	for (const char* pass : { "a", "b", "c" }) {
-		org::PassNotes::Scope scope(pass, false, true);
+		org::PassNotes::Scope scope(rhi::CommandList{}, pass, false, true);
 		rhi::notes::Thread().sink->Dispatch(1, 2, 3);
 	}
 	CHECK(first.sink.dispatches == 1 && first.ends == 1);

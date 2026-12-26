@@ -14,12 +14,13 @@ bool ExternalTextureResource::TryGetRHIResourceDesc(rhi::ResourceDesc& outDesc) 
 {
 	if (m_description.imageDimensions.empty()) return false;
 	outDesc = {};
-	outDesc.type = rhi::ResourceType::Texture2D;
+	const bool volume = m_description.type == rhi::ResourceType::Texture3D;
+	outDesc.type = m_description.type;
 	outDesc.heapType = rhi::HeapType::DeviceLocal;
 	outDesc.texture.format = m_description.format;
 	outDesc.texture.width = m_width;
 	outDesc.texture.height = m_height;
-	outDesc.texture.depthOrLayers = m_arraySize;
+	outDesc.texture.depthOrLayers = static_cast<uint16_t>(volume ? m_description.depth : m_arraySize);
 	outDesc.texture.mipLevels = m_mipLevels;
 	outDesc.texture.sampleCount = (std::max)(1u, static_cast<uint32_t>(m_description.sampleCount));
 	// The description asks for exactly the views the imported image supports. Persistent
@@ -96,6 +97,9 @@ std::shared_ptr<ExternalTextureResource> ExternalTextureResource::CreateShared(
 bool ExternalTextureResource::IsStructurallyCompatible(const TextureDescription& description) const noexcept
 {
 	if (description.imageDimensions.empty() || m_description.imageDimensions.size() != description.imageDimensions.size())
+		return false;
+	if (m_description.type != description.type ||
+		(description.type == rhi::ResourceType::Texture3D && m_description.depth != description.depth))
 		return false;
 	if (m_description.format != description.format || m_description.channels != description.channels ||
 		m_description.isCubemap != description.isCubemap || m_description.isArray != description.isArray ||

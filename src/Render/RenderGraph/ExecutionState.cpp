@@ -9,8 +9,8 @@
 #include <BasicTelemetry/Telemetry.h>
 
 namespace {
-// A texture barrier between identical states on one queue orders nothing: no layout change, the same access and
-// scope, and no ownership transfer. Unordered access still orders writes (NeedsWholeBufferBarrier).
+// Whether a texture barrier changes anything: the layout, the access, the scope or the owner. Unordered access still orders writes
+// (NeedsWholeBufferBarrier). Other writes in one state are the caller's to check (RepeatedWriteNeedsBarrier).
 bool NeedsTextureBarrier(const rhi::TextureBarrier& barrier) noexcept {
     return barrier.queueOwnership != rhi::QueueOwnership::None || barrier.beforeLayout != barrier.afterLayout
         || org::NeedsWholeBufferBarrier(barrier.beforeAccess, barrier.afterAccess, barrier.beforeSync, barrier.afterSync);
@@ -264,6 +264,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
     const auto deviceOfQueue = [&](uint32_t queue) -> uint32_t {
         return queue < graph.structure->queues.size() ? graph.structure->queues[queue].backendInstance : 0u;
     };
+    const auto ordersTargets = [&](uint32_t queue) {
+        return queue < graph.structure->queues.size() && graph.structure->queues[queue].orderRenderTargets;
+    };
     const auto handleOn = [&](const PreparedBackingState& captured, uint32_t queue) {
         const auto device = deviceOfQueue(queue);
         return device < captured.deviceHandles.size() && captured.deviceHandles[device].valid()
@@ -425,20 +428,23 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     barrier.ownershipPeer = OwnershipPeerForQueue(previousQueue);
                     if (crossDevice) { toExternal(release, rhi::QueueOwnership::Release); toExternal(barrier, rhi::QueueOwnership::Acquire); }
                     afterProducer->textures.push_back(release);
-                    // Vulkan pairs the halves of a queue-family transfer exactly: the acquire repeats the release (to Common), at the
-                    // batch's entry, and the pass's own barrier takes the texture on from Common. A backend whose transfer collapses
-                    // (D3D12; one family; a concurrent resource) drops the acquire. An aliased texture keeps the acquire in its pass:
-                    // another occupant may use its memory earlier in the batch.
-                    if (!crossDevice && !captured.aliasSize) {
+                    // Vulkan pairs the halves of a queue-family transfer exactly: the acquire repeats the release (to Common), and
+                    // the pass's own barrier takes the texture on from Common, in the batch after it. A backend whose transfer
+                    // collapses (D3D12; one family; a concurrent resource) drops the acquire. It is the body's, as its release is:
+                    // a ticket's entry plan knows the entry steps alone. It stays at its pass, since another occupant may use an
+                    // aliased texture's memory earlier in the batch.
+                    if (!crossDevice) {
                         auto acquire = release;
                         acquire.texture = consumerHandle;
                         acquire.queueOwnership = rhi::QueueOwnership::Acquire;
                         acquire.ownershipPeer = OwnershipPeerForQueue(previousQueue);
-                        output.textures.push_back(acquire);
+                        beforePass.acquires.push_back(acquire);
                         barrier.queueOwnership = rhi::QueueOwnership::None;
                     }
                 }
-                if (NeedsTextureBarrier(barrier)) beforePass.textures.push_back(barrier);
+                if (NeedsTextureBarrier(barrier)
+                    || RepeatedWriteNeedsBarrier(barrier.afterAccess, ordersTargets(consumerQueue)))
+                    beforePass.textures.push_back(barrier);
             } else {
                 const bool fixedHeapState = captured.heapType == rhi::HeapType::Upload
                     || captured.heapType == rhi::HeapType::Readback;
@@ -471,7 +477,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     && beforeAccess != rhi::ResourceAccessType::Common
                     && afterAccess != rhi::ResourceAccessType::None
                     && afterAccess != rhi::ResourceAccessType::Common
-                    && NeedsWholeBufferBarrier(beforeAccess, afterAccess, beforeSync, afterSync))
+                    && (NeedsWholeBufferBarrier(beforeAccess, afterAccess, beforeSync, afterSync) || RepeatedWriteNeedsBarrier(afterAccess, false)))
                     beforePass.buffers.push_back(MakeWholeBufferBarrier(consumerHandle,
                         beforeAccess, afterAccess, beforeSync, afterSync));
             }
@@ -557,8 +563,11 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     // the compiled graph alone), or one of an earlier execution.
                     const auto after = MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
                         rhi::ResourceSyncState::All, afterSync);
-                    if (graph.reusesMemoryByPass[step.pass]) beforePass.buffers.push_back(after);
-                    if (wasInvalidated(handle)) output.buffers.push_back(after);
+                    // Where submissions are not ordered by themselves (Vulkan), its own last execution as well, even if nothing took
+                    // the memory in between. That barrier is always there, so it is the body's, and covers an earlier occupant too.
+                    const bool everyExecution = ordersTargets(consumerQueue);
+                    if (graph.reusesMemoryByPass[step.pass] || everyExecution) beforePass.buffers.push_back(after);
+                    if (wasInvalidated(handle) && !everyExecution) output.buffers.push_back(after);
                 } else if (!fixedHeapState && queueHandoff && !uniformBefore->write) {
                     // The ledger knows the last use alone, a read on another queue. It did not wait for the reads of this queue before it.
                     boundaryBuffers.push_back(MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,

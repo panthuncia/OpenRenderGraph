@@ -628,6 +628,18 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	const auto& graph = *segment.publication->executable->graph;
 	std::shared_ptr<const compiler::GraphExecutionTimeline> execution;
 	std::unique_lock<std::recursive_mutex> sequencer;
+	// What this execution submitted goes back to the registry before the sequencer is released, on a throw as well: when a later
+	// batch fails, the earlier ones have signalled their values, and the next graph on these timelines must not signal them again.
+	struct PublishSubmitted {
+		QueueRegistry& queues;
+		const compiler::ExecutionTimelineAdmission& timelines;
+		void Publish() const noexcept {
+			const auto submitted = timelines.Submitted();
+			for (size_t slot = 0; slot < submitted.size(); ++slot)
+				queues.EnsureNextFenceValueAtLeast(static_cast<QueueSlotIndex>(static_cast<uint8_t>(slot)), submitted[slot].value + 1);
+		}
+		~PublishSubmitted() { Publish(); }
+	} publishSubmitted{m_queueRegistry, *state.timelines};
 	// A kept copy's current recording, submitted instead of a new one; or the new recording kept for the copy. A partial run (batch
 	// reuse) submits the recorded frame, whose reused batches are the kept recording's packets, and keeps the merged recording.
 	const auto& replay = segment.replay;
@@ -874,6 +886,7 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 		state.trailingLeases.push_back({signal, std::move(allocation)});
 		basic_telemetry::AddCounter("ORG.Persistent.HomeAcquires");
 	}
+	publishSubmitted.Publish();
 	if (sequencer) sequencer.unlock();
 	{
 		std::vector<ExecutionSignal> signals;
@@ -885,9 +898,6 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	if (run.traceSchedule) RecordPersistentScheduleSubmission(*segment.publication->executable, run.execution.number);
 	for (const auto& statistics : replay && !partial ? replay->statistics : run.recordingStatistics)
 		if (statistics) statistics->Publish();
-	for (size_t batch = 0; batch < execution->batches.size(); ++batch)
-		m_queueRegistry.EnsureNextFenceValueAtLeast(static_cast<QueueSlotIndex>(static_cast<uint8_t>(graph.batches[batch].queue)),
-			execution->batches[batch].signal.value + 1);
 	// Present dependency: the batch containing the present pass (SetPresentPass).
 	if (!m_presentPass.empty()) for (size_t batch = 0; batch < graph.batches.size(); ++batch)
 		for (const auto pass : graph.batches[batch].passes) {

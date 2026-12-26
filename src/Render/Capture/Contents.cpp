@@ -310,7 +310,7 @@ std::vector<ContentsList::Pass> Survey(const ContentsRequest& request, const Con
 			stateOf(copy);
 			copy.fixedLayout = backing.shape.commonLayoutOnly;
 			auto description = binding->description;
-			// A texture's description may be of a 2D texture for an imported volume, and is empty for a depth texture. The device knows what it made.
+			// A texture's description is empty for a depth texture. The device knows what it made.
 			const auto madeAs = noted ? static_cast<rhi::ResourceType>(known.type) : rhi::ResourceType::Unknown;
 			if (madeAs == rhi::ResourceType::Texture2D || madeAs == rhi::ResourceType::Texture3D) {
 				description.type = madeAs;

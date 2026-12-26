@@ -232,7 +232,8 @@ uint8_t org::alias::AliasTextureClass(uint8_t kind, const rhi::ResourceDesc& des
 	auto found = state.byFormat.find(format);
 	if (found == state.byFormat.end()) {
 		rhi::ResourceAllocationInfo info{};
-		DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info);
+		// No answer: nothing to remember for the format.
+		if (rhi::Failed(DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info))) return kind;
 		auto set = std::ranges::find(state.sets, info.systemMemoryTypes);
 		if (set == state.sets.end()) set = state.sets.insert(set, info.systemMemoryTypes);
 		found = state.byFormat.emplace(format, static_cast<uint8_t>(set - state.sets.begin())).first;

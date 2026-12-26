@@ -86,6 +86,8 @@ LateRecorder::LateRecorder(std::shared_ptr<runtime::ITaskService> a_tasks) : m_t
 
 LateRecorder::~LateRecorder() {
 	Join();
+	for (auto left = m_queueing->load(std::memory_order_acquire); left; left = m_queueing->load(std::memory_order_acquire))
+		m_queueing->wait(left, std::memory_order_acquire);
 	if (m_scope) m_scope->Wait();
 }
 
@@ -103,8 +105,13 @@ void LateRecorder::Post(std::shared_ptr<LateRecordingJob> a_job) {
 	}
 	if (!a_job->Ready()) basic_telemetry::AddCounter("ORG.LateRecord.PostedUnready");
 	// Queued on the thread that opens its last gate: here when it has none open.
+	// The callback counts until it is destroyed: after it ran, or here when another thread armed the job first.
+	m_queueing->fetch_add(1, std::memory_order_relaxed);
+	std::shared_ptr<void> queueing(nullptr, [count = m_queueing](void*) {
+		if (count->fetch_sub(1, std::memory_order_acq_rel) == 1) count->notify_all();
+	});
 	auto* job = a_job.get();
-	job->Arm([this, ready = std::move(a_job)]() mutable { Queue(std::move(ready)); });
+	job->Arm([this, ready = std::move(a_job), queueing = std::move(queueing)]() mutable { Queue(std::move(ready)); });
 }
 
 void LateRecorder::Queue(std::shared_ptr<LateRecordingJob> a_job) noexcept {

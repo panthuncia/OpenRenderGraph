@@ -21,6 +21,7 @@ namespace org {
 class LateRecorder {
 public:
 	explicit LateRecorder(std::shared_ptr<runtime::ITaskService> a_tasks);
+	// Joins, then waits for the threads still queueing a job they made ready, and for the runners.
 	~LateRecorder();
 	LateRecorder(const LateRecorder&) = delete;
 	LateRecorder& operator=(const LateRecorder&) = delete;
@@ -45,6 +46,9 @@ private:
 	std::mutex m_mutex;
 	std::deque<std::shared_ptr<LateRecordingJob>> m_queue;  // ready, not yet taken by a runner or a helper
 	std::vector<std::shared_ptr<LateRecordingJob>> m_posted;  // every posted job not yet seen done, for Join
+	// Posted jobs whose arming callback is not gone yet. The callback uses this recorder after the job reads as ready, so Join
+	// does not cover it. Shared: the last one is counted down after the destructor may have returned.
+	std::shared_ptr<std::atomic<uint32_t>> m_queueing = std::make_shared<std::atomic<uint32_t>>(0u);
 	uint32_t m_runners = 0;
 	uint32_t m_concurrency = 1;
 	std::atomic<bool> m_anyQueued{false};
