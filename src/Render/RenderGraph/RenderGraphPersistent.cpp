@@ -2258,11 +2258,12 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
                     const auto slot = bindings->Views(reference).Resolve(request);
                     // Another device's heap names that device's own resource, which the bindings don't give here.
                     if (pass.device != BackendInstanceId::Primary) return {DescriptorHeapManager::GetInstance().TranslateDescriptorSlot(slot, pass.device)};
-#if ORG_ENABLE_GPU_LEDGER
+#if BASICRHI_ENABLE_MEMORY_TAP
+                    // Only the memory checks ask which resource the view is of.
                     const auto handle = bindings->Resolve(reference).GetHandle();
                     return {slot, handle.valid() ? rhi::MemoryObjectId(handle.index, handle.generation) : 0};
 #else
-                    return {slot};  // only the ledger reads the object
+                    return {slot};
 #endif
                 };
                 for (const auto groupIndex : pass.groups) {
