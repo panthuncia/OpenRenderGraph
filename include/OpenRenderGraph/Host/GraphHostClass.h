@@ -161,7 +161,9 @@ public:
 	 * never asked for it needs. A graph that still holds a resource being dropped needs RequestRebuild instead.
 	 *
 	 * Staged graphs count too. A build in progress, or one its caller still holds, is asked at its staging or attach: when it
-	 * looked id up, its epoch's rebuild stays requested then. Owner thread. Returns how many epochs were marked now.
+	 * looked id up, its epoch's rebuild stays requested then. A build that failed counts until a graph of its epoch whose build
+	 * started later is attached: BuildIfRequested's, or one its caller gave to StageEpochGraph or AttachEpochGraph, which refuse
+	 * it. Owner thread. Returns how many epochs were marked now.
 	 */
 	size_t RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason = {}) noexcept;
 	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::Impl::SetPersistentRecordingTimestamps),

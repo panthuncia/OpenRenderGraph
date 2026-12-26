@@ -9,10 +9,25 @@
 #include "Render/LatchBlock.h"
 #include "../Render/RenderGraph/RenderGraphImpl.h"
 #include "LateRecorder.h"
+#include "Resources/ResourceIdentifier.h"
+
+#include <unordered_set>
+#include <utility>
 
 namespace org {
 
 class FramePlacement;
+
+namespace detail {
+
+// The names a graph whose build failed looked up before it failed (GraphHost::RequestRebuildFor).
+struct LookedUpNames {
+	explicit LookedUpNames(std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> lookedUp) : names(std::move(lookedUp)) {}
+
+	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> names;
+};
+
+} // namespace detail
 
 struct GraphHost::Impl {
 	Impl(GraphHost& host, Desc desc);
@@ -45,6 +60,9 @@ struct GraphHost::Impl {
 		std::unique_ptr<EpochGraph> staged;
 		uint64_t stagedGeneration = 0;
 		uint64_t lastGeneration = 0;
+		// The names its last failed build looked up, and that build's serial (NoteFailedBuild). Null once a later build is attached.
+		std::shared_ptr<const detail::LookedUpNames> failedLookups;
+		uint64_t failedSerial = 0;
 	};
 	// Owner thread, the host's thread holding or stopped: retires the instance's staged graph and clears the host thread's view of it.
 	void RetireStaged(size_t index);
@@ -134,8 +152,10 @@ struct GraphHost::Impl {
 	// attached: the graph runs at once, so it is for the layout the host runs whatever BuildForPlacement says.
 	BuildInputs SnapshotBuildInputs(size_t index, bool attached);
 	// Any thread: makes the instance's graph from a snapshot, through Setup. With detached it also runs the first build
-	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
-	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads);
+	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure, with the names the
+	// graph looked up in failedLookups.
+	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads,
+		std::shared_ptr<const detail::LookedUpNames>& failedLookups);
 	// Owner thread, the instance not in the host's thread's hands: the graph replaces the instance's. The old one is retired by
 	// the work submitted so far.
 	void InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, std::shared_ptr<FramePlacementPin> placement,
@@ -180,6 +200,9 @@ struct GraphHost::Impl {
 	// Owner thread: `graph`, built as `built`, answers the rebuilds requested before its build started. Later ones stay, and so does
 	// one for a name it looked up (m_lateLookups).
 	void AnswerRequests(Instance& instance, const RenderGraph& graph, const EpochGraph& built) noexcept;
+	// Owner thread: a build of the instance failed. Its lookups are kept for RequestRebuildFor, and a name it looked up that was
+	// requested while it was held (m_lateLookups) marks the instance now.
+	void NoteFailedBuild(Instance& instance, const EpochGraph& built) noexcept;
 	// Owner thread: whether the build may still become the instance's graph (attached), or why not. The staged graph passes too.
 	AttachResult CheckBuild(const Instance& instance, const EpochGraph& built) noexcept;
 	// Marks the graphs the extension is made into.

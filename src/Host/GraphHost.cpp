@@ -1283,11 +1283,12 @@ size_t GraphHost::RequestRebuildFor(const ResourceIdentifier& id, std::string_vi
 	for (auto& instance : m_impl->m_instances) {
 		// A graph's lookups are locked (RenderGraph::LookedUp): the host's thread may be preparing it.
 		const bool attached = instance.graph && instance.graph->LookedUp(id);
-		if (!attached && !(instance.staged && instance.staged->m_graph && instance.staged->m_graph->LookedUp(id))) continue;
+		const bool failed = instance.failedLookups && instance.failedLookups->names.contains(id);
+		if (!attached && !failed && !(instance.staged && instance.staged->m_graph && instance.staged->m_graph->LookedUp(id))) continue;
 		m_impl->MarkRebuild(instance, reason);
 		++marked;
 	}
-	// A build not staged or attached yet may have looked id up already: AnswerRequests asks it then. The lock orders this with a
+	// A build not staged or attached yet may have looked id up already: AnswerRequests asks it then, or NoteFailedBuild. The lock orders this with a
 	// build that starts now: either it is counted here, or it starts after this call.
 	std::scoped_lock lock(m_impl->m_configMutex);
 	auto& late = m_impl->m_lateLookups;
@@ -1312,6 +1313,19 @@ void GraphHost::Impl::AnswerRequests(Instance& instance, const RenderGraph& grap
 	}
 	instance.rebuildRequested = false;
 	instance.rebuildReasons.clear();
+}
+
+void GraphHost::Impl::NoteFailedBuild(Instance& instance, const EpochGraph& built) noexcept {
+	// A graph whose build started later is asked itself.
+	if (!built.m_failedLookups || built.m_serial <= (std::max)(instance.attachedSerial, instance.failedSerial)) return;
+	if (instance.staged && built.m_serial < instance.staged->m_serial) return;
+	instance.failedLookups = built.m_failedLookups;
+	instance.failedSerial = built.m_serial;
+	for (const auto& late : m_lateLookups) {
+		if (late.serial < built.m_serial || !built.m_failedLookups->names.contains(late.id)) continue;
+		MarkRebuild(instance, late.reason);
+		return;
+	}
 }
 
 bool GraphHost::Impl::ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept {
@@ -1738,7 +1752,8 @@ std::shared_ptr<const ResolverCaptureContext> ReshapedCaptureContext() {
 }
 } // namespace
 
-std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads) {
+std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads,
+	std::shared_ptr<const detail::LookedUpNames>& failedLookups) {
 	auto graph = std::make_unique<RenderGraph>(m_desc.runtime);
 	try {
 		// A detached build may be staged ahead of a new slice count, so it lowers for the pending version.
@@ -1822,6 +1837,7 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 	} catch (...) {
 		// The half-built graph goes now: nothing was submitted with it.
 		try {
+			failedLookups = std::make_shared<const detail::LookedUpNames>(graph->Internals().TakeLookups());
 			graph->FinishExtensionsBuild();
 			graph->ShutdownExtensions();
 			graph->ShutdownTaskWorkers();
@@ -1860,6 +1876,7 @@ void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> gr
 	instance.failed = false;
 	instance.failure.clear();
 	instance.attachedSerial = serial;
+	if (serial > instance.failedSerial) instance.failedLookups = nullptr;
 	// Every build's generation is new, staged builds included: a staged graph's is the one it was given (StageEpochGraph).
 	instance.buildGeneration = generation ? generation : (std::max)(instance.buildGeneration, instance.lastGeneration) + 1;
 	instance.lastGeneration = (std::max)(instance.lastGeneration, instance.buildGeneration);
@@ -1882,9 +1899,10 @@ bool GraphHost::Impl::BuildInstance(size_t index) {
 	const auto inputs = SnapshotBuildInputs(index, true);
 	// The new graph is built before the old one stops: a build that fails leaves the epoch its old graph.
 	std::unique_ptr<RenderGraph> graph;
+	std::shared_ptr<const detail::LookedUpNames> failedLookups;
 	std::string error;
 	try {
-		graph = MakeGraph(inputs, false, nullptr);
+		graph = MakeGraph(inputs, false, nullptr, failedLookups);
 	} catch (const std::exception& e) {
 		error = e.what();
 	} catch (...) {
@@ -1894,6 +1912,8 @@ bool GraphHost::Impl::BuildInstance(size_t index) {
 		if (error.empty()) error = "the graph could not be made";
 		// Not built again until a rebuild is requested: a broken declaration would fail every frame.
 		instance.rebuildRequested = false;
+		instance.failedLookups = std::move(failedLookups);
+		instance.failedSerial = inputs.serial;
 		const bool kept = static_cast<bool>(instance.graph) && !InstanceFailed(index);
 		if (!kept) {
 			instance.failed = true;
@@ -1952,7 +1972,7 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 		result->m_epochConfiguration = inputs.epochConfiguration;
 		result->m_requests = inputs.requests;
 		result->m_serial = inputs.serial;
-		result->m_graph = m_impl->MakeGraph(inputs, true, &result->m_uploads);
+		result->m_graph = m_impl->MakeGraph(inputs, true, &result->m_uploads, result->m_failedLookups);
 	} catch (const std::exception& e) {
 		result->m_error = e.what();
 	} catch (...) {
@@ -1982,9 +2002,12 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 	if (!built) return m_impl->Refuse(AttachRefusal::NoGraph, UINT32_MAX, "no graph");
 	if (built->m_index >= m_impl->m_instances.size() || m_impl->m_instances[built->m_index].epoch != built->m_epoch)
 		return m_impl->Refuse(AttachRefusal::UnknownEpoch, built->m_epoch, "the graph is not one of this host's epochs");
-	if (!built->m_graph) return m_impl->Refuse(AttachRefusal::BuildFailed, built->m_epoch, "its build failed: " + built->m_error);
 	const auto index = built->m_index;
 	auto& instance = m_impl->m_instances[index];
+	if (!built->m_graph) {
+		m_impl->NoteFailedBuild(instance, *built);
+		return m_impl->Refuse(AttachRefusal::BuildFailed, built->m_epoch, "its build failed: " + built->m_error);
+	}
 	if (auto refused = m_impl->CheckBuild(instance, *built); !refused.attached) return refused;
 	std::shared_ptr<const FramePlacementVersion> adopt;
 	const Impl::PlacementMember member{instance.epoch, built->m_placement.get()};
@@ -2080,7 +2103,10 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		result.generation = instance.buildGeneration;
 		return result;
 	}
-	if (!built->m_graph) return refuse(AttachRefusal::BuildFailed, "its build failed: " + built->m_error);
+	if (!built->m_graph) {
+		m_impl->NoteFailedBuild(instance, *built);
+		return refuse(AttachRefusal::BuildFailed, "its build failed: " + built->m_error);
+	}
 	if (built->m_placement && m_impl->m_buildPlacement && built->m_placement->version.load(std::memory_order_acquire) != m_impl->m_buildPlacement
 		&& std::ranges::find(m_impl->m_buildPlacementEpochs, built->m_epoch) != m_impl->m_buildPlacementEpochs.end())
 		return refuse(AttachRefusal::PlacementStale, "its build started before the epoch's builds were for a new frame placement");

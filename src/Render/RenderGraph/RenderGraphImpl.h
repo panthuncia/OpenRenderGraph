@@ -700,6 +700,7 @@ struct RenderGraph::Impl {
 	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> m_resolvedResourceAliases;
 	// The names looked up (LookedUp). Locked: a pass may resolve a name while its graph is prepared on the host's thread.
 	void NoteLookup(ResourceIdentifier const& rid);
+	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> TakeLookups();
 	mutable std::mutex m_lookupMutex;
 	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> m_lookedUp;
 

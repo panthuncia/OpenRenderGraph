@@ -1709,6 +1709,11 @@ void RenderGraph::Impl::NoteLookup(ResourceIdentifier const& rid) {
 	m_lookedUp.insert(rid);
 }
 
+std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> RenderGraph::Impl::TakeLookups() {
+	std::scoped_lock lock(m_lookupMutex);
+	return std::exchange(m_lookedUp, {});
+}
+
 bool RenderGraph::LookedUp(ResourceIdentifier const& rid) const {
 	std::scoped_lock lock(m_impl->m_lookupMutex);
 	return m_impl->m_lookedUp.contains(rid);

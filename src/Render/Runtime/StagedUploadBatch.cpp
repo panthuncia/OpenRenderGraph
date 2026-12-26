@@ -90,10 +90,9 @@ bool StagedUploadBatch::StageTexture(UploadTarget target, rhi::Format format, ui
     const rhi::Span<const rhi::helpers::SubresourceData> sources{subresources.data(), static_cast<uint32_t>(subresources.size())};
     const auto plan = rhi::helpers::PlanTextureUploadSubresources(format, width, height, depthOrLayers, mips, arraySize, sources);
     if (plan.totalSize == 0 || plan.footprints.empty()) return false;
-    // Placed footprints start at 512-byte multiples (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT).
     TextureEntry entry;
     size_t offset = 0;
-    std::byte* const staging = Allocate(static_cast<size_t>(plan.totalSize), 512, entry.page, offset);
+    std::byte* const staging = Allocate(static_cast<size_t>(plan.totalSize), static_cast<size_t>(plan.placementAlignment), entry.page, offset);
     rhi::helpers::WriteTextureUploadSubresources(plan, sources, staging, 0);
     HoldTarget(target);
     entry.target = std::move(target);
