@@ -582,12 +582,24 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
 
     if (const auto* tex = std::get_if<ViewRequirements::TextureViews>(&req.views)) {
         RequireValidMultisampledViews(*tex);
+        // A full heap ends a grid partway. Its slots were given to nobody yet, so nobody else would free them.
+        const auto giveBack = [](const auto& infos, DescriptorHeap& heap) {
+            for (const auto& slice : infos)
+                for (const auto& info : slice)
+                    if (info.slot.heap.valid()) heap.ReleaseDescriptor(info.slot.index);
+        };
         auto makeShaderVisibleGrid = [&](BindlessViewKind kind, uint32_t variant, uint32_t slices, uint32_t mips) {
             std::vector<std::vector<ShaderVisibleIndexInfo>> infos;
             infos.resize(slices);
             for (uint32_t slice = 0; slice < slices; ++slice) {
                 infos[slice].resize(mips);
-                for (uint32_t mip = 0; mip < mips; ++mip) infos[slice][mip] = shaderVisibleSlot(kind, variant, mip, slice);
+            }
+            try {
+                for (uint32_t slice = 0; slice < slices; ++slice)
+                    for (uint32_t mip = 0; mip < mips; ++mip) infos[slice][mip] = shaderVisibleSlot(kind, variant, mip, slice);
+            } catch (...) {
+                giveBack(infos, *m_cbvSrvUavHeap);
+                throw;
             }
             return infos;
         };
@@ -597,12 +609,19 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
             infos.resize(slices);
             for (uint32_t slice = 0; slice < slices; ++slice) {
                 infos[slice].resize(mips);
-                for (uint32_t mip = 0; mip < mips; ++mip) {
-                    NonShaderVisibleIndexInfo info{};
-                    info.slot.index = heap->AllocateDescriptor();
-                    info.slot.heap = heap->GetHeap().GetHandle();
-                    infos[slice][mip] = info;
+            }
+            try {
+                for (uint32_t slice = 0; slice < slices; ++slice) {
+                    for (uint32_t mip = 0; mip < mips; ++mip) {
+                        NonShaderVisibleIndexInfo info{};
+                        info.slot.index = heap->AllocateDescriptor();
+                        info.slot.heap = heap->GetHeap().GetHandle();
+                        infos[slice][mip] = info;
+                    }
                 }
+            } catch (...) {
+                giveBack(infos, *heap);
+                throw;
             }
             return infos;
         };

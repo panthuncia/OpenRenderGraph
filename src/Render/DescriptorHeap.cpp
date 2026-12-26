@@ -3,12 +3,15 @@
 #include <spdlog/spdlog.h>
 #include <mutex>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 
 namespace org {
 
 DescriptorHeap::DescriptorHeap(rhi::Device& device, rhi::DescriptorHeapType type, uint32_t numDescriptors, bool shaderVisible, std::string name)
-    : m_type(type), m_shaderVisible(shaderVisible), m_numDescriptorsAllocated(0) {
+    : m_type(type), m_shaderVisible(shaderVisible), m_numDescriptorsAllocated(0), m_name(name) {
 
 	rhi::DescriptorHeapDesc heapDesc = {.type = type, .capacity = numDescriptors, .shaderVisible = shaderVisible, .debugName = name.c_str()};
     auto result = device.CreateDescriptorHeap(heapDesc, m_heap);
@@ -51,12 +54,16 @@ UINT DescriptorHeap::AllocateDescriptorPair() noexcept {
         m_freePairs.pop_back();
         return first;
     }
-    if (m_totalSize - m_numDescriptorsAllocated < 2) return 0;
+    if (m_totalSize - m_numDescriptorsAllocated < 2) {
+        if (!std::exchange(m_loggedFull, true)) spdlog::error("DescriptorHeap: no room for a buffer view ref pair in {}", Use());
+        return 0;
+    }
     const UINT first = m_numDescriptorsAllocated;
     m_numDescriptorsAllocated += 2;
     m_slots.resize(m_numDescriptorsAllocated);
     m_slots[first].allocated = true;
     m_slots[first + 1].allocated = true;
+    NoteTail();
     return first;
 }
 
@@ -73,6 +80,26 @@ rhi::DescriptorHeap DescriptorHeap::GetHeap() {
     return m_heap.Get();
 }
 
+std::string DescriptorHeap::Use() const {
+    const auto free = m_freeIndices.size() + 2 * m_freePairs.size();
+    return "'" + m_name + "' (" + std::to_string(m_numDescriptorsAllocated - free) + " of " + std::to_string(m_totalSize) + " slots in use, " +
+        std::to_string(m_freePairs.size()) + " pairs free)";
+}
+
+// The tail only moves on while no released slot is free, so what it has passed is the most slots used at once.
+void DescriptorHeap::NoteTail() {
+    if (m_warnedNearlyFull || !m_shaderVisible || m_type != rhi::DescriptorHeapType::CbvSrvUav) return;
+    if (uint64_t{m_numDescriptorsAllocated} * 5 < uint64_t{m_totalSize} * 4) return;
+    m_warnedNearlyFull = true;
+    spdlog::warn("DescriptorHeap: {} is over 80% full; once it is full, new textures and buffers can't be made", Use());
+}
+
+void DescriptorHeap::ThrowFull(const char* wanted) {
+    const auto message = std::string("Out of descriptor heap space for ") + wanted + ": " + Use();
+    if (!std::exchange(m_loggedFull, true)) spdlog::error("DescriptorHeap: {} (logged once)", message);
+    throw std::runtime_error(message);
+}
+
 UINT DescriptorHeap::AllocateDescriptor() {
     std::lock_guard lock(m_allocationMutex);
     UINT index;
@@ -82,8 +109,9 @@ UINT DescriptorHeap::AllocateDescriptor() {
     } else if (m_numDescriptorsAllocated < m_totalSize) {
         index = m_numDescriptorsAllocated++;
         m_slots.emplace_back();
+        NoteTail();
     } else {
-        throw std::runtime_error("Out of descriptor heap space (including retained frame slots)");
+        ThrowFull("a slot");
     }
     m_slots[index].allocated = true;
     return index;
@@ -95,12 +123,13 @@ UINT DescriptorHeap::AllocateDescriptorRange(UINT count) {
         throw std::invalid_argument("A descriptor range needs at least one slot");
     // Only the tail is contiguous: free-list slots are scattered.
     if (m_totalSize - m_numDescriptorsAllocated < count)
-        throw std::runtime_error("Out of descriptor heap space for a contiguous range");
+        ThrowFull("a contiguous range");
     const UINT first = m_numDescriptorsAllocated;
     m_numDescriptorsAllocated += count;
     m_slots.resize(m_numDescriptorsAllocated);
     for (UINT index = first; index < m_numDescriptorsAllocated; ++index)
         m_slots[index].allocated = true;
+    NoteTail();
     return first;
 }
 

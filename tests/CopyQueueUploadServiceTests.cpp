@@ -11,10 +11,11 @@
 //    than the zero source, leaves the texture in Common and says so in its
 //    state tracker, and refuses an exclusive texture;
 //  - a texture fill queued while a commit moves its texture returns at once, and fills the texture's new memory.
-// Also, for its software device: what a free staged batch keeps.
+// Also, for its software device: what a free staged batch keeps, and a full descriptor heap.
 
 #include <Render/Runtime/CopyQueueUploadService.h>
 #include "TestSupport.h"
+#include <Render/DescriptorHeap.h>
 #include <Render/Runtime/RuntimeDevice.h>
 #include <Render/Runtime/StagedUploadBatch.h>
 #include <Resources/ExternalBufferResource.h>
@@ -455,6 +456,26 @@ int TestFreeStagedBatch(Harness& h) {
     return 0;
 }
 
+// A full heap says so with its name and size, and has room again once a slot is released.
+int TestFullDescriptorHeap(Harness& h) {
+    auto device = h.device.Get();
+    // Slot 0 of a shader-visible resource heap is never given out.
+    const auto heap = std::make_shared<org::DescriptorHeap>(device, rhi::DescriptorHeapType::CbvSrvUav, 8, true, "SmallHeap");
+    std::vector<UINT> slots;
+    for (int i = 0; i < 7; ++i) slots.push_back(heap->AllocateDescriptor());
+    std::string message;
+    try {
+        (void)heap->AllocateDescriptor();
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    CHECK(message.find("SmallHeap") != std::string::npos && message.find("8 of 8") != std::string::npos);
+    CHECK(heap->AllocateDescriptorPair() == 0);
+    heap->ReleaseDescriptor(slots[3]);
+    CHECK(heap->AllocateDescriptor() == slots[3]);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -495,6 +516,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestTextureZeroFill(h)) return failure;
     if (const auto failure = TestTextureFillDuringMove(h)) return failure;
     if (const auto failure = TestFreeStagedBatch(h)) return failure;
+    if (const auto failure = TestFullDescriptorHeap(h)) return failure;
 
     h.service.Cleanup();
     CHECK(!h.service.Initialized());
