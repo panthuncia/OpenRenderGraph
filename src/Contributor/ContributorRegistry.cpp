@@ -18,6 +18,9 @@ namespace
 	constexpr uint32_t kKnownViewFlags = ORG_RG_VIEW_FLAG_RAW_BUFFER | ORG_RG_VIEW_FLAG_READ_ONLY_DEPTH |
 		ORG_RG_VIEW_FLAG_READ_ONLY_STENCIL;
 
+	// The most a shader sees through one constant buffer view (D3D12: 4096 constants of 16 bytes).
+	constexpr uint64_t kMaxConstantBufferBytes = 65536;
+
 	template <class T>
 	bool ValidHeader(const T* value) noexcept
 	{
@@ -587,10 +590,17 @@ ORGStatus ContributorRegistry::Compile(uint64_t generation, uint32_t renderWidth
 					return ORG_RG_E_INVALID_ARGUMENT;
 				}
 			} else if (expectedView == ORG_RG_VIEW_CONSTANT_BUFFER) {
-				const uint64_t bytes = access.elementCount == UINT32_MAX ? resource->desc.byteSize - access.firstElement : access.elementCount;
+				// The host binds the buffer's one constant buffer view, which covers all of it.
+				if (access.firstElement || access.elementCount != UINT32_MAX) {
+					SetDiagnostic(pass.contributor, ORG_RG_E_UNSUPPORTED_CAPABILITY, 2, generation,
+						"Constant buffer views cover the whole buffer: " + access.resourceId);
+					return ORG_RG_E_UNSUPPORTED_CAPABILITY;
+				}
+				const uint64_t bytes = resource->desc.byteSize;
 				if (access.viewFormat != ORG_RG_FORMAT_UNKNOWN || access.viewFlags || access.structureByteStride ||
-					access.firstElement > resource->desc.byteSize || bytes > resource->desc.byteSize - access.firstElement ||
-					bytes > UINT32_MAX || (access.firstElement & 255u) || (bytes & 255u)) {
+					bytes > kMaxConstantBufferBytes || (bytes & 255u)) {
+					SetDiagnostic(pass.contributor, ORG_RG_E_INCOMPATIBLE_RESOURCE, 2, generation,
+						"A constant buffer has a multiple of 256 bytes, at most 65536, and no view format, flags or stride: " + access.resourceId);
 					return ORG_RG_E_INCOMPATIBLE_RESOURCE;
 				}
 			} else {

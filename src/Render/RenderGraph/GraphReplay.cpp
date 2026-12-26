@@ -43,18 +43,20 @@ void ReadUses(std::istream& in, std::vector<CompileStateUse>& uses, uint32_t ver
 }
 void WriteGraphReplay(std::ostream& out, const GraphCompileStructure& s) {
     if (s.resourceIDs.size() != s.resourceShapes.size()) throw std::invalid_argument("Replay requires resource shapes");
-    out << "ORG_GRAPH_REPLAY 3\n" << s.resourceIDs.size() << '\n';
+    out << "ORG_GRAPH_REPLAY 4\n" << s.resourceIDs.size() << '\n';
     for (size_t i = 0; i < s.resourceIDs.size(); ++i)
         out << s.resourceIDs[i] << ' ' << s.resourceShapes[i].mips << ' ' << s.resourceShapes[i].slices
-            << ' ' << s.resourceShapes[i].hasLayout << '\n';
+            << ' ' << s.resourceShapes[i].hasLayout << ' ' << s.resourceShapes[i].commonLayoutOnly << '\n';
     out << s.resourceKeys.size() << '\n';
     for (const auto& key : s.resourceKeys) out << std::quoted(key) << '\n';
     out << s.queues.size() << '\n';
-    for (const auto& queue : s.queues) out << queue.backendInstance << ' ' << queue.active << '\n';
+    for (const auto& queue : s.queues) out << queue.backendInstance << ' ' << queue.active << ' ' << queue.copyLayoutsCommon << ' '
+        << queue.orderRenderTargets << '\n';
     out << s.passes.size() << '\n';
     for (const auto& pass : s.passes) {
         out << pass.originalOrder << ' ' << pass.backend << ' ' << pass.preferredQueueSlot << ' '
-            << pass.preparedPassIndex << ' ' << pass.forceBatchIsolation << '\n';
+            << pass.preparedPassIndex << ' ' << pass.forceBatchIsolation << ' '
+            << pass.recordAtExecution << ' ' << pass.mayNotWrite << ' ' << pass.keepOrder << '\n';
         out << pass.compatibleQueueSlots.size();
         for (auto queue : pass.compatibleQueueSlots) out << ' ' << queue;
         out << '\n' << pass.accesses.size() << '\n';
@@ -65,17 +67,19 @@ void WriteGraphReplay(std::ostream& out, const GraphCompileStructure& s) {
         out << edges->size() << '\n';
         for (auto [from,to] : *edges) out << from << ' ' << to << '\n';
     }
+    out << s.shuffleSeed << ' ' << s.orderByLevel << ' ' << s.onePassPerBatch << '\n' << s.transients.size() << '\n';
+    for (const auto& transient : s.transients) out << transient.bytes << ' ' << transient.heap << '\n';
     if (!out) throw std::runtime_error("Graph replay write failed");
 }
 void WriteGraphReplaySequence(std::ostream& out, const GraphReplaySequence& sequence) {
-    out << "ORG_GRAPH_SEQUENCE 3\n";
+    out << "ORG_GRAPH_SEQUENCE 4\n";
     WriteGraphReplay(out,sequence.initial);
     out << sequence.bindingEdits.size() << '\n';
     for (const auto& edit : sequence.bindingEdits)
         out << edit.frame << ' ' << edit.publicationRevision << ' ' << edit.allocationIdentity << ' '
             << edit.backingRevision << ' ' << edit.descriptorRevision << ' ' << edit.contentRevision << ' '
             << edit.slot << ' ' << edit.slotGeneration << ' ' << edit.shape.mips << ' ' << edit.shape.slices << ' '
-            << edit.shape.hasLayout << '\n';
+            << edit.shape.hasLayout << ' ' << edit.shape.commonLayoutOnly << '\n';
     out << sequence.submissions.size() << '\n';
     for (const auto& event : sequence.submissions) {
         out << event.frame << ' ' << event.signaledBatches << '\n';
@@ -102,13 +106,14 @@ void WriteGraphReplaySequence(std::ostream& out, const GraphReplaySequence& sequ
 GraphReplaySequence ReadGraphReplaySequence(std::istream& in) {
     std::string magic; uint32_t version;
     Read(in,magic); Read(in,version);
-    if (magic != "ORG_GRAPH_SEQUENCE" || version < 1 || version > 3) throw std::invalid_argument("Unsupported graph sequence");
+    if (magic != "ORG_GRAPH_SEQUENCE" || version < 1 || version > 4) throw std::invalid_argument("Unsupported graph sequence");
     GraphReplaySequence sequence; sequence.initial = ReadSnapshot(in,false);
     sequence.bindingEdits.resize(Count(in));
     for (auto& edit : sequence.bindingEdits) {
         Read(in,edit.frame); Read(in,edit.publicationRevision); Read(in,edit.allocationIdentity);
         Read(in,edit.backingRevision); Read(in,edit.descriptorRevision); Read(in,edit.contentRevision);
         Read(in,edit.slot); Read(in,edit.slotGeneration); Read(in,edit.shape.mips); Read(in,edit.shape.slices); Read(in,edit.shape.hasLayout);
+        if (version >= 4) Read(in,edit.shape.commonLayoutOnly);
         if (!edit.publicationRevision || !edit.allocationIdentity || !edit.backingRevision || !edit.slotGeneration
             || edit.slot >= sequence.initial.resourceIDs.size()) throw std::invalid_argument("Invalid sequence binding edit");
     }
@@ -161,12 +166,13 @@ namespace {
 GraphCompileStructure ReadSnapshot(std::istream& in, bool requireEnd) {
     std::string magic; uint32_t version;
     Read(in,magic); Read(in,version);
-    if (magic != "ORG_GRAPH_REPLAY" || (version < 1 || version > 3)) throw std::invalid_argument("Unsupported graph replay version");
+    if (magic != "ORG_GRAPH_REPLAY" || (version < 1 || version > 4)) throw std::invalid_argument("Unsupported graph replay version");
     GraphCompileStructure s;
     s.resourceIDs.resize(Count(in)); s.resourceShapes.resize(s.resourceIDs.size());
     for (size_t i = 0; i < s.resourceIDs.size(); ++i) {
         Read(in,s.resourceIDs[i]); Read(in,s.resourceShapes[i].mips);
         Read(in,s.resourceShapes[i].slices); Read(in,s.resourceShapes[i].hasLayout);
+        if (version >= 4) Read(in,s.resourceShapes[i].commonLayoutOnly);
     }
     if (version >= 2) {
         s.resourceKeys.resize(Count(in));
@@ -176,11 +182,15 @@ GraphCompileStructure ReadSnapshot(std::istream& in, bool requireEnd) {
             if (!(in >> std::quoted(key))) throw std::invalid_argument("Invalid replay semantic key");
     }
     s.queues.resize(Count(in));
-    for (auto& queue : s.queues) { Read(in,queue.backendInstance); Read(in,queue.active); }
+    for (auto& queue : s.queues) {
+        Read(in,queue.backendInstance); Read(in,queue.active);
+        if (version >= 4) { Read(in,queue.copyLayoutsCommon); Read(in,queue.orderRenderTargets); }
+    }
     s.passes.resize(Count(in));
     for (auto& pass : s.passes) {
         Read(in,pass.originalOrder); Read(in,pass.backend); Read(in,pass.preferredQueueSlot);
         Read(in,pass.preparedPassIndex); Read(in,pass.forceBatchIsolation);
+        if (version >= 4) { Read(in,pass.recordAtExecution); Read(in,pass.mayNotWrite); Read(in,pass.keepOrder); }
         pass.compatibleQueueSlots.resize(Count(in));
         for (auto& queue : pass.compatibleQueueSlots) Read(in,queue);
         pass.accesses.resize(Count(in));
@@ -190,6 +200,13 @@ GraphCompileStructure ReadSnapshot(std::istream& in, bool requireEnd) {
     for (auto* edges : {&s.explicitEdges,&s.placementEdges}) {
         edges->resize(Count(in));
         for (auto& [from,to] : *edges) { Read(in,from); Read(in,to); }
+    }
+    if (version >= 4) {
+        Read(in,s.shuffleSeed); Read(in,s.orderByLevel); Read(in,s.onePassPerBatch);
+        s.transients.resize(Count(in));
+        if (!s.transients.empty() && s.transients.size() != s.resourceIDs.size())
+            throw std::invalid_argument("Invalid replay transient count");
+        for (auto& transient : s.transients) { Read(in,transient.bytes); Read(in,transient.heap); }
     }
     if (requireEnd) {
         in >> std::ws;

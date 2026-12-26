@@ -1421,12 +1421,18 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                 last = batch;
             }
         }
-        for (uint32_t resource = 0; resource < structure.resourceShapes.size(); ++resource)
-            for (size_t queue = 0; queue < queueCount; ++queue) {
-                const auto batch = aliasLast[resource * queueCount + queue];
-                if (batch != UINT32_MAX)
-                    result->aliasFinalResourcesByBatch[batch].push_back(resource);
+        // Backwards: the first use met is the last one made. The batch's list is then turned into the order of the last uses.
+        for (uint32_t batch = 0; batch < result->boundaryAccessesByBatch.size(); ++batch) {
+            const auto& accesses = result->boundaryAccessesByBatch[batch];
+            auto& finals = result->aliasFinalResourcesByBatch[batch];
+            for (auto access = accesses.rbegin(); access != accesses.rend(); ++access) {
+                auto& last = aliasLast[access->resource * queueCount + result->batches[batch].queue];
+                if (last != batch) continue;
+                last = UINT32_MAX;
+                finals.push_back(access->resource);
             }
+            std::reverse(finals.begin(), finals.end());
+        }
         }
         {
         BT_ZONE_SCOPE("ORG.FreshCompile.BarrierCapacities");
@@ -1513,7 +1519,7 @@ uint64_t HashCacheStructure(const GraphCompileStructure& s) {
     mix(s.transients.size());
     for (const auto& transient : s.transients) { mix(transient.bytes); mix(transient.heap); }
     mix(s.queues.size());
-    for (const auto& queue : s.queues) { mix(queue.backendInstance); mix(queue.active); mix(queue.copyLayoutsCommon); }
+    for (const auto& queue : s.queues) { mix(queue.backendInstance); mix(queue.active); mix(queue.copyLayoutsCommon); mix(queue.orderRenderTargets); }
     return h;
 }
 bool SameCacheStructure(const GraphCompileStructure& a, const GraphCompileStructure& b) {

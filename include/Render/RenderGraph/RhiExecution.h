@@ -915,6 +915,8 @@ struct OwnedRecordingList {
     std::vector<rhi::TextureBarrier> acquiredBarriers;  // PreparedBatchBarriers::acquired
     std::vector<PreparedBatchBarriers::BeforePass> barriersBeforePass;
     std::vector<PreparedBatchBarriers::BeforePass> barriersAfterPass;
+    // The queue's CompileQueue::orderRenderTargets, for folding the barriers.
+    bool orderRenderTargets = false;
     std::vector<PreparedPass> passes;
     std::shared_ptr<OwnedRecordingStatistics> statistics;
     std::shared_ptr<const OwnedRecordingGpuRanges> gpuPassRanges;
@@ -1046,17 +1048,21 @@ namespace org::compiler {
 // A run of skipped passes does no work, so the transitions it plans on one subresource compose into one: from the state
 // before the run to the state after it. They go into the before batch of the next pass that runs, composed with that
 // pass's own where they name the same subresource. A run at the end of the list goes into the last pass's after batch.
-// A composed transition between equal states is dropped. Each backing ends in the state the plan gives it, so the
-// ledger's commits stay true.
+// A run also ends at a pass whose barriers take over memory from another resource (a discard, or a buffer's first use after the
+// memory's previous occupant). The run may hold that occupant's last transition, which has to come first, so it stays ahead in the
+// before batch of the run's last skipped pass.
+// A composed transition between equal states is dropped, unless it orders two writes. Each backing ends in the state the plan
+// gives it, so the ledger's commits stay true.
 // False, with the outputs unspecified, when a skipped pass's barrier transfers ownership, or when two barriers of one batch
 // would name overlapping but different ranges of a resource (barriers of one batch are unordered against each other): the
 // caller keeps the barriers as they are (DropUntouchedBarriers still applies). removed gets the barriers the fold took out.
 // untouched: resources no running pass of the execution touches. Their barriers are left out, not composed: they stay in
 // the state the execution found them in, and the ledger keeps that state (UntouchedResources).
+// orderRenderTargets: the queue's (CompileQueue::orderRenderTargets).
 inline bool FoldBarriersOfSkipped(const std::vector<PreparedBatchBarriers::BeforePass>& before,
     const std::vector<PreparedBatchBarriers::BeforePass>& after, const std::vector<uint8_t>& skipped,
     std::vector<PreparedBatchBarriers::BeforePass>& outBefore, std::vector<PreparedBatchBarriers::BeforePass>& outAfter, size_t& removed,
-    const UntouchedResources* untouched = nullptr) {
+    const UntouchedResources* untouched = nullptr, bool orderRenderTargets = false) {
     removed = 0;
     if (untouched && untouched->Empty()) untouched = nullptr;
     const size_t count = skipped.size();
@@ -1136,9 +1142,21 @@ inline bool FoldBarriersOfSkipped(const std::vector<PreparedBatchBarriers::Befor
         clear(outBefore[i]);
         clear(outAfter[i]);
     }
+    const auto takesOverMemory = [](const Batch& batch) {
+        return std::ranges::any_of(batch.textures, [](const rhi::TextureBarrier& b) { return b.discard || b.beforeLayout == rhi::ResourceLayout::Undefined; })
+            || std::ranges::any_of(batch.buffers, [&](const rhi::BufferBarrier& b) {
+                return b.queueOwnership == rhi::QueueOwnership::None && b.externalOwnership == rhi::BufferBarrier::ExternalOwnership::None
+                    && b.beforeAccess == rhi::ResourceAccessType::Common;
+            });
+    };
     thread_local Batch pending;
     clear(pending);
     for (size_t i = 0; i < count; ++i) {
+        // A run is pending only after a skipped pass, whose own batch is empty so far.
+        if ((!pending.textures.empty() || !pending.buffers.empty()) && takesOverMemory(before[i])) {
+            copy(outBefore[i - 1], pending);
+            clear(pending);
+        }
         if (skipped[i]) {
             if (!fold(pending, before[i]) || !fold(pending, after[i])) return false;
             continue;
@@ -1150,13 +1168,15 @@ inline bool FoldBarriersOfSkipped(const std::vector<PreparedBatchBarriers::Befor
     }
     // The list ends in skipped passes: the last one's after batch holds the run.
     if (!pending.textures.empty() || !pending.buffers.empty()) copy(outAfter[count - 1], pending);
-    // A composed transition between equal states orders nothing.
+    // A composed transition between equal states orders nothing but writes.
     const auto drop = [&](Batch& batch) {
         std::erase_if(batch.textures, [&](const rhi::TextureBarrier& b) {
-            return !transfers(b) && b.beforeLayout == b.afterLayout && !org::NeedsWholeBufferBarrier(b.beforeAccess, b.afterAccess, b.beforeSync, b.afterSync);
+            return !transfers(b) && b.beforeLayout == b.afterLayout && !org::NeedsWholeBufferBarrier(b.beforeAccess, b.afterAccess, b.beforeSync, b.afterSync)
+                && !org::RepeatedWriteNeedsBarrier(b.afterAccess, orderRenderTargets);
         });
         std::erase_if(batch.buffers, [&](const rhi::BufferBarrier& b) {
-            return !transfers(b) && !org::NeedsWholeBufferBarrier(b.beforeAccess, b.afterAccess, b.beforeSync, b.afterSync);
+            return !transfers(b) && !org::NeedsWholeBufferBarrier(b.beforeAccess, b.afterAccess, b.beforeSync, b.afterSync)
+                && !org::RepeatedWriteNeedsBarrier(b.afterAccess, false);
         });
     };
     size_t was = 0, now = 0;
@@ -1193,7 +1213,8 @@ inline size_t FoldSkippedPassBarriers(OwnedRecordingList& recording, const Untou
     for (size_t i = 0; i < count; ++i) skipped[i] = recording.passes[i].SkippedAhead() ? 1 : 0;
     std::vector<PreparedBatchBarriers::BeforePass> before, after;
     size_t removed = 0;
-    if (!FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skipped, before, after, removed, ahead)) {
+    if (!FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skipped, before, after, removed, ahead,
+            recording.orderRenderTargets)) {
         if (!ahead) return 0;
         return DropUntouchedBarriers(recording.barriersBeforePass, *ahead) + DropUntouchedBarriers(recording.barriersAfterPass, *ahead);
     }
@@ -1223,7 +1244,7 @@ inline std::shared_ptr<const FoldedPassBarriers> FoldedBarriersOf(const OwnedRec
     folded->skips = skips;
     folded->untouched.assign(keys.begin(), keys.end());
     if (!FoldBarriersOfSkipped(recording.barriersBeforePass, recording.barriersAfterPass, skips, folded->before, folded->after,
-            folded->removed, untouched)) {
+            folded->removed, untouched, recording.orderRenderTargets)) {
         if (untouched) {
             // Not folded: the barriers stay where the plan put them, but those on the untouched resources go all the same.
             folded->before = recording.barriersBeforePass;
@@ -1262,6 +1283,8 @@ inline OwnedRecordingList BuildPersistentRecordingList(std::shared_ptr<const Ren
     result.acquiredBarriers = barriers.acquired;
     result.barriersBeforePass = barriers.beforePass;
     result.barriersAfterPass = barriers.afterPass;
+    const auto& queues = graph.structure->queues;
+    result.orderRenderTargets = compiled.queue < queues.size() && queues[compiled.queue].orderRenderTargets;
     for (auto pass : compiled.passes) {
         const auto& invocation = frame.passes.at(graph.structure->passes.at(pass).preparedPassIndex);
         if (!invocation || invocation.IsConsumed() || !invocation.IsWorkerSafe())

@@ -27,6 +27,11 @@ namespace org::runtime {
 namespace {
 	constexpr size_t kRegionAlignment = 16;
 
+	uint64_t NextEpoch() noexcept {
+		static std::atomic<uint64_t> last{ 0 };
+		return last.fetch_add(1, std::memory_order_relaxed) + 1;
+	}
+
 	size_t AlignUp(size_t value, size_t alignment) noexcept {
 		return (value + alignment - 1) & ~(alignment - 1);
 	}
@@ -114,8 +119,8 @@ bool CopyQueueUploadService::AnyWatched() const {
 
 CopyQueueUploadService::ThreadSlot& CopyQueueUploadService::Slot() {
 	// One open page per producer thread. The epoch invalidates slots that
-	// outlive a Cleanup/Initialize cycle. So no stale page from an old device
-	// is ever written to.
+	// outlive a Cleanup/Initialize cycle, and those another service filled.
+	// So no page of an old device or of another service is ever written to.
 	static thread_local ThreadSlot slot;
 	const auto epoch = m_epoch.load(std::memory_order_acquire);
 	if (slot.epoch != epoch) {
@@ -164,7 +169,7 @@ void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue
 		m_wakeHandle->service = this;
 	}
 
-	m_epoch.fetch_add(1, std::memory_order_acq_rel);
+	m_epoch.store(NextEpoch(), std::memory_order_release);
 	m_initialized.store(true, std::memory_order_release);
 	m_submitter = std::jthread([this](std::stop_token stopToken) { SubmitterMain(stopToken); });
 }
@@ -266,10 +271,11 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 	std::shared_ptr<StagingPage> page;
 	size_t offset = 0;
 	auto& slot = Slot();
+	// A page a Cleanup emptied is dropped, not closed: closed pages are used again.
+	if (slot.page && !slot.page->buffer) slot.page.reset();
 	if (slot.page && slot.page->tail + chunkBytes > slot.page->capacity) {
 		ClosePage(std::move(slot.page));
 	}
-	if (slot.page && !slot.page->buffer) slot.page.reset();
 	if (!slot.page) {
 		slot.page = AcquirePage();
 		if (!slot.page) return false;
@@ -386,10 +392,10 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 	// Opens an entry on the thread's page and maps the page. It takes a new page when the bytes do not fit.
 	// rangeCount is the number of ranges the entry may take.
 	const auto openEntry = [&](size_t bytes, size_t rangeCount) -> bool {
+		if (slot.page && !slot.page->buffer) slot.page.reset();
 		if (slot.page && slot.page->tail + bytes > slot.page->capacity) {
 			ClosePage(std::move(slot.page));
 		}
-		if (slot.page && !slot.page->buffer) slot.page.reset();
 		if (!slot.page) {
 			slot.page = AcquirePage();
 			if (!slot.page) return false;
@@ -1178,7 +1184,7 @@ void CopyQueueUploadService::Cleanup() {
 		std::lock_guard lock(m_zeroMutex);
 		m_zeroSource.reset();
 	}
-	m_epoch.fetch_add(1, std::memory_order_acq_rel); // invalidate every thread's open page
+	m_epoch.store(NextEpoch(), std::memory_order_release); // invalidate every thread's open page
 	{
 		std::lock_guard lock(m_pageMutex);
 		m_freePages.clear();

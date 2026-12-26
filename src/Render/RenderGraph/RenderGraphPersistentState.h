@@ -977,7 +977,7 @@ inline std::vector<compiler::CompileQueue> RegistryQueues(const QueueRegistry& r
 	for (size_t slot = 0; slot < registry.SlotCount(); ++slot) {
 		const auto index = static_cast<QueueSlotIndex>(static_cast<uint32_t>(slot));
 		queues.push_back({static_cast<uint32_t>(registry.GetBackendInstance(index)), true,
-			registry.GetKind(index) == QueueKind::Copy && backend == rhi::Backend::D3D12});
+			registry.GetKind(index) == QueueKind::Copy && backend == rhi::Backend::D3D12, registry.GetBackend(index) == rhi::Backend::Vulkan});
 	}
 	return queues;
 }

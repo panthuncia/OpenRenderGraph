@@ -9,8 +9,8 @@
 #include <BasicTelemetry/Telemetry.h>
 
 namespace {
-// A texture barrier between identical states on one queue orders nothing: no layout change, the same access and
-// scope, and no ownership transfer. Unordered access still orders writes (NeedsWholeBufferBarrier).
+// Whether a texture barrier changes anything: the layout, the access, the scope or the owner. Unordered access still orders writes
+// (NeedsWholeBufferBarrier). Other writes in one state are the caller's to check (RepeatedWriteNeedsBarrier).
 bool NeedsTextureBarrier(const rhi::TextureBarrier& barrier) noexcept {
     return barrier.queueOwnership != rhi::QueueOwnership::None || barrier.beforeLayout != barrier.afterLayout
         || org::NeedsWholeBufferBarrier(barrier.beforeAccess, barrier.afterAccess, barrier.beforeSync, barrier.afterSync);
@@ -264,6 +264,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
     const auto deviceOfQueue = [&](uint32_t queue) -> uint32_t {
         return queue < graph.structure->queues.size() ? graph.structure->queues[queue].backendInstance : 0u;
     };
+    const auto ordersTargets = [&](uint32_t queue) {
+        return queue < graph.structure->queues.size() && graph.structure->queues[queue].orderRenderTargets;
+    };
     const auto handleOn = [&](const PreparedBackingState& captured, uint32_t queue) {
         const auto device = deviceOfQueue(queue);
         return device < captured.deviceHandles.size() && captured.deviceHandles[device].valid()
@@ -438,7 +441,9 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         barrier.queueOwnership = rhi::QueueOwnership::None;
                     }
                 }
-                if (NeedsTextureBarrier(barrier)) beforePass.textures.push_back(barrier);
+                if (NeedsTextureBarrier(barrier)
+                    || RepeatedWriteNeedsBarrier(barrier.afterAccess, ordersTargets(consumerQueue)))
+                    beforePass.textures.push_back(barrier);
             } else {
                 const bool fixedHeapState = captured.heapType == rhi::HeapType::Upload
                     || captured.heapType == rhi::HeapType::Readback;
@@ -471,7 +476,7 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     && beforeAccess != rhi::ResourceAccessType::Common
                     && afterAccess != rhi::ResourceAccessType::None
                     && afterAccess != rhi::ResourceAccessType::Common
-                    && NeedsWholeBufferBarrier(beforeAccess, afterAccess, beforeSync, afterSync))
+                    && (NeedsWholeBufferBarrier(beforeAccess, afterAccess, beforeSync, afterSync) || RepeatedWriteNeedsBarrier(afterAccess, false)))
                     beforePass.buffers.push_back(MakeWholeBufferBarrier(consumerHandle,
                         beforeAccess, afterAccess, beforeSync, afterSync));
             }

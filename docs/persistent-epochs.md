@@ -278,6 +278,9 @@ Both are a function of the graph's structure alone, so recorded command lists st
     of them (`SymbolicStateStep::lastPass`).
 -   **Wait groups.** A run of passes in one batch with no dependency between them waits once. All their barriers go before
     the first of them (`Schedule::barrierPositionByPass`).
+-   **Writes in a row.** Two passes that write a subresource in the same state get a barrier in between, also where they write
+    different parts of it: copies, clears, depth writes, acceleration structure builds and unordered access. Render targets
+    get one on Vulkan only (`CompileQueue::orderRenderTargets`), since D3D12 orders them by itself.
 -   **`KeepOrder()`.** A pass can do something its declarations do not show. The marked passes of one queue keep their
     authored order. Passes with external waits, swap chain uses or no declared write are marked by themselves.
 -   **Shuffle check.** `OpenRenderGraphSettings::passShuffleSeed` shuffles the passes that nothing orders. An image that

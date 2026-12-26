@@ -99,6 +99,9 @@ struct CompileQueue {
     // Copies on this queue leave textures in Common (a D3D12 copy queue: its lists take no copy layouts). The compiler records the
     // states its copy-layout steps leave as Common, so the next use, in this execution or a later one, transitions from there.
     bool copyLayoutsCommon = false;
+    // Two passes in a row that render to one target need a barrier in between (Vulkan: render pass instances are ordered only by a
+    // dependency). D3D12 orders render target writes by itself, and no other kind of write.
+    bool orderRenderTargets = false;
     bool operator==(const CompileQueue&) const = default;
 };
 struct CompileTransient {
@@ -269,7 +272,8 @@ struct Schedule {
     // avoiding a full intra-frame access walk during admission.
     std::vector<std::vector<CompileStateUse>> incomingBoundaryAccessesByBatch;
     // Whole-allocation alias admission needs only the first use and the final
-    // use on each queue, not every subresource access in between.
+    // use on each queue, not every subresource access in between. A batch's final uses are in the order it makes them: of two
+    // resources on the same memory, the later one holds its contents afterwards.
     std::vector<std::vector<uint32_t>> aliasFirstResourcesByBatch;
     std::vector<std::vector<uint32_t>> aliasFinalResourcesByBatch;
     std::vector<RelativeQueueWait> relativeWaits;

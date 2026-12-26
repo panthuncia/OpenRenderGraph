@@ -246,7 +246,8 @@ private:
     rhi::Queue m_copyQueue{};
     Config m_config{};
     std::atomic<bool> m_initialized{ false };
-    std::atomic<uint64_t> m_epoch{ 1 };
+    // Of the thread slots that may serve this service. Unique in the process, as a slot is shared by every service.
+    std::atomic<uint64_t> m_epoch{ 0 };
 
     std::shared_ptr<rhi::TimelinePtr> m_timeline;
     std::atomic<uint64_t> m_nextTimelineValue{ 0 };

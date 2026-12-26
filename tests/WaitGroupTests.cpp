@@ -30,6 +30,8 @@ const CompileResourceState kTarget = State(A::RenderTarget, L::RenderTarget, S::
 const CompileResourceState kPixel = State(A::ShaderResource, L::ShaderResource, S::PixelShading);
 const CompileResourceState kCompute = State(A::ShaderResource, L::ShaderResource, S::ComputeShading);
 const CompileResourceState kCopy = State(A::CopySource, L::CopySource, S::Copy);
+const CompileResourceState kCopyWrite = State(A::CopyDest, L::CopyDest, S::Copy, true);
+const CompileResourceState kDepth = State(A::DepthReadWrite, L::DepthReadWrite, S::DepthStencil, true);
 const CompileResourceState kIndirect = State(A::IndirectArgument, L::Common, S::ExecuteIndirect);
 
 // As a buffer has it: no layout.
@@ -176,7 +178,8 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vec
 			for (const auto pass : graph.batches[batch].passes) skipped.push_back(skips[pass]);
 			decltype(planned.beforePass) before, after;
 			size_t removed = 0;
-			if (FoldBarriersOfSkipped(planned.beforePass, planned.afterPass, skipped, before, after, removed)) {
+			if (FoldBarriersOfSkipped(planned.beforePass, planned.afterPass, skipped, before, after, removed, nullptr,
+					structure.queues[queue].orderRenderTargets)) {
 				planned.beforePass = std::move(before);
 				planned.afterPass = std::move(after);
 			}
@@ -194,9 +197,9 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vec
 						const auto index = size_t{slice} * shape.mips + mip;
 						auto& cell = cellsByQueue[queue][use.resource][index];
 						if (shape.hasLayout && cell.layout != use.state.layout) ok = false;
-						// The admission makes no barrier between two writes in one state, except of unordered access.
+						// Render targets are in order without a barrier, where the queue says so.
 						const bool same = use.state.write && cell.reads.empty() && use.state.sync == cell.writeSync
-							&& use.state.access == cell.writeAccess && use.state.access != kWrite.access;
+							&& use.state.access == cell.writeAccess && use.state.access == kTarget.access && !structure.queues[queue].orderRenderTargets;
 						if (cell.written && !same && !waited[batch][cell.writeBatch] && ((use.state.sync & ~cell.seenSync) || (use.state.access & ~cell.seenAccess))) ok = false;
 						if (use.state.write) {
 							for (const auto& read : cell.reads) if (!waited[batch][read.batch] && (use.state.sync & ~read.orderedBefore)) ok = false;
@@ -301,6 +304,7 @@ void RandomGraphs() {
 		Graph graph;
 		const bool queues = iteration % 4 == 3;
 		if (queues) graph.input.structure.queues = {{0, true}, {0, true}};
+		for (auto& queue : graph.input.structure.queues) queue.orderRenderTargets = iteration % 3 == 0;
 		for (uint32_t i = 0; i < 8; ++i) graph.Resource(i < 3 ? CompileResourceShape{1, 1, false} : CompileResourceShape{1 + i % 3, 1 + i % 2, true});
 		for (uint32_t i = 0; i < 24; ++i) {
 			std::vector<Graph::Use> uses;
@@ -308,8 +312,8 @@ void RandomGraphs() {
 				const auto resource = random() % 8;
 				if (std::ranges::any_of(uses, [&](const auto& other) { return other.resource == resource; })) continue;
 				const auto& shape = graph.input.structure.resourceShapes[resource];
-				static const std::array textures{kTarget, kWrite, kPixel, kCompute, kPixel, kCompute, kCopy};
-				static const std::array buffers{kWrite, kCompute, kPixel, kIndirect, kCopy};
+				static const std::array textures{kTarget, kWrite, kPixel, kCompute, kPixel, kCompute, kCopy, kCopyWrite, kDepth};
+				static const std::array buffers{kWrite, kCompute, kPixel, kIndirect, kCopy, kCopyWrite};
 				CompileRange range{random() % shape.mips, 1, random() % shape.slices, 1};
 				if (random() % 2) range = {0, shape.mips, 0, shape.slices};
 				uses.push_back({resource, shape.hasLayout ? textures[random() % textures.size()] : buffers[random() % buffers.size()], range});

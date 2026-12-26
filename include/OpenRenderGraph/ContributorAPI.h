@@ -113,7 +113,7 @@ typedef struct ORGResourceDesc {
  * A buffer's views cover the whole buffer (firstElement 0, elementCount UINT32_MAX):
  * - a buffer without a structure stride gets raw views (ORG_RG_VIEW_FLAG_RAW_BUFFER),
  * - a buffer with a structure stride gets structured views,
- * - constant buffer views also cover the whole buffer.
+ * - constant buffer views also cover the whole buffer, whose size is a multiple of 256 bytes and at most 65536.
  * The host clears the *_CLEAR accesses to clearValue before the pass records:
  * - render targets and unordered access take RGBA, as integers for integer formats and buffers,
  * - depth takes depth in [0] and stencil in [1]. */
@@ -223,7 +223,8 @@ typedef struct ORGDiagnostic {
 	uint32_t structSize, apiVersion; ORGStatus status; uint32_t phase; uint64_t sequence;
 	ORGGenerationHandle generation; ORGRegistrationHandle contributor; char message[512];
 } ORGDiagnostic;
-/* Written into the binding's resource ahead of the pass, in the frame being prepared. */
+/* Written into the binding's resource ahead of the pass, in the frame being prepared.
+ * Bytes past the buffer's end are refused with ORG_RG_E_INVALID_ARGUMENT. */
 typedef struct ORGBufferUpload {
 	uint32_t structSize, apiVersion; ORGBinding destination; uint64_t destinationOffset;
 	const void* data; uint64_t dataSize;

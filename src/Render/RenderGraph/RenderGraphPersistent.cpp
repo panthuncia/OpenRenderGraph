@@ -2234,8 +2234,12 @@ RenderGraph::Impl::PersistentExecution RenderGraph::Impl::PreparePersistentExecu
                     const auto slot = bindings->Views(reference).Resolve(request);
                     // Another device's heap names that device's own resource, which the bindings don't give here.
                     if (pass.device != BackendInstanceId::Primary) return {DescriptorHeapManager::GetInstance().TranslateDescriptorSlot(slot, pass.device)};
+#if ORG_ENABLE_GPU_LEDGER
                     const auto handle = bindings->Resolve(reference).GetHandle();
                     return {slot, handle.valid() ? rhi::MemoryObjectId(handle.index, handle.generation) : 0};
+#else
+                    return {slot};  // only the ledger reads the object
+#endif
                 };
                 for (const auto groupIndex : pass.groups) {
                     const auto& group = state.groups[groupIndex];

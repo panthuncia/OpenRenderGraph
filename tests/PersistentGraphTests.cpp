@@ -891,7 +891,7 @@ int main() {
         auto invalidSubmission = sequence; invalidSubmission.submissions[0].signaledBatches = 3;
         std::stringstream invalidStream; WriteGraphReplaySequence(invalidStream,invalidSubmission);
         CHECK(Rejects([&] { ReadGraphReplaySequence(invalidStream); }));
-        std::stringstream unsupported("ORG_GRAPH_SEQUENCE 4\n");
+        std::stringstream unsupported("ORG_GRAPH_SEQUENCE 5\n");
         CHECK(Rejects([&] { ReadGraphReplaySequence(unsupported); }));
         std::stringstream truncated(stream.str().substr(0,stream.str().size()-4));
         CHECK(Rejects([&] { ReadGraphReplaySequence(truncated); }));
