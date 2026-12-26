@@ -87,7 +87,7 @@ on its own.
 
 | Check | Finds |
 |---|---|
-| `CreatedInFlight` | a resource placed over bytes whose previous occupant's last use is in flight |
+| `CreatedInFlight` | a resource placed over bytes whose previous occupant is in flight, and first used where no one queue orders the two |
 | `SameCall` | two occupants of the same bytes in one barrier call of one list, which cannot both be valid |
 | `FirstUseUninitialized` | a texture's first use keeps contents (no discard and does not initialize) over bytes another occupant used, or a D3D12 discard with sync NONE while another occupant of the bytes is used in the same submission and queue |
 | `StaleContents` | a History, Persistent or Static resource used without a discard after another occupant used its bytes |
@@ -96,10 +96,9 @@ on its own.
 | `StaleBake` | a submitted list that touches a resource already freed, or whose heap is gone, also a kept list recorded before the free |
 | `DeadHandle` | with `ORG_GPU_LEDGER_HANDLES`: a submitted list reads a descriptor whose resource is freed, or that named another resource than the pass declared |
 
-A `CreatedInFlight` resource is followed to its first use, which logs a line naming both resources (names are set after
-creation, so the finding itself may not have them) and says whether one queue orders the two: the new resource is first used on
-the only queue the previous occupant was still in flight on. The census counts both kinds (`createsOrdered`,
-`createsCrossQueue`).
+Placing a resource touches no memory, so `CreatedInFlight` waits for its first use. On the only queue the previous occupant was
+still in flight on, the queue orders the two: that is counted (`createsOrdered`) and is no finding. Any other first use is one
+(`createsCrossQueue`). `ORG_GPU_LEDGER_STRICT_CREATE` reports at the placement instead, to stop in the create.
 
 A freed occupant's last use stays visible to these checks until a later use covers its bytes. The newest 8192 freed resources
 are kept. Each check logs its first 200 findings as `[GPULEDGER] <check> #n: ...`, and the census counts all of them. The ledger's

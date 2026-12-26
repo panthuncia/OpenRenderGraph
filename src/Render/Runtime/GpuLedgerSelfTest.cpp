@@ -118,7 +118,21 @@ bool MakeMistakes(rhi::Device& device) {
 	rhi::ResourcePtr c;
 	if (!rhi::IsOk(queue.Submit(lists, { .waits = { &opened, 1 } }))) return false;
 	a.Reset();
-	const bool placed = place(rhi::ContentLifetime::Transient, "GpuLedger self-test C", c);
+	bool placed = place(rhi::ContentLifetime::Transient, "GpuLedger self-test C", c);
+	// C's first use is on the compute queue, which nothing orders after the list.
+	auto compute = device.GetQueue(rhi::QueueKind::Compute);
+	rhi::CommandAllocatorPtr computeAllocator;
+	rhi::CommandListPtr computeList;
+	placed = placed && rhi::IsOk(device.CreateCommandAllocator(rhi::QueueKind::Compute, computeAllocator)) &&
+		rhi::IsOk(device.CreateCommandList(rhi::QueueKind::Compute, computeAllocator.Get(), computeList));
+	if (placed) {
+		computeList->SetName("GpuLedger self-test compute");
+		const rhi::BufferBarrier use = Barrier(c, false);
+		computeList->Barriers(rhi::BarrierBatch{ .buffers = { &use, 1 } });
+		computeList->End();
+		const rhi::CommandList computeLists[] = { computeList.Get() };
+		placed = rhi::IsOk(compute.Submit(computeLists, { .waits = { &opened, 1 } }));
+	}
 	if (!rhi::IsOk(gate->HostSignal(1)) || !rhi::IsOk(device.WaitIdle()) || !placed) return false;
 	read.Reset();
 	// The list still names A, and the texture's descriptor.

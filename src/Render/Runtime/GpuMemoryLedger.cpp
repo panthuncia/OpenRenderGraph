@@ -532,6 +532,8 @@ void GpuMemoryLedger::PlacedLocked(Event& event) {
 			for (size_t q = 0; q < kQueues; ++q)
 				if (previous.lastUse[q] > event.progress[q]) inFlight |= static_cast<uint8_t>(1u << q);
 			occupant.pendingCreates.push_back({ previous.object, inFlight });
+			// Placing touches no memory, so the first use decides (SubmittedLocked). The strict switch wants the stop here, in the create.
+			if (!m_settings.strictCreate) continue;
 			FindingLocked(Check::CreatedInFlight,
 				std::format("'{}' {} placed at {} [{}, {}) over bytes whose last use is in flight (completed {}): {}", occupant.name, Hex(event.object), Hex(event.space),
 					event.offset, end, Array(event.progress), DescribeLocked(previous.object)),
@@ -608,11 +610,13 @@ void GpuMemoryLedger::SubmittedLocked(Event& event) {
 				const bool ordered = create.inFlightQueues == (1u << q);
 				++(ordered ? m_census.createsOrdered : m_census.createsCrossQueue);
 				const auto* previous = FindLocked(create.previous);
-				if (m_census.createsOrdered + m_census.createsCrossQueue <= kLoggedPerCheck)
-					spdlog::info("[GPULEDGER] created-in-flight first use: '{}' {} on queue {} in submission #{} list '{}'; previous occupant '{}' {} in flight on "
-								 "queues {:#x}: {}",
+				if (ordered || m_settings.strictCreate) continue;
+				FindingLocked(Check::CreatedInFlight,
+					std::format("'{}' {} first used on queue {} in submission #{} list '{}' over bytes that '{}' {} was still using on queues {:#x} when it was placed: "
+								"no one queue orders the two",
 						occupant->name, Hex(object), q, event.seq, recording.name, previous ? previous->name : std::string(), Hex(create.previous),
-						create.inFlightQueues, ordered ? "ordered by the queue" : "not ordered by one queue");
+						create.inFlightQueues),
+					object, create.previous);
 			}
 			occupant->pendingCreates.clear();
 		}

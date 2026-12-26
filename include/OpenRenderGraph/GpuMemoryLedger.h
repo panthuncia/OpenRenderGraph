@@ -40,7 +40,7 @@ namespace org {
  * - 2: also the use stream and the checks. Each finding logs a [GPULEDGER] line.
  *
  * The checks:
- * - CreatedInFlight: a resource placed over bytes whose previous occupant's last use the GPU has not finished.
+ * - CreatedInFlight: a resource placed over bytes whose previous occupant the GPU had not finished with, first used where no one queue orders the two.
  * - SameCall: two occupants of the same bytes in one barrier call.
  * - FirstUseUninitialized: the first use of a new texture occupant is not a discard over bytes another occupant used; or (D3D12)
  *   a discard with no before-sync while the previous occupant runs in the same submission.
