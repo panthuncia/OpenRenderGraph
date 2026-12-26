@@ -217,7 +217,8 @@ std::vector<std::shared_ptr<FrameAliasArena::Reservation>> FrameAliasArena::Rese
 		const auto& desc = texture->GetDescription();
 		const auto resourceDesc = alias::AliasTextureResourceDesc(desc);
 		rhi::ResourceAllocationInfo info{};
-		device.GetResourceAllocationInfo(&resourceDesc, 1, &info);
+		if (rhi::Failed(device.GetResourceAllocationInfo(&resourceDesc, 1, &info)))
+			throw std::runtime_error("The device gives no size for '" + texture->GetName() + "' in the frame alias arena");
 		byClass[alias::AliasTextureClass((desc.hasRTV || desc.hasDSV) ? 2u : 3u, alias::AliasTextureResourceDesc(desc))].push_back({texture.get(), info.sizeInBytes, (std::max<uint64_t>)(info.alignment, 1)});
 	}
 	std::vector<std::shared_ptr<Reservation>> kept;

@@ -34,15 +34,15 @@ std::shared_ptr<org::Sampler> org::Sampler::CreateCpuOnlySampler(rhi::SamplerDes
 
 UINT org::Sampler::GetDescriptorIndex(org::runtime::IDescriptorService& descriptorService) const {
 	if (m_hasDescriptorIndex.load(std::memory_order_acquire) &&
-		m_descriptorOwner.load(std::memory_order_acquire) == &descriptorService) {
+		m_descriptorOwner.load(std::memory_order_acquire) == descriptorService.InstanceId()) {
 		return m_index;
 	}
 
 	std::lock_guard<std::mutex> lock(m_descriptorMutex);
 	if (!m_hasDescriptorIndex.load(std::memory_order_relaxed) ||
-		m_descriptorOwner.load(std::memory_order_relaxed) != &descriptorService) {
+		m_descriptorOwner.load(std::memory_order_relaxed) != descriptorService.InstanceId()) {
 		m_index = descriptorService.CreateIndexedSampler(m_samplerDesc);
-		m_descriptorOwner.store(&descriptorService, std::memory_order_release);
+		m_descriptorOwner.store(descriptorService.InstanceId(), std::memory_order_release);
 		m_hasDescriptorIndex.store(true, std::memory_order_release);
 	}
 	return m_index;

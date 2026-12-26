@@ -600,6 +600,7 @@ struct RenderGraph::Impl {
 	// depth use whose format the Vulkan device can place in an imported D3D12 heap.
 	bool IsSharedAliasEligible(Resource* concrete) const;
 	// A shared candidate's allocation size and alignment: the larger of the two devices'.
+	// sizeInBytes 0: a device gives no size for it.
 	rhi::ResourceAllocationInfo SharedAliasAllocationInfo(Resource* concrete) const;
 	bool IsPersistentAliasCandidate(Resource* concrete) const;
 	// Returns true when the edit changed (placement edges or bindings) and needs

@@ -209,7 +209,10 @@ rhi::ResourceAllocationInfo RenderGraph::Impl::SharedAliasAllocationInfo(Resourc
 	for (const auto& entry : m_backendDevices) {
 		if (entry.backend != rhi::Backend::D3D12 && entry.backend != rhi::Backend::Vulkan) continue;
 		rhi::ResourceAllocationInfo info{};
-		entry.device.GetResourceAllocationInfo(&desc, 1, &info);
+		if (rhi::Failed(entry.device.GetResourceAllocationInfo(&desc, 1, &info))) {
+			result.sizeInBytes = 0;
+			return result;
+		}
 		result.sizeInBytes = (std::max)(result.sizeInBytes, info.sizeInBytes);
 		result.alignment = (std::max)(result.alignment, info.alignment);
 	}
@@ -285,7 +288,7 @@ void RenderGraph::Impl::BindUnboundPersistentEntries(persistent::GraphEditTransa
 		if (!IsPersistentAliasCandidate(concrete)) continue;
 		const auto desc = TransientResourceDesc(*concrete);
 		rhi::ResourceAllocationInfo info{};
-		device.GetResourceAllocationInfo(&desc, 1, &info);
+		if (rhi::Failed(device.GetResourceAllocationInfo(&desc, 1, &info))) continue;
 		transients[index] = {info.sizeInBytes, AliasResourceClass(*concrete)};
 	}
 	edit.SetTransients(std::move(transients));
@@ -775,8 +778,7 @@ std::vector<FramePlacedResident> FramePlacedResidents() {
 uint64_t persistent_impl::AliasBytesOf(Resource& resource) {
 	const auto desc = TransientResourceDesc(*UnwrapDynamic(&resource));
 	rhi::ResourceAllocationInfo info{};
-	DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info);
-	return info.sizeInBytes;
+	return rhi::Failed(DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info)) ? 0 : info.sizeInBytes;
 }
 
 bool MaterializeAtPlacement(const FramePlacementVersion& placement, uint64_t slotID, Resource& resource) {
@@ -788,7 +790,7 @@ bool MaterializeAtPlacement(const FramePlacementVersion& placement, uint64_t slo
 	if (!entry || !entry->versioned || !entry->placed || entry->memoryClass != AliasResourceClass(*concrete)) return false;
 	const auto desc = TransientResourceDesc(*concrete);
 	rhi::ResourceAllocationInfo info{};
-	DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info);
+	if (rhi::Failed(DeviceManager::GetInstance().GetDevice().GetResourceAllocationInfo(&desc, 1, &info))) return false;
 	if (info.sizeInBytes != entry->size || (std::max<uint64_t>)(info.alignment, 1) != entry->alignment) return false;
 	const auto heap = placement.AcquireBlock(entry->block);
 	const auto poolID = placement.Blocks()[entry->block].poolID;
@@ -1023,6 +1025,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		bool scoreOk = false;
 		bool eligible = false;
 		const char* ineligible = nullptr;
+		bool sizeUnknown = false; // The device gives no size for it, so no pool can place it.
 		// Placed from the host's frame placement (FramePlacementVersion): poolID and offset are its block's and its entry's.
 		bool framePlaced = false;
 		uint32_t frameBlock = UINT32_MAX;
@@ -1119,8 +1122,9 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		if (c.shared) c.resourceClass = c.texture ? 3u : 1u; // Render targets and depth do not qualify (IsSharedAliasEligible).
 		rhi::ResourceAllocationInfo info{};
 		if (c.shared) info = SharedAliasAllocationInfo(concrete);
-		else device.GetResourceAllocationInfo(&desc, 1, &info);
+		else if (rhi::Failed(device.GetResourceAllocationInfo(&desc, 1, &info))) info = {};
 		c.sizeBytes = info.sizeInBytes;
+		c.sizeUnknown = info.sizeInBytes == 0;
 		c.alignment = (std::max<uint64_t>)(1, info.alignment);
 		auto* backed = dynamic_cast<BackedResource*>(concrete);
 		c.materialized = backed && backed->IsMaterialized() && !state.aliasPlaced.contains(concrete);
@@ -1183,6 +1187,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 			c.scoreOk = score >= threshold;
 		}
 		if (c.firstUse == UINT32_MAX) c.ineligible = "unused";
+		else if (c.sizeUnknown) c.ineligible = "the device gives no size for it";
 		else if (!c.direct) c.ineligible = "group member";
 		else if (c.manualPool) c.ineligible = "manual pool";
 		else if (mode == AutoAliasMode::Off) c.ineligible = "auto aliasing off";
@@ -1191,6 +1196,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		else if (std::popcount(c.backendMask) > 1) c.ineligible = "multi-backend placement unsupported";
 		c.eligible = !c.ineligible;
 		if (c.firstUse == UINT32_MAX) { c.exclusion = "unused"; }
+		else if (c.sizeUnknown) { c.exclusion = "the device gives no size for it"; }
 		else if (!c.direct) { c.exclusion = "group member"; }
 		else if (c.manualPool) {
 			if (!c.firstUseIsWrite)
@@ -2104,7 +2110,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 			desc = alias::AliasBufferResourceDesc(buffer->GetBufferSize(), buffer->IsUnorderedAccessEnabled(), buffer->GetAccessType());
 		else continue;
 		rhi::ResourceAllocationInfo info{};
-		device.GetResourceAllocationInfo(&desc, 1, &info);
+		if (rhi::Failed(device.GetResourceAllocationInfo(&desc, 1, &info))) info = {};
 		spdlog::info("Persistent alias exclusion: '{}' reason='not aliasable' bytes={}", concrete->GetName(), info.sizeInBytes);
 	}
 	if (logging) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -18,6 +20,9 @@ namespace org::runtime {
 class IDescriptorService {
 public:
     virtual ~IDescriptorService() = default;
+
+    // Unique in the process: a service made later at a destroyed one's address has another.
+    uint64_t InstanceId() const noexcept { return m_instanceId; }
 
     virtual void Initialize() = 0;
     virtual void Cleanup() = 0;
@@ -71,6 +76,13 @@ public:
         return CreateOwnedShaderResourceView(std::move(deviceOwner), {}, {}, NullSrvDesc(kind));
     }
     virtual std::shared_ptr<ResourceCleanupQueue> GetResourceCleanupQueue() const { return {}; }
+
+private:
+    static uint64_t NextInstanceId() noexcept {
+        static std::atomic<uint64_t> last{ 0 };
+        return last.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    const uint64_t m_instanceId = NextInstanceId();
 };
 
 std::shared_ptr<IDescriptorService> CreateDefaultDescriptorService();

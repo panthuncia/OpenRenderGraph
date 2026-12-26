@@ -182,6 +182,11 @@ struct GraphHost::Impl {
 	std::shared_ptr<KeptStateStore> m_keptState = std::make_shared<KeptStateStore>();
 	std::vector<Instance> m_instances;  // by Desc::epochOrder (one without epochs)
 	std::vector<RetiredGraph> m_retiredGraphs;
+	// The graphs whose queues a submitted point covers: every attached one, and a replaced one until it is released. Its own list
+	// because SubmittedPointNow runs on the submission thread too, while the owner thread changes the two above.
+	mutable std::mutex m_pointGraphsMutex;
+	std::vector<const RenderGraph*> m_pointGraphs;
+	void ForgetPointGraph(const RenderGraph* graph);
 	std::vector<SharedQueueTimeline> m_timelines;  // EnsureTimelines
 	std::shared_ptr<PersistentAliasArena> m_aliasArena;  // Desc::sharedAliasArena: the epochs' graphs' alias pools
 	// Run leases (RunRef). A lease is opened for each run and retired when the run's GPU work is done; what it held is freed

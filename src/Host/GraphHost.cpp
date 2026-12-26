@@ -1452,6 +1452,7 @@ void GraphHost::DestroyGraph() {
 		if (!instance.graph) continue;
 		instance.graph->ShutdownExtensions();
 		instance.graph->ShutdownTaskWorkers();
+		m_impl->ForgetPointGraph(instance.graph.get());
 		instance.graph.reset();
 		instance.rebuildRequested = true;
 	}
@@ -1538,6 +1539,7 @@ void GraphHost::Impl::ReleaseRetiredGraphs(bool all) {
 			noteReleased(retired);
 			// Extensions are the owner thread's (none does anything at shutdown yet).
 			retired.graph->ShutdownExtensions();
+			ForgetPointGraph(retired.graph.get());
 			message.graphs.push_back(std::move(retired.graph));
 			return true;
 		});
@@ -1552,6 +1554,7 @@ void GraphHost::Impl::ReleaseRetiredGraphs(bool all) {
 			BT_ZONE_SCOPE("ORG.Host.ReleaseRetiredGraph");
 			retired.graph->ShutdownExtensions();
 			retired.graph->ShutdownTaskWorkers();
+			ForgetPointGraph(retired.graph.get());
 			// Everything else the graph holds is its own, or shared through services that other threads use too (the runtime's
 			// registries and ledgers, deferred deletion and descriptor release, the upload policy and backing resize registries,
 			// the ECS entity hooks, which defer to their thread). So the rest of its destruction (about 10 ms for a large graph:
@@ -1808,13 +1811,18 @@ void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> gr
 	const bool stopBehind = instance.graph && index < m_epochPending.size() && m_epochPending[index]
 		&& !m_epochPending[index]->passed.load(std::memory_order_acquire);
 	if (stopBehind) m_host.EnqueueOnSubmitThread([graph = instance.graph.get()] { graph->CancelFrameProduction(); });
-	// The graph it replaces: its own submitted work is what every queue has been given so far (the timelines are shared), taken
-	// while it is still listed. It is released once that is done, the other epochs running meanwhile.
+	// The graph it replaces: its own submitted work is what every queue has been given so far (the timelines are shared). A point
+	// that the submission thread fills in later still covers its queues: it stays in m_pointGraphs until its release, which waits
+	// for the point. The other epochs run meanwhile.
 	auto done = instance.graph ? m_host.SubmittedPoint() : GpuPoint{};
 	if (auto old = std::move(instance.graph)) {
 		if (stopBehind) m_retiredGraphs.push_back({std::move(old), std::move(done), instance.epoch});
 		else RetireGraph(std::move(old), std::move(done), instance.epoch);
 		++m_asyncStats.rebuilds;
+	}
+	{
+		std::scoped_lock lock(m_pointGraphsMutex);
+		m_pointGraphs.push_back(graph.get());
 	}
 	instance.graph = std::move(graph);
 	instance.placement = std::move(placement);
@@ -2631,9 +2639,9 @@ GraphHost::GpuPoint GraphHost::SubmittedPoint() const {
 GraphHost::GpuPoint GraphHost::Impl::SubmittedPointNow() const {
 	// Every queue of every graph, each timeline once: the shared ones' values are the host's, the same in each registry.
 	GpuPoint point;
-	for (const auto& instance : m_instances) {
-		if (!instance.graph) continue;
-		const auto& queues = instance.graph->GetQueueRegistry();
+	std::scoped_lock lock(m_pointGraphsMutex);
+	for (const auto* graph : m_pointGraphs) {
+		const auto& queues = graph->GetQueueRegistry();
 		for (size_t index = 0; index < queues.SlotCount(); ++index) {
 			const auto slot = static_cast<QueueSlotIndex>(static_cast<uint8_t>(index));
 			auto owner = queues.GetFenceOwner(slot);
@@ -2645,6 +2653,11 @@ GraphHost::GpuPoint GraphHost::Impl::SubmittedPointNow() const {
 		}
 	}
 	return point;
+}
+
+void GraphHost::Impl::ForgetPointGraph(const RenderGraph* graph) {
+	std::scoped_lock lock(m_pointGraphsMutex);
+	std::erase(m_pointGraphs, graph);
 }
 
 void GraphHost::SealSubmitted() {
@@ -3725,7 +3738,8 @@ void GraphHost::Impl::NoteFrameTransientUses(uint32_t epoch, uint32_t position, 
 		if (resource) ids.push_back(resource->GetGlobalResourceID());
 	const auto grown = state->spans.NoteUses(position, ids);
 	const auto where = position == alias::FrameSpans::kNoPosition ? std::string("none (the whole frame)") : std::to_string(position);
-	for (const auto& growth : grown) {
+	for (size_t index = 0; index < grown.size(); ++index) {
+		const auto& growth = grown[index];
 		const auto& label = state->spans.LabelOf(growth.group);
 		auto& entry = state->groups.at(growth.group);
 		std::string blocker;
@@ -3739,7 +3753,8 @@ void GraphHost::Impl::NoteFrameTransientUses(uint32_t epoch, uint32_t position, 
 		if (!widened) {
 			// All or nothing per group: the reservations already widened go back.
 			for (const auto& reservation : entry.reservations) state->arena->Widen(*reservation, ToAliasSpan(growth.from));
-			state->spans.SetSpan(growth.group, growth.from);
+			// The groups after it were not widened either: a later build must find them to grow again.
+			for (size_t rest = index; rest < grown.size(); ++rest) state->spans.SetSpan(grown[rest].group, grown[rest].from);
 			throw std::runtime_error("Frame transients '" + label + "' are used by epoch " + std::to_string(epoch) + " at position " + where
 				+ ", outside their span " + DescribeSpan(growth.from) + ", where '" + blocker
 				+ "' holds their bytes: their content would not survive there");
@@ -5674,7 +5689,19 @@ void GraphHost::Impl::SubmitTicket(Async& async, uint32_t index, std::shared_ptr
 	BT_ZONE_SCOPE("ORG.Host.SubmitTicket");
 	BT_ZONE_VALUE(async.epochs[index]);
 	auto commit = CommitTicket(async, index, std::move(ticket), beforeSubmit, std::move(resourceOwner), std::move(recording));
-	FinishTicket(async, commit, m_lastTimings, m_asyncStats);
+	try {
+		FinishTicket(async, commit, m_lastTimings, m_asyncStats);
+	} catch (const std::exception& e) {
+		// Still here: the ticket went neither to the host's thread as submitted nor back to it. Part of it may be on a queue, so its lease is
+		// kept and the epoch fails until its graph is built again, as when the submission thread fails.
+		if (commit.ticket) {
+			auto& instance = m_instances[async.instanceOf[index]];
+			instance.failed = true;
+			instance.failure = std::string("Its submission failed: ") + e.what();
+			ReportEpochFailure({async.epochs[index], instance.buildGeneration, false, instance.failure});
+		}
+		throw;
+	}
 }
 
 GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32_t index, std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket,
@@ -5684,6 +5711,26 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	auto postDiscard = [&](Async::Message& message) {
 		if (!async.Post(message)) throw std::runtime_error("Async epoch host stopped before accepting its completion");
 	};
+	// A commit that throws (beforeSubmit is the caller's code) gives its ticket back. The host's thread counts a ticket in hand until it
+	// is submitted or discarded, and prepares no other meanwhile: the epoch's next submission would wait forever.
+	struct GiveBack {
+		Impl& host;
+		Async& async;
+		uint32_t index;
+		std::shared_ptr<RenderGraph::Impl::PersistentTicket>& ticket;
+		~GiveBack() {
+			if (!ticket) return;
+			host.m_chosenRecording.reset();
+			try {
+				Async::Message discard;
+				discard.kind = Async::Message::Kind::Discard;
+				discard.epochIndex = index;
+				discard.ticket = std::move(ticket);
+				(void)async.Post(discard);
+			} catch (...) {
+			}
+		}
+	} giveBack{*this, async, index, ticket};
 	auto lap = [last = std::chrono::steady_clock::now()](double& a_into) mutable {
 		const auto now = std::chrono::steady_clock::now();
 		a_into += std::chrono::duration<double, std::micro>(now - last).count();

@@ -4,8 +4,10 @@
 #include <atomic>
 #include <cstring>
 #include <format>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <rhi_helpers.h>
@@ -26,6 +28,27 @@ namespace org::runtime {
 
 namespace {
 	constexpr size_t kRegionAlignment = 16;
+
+	// The byte ranges of one buffer a batch writes: begin to end, disjoint, neighbours joined.
+	class WrittenRanges {
+	public:
+		bool Overlaps(size_t begin, size_t end) const {
+			const auto after = m_ranges.lower_bound(end);
+			return after != m_ranges.begin() && std::prev(after)->second > begin;
+		}
+		void Add(size_t begin, size_t end) {
+			const auto after = m_ranges.upper_bound(begin);
+			if (after != m_ranges.begin() && std::prev(after)->second >= begin) {
+				auto& last = std::prev(after)->second;
+				last = (std::max)(last, end);
+			} else {
+				m_ranges.emplace_hint(after, begin, end);
+			}
+		}
+
+	private:
+		std::map<size_t, size_t> m_ranges;
+	};
 
 	uint64_t NextEpoch() noexcept {
 		static std::atomic<uint64_t> last{ 0 };
@@ -725,17 +748,27 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 	batch.bytes = 0;
 	PendingCopy copy;
 	size_t regions = 0; // copy regions. A ranges entry counts each of its regions.
-	// A batch records no barriers between its copies. So it must never hold both a write and a read of one resource.
+	// A batch records no barriers between its copies. So it must never hold both a write and a read of one resource, nor two writes
+	// of the same bytes: copies in one list are unordered without a barrier, and the later write has to win.
 	// These entries end the batch:
 	// - a buffer copy whose source an earlier entry writes,
 	// - an entry that writes a resource an earlier copy reads,
+	// - an entry that writes bytes an earlier copy writes,
 	// - a wait entry (it holds only what was queued after it),
 	// - an entry whose resource a move still copies: the batch waits for that copy, which may run behind graph work that waits for
 	//   an earlier entry's signal. The entry holds its resource, so no other move of it can start once this was asked.
-	// That entry is carried over, unclaimed, and opens the next batch. The check uses whole resources, not byte ranges.
-	// That is conservative and cheap.
-	std::unordered_set<Resource*> written;
+	// That entry is carried over, unclaimed, and opens the next batch. A write against a read is checked by whole resources, which is
+	// conservative and cheap. Two writes are checked by bytes, because a producer's uploads into one buffer are mostly disjoint.
+	std::unordered_map<Resource*, WrittenRanges> written;
 	std::unordered_set<Resource*> read;
+	const auto writesAgain = [&](const PendingCopy& next) {
+		const auto found = next.destination ? written.find(next.destination.get()) : written.end();
+		if (found == written.end()) return false;
+		if (!next.textureCopies.empty()) return true;
+		if (next.regions.empty()) return found->second.Overlaps(next.dstOffset, next.dstOffset + next.size);
+		return std::ranges::any_of(next.regions,
+			[&](const CopyRegion& region) { return found->second.Overlaps(region.dstOffset, region.dstOffset + region.size); });
+	};
 	const auto moving = [](const std::shared_ptr<Resource>& resource) {
 		rhi::TimelinePoint point{};
 		return resource && relocation::Service::Get().MoveInFlight(*resource, point);
@@ -753,7 +786,7 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 		// A second zero fill of one texture would put two barriers from Undefined in one batch, so it ends the batch too.
 		if (!batch.copies.empty() && (!copy.waits.empty() || (copy.source && written.contains(copy.source.get())) ||
 				(copy.destination && read.contains(copy.destination.get())) ||
-				(!copy.textureCopies.empty() && written.contains(copy.destination.get())) ||
+				writesAgain(copy) ||
 				moving(copy.destination) || moving(copy.source))) {
 			m_carried = std::move(copy);
 			break;
@@ -770,7 +803,13 @@ bool CopyQueueUploadService::CollectBatch(Batch& batch) {
 			}
 			copy.ticket->NotifyChanged();
 		}
-		if (copy.destination) written.insert(copy.destination.get());
+		if (copy.destination) {
+			auto& ranges = written[copy.destination.get()];
+			if (copy.textureCopies.empty()) {
+				if (copy.regions.empty()) ranges.Add(copy.dstOffset, copy.dstOffset + copy.size);
+				for (const auto& region : copy.regions) ranges.Add(region.dstOffset, region.dstOffset + region.size);
+			}
+		}
 		if (copy.source) read.insert(copy.source.get());
 		batch.bytes += copy.size;
 		regions += !copy.textureCopies.empty() ? copy.textureCopies.size() : copy.regions.empty() ? 1 : copy.regions.size();
