@@ -11,10 +11,12 @@
 //    than the zero source, leaves the texture in Common and says so in its
 //    state tracker, and refuses an exclusive texture;
 //  - a texture fill queued while a commit moves its texture returns at once, and fills the texture's new memory.
+// Also, for its software device: what a free staged batch keeps.
 
 #include <Render/Runtime/CopyQueueUploadService.h>
 #include "TestSupport.h"
 #include <Render/Runtime/RuntimeDevice.h>
+#include <Render/Runtime/StagedUploadBatch.h>
 #include <Resources/ExternalBufferResource.h>
 #include <Resources/ExternalTextureResource.h>
 #include <Resources/ResourceStateTracker.h>
@@ -29,6 +31,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -418,6 +423,38 @@ int TestTextureFillDuringMove(Harness& h) {
     return 0;
 }
 
+// A batch its pool alone holds, passed over because another serves every payload.
+int TestFreeStagedBatch(Harness& h) {
+    constexpr uint64_t kBytes = 4096;
+    const auto bytes = Pattern(kBytes, 3);
+    auto passedOver = org::runtime::StagedUploadBatch::Create(kBytes * 4);
+    auto picked = org::runtime::StagedUploadBatch::Create(kBytes * 4);
+    const auto fill = [&]() -> std::weak_ptr<org::ExternalBufferResource> {
+        auto target = MakeDeviceBuffer(h.device.Get(), kBytes, "StagedTarget");
+        if (target) passedOver->Stage(org::runtime::UploadTarget::FromShared(target), 0, bytes.data(), kBytes);
+        return target;
+    };
+    passedOver->Reset();
+    auto target = fill();
+    CHECK(!target.expired() && passedOver->PageCount() == 1);
+    // It lets go of the target at once, and keeps the page for the next burst.
+    passedOver->TrimIdle();
+    CHECK(target.expired() && passedOver->Empty() && passedOver->Bytes() == 0 && passedOver->PageCount() == 1);
+    // Used, then passed over until it is idle: the page goes too.
+    passedOver->Reset();
+    target = fill();
+    for (int i = 0; i < 5000; ++i) picked->Reset();
+    CHECK(passedOver->PageCount() == 1);
+    passedOver->TrimIdle();
+    CHECK(target.expired() && passedOver->PageCount() == 0 && passedOver->PageBytes() == 0);
+    // It takes a payload again.
+    passedOver->Reset();
+    target = fill();
+    CHECK(!target.expired() && passedOver->Entries().size() == 1 && passedOver->PageCount() == 1);
+    CHECK(passedOver->Entries()[0].pageOffset == 0);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -457,6 +494,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestSignalEntries(h)) return failure;
     if (const auto failure = TestTextureZeroFill(h)) return failure;
     if (const auto failure = TestTextureFillDuringMove(h)) return failure;
+    if (const auto failure = TestFreeStagedBatch(h)) return failure;
 
     h.service.Cleanup();
     CHECK(!h.service.Initialized());
