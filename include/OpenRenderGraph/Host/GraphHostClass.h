@@ -424,9 +424,11 @@ public:
 	// ticket submitted after it with a lower one. What a submitter keeps from reuse until its work is done retires on this.
 	using RetiredCallback = std::function<void(uint64_t submissions)>;
 	void SetRetiredCallback(RetiredCallback callback);
+	// Both may be replaced at any time. With async epochs, a call of the one replaced may still be running when the setter returns.
 
-	// GPU ranges around every pass (RenderGraph::SetGpuPassRangeCallbacks), kept across rebuilds. Set them while no
-	// frame executes: the host's thread reads them when it prepares.
+	// GPU ranges around every pass (RenderGraph::SetGpuPassRangeCallbacks), on every graph of the host, staged and
+	// later ones included. Each recording takes the pair once, so they may be replaced at any time. The old pair may still be
+	// called until the executions handed over before have recorded (DrainSubmissions): what it captures lives until then.
 	void SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end);
 
 	// Builds if needed, then prepares and submits one frame. hostData is visible to

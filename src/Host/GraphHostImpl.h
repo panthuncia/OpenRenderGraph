@@ -147,6 +147,9 @@ struct GraphHost::Impl {
 	// anew. The one it replaces goes to the retired graphs once the new one is built. False when the build failed: the old graph is
 	// kept (or there is none), the failure is reported (PollEpochFailures), and nothing is thrown. Host-wide errors still throw.
 	bool BuildInstance(size_t index);
+	// After a failed BuildInstance, whose graph is gone: a build in place points the shared upload service at its own registry. Back
+	// to the kept graph's, else another instance's, else none.
+	void RestoreUploadContext(size_t index) noexcept;
 	// What a build of one instance is made from, taken under m_configMutex (any thread).
 	struct BuildInputs;
 	// attached: the graph runs at once, so it is for the layout the host runs whatever BuildForPlacement says.
@@ -210,7 +213,7 @@ struct GraphHost::Impl {
 	// Moves the configuration of the instances the extension is made into. With m_configMutex held.
 	void NoteConfigurationOf(const Registered& extension) noexcept;
 	// Guards what a build on another thread reads: m_extensions, m_externalEpochs, m_inlineAtExecution, m_frameWaitTimeline,
-	// the GPU pass range callbacks, m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
+	// m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
 	mutable std::mutex m_configMutex;
 	RenderExtent m_renderExtent{};  // SetRenderExtent's, under m_configMutex
 	std::atomic<uint64_t> m_hostConfiguration{0};  // host-wide changes that a graph is built with (EpochGraph)
@@ -336,11 +339,12 @@ struct GraphHost::Impl {
 	std::atomic<bool> m_scheduleTrace{false};
 	bool m_explicitBuilds = false;
 	uint64_t m_frameNumber = 0;
-	CompletedFrameCallback m_completedFrame;
-	RetiredCallback m_retired;
+	// Called on the async host's thread while the owner thread may set others: each is replaced whole. Null: none.
+	std::atomic<std::shared_ptr<const CompletedFrameCallback>> m_completedFrame;
+	std::atomic<std::shared_ptr<const RetiredCallback>> m_retired;
 	uint64_t m_submissions = 0;  // submitting thread (SubmissionsMade)
-	GpuPassRangeBegin m_gpuPassRangeBegin;
-	GpuPassRangeEnd m_gpuPassRangeEnd;
+	// Every graph follows it, staged and detached ones too (RenderGraph::Impl::FollowGpuPassRanges).
+	const std::shared_ptr<RenderGraph::Impl::GpuPassRangeSource> m_gpuPassRanges = std::make_shared<RenderGraph::Impl::GpuPassRangeSource>();
 	FrameTimings m_lastTimings{};
 	uint64_t m_lastHostFrame = 0;
 	std::shared_ptr<rhi::TimelinePtr> m_frameWaitTimeline;  // SetFrameWaitTimeline

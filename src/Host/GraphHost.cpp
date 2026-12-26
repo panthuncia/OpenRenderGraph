@@ -841,8 +841,10 @@ void GraphHost::SetQueueBoundary(ExternalQueueBoundary boundary) noexcept {
 }
 void GraphHost::SetScheduleTraceEnabled(bool enabled) noexcept {
 	m_impl->m_scheduleTrace.store(enabled, std::memory_order_release);
-	for (auto& instance : m_impl->m_instances)
+	for (auto& instance : m_impl->m_instances) {
 		if (instance.graph) instance.graph->SetScheduleTraceEnabled(enabled);
+		if (instance.staged) instance.staged->m_graph->SetScheduleTraceEnabled(enabled);
+	}
 }
 bool GraphHost::ScheduleTraceEnabled() const noexcept { return m_impl->m_scheduleTrace.load(std::memory_order_acquire); }
 void GraphHost::SetExplicitBuilds(bool explicitBuilds) noexcept { m_impl->m_explicitBuilds = explicitBuilds; }
@@ -851,8 +853,12 @@ void GraphHost::SetEpochFailedCallback(EpochFailedCallback callback) {
 	m_impl->CheckOwner("SetEpochFailedCallback");
 	m_impl->m_epochFailed = std::move(callback);
 }
-void GraphHost::SetCompletedFrameCallback(CompletedFrameCallback callback) { m_impl->m_completedFrame = std::move(callback); }
-void GraphHost::SetRetiredCallback(RetiredCallback callback) { m_impl->m_retired = std::move(callback); }
+void GraphHost::SetCompletedFrameCallback(CompletedFrameCallback callback) {
+	m_impl->m_completedFrame.store(callback ? std::make_shared<const CompletedFrameCallback>(std::move(callback)) : nullptr, std::memory_order_release);
+}
+void GraphHost::SetRetiredCallback(RetiredCallback callback) {
+	m_impl->m_retired.store(callback ? std::make_shared<const RetiredCallback>(std::move(callback)) : nullptr, std::memory_order_release);
+}
 bool GraphHost::AsyncEpochs() const noexcept { return static_cast<bool>(m_impl->m_async); }
 std::shared_ptr<ExternalEpochExecution> GraphHost::TakeExternalExecution() noexcept { return std::move(m_impl->m_externalExecution); }
 void GraphHost::UseRun(const RunRef& run) noexcept { m_impl->HoldRun(run); }
@@ -1025,7 +1031,7 @@ void GraphHost::Impl::RetireLease(RunLease& lease, Async* state) {
 				rhi::Queue queue = m_device.GetQueue(kind);
 				if (!queue) continue;
 				stats->OnFrameComplete(lease.index, queue);
-				if (m_completedFrame) m_completedFrame(lease.hostFrame, *stats);
+				if (const auto completed = m_completedFrame.load(std::memory_order_acquire)) (*completed)(lease.hostFrame, *stats);
 			}
 		}
 	ReleaseLease(lease, state);
@@ -1090,7 +1096,7 @@ size_t GraphHost::Impl::RetireReachedLeases(Async* state) {
 	}
 	if (retired > m_retiredReported) {
 		m_retiredReported = retired;
-		if (m_retired) m_retired(retired);
+		if (const auto callback = m_retired.load(std::memory_order_acquire)) (*callback)(retired);
 	}
 	return reached.size();
 }
@@ -1624,13 +1630,7 @@ void GraphHost::Impl::ReleaseRetiredGraphs(bool all) {
 }
 
 void GraphHost::SetGpuPassRangeCallbacks(RenderGraph::GpuPassRangeBegin begin, RenderGraph::GpuPassRangeEnd end) {
-	{
-		std::scoped_lock lock(m_impl->m_configMutex);
-		m_impl->m_gpuPassRangeBegin = std::move(begin);
-		m_impl->m_gpuPassRangeEnd = std::move(end);
-	}
-	for (auto& instance : m_impl->m_instances)
-		if (instance.graph) instance.graph->SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
+	m_impl->m_gpuPassRanges->store(RenderGraph::Impl::MakeGpuPassRanges(std::move(begin), std::move(end)), std::memory_order_release);
 }
 
 void GraphHost::Impl::EnsureTimelines() {
@@ -1673,8 +1673,6 @@ struct GraphHost::Impl::BuildInputs {
 	std::shared_ptr<rhi::TimelinePtr> frameWaitTimeline;
 	// The host's mode for the kept recordings' timestamps (SetRecordingTimestampMode), which the graph follows.
 	std::shared_ptr<const std::atomic<RecordingTimestampMode>> recordingTimestamps;
-	RenderGraph::GpuPassRangeBegin gpuPassRangeBegin;
-	RenderGraph::GpuPassRangeEnd gpuPassRangeEnd;
 	uint64_t hostConfiguration = 0, epochConfiguration = 0, requests = 0, serial = 0;
 	// A detached build's resolver capture context (BuildEpochGraph); null: the reshaped versions.
 	std::shared_ptr<const ResolverCaptureContext> captureContext;
@@ -1713,8 +1711,6 @@ GraphHost::Impl::BuildInputs GraphHost::Impl::SnapshotBuildInputs(size_t index, 
 	inputs.frameTransients = static_cast<bool>(m_frameTransients);
 	inputs.frameWaitTimeline = m_frameWaitTimeline;
 	inputs.recordingTimestamps = m_recordingTimestamps;
-	inputs.gpuPassRangeBegin = m_gpuPassRangeBegin;
-	inputs.gpuPassRangeEnd = m_gpuPassRangeEnd;
 	inputs.hostConfiguration = m_hostConfiguration.load(std::memory_order_acquire);
 	inputs.epochConfiguration = instance.configuration->load(std::memory_order_acquire);
 	inputs.requests = instance.requests->load(std::memory_order_acquire);
@@ -1816,6 +1812,7 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 		}
 		graph->Internals().SetPersistentRecordingReuse(m_desc.reuseRecordings);
 		graph->Internals().FollowPersistentRecordingTimestampMode(inputs.recordingTimestamps);
+		graph->Internals().FollowGpuPassRanges(m_gpuPassRanges);
 		graph->SetScheduleTraceEnabled(m_scheduleTrace.load(std::memory_order_acquire));
 		{
 			auto boundary = m_desc.queueBoundary;
@@ -1830,7 +1827,6 @@ std::unique_ptr<RenderGraph> GraphHost::Impl::MakeGraph(const BuildInputs& input
 		graph->SetFrameWaitTimeline(inputs.frameWaitTimeline);
 		graph->SetScopedFrameWait(m_desc.scopedFrameWait);
 		graph->Internals().Setup();
-		graph->SetGpuPassRangeCallbacks(inputs.gpuPassRangeBegin, inputs.gpuPassRangeEnd);
 		// The lowering, pipelines and first schedule the first preparation would otherwise build inline on the host's thread.
 		if (detached) graph->Internals().PrepareFirstPersistentBuild();
 		graph->FinishExtensionsBuild();
@@ -1884,6 +1880,19 @@ void GraphHost::Impl::InstallGraph(size_t index, std::unique_ptr<RenderGraph> gr
 	PublishDeclared(index);
 }
 
+void GraphHost::Impl::RestoreUploadContext(size_t index) noexcept {
+	const auto& uploads = m_desc.runtime->Uploads();
+	if (!uploads) return;
+	auto* graph = m_instances[index].graph.get();
+	for (size_t other = 0; !graph && other < m_instances.size(); ++other) graph = m_instances[other].graph.get();
+	try {
+		uploads->SetUploadResolveContext({graph ? &graph->GetResourceRegistry() : nullptr, 0});
+	} catch (const std::exception& e) {
+		// The failed build queued uploads by its own handles. The context is set; the next frame that records uploads throws.
+		spdlog::error("GraphHost: a failed build left uploads by handles of its own: {}", e.what());
+	}
+}
+
 bool GraphHost::Impl::BuildInstance(size_t index) {
 	BT_ZONE_SCOPE("ORG.Host.Build");
 	const auto begin = std::chrono::steady_clock::now();
@@ -1914,6 +1923,7 @@ bool GraphHost::Impl::BuildInstance(size_t index) {
 		instance.rebuildRequested = false;
 		instance.failedLookups = std::move(failedLookups);
 		instance.failedSerial = inputs.serial;
+		RestoreUploadContext(index);
 		const bool kept = static_cast<bool>(instance.graph) && !InstanceFailed(index);
 		if (!kept) {
 			instance.failed = true;
@@ -2028,7 +2038,6 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 			return false;
 		}
 		// What changed since the build without changing what it is built from.
-		graph.SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
 		graph.SetScheduleTraceEnabled(m_impl->m_scheduleTrace.load(std::memory_order_acquire));
 		built->m_uploads = nullptr;
 		// A graph staged for the epoch is older than this one (CheckBuild): it goes.
@@ -2131,7 +2140,6 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 			failure = std::string("its shared setup failed: ") + e.what();
 			return;
 		}
-		graph.SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
 		graph.SetScheduleTraceEnabled(m_impl->m_scheduleTrace.load(std::memory_order_acquire));
 		m_impl->RetireStaged(index);
 		auto* raw = built->m_graph.get();

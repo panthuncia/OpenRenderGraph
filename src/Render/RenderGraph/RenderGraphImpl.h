@@ -277,6 +277,24 @@ struct RenderGraph::Impl {
 	void FollowPersistentRecordingTimestampMode(std::shared_ptr<const std::atomic<RecordingTimestampMode>> mode) noexcept {
 		m_persistentRecordingTimestamps = std::move(mode);
 	}
+	// The profiler's pass range callbacks (SetGpuPassRangeCallbacks). A pair is replaced whole and never changed, so a thread that
+	// records reads one pair or the other while the owner thread sets a new one. Null: none.
+	struct GpuPassRangeCallbacks {
+		GpuPassRangeBegin begin;
+		GpuPassRangeEnd end;
+	};
+	using GpuPassRangeSource = std::atomic<std::shared_ptr<const GpuPassRangeCallbacks>>;
+	static std::shared_ptr<const GpuPassRangeCallbacks> MakeGpuPassRanges(GpuPassRangeBegin begin, GpuPassRangeEnd end) {
+		if (!begin || !end) return nullptr;
+		return std::make_shared<const GpuPassRangeCallbacks>(GpuPassRangeCallbacks{std::move(begin), std::move(end)});
+	}
+	// The host's callbacks, which every graph it builds follows. The graph's own (SetGpuPassRangeCallbacks) come before them.
+	// Set while the graph is built.
+	void FollowGpuPassRanges(std::shared_ptr<const GpuPassRangeSource> source) noexcept { m_hostGpuPassRanges = std::move(source); }
+	std::shared_ptr<const GpuPassRangeCallbacks> GpuPassRanges() const noexcept {
+		if (auto own = m_gpuPassRanges.load(std::memory_order_acquire)) return own;
+		return m_hostGpuPassRanges ? m_hostGpuPassRanges->load(std::memory_order_acquire) : nullptr;
+	}
 	bool PersistentRecordingTimestamps() const noexcept { return PersistentRecordingTimestampMode() != RecordingTimestampMode::Off; }
 	RecordingTimestampMode PersistentRecordingTimestampMode() const noexcept {
 		return m_persistentRecordingTimestamps ? m_persistentRecordingTimestamps->load(std::memory_order_acquire) : RecordingTimestampMode::Off;
@@ -521,8 +539,8 @@ struct RenderGraph::Impl {
 	void Update(const UpdateExecutionContext& context, rhi::Device device) { Update(context, device, PersistentExecutionOptions{}); }
 	void Update(const UpdateExecutionContext& context, rhi::Device device, const PersistentExecutionOptions& options);
 	void Execute(PassExecutionContext& context);
-	GpuPassRangeBegin m_gpuPassRangeBegin;
-	GpuPassRangeEnd m_gpuPassRangeEnd;
+	GpuPassRangeSource m_gpuPassRanges;                            // SetGpuPassRangeCallbacks
+	std::shared_ptr<const GpuPassRangeSource> m_hostGpuPassRanges;  // FollowGpuPassRanges; null: no host's
 	// Update: the passes' own updates, then the next execution's preparation (PreparePersistentFrame).
 	void UpdateOnPreparationOwner(const UpdateExecutionContext& context, rhi::Device device,
 		const PersistentExecutionOptions& options);

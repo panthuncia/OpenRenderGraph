@@ -194,7 +194,7 @@ void ReleaseOwnAliasPlacements(const std::unordered_map<Resource*, AliasPlacemen
 // created in COMMON (BF-35). Process-wide because epochs share transients: an exemption one graph alone knew of left the texture
 // to another epoch's plan, whose moves the exempting graph could only rebind outside a structural edit.
 // NoteLegacyInterop returns whether the texture was new to the registry.
-bool NoteLegacyInterop(const void* resource);
+bool NoteLegacyInterop(const Resource* resource);
 bool IsLegacyInterop(const void* resource);
 // Advances when a texture is new to the registry: a graph that placed it, or binds it at another graph's placement, plans again.
 uint64_t LegacyInteropSerial() noexcept;
