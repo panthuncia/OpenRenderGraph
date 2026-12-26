@@ -167,6 +167,21 @@ struct GraphHost::Impl {
 	static bool ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept;
 	// Marks the instance's graph for a rebuild and records why (Instance::rebuildReasons).
 	static void MarkRebuild(Instance& instance, std::string_view reason) noexcept;
+	// Owner thread: the names RequestRebuildFor was called with while builds were held (built or in progress, not attached), each
+	// with the last build serial given out then. A build of that serial or an earlier one may have looked the name up before.
+	struct LateLookup {
+		ResourceIdentifier id;
+		std::string reason;
+		uint64_t serial = 0;
+	};
+	std::vector<LateLookup> m_lateLookups;
+	// Every EpochGraph shares it from before its build starts, so a use count of one means that no build is held.
+	const std::shared_ptr<const char> m_heldBuilds = std::make_shared<const char>('\0');
+	// Owner thread: `graph`, built as `built`, answers the rebuilds requested before its build started. Later ones stay, and so does
+	// one for a name it looked up (m_lateLookups).
+	void AnswerRequests(Instance& instance, const RenderGraph& graph, const EpochGraph& built) noexcept;
+	// Owner thread: whether the build may still become the instance's graph (attached), or why not. The staged graph passes too.
+	AttachResult CheckBuild(const Instance& instance, const EpochGraph& built) noexcept;
 	// Marks the graphs the extension is made into.
 	void RequestRebuildOf(const Registered& extension, std::string_view reason) noexcept;
 	// Moves the configuration of the instances the extension is made into. With m_configMutex held.

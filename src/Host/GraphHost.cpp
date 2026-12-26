@@ -223,6 +223,9 @@ struct GraphHost::Impl::Async {
 	// one is set, so a seal wakes the host's thread.
 	static constexpr uint64_t kNoSeal = ~uint64_t{0};
 	std::unique_ptr<std::atomic<uint64_t>[]> copiesBusyAt;
+	// Per epoch index, written before copiesBusyAt: the pinned copy that was busy, or RunRef::kNoCopy when every copy was. It says
+	// nothing about another copy named since.
+	std::unique_ptr<std::atomic<uint32_t>[]> copiesBusyPin;
 	std::atomic<bool> anyCopiesBusy{false};
 	std::vector<uint8_t> copiesBusyLogged;
 	std::atomic<uint64_t> copiesBusy{0}, copyWaits{0};
@@ -475,9 +478,11 @@ struct GraphHost::Impl::Async {
 			if (epochFailed[index].load(std::memory_order_acquire)) throw EpochFailedError(epochs[index], epochErrors[index]);
 			// Its copies are all busy with unsealed runs: no ticket is coming before the next seal, which this thread makes. Once the
 			// count has moved past the one they were busy at, the host's thread prepares one (the seal woke it). A seal this thread
-			// queued already is passed by the submission thread without this thread, so then the wait ends.
+			// queued already is passed by the submission thread without this thread, so then the wait ends. When another copy was named
+			// since (SetEpochCopy), the host's thread looks at that one first.
 			if (const auto busy = copiesBusyAt[index].load(std::memory_order_acquire);
-				busy != kNoSeal && busy == seals->load(std::memory_order_acquire) && busy == sealsPushed->load(std::memory_order_acquire))
+				busy != kNoSeal && busy == seals->load(std::memory_order_acquire) && busy == sealsPushed->load(std::memory_order_acquire)
+				&& copiesBusyPin[index].load(std::memory_order_relaxed) == pinnedCopy[index].load(std::memory_order_acquire))
 				throw EpochCopiesBusyError(epochs[index], copyCount);
 			ticketWake.wait(seen, std::memory_order_acquire);
 		}
@@ -1277,11 +1282,36 @@ size_t GraphHost::RequestRebuildFor(const ResourceIdentifier& id, std::string_vi
 	size_t marked = 0;
 	for (auto& instance : m_impl->m_instances) {
 		// A graph's lookups are locked (RenderGraph::LookedUp): the host's thread may be preparing it.
-		if (!instance.graph || !instance.graph->LookedUp(id)) continue;
+		const bool attached = instance.graph && instance.graph->LookedUp(id);
+		if (!attached && !(instance.staged && instance.staged->m_graph && instance.staged->m_graph->LookedUp(id))) continue;
 		m_impl->MarkRebuild(instance, reason);
 		++marked;
 	}
+	// A build not staged or attached yet may have looked id up already: AnswerRequests asks it then. The lock orders this with a
+	// build that starts now: either it is counted here, or it starts after this call.
+	std::scoped_lock lock(m_impl->m_configMutex);
+	auto& late = m_impl->m_lateLookups;
+	if (m_impl->m_heldBuilds.use_count() == 1) {
+		late.clear();
+		return marked;
+	}
+	const auto serial = m_impl->m_buildSerial.load(std::memory_order_acquire);
+	const auto known = std::ranges::find(late, id, &Impl::LateLookup::id);
+	if (known == late.end()) late.push_back({id, std::string(reason), serial});
+	else *known = {id, std::string(reason), serial};
 	return marked;
+}
+
+void GraphHost::Impl::AnswerRequests(Instance& instance, const RenderGraph& graph, const EpochGraph& built) noexcept {
+	// A later request stays.
+	if (instance.requests->load(std::memory_order_acquire) != built.m_requests) return;
+	for (const auto& late : m_lateLookups) {
+		if (late.serial < built.m_serial || !graph.LookedUp(late.id)) continue;
+		MarkRebuild(instance, late.reason);
+		return;
+	}
+	instance.rebuildRequested = false;
+	instance.rebuildReasons.clear();
 }
 
 bool GraphHost::Impl::ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept {
@@ -1911,6 +1941,7 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 	std::unique_ptr<EpochGraph> result(new EpochGraph());
 	result->m_epoch = m_impl->m_instances[index].epoch;
 	result->m_index = index;
+	result->m_held = m_impl->m_heldBuilds;
 	result->m_reason = reason.empty() ? std::string("unnamed request") : std::string(reason);
 	try {
 		auto inputs = m_impl->SnapshotBuildInputs(index, false);
@@ -1932,6 +1963,18 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 	return result;
 }
 
+GraphHost::AttachResult GraphHost::Impl::CheckBuild(const Instance& instance, const EpochGraph& built) noexcept {
+	if (built.m_hostConfiguration != m_hostConfiguration.load(std::memory_order_acquire))
+		return Refuse(AttachRefusal::HostConfiguration, instance.epoch, "the host's configuration changed since its build started");
+	if (built.m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
+		return Refuse(AttachRefusal::EpochConfiguration, instance.epoch, "the epoch's extensions or external state changed since its build started");
+	if (built.m_serial < instance.attachedSerial)
+		return Refuse(AttachRefusal::NewerAttached, instance.epoch, "the epoch runs a graph whose build started later");
+	if (instance.staged && built.m_serial < instance.staged->m_serial)
+		return Refuse(AttachRefusal::NewerStaged, instance.epoch, "a graph whose build started later is staged");
+	return {true, {}};
+}
+
 GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>& built) {
 	BT_ZONE_SCOPE("ORG.Host.AttachEpochGraph");
 	m_impl->CheckOwner("AttachEpochGraph");
@@ -1942,12 +1985,7 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 	if (!built->m_graph) return m_impl->Refuse(AttachRefusal::BuildFailed, built->m_epoch, "its build failed: " + built->m_error);
 	const auto index = built->m_index;
 	auto& instance = m_impl->m_instances[index];
-	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
-		return m_impl->Refuse(AttachRefusal::HostConfiguration, instance.epoch, "the host's configuration changed since its build started");
-	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
-		return m_impl->Refuse(AttachRefusal::EpochConfiguration, instance.epoch, "the epoch's extensions or external state changed since its build started");
-	if (built->m_serial < instance.attachedSerial)
-		return m_impl->Refuse(AttachRefusal::NewerAttached, instance.epoch, "the epoch runs a graph whose build started later");
+	if (auto refused = m_impl->CheckBuild(instance, *built); !refused.attached) return refused;
 	std::shared_ptr<const FramePlacementVersion> adopt;
 	const Impl::PlacementMember member{instance.epoch, built->m_placement.get()};
 	if (auto refused = m_impl->CheckPlacement({&member, 1}, adopt); !refused.attached) return refused;
@@ -1970,15 +2008,11 @@ GraphHost::AttachResult GraphHost::AttachEpochGraph(std::unique_ptr<EpochGraph>&
 		graph.SetGpuPassRangeCallbacks(m_impl->m_gpuPassRangeBegin, m_impl->m_gpuPassRangeEnd);
 		graph.SetScheduleTraceEnabled(m_impl->m_scheduleTrace.load(std::memory_order_acquire));
 		built->m_uploads = nullptr;
-		// A graph staged for the epoch is older than this attach's (or would have been rejected below): it goes.
+		// A graph staged for the epoch is older than this one (CheckBuild): it goes.
 		m_impl->RetireStaged(index);
 		m_impl->InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement);
 		if (adopt) m_impl->AdoptPlacement(std::exchange(adopt, nullptr));
-		// Requests made before the build started are answered by it. A later one stays.
-		if (instance.requests->load(std::memory_order_acquire) == built->m_requests) {
-			instance.rebuildRequested = false;
-			instance.rebuildReasons.clear();
-		}
+		m_impl->AnswerRequests(instance, *instance.graph, *built);
 		return true;
 	};
 	if (m_impl->m_async) m_impl->ReplaceAsyncInstances({&index, 1}, replace);
@@ -2052,13 +2086,11 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 		return refuse(AttachRefusal::PlacementStale, "its build started before the epoch's builds were for a new frame placement");
 	if (built->m_placement && m_impl->PlacementGivenUp(built->m_placement->version.load(std::memory_order_acquire).get()))
 		return refuse(AttachRefusal::PlacementStale, "it was built for a frame placement that was given up");
-	if (built->m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
-		return refuse(AttachRefusal::HostConfiguration, "the host's configuration changed since its build started");
-	if (built->m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
-		return refuse(AttachRefusal::EpochConfiguration, "the epoch's extensions or external state changed since its build started");
-	if (built->m_serial < instance.attachedSerial) return refuse(AttachRefusal::NewerAttached, "the epoch runs a graph whose build started later");
-	if (instance.staged && built->m_serial < instance.staged->m_serial)
-		return refuse(AttachRefusal::NewerStaged, "a graph whose build started later is staged");
+	if (auto refused = m_impl->CheckBuild(instance, *built); !refused.attached) {
+		result.reason = std::move(refused.reason);
+		result.refusal = refused.refusal;
+		return result;
+	}
 	const auto epochName = instance.epoch == persistent::AllEpochs ? std::string("(all)") : std::to_string(instance.epoch);
 	const auto begin = std::chrono::steady_clock::now();
 	const auto generation = (std::max)(instance.buildGeneration, instance.lastGeneration) + 1;
@@ -2090,12 +2122,9 @@ GraphHost::StageResult GraphHost::StageEpochGraph(std::unique_ptr<EpochGraph>& b
 				m_impl->m_async->stagedGeneration[i] = generation;
 				m_impl->m_async->stagedRecordings[i].clear();
 			}
-			// Requests made before the build started are answered by it. A later one stays. Without async epochs the attach
-			// answers them (SwapStagedIn): a staged graph dropped before its attach answers nothing.
-			if (instance.requests->load(std::memory_order_acquire) == instance.staged->m_requests) {
-				instance.rebuildRequested = false;
-				instance.rebuildReasons.clear();
-			}
+			// Without async epochs the attach answers the requests (SwapStagedIn). A staged graph dropped before its attach
+			// answers nothing: DropStagedEpochGraphs asks again.
+			m_impl->AnswerRequests(instance, *raw, *instance.staged);
 		}
 		m_impl->PublishDeclared(index);
 	};
@@ -2129,10 +2158,7 @@ bool GraphHost::Impl::SwapStagedIn(size_t index) {
 		}
 	InstallGraph(index, std::move(built->m_graph), built->m_serial, built->m_placement, generation);
 	// Without async epochs the requests made before the build started are answered here (with them, at the staging).
-	if (!m_async && instance.requests->load(std::memory_order_acquire) == built->m_requests) {
-		instance.rebuildRequested = false;
-		instance.rebuildReasons.clear();
-	}
+	if (!m_async) AnswerRequests(instance, *instance.graph, *built);
 	// The recordings made on it are its tickets' candidates from now on.
 	if (m_async)
 		for (uint32_t i = 0; i < m_async->epochs.size(); ++i)
@@ -2161,13 +2187,7 @@ GraphHost::AttachResult GraphHost::AttachStagedEpochGraphs(std::span<const uint3
 		const auto epoch = m_impl->m_instances[index].epoch;
 		const auto& instance = m_impl->m_instances[index];
 		if (!instance.staged) return m_impl->Refuse(AttachRefusal::NotStaged, epoch, "no graph is staged");
-		const auto& built = *instance.staged;
-		if (built.m_hostConfiguration != m_impl->m_hostConfiguration.load(std::memory_order_acquire))
-			return m_impl->Refuse(AttachRefusal::HostConfiguration, epoch, "the host's configuration changed since its build started");
-		if (built.m_epochConfiguration != instance.configuration->load(std::memory_order_acquire))
-			return m_impl->Refuse(AttachRefusal::EpochConfiguration, epoch, "the epoch's extensions or external state changed since its build started");
-		if (built.m_serial < instance.attachedSerial)
-			return m_impl->Refuse(AttachRefusal::NewerAttached, epoch, "the epoch runs a graph whose build started later");
+		if (auto refused = m_impl->CheckBuild(instance, *instance.staged); !refused.attached) return refused;
 	}
 	// Inside a submission callback on this thread the host's thread cannot be held.
 	if (!m_impl->m_desc.submissionThread && m_impl->m_submittingTicket && !indices.empty())
@@ -2379,7 +2399,11 @@ size_t GraphHost::DropStagedEpochGraphs(std::span<const uint32_t> epochs) {
 	}
 	if (indices.empty()) return 0;
 	const auto drop = [&] {
-		for (const auto index : indices) m_impl->RetireStaged(index);
+		for (const auto index : indices) {
+			m_impl->RetireStaged(index);
+			// Its staging answered the requests and froze the attached graph, which only another build replaces.
+			if (m_impl->m_async) m_impl->MarkRebuild(m_impl->m_instances[index], "its staged graph was dropped before its attach");
+		}
 	};
 	// RetireStaged changes the host thread's view of the epochs: it holds still meanwhile.
 	if (m_impl->m_async && !m_impl->m_async->holding) m_impl->HoldAsync({}, drop);
@@ -4122,6 +4146,8 @@ void GraphHost::Impl::StartAsync() {
 	async->sealsPushed = &m_sealsPushed;
 	async->copiesBusyAt = std::make_unique<std::atomic<uint64_t>[]>(async->epochs.size());
 	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_relaxed);
+	async->copiesBusyPin = std::make_unique<std::atomic<uint32_t>[]>(async->epochs.size());
+	for (uint32_t index = 0; index < async->epochs.size(); ++index) async->copiesBusyPin[index].store(RunRef::kNoCopy, std::memory_order_relaxed);
 	async->copyDeferred.assign(async->epochs.size(), 0);
 	async->copiesBusyLogged.assign(async->epochs.size(), 0);
 	async->pinnedCopy = std::make_unique<std::atomic<uint32_t>[]>(async->epochs.size());
@@ -4416,13 +4442,14 @@ void GraphHost::Impl::StartAsync() {
 						: (state->inHand[index] != 0 && state->inHand[index] < state->Depth(index));
 					if (!wanted) continue;
 					// Copies busy with unsealed runs wait for the next seal (its SealSubmitted wakes this thread), or for one of their runs to
-					// complete (this thread sleeps on the submitted runs' completions too).
+					// complete (this thread sleeps on the submitted runs' completions too). A pinned epoch waits for its pinned copy alone,
+					// until its caller names another.
 					if (const auto busy = state->copiesBusyAt[index].load(std::memory_order_acquire); busy != Async::kNoSeal) {
-						if (busy == m_seals.load(std::memory_order_acquire)) {
-							bool done = false;
-							for (const auto* copy : CopyLeases(state->epochs[index]))
-								done = done || copy->state == RunLease::State::Free;
-							if (!done) continue;
+						const uint32_t pinned = state->pinnedCopy[index].load(std::memory_order_acquire);
+						if (busy == m_seals.load(std::memory_order_acquire) && pinned == state->copiesBusyPin[index].load(std::memory_order_relaxed)) {
+							const auto& copies = CopyLeases(state->epochs[index]);
+							const auto idle = [](const RunLease* copy) { return copy->state == RunLease::State::Free; };
+							if (pinned < copies.size() ? !idle(copies[pinned]) : std::ranges::none_of(copies, idle)) continue;
 						}
 						state->copiesBusyAt[index].store(Async::kNoSeal, std::memory_order_release);
 					}
@@ -4883,6 +4910,7 @@ GraphHost::Impl::RunLease* GraphHost::Impl::TakeCopyLease(Async& state, uint32_t
 				"now {}). Its runs are skipped (EpochCopiesBusyError) until the next SealSubmitted or until one of those runs completes",
 				state.epochs[epochIndex], copies.size(), seals);
 		}
+		state.copiesBusyPin[epochIndex].store(pinned, std::memory_order_relaxed);
 		state.copiesBusyAt[epochIndex].store(seals, std::memory_order_release);
 		state.anyCopiesBusy.store(true, std::memory_order_seq_cst);
 		state.ticketWake.fetch_add(1, std::memory_order_release);

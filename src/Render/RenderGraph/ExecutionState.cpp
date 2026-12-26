@@ -565,7 +565,8 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                         rhi::ResourceSyncState::All, afterSync);
                     // Where submissions are not ordered by themselves (Vulkan), its own last execution as well, even if nothing took
                     // the memory in between. That barrier is always there, so it is the body's, and covers an earlier occupant too.
-                    const bool everyExecution = ordersTargets(consumerQueue);
+                    // Not for a buffer that continues: it is here only when the ledgers say so, which a recorded body cannot know.
+                    const bool everyExecution = discardsAlias && ordersTargets(consumerQueue);
                     if (graph.reusesMemoryByPass[step.pass] || everyExecution) beforePass.buffers.push_back(after);
                     if (wasInvalidated(handle) && !everyExecution) output.buffers.push_back(after);
                 } else if (!fixedHeapState && queueHandoff && !uniformBefore->write) {

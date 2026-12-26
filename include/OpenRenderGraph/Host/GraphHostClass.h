@@ -158,8 +158,10 @@ public:
 	/**
 	 * @brief The graphs that looked id up by name (RenderGraph::LookedUp, found or not) are built again; the others keep theirs.
 	 * For a name whose meaning changed without anything being dropped: a resource registered under a new name, which no graph that
-	 * never asked for it needs. A graph that still holds a resource being dropped needs RequestRebuild instead. Returns how many
-	 * epochs were marked.
+	 * never asked for it needs. A graph that still holds a resource being dropped needs RequestRebuild instead.
+	 *
+	 * Staged graphs count too. A build in progress, or one its caller still holds, is asked at its staging or attach: when it
+	 * looked id up, its epoch's rebuild stays requested then. Owner thread. Returns how many epochs were marked now.
 	 */
 	size_t RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason = {}) noexcept;
 	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::Impl::SetPersistentRecordingTimestamps),
@@ -264,7 +266,7 @@ public:
 	 * - the build failed,
 	 * - the host's configuration changed since the build started: an extension of the epoch added or removed, its epoch made
 	 *   external or not, the frame-wait timeline, the queue boundary, DestroyGraph,
-	 * - the epoch runs a graph whose build started after this one's.
+	 * - the epoch runs, or has staged, a graph whose build started after this one's.
 	 */
 	AttachResult AttachEpochGraph(std::unique_ptr<EpochGraph>& graph);
 	using StageResult = org::StageResult;
@@ -346,6 +348,9 @@ public:
 	/**
 	 * @brief Owner thread, where no epoch is being submitted: retires the staged graphs of these epochs (a refused set the caller
 	 * gives up). An epoch with nothing staged, or not the host's, is skipped. Returns how many staged graphs were dropped.
+	 *
+	 * With async epochs each one's rebuild is requested again: its staging answered the requests, and the attached graph stays
+	 * frozen until another replaces it.
 	 */
 	size_t DropStagedEpochGraphs(std::span<const uint32_t> epochs);
 	/**

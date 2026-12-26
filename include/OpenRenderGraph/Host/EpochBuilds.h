@@ -44,6 +44,7 @@ private:
 	// The host's state the build saw. AttachEpochGraph compares it with the state at the attach.
 	uint64_t m_hostConfiguration = 0, m_epochConfiguration = 0, m_requests = 0, m_serial = 0;
 	std::shared_ptr<FramePlacementPin> m_placement;  // the frame placement it was built for (FramePlacementSettings::staged)
+	std::shared_ptr<const char> m_held;              // the host's count of builds not attached yet
 	std::string m_reason, m_error;
 	double m_buildMs = 0.0;
 };

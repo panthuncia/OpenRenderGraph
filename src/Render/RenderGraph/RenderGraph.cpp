@@ -1917,6 +1917,8 @@ RenderPassBuilder& RenderGraph::GetOrCreateRenderPassBuilder(std::string const& 
 		if (it->second->Kind() != PassBuilderKind::Render) {
 			throw std::runtime_error("Pass builder name collision (render/compute/copy): " + name);
 		}
+		// A builder kept from an earlier build: its name is taken for the rest of this one.
+		m_impl->m_passNamesSeenThisReset.insert(name);
 		m_impl->m_passBuilderOrder.push_back(it->second.get());
 		return static_cast<RenderPassBuilder&>(*(it->second));
 	}

@@ -37,7 +37,8 @@ struct HostAsyncStats {
 	// Revision-driven epochs: copies recorded for requests (RequestEpochRecording), requests completed, and submissions of a
 	// revision's recording.
 	uint64_t revisionCopiesRecorded = 0, revisionRecordings = 0, revisionSubmissions = 0;
-	// Revision-driven tickets held for the next seal because every copy held an unsealed run (EpochCopiesBusyError), and copy
+	// Revision-driven tickets held for the next seal because every copy (or the one SetEpochCopy named) held an unsealed run
+	// (EpochCopiesBusyError), and copy
 	// waits: a ticket whose copy's last run was sealed but not done, put off on the host's thread until the run completes.
 	uint64_t copiesBusy = 0, copyWaits = 0;
 	// Revision-driven tickets given back at submission because they held another copy than the one the caller named
