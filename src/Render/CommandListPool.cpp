@@ -15,9 +15,6 @@
 namespace org {
 
 namespace {
-    // Idle lists kept beyond the high water of one generation's demand. The rest of the capacity grows on demand, to
-    // cover the lists still in flight.
-    constexpr size_t kWarmSlackCommandLists = 2;
     // D3D12: recordings a shard takes between allocator resets, and lists made in one shard. A shard whose reset a kept
     // list blocks holds at most this many recordings.
     constexpr uint32_t kRecordingsPerShard = 16;
@@ -165,6 +162,7 @@ void CommandListPool::CheckOutLocked(CommandListPair& pair) noexcept {
     if (pair.m_checkedOut || !pair.list) return;
     pair.m_checkedOut = true;
     ++m_checkedOutCount;
+    m_demand.NoteNeeded(m_checkedOutCount + m_inFlight.size());
 }
 
 void CommandListPool::CheckInLocked(CommandListPair& pair) noexcept {
@@ -210,12 +208,12 @@ void CommandListPool::UpdateDiagnosticsCountsLocked() {
     m_diagnostics.inFlightCount = m_inFlight.size();
     m_diagnostics.backgroundResetPendingCount = 0;
     m_diagnostics.totalOwnedCount = TotalOwnedLocked();
-    m_diagnostics.readyTargetCount = m_readyTargetCount;
-    m_diagnostics.capacityTargetCount = m_capacityTargetCount;
+    m_diagnostics.readyTargetCount = m_demand.ReadyTarget();
+    m_diagnostics.capacityTargetCount = m_demand.CapacityTarget();
     m_diagnostics.shardCount = m_shards.size();
     const size_t readyOrPreparing = m_available.size() + m_backgroundCreateActiveCount;
-    m_diagnostics.preparedDeficit = m_readyTargetCount > readyOrPreparing
-        ? m_readyTargetCount - readyOrPreparing : 0;
+    m_diagnostics.preparedDeficit = m_demand.ReadyTarget() > readyOrPreparing
+        ? m_demand.ReadyTarget() - readyOrPreparing : 0;
 }
 
 std::shared_ptr<CommandAllocatorShard> CommandListPool::CreateShard(CommandListLifetime lifetime) {
@@ -365,7 +363,7 @@ void CommandListPool::Begin(CommandListPair& pair) {
         CheckOutLocked(pair);
         // The pool owns one list more for this demand. Without a higher target the idle one would be shed, and the next
         // Begin would make a list again.
-        m_capacityTargetCount = (std::max)(m_capacityTargetCount, TotalOwnedLocked());
+        m_demand.NoteNeeded(TotalOwnedLocked());
         UpdateDiagnosticsCountsLocked();
     }
     pair.m_claimed = true;
@@ -586,10 +584,7 @@ void CommandListPool::PublishDemand(size_t requiredCount, uint64_t completedFenc
     {
         std::lock_guard lock(m_mutex);
         m_diagnostics.lastRequestedCount = requiredCount;
-        m_highWaterRequestedCount = (std::max)(m_highWaterRequestedCount, requiredCount);
-        m_readyTargetCount = m_highWaterRequestedCount + kWarmSlackCommandLists;
-        // Lists still in flight raise the capacity when an acquisition runs short (AcquireBatch).
-        m_capacityTargetCount = (std::max)(m_capacityTargetCount, m_readyTargetCount);
+        m_demand.NoteAsked(requiredCount);
         UpdateDiagnosticsCountsLocked();
         diagnostics = m_diagnostics;
     }
@@ -612,7 +607,7 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
     const auto acquireBegin = std::chrono::steady_clock::now();
     const size_t previousHighWater = [&] {
         std::lock_guard lock(m_mutex);
-        return m_highWaterRequestedCount;
+        return m_demand.Asked();
     }();
     PublishDemand(count, completedFenceValue);
 
@@ -665,7 +660,7 @@ std::vector<CommandListPair> CommandListPool::AcquireBatch(size_t count, uint64_
         const size_t shortage = count - m_available.size();
         // The capacity target covers what one generation asks for. The lists still in flight are not idle, so grow the
         // capacity by the shortage.
-        m_capacityTargetCount = (std::max)(m_capacityTargetCount, TotalOwnedLocked() + shortage);
+        m_demand.NoteNeeded(TotalOwnedLocked() + shortage);
         m_backgroundCreateActiveCount += shortage;
         ++m_diagnostics.inlineCreateFallbackCount;
         UpdateDiagnosticsCountsLocked();
@@ -732,6 +727,7 @@ void CommandListPool::RecycleForNextRequest(CommandListPair&& pair) {
         CheckInLocked(pair);
         if (pair.list && pair.shard) {
             PushAvailableLocked(std::move(pair));
+            m_demand.NoteReturned(1, TotalOwnedLocked(), m_checkedOutCount + m_inFlight.size());
             ++m_diagnostics.recycleQueuedCount;
         }
         UpdateDiagnosticsCountsLocked();
@@ -772,6 +768,7 @@ void CommandListPool::RecycleCompleted(uint64_t completedFenceValue) {
             m_inFlight.pop_front();
             ++movedCount;
         }
+        if (movedCount) m_demand.NoteReturned(movedCount, TotalOwnedLocked(), m_checkedOutCount + m_inFlight.size());
         m_diagnostics.recycleQueuedCount += movedCount;
         UpdateDiagnosticsCountsLocked();
     }
@@ -783,7 +780,7 @@ void CommandListPool::RecycleCompleted(uint64_t completedFenceValue) {
 }
 
 bool CommandListPool::SheddableLocked() const noexcept {
-    return m_available.size() > m_readyTargetCount && TotalOwnedLocked() > m_capacityTargetCount;
+    return m_available.size() > m_demand.ReadyTarget() && TotalOwnedLocked() > m_demand.CapacityTarget();
 }
 
 bool CommandListPool::ScheduleBackgroundReset() {
@@ -799,10 +796,10 @@ bool CommandListPool::ScheduleBackgroundReset() {
             m_taskScope = m_taskService->CreateScope(
                 std::string("ORG.CommandListReset.") + QueueKindDebugName(m_type));
         }
-        const bool grow = TotalOwnedLocked() < m_capacityTargetCount;
+        const bool grow = TotalOwnedLocked() < m_demand.CapacityTarget();
         if (!grow && !SheddableLocked() && m_emptiedShards == 0) return false;
         const size_t readyOrPreparing = m_available.size() + m_backgroundCreateActiveCount;
-        if (grow && readyOrPreparing < m_readyTargetCount)
+        if (grow && readyOrPreparing < m_demand.ReadyTarget())
             priority = org::runtime::TaskPriority::FrameCritical;
         else if (grow) priority = org::runtime::TaskPriority::Streaming;
         service = m_taskService;
@@ -835,8 +832,8 @@ void CommandListPool::ShedIdle() {
     {
         std::lock_guard lock(m_mutex);
         if (SheddableLocked()) {
-            const size_t excess = (std::min)(m_available.size() - m_readyTargetCount,
-                TotalOwnedLocked() - m_capacityTargetCount);
+            const size_t excess = (std::min)(m_available.size() - m_demand.ReadyTarget(),
+                TotalOwnedLocked() - m_demand.CapacityTarget());
             shed.reserve(excess);
             for (size_t i = 0; i < excess; ++i) shed.emplace_back(std::move(m_available[i]));
             m_available.erase(m_available.begin(), m_available.begin() + static_cast<std::ptrdiff_t>(excess));
@@ -888,8 +885,8 @@ void CommandListPool::BackgroundResetDrain() {
     {
         std::lock_guard lock(m_mutex);
         const size_t totalOwned = TotalOwnedLocked();
-        createWarmCount = totalOwned < m_capacityTargetCount
-            ? (std::min)(kPairsPerDrain, m_capacityTargetCount - totalOwned) : 0;
+        createWarmCount = totalOwned < m_demand.CapacityTarget()
+            ? (std::min)(kPairsPerDrain, m_demand.CapacityTarget() - totalOwned) : 0;
         m_backgroundCreateActiveCount += createWarmCount;
         UpdateDiagnosticsCountsLocked();
     }
@@ -926,7 +923,7 @@ void CommandListPool::BackgroundResetDrain() {
         if (!warmPairs.empty())
             basic_telemetry::AddCounter(m_telemetryPrefix + "BackgroundCreated", static_cast<int64_t>(warmPairs.size()));
         m_resetState.store(ResetState::Idle, std::memory_order_release);
-        hasMore = !m_stopBackgroundReset && TotalOwnedLocked() < m_capacityTargetCount;
+        hasMore = !m_stopBackgroundReset && TotalOwnedLocked() < m_demand.CapacityTarget();
         UpdateDiagnosticsCountsLocked();
     }
     m_availableReady.notify_all();

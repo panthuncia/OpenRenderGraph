@@ -12,6 +12,7 @@
 #include <exception>
 #include <span>
 #include <rhi.h>
+#include "Render/CommandListDemand.h"
 #include "Render/Runtime/ITaskService.h"
 
 
@@ -288,9 +289,8 @@ private:
     bool m_stopBackgroundReset = false;
     size_t m_backgroundCreateActiveCount = 0;
     size_t m_checkedOutCount = 0;
-    size_t m_highWaterRequestedCount = 0;
-    size_t m_readyTargetCount = 0;
-    size_t m_capacityTargetCount = 0;
+    // How many lists to have idle and to own.
+    CommandListDemand m_demand;
     // Whether the device's allocators share lists. Unknown (-1) until the first shard is made.
     int m_sharedLists = -1;
     // Shards a move (Rehome) left without lists since the last shed: the background reset drops them.
