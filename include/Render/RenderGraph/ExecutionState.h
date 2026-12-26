@@ -60,6 +60,9 @@ struct PreparedBackingState {
 
 struct PreparedBatchBarriers {
     struct BeforePass {
+        // Queue-family acquires that repeat another batch's release (to Common): a barrier batch of their own, ahead of the other
+        // two, whose barriers take the textures on from Common. D3D12 drops them. Always empty in afterPass.
+        std::vector<rhi::TextureBarrier> acquires;
         std::vector<rhi::TextureBarrier> textures;
         std::vector<rhi::BufferBarrier> buffers;
     };

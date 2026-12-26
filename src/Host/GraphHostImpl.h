@@ -265,8 +265,13 @@ struct GraphHost::Impl {
 	// What the thread reports back. Under m_threadExecutionsMutex.
 	std::mutex m_threadExecutionsMutex;
 	std::vector<SubmittedExecution> m_threadExecutions;
-	// A failure on the thread, by instance: the epoch's next ExecuteFrame throws it (EpochFailedError).
-	std::vector<std::optional<std::string>> m_threadFailures;
+	// A failure on the thread, by instance: the epoch's next ExecuteFrame throws it (EpochFailedError), unless the build that failed
+	// was replaced since.
+	struct ThreadFailure {
+		uint64_t buildGeneration = 0;  // the failed execution's build
+		std::string error;
+	};
+	std::vector<std::optional<ThreadFailure>> m_threadFailures;
 	// Opens a live lease (or, at Runtime::kMaxSlots, null). With m_leaseMutex held.
 	RunLease* OpenLeaseLocked(bool external);
 	// Opens a live lease. At Runtime::kMaxSlots in flight, waits for the oldest sealed run and retires it first (throws when none

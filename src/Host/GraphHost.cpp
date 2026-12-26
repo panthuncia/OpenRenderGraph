@@ -520,6 +520,7 @@ struct GraphHost::Impl::DeferredPosts {
 struct GraphHost::Impl::ExecutionEntry {
 	size_t index = 0;  // the epoch's instance
 	uint32_t epoch = 0;
+	uint64_t buildGeneration = 0;  // graph's build of the epoch
 	RenderGraph* graph = nullptr;  // kept alive by its retirement, which waits for this entry (InstallGraph)
 	std::shared_ptr<RenderGraph::Impl::PersistentExecution> execution;
 	PassExecutionContext context{};
@@ -3050,18 +3051,24 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		// state that execution reads. Normally it passed long ago, and this costs nothing.
 		m_impl->WaitEpochPassed(index, "the epoch's previous execution");
 		// It failed there: the epoch fails now, as it would have failed inside Execute.
-		std::optional<std::string> failure;
+		std::optional<Impl::ThreadFailure> failure;
 		{
 			std::scoped_lock lock(m_impl->m_threadExecutionsMutex);
 			if (index < m_impl->m_threadFailures.size()) failure = std::exchange(m_impl->m_threadFailures[index], std::nullopt);
 		}
+		// Unless its graph was replaced since, before or after it failed: the failure went with that graph.
+		if (failure && failure->buildGeneration != m_impl->m_instances[index].buildGeneration) {
+			spdlog::info("GraphHost: epoch {}'s failed execution was of build {}, which build {} replaced: the epoch runs on", m_impl->m_instances[index].epoch,
+				failure->buildGeneration, m_impl->m_instances[index].buildGeneration);
+			failure.reset();
+		}
 		if (failure) {
 			auto& instance = m_impl->m_instances[index];
 			instance.failed = true;
-			instance.failure = *failure;
+			instance.failure = failure->error;
 			graph.StopFrameProduction();
-			m_impl->ReportEpochFailure({instance.epoch, instance.buildGeneration, false, *failure});
-			throw EpochFailedError(instance.epoch, *failure);
+			m_impl->ReportEpochFailure({instance.epoch, instance.buildGeneration, false, failure->error});
+			throw EpochFailedError(instance.epoch, failure->error);
 		}
 	}
 	// The run's index retired before it was opened: its upload pages are free again, and what was staged since takes it.
@@ -3141,6 +3148,7 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		auto entry = std::make_unique<Impl::ExecutionEntry>();
 		entry->index = index;
 		entry->epoch = m_impl->m_instances[index].epoch;
+		entry->buildGeneration = m_impl->m_instances[index].buildGeneration;
 		entry->graph = &graph;
 		entry->execution = std::move(taken);
 		entry->context = execute;
@@ -3170,11 +3178,17 @@ void GraphHost::ExecuteFrame(const IHostExecutionData* hostData, const FrameCall
 		queued.execution = std::move(entry);
 		PushOrHold(*m_impl->m_submitQueue, std::move(queued));
 		lap(m_impl->m_lastTimings.executeUs);
+		// The execution is handed over: the frame number is used, also when an extension's after-execution work throws.
+		struct NumberUsed {
+			Impl& host;
+			~NumberUsed() {
+				host.m_lastHostFrame = host.m_frameNumber;
+				++host.m_frameNumber;
+			}
+		} numberUsed{*m_impl};
 		// After the hand-over, on this thread (the extensions' after-execution work reads the caller's state).
 		graph.Internals().RunPersistentAfterExecute();
 		lap(m_impl->m_lastTimings.signalUs);
-		m_impl->m_lastHostFrame = m_impl->m_frameNumber;
-		++m_impl->m_frameNumber;
 		return;
 	}
 	// Reserve CPU ownership before submission. Execute may fail after accepting a
@@ -3384,7 +3398,7 @@ bool GraphHost::Impl::FinishExecution(ExecutionEntry& entry) {
 		if (record.failed) {
 			spdlog::error("GraphHost: epoch {}'s execution failed on the submission thread; its next ExecuteFrame reports it: {}", entry.epoch, error);
 			if (m_threadFailures.size() < m_instances.size()) m_threadFailures.resize(m_instances.size());
-			m_threadFailures[entry.index] = error;
+			m_threadFailures[entry.index] = ThreadFailure{entry.buildGeneration, error};
 		}
 	}
 	// The lease holds the run's points now. The owner thread reads them once it sees the pending part passed.

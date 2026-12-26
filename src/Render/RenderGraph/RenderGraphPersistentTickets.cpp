@@ -523,12 +523,14 @@ struct RenderGraph::Impl::SubmitCarry {
 	uint64_t firstSignal = 0;   // the held group's first signal on its own timeline
 	compiler::PreparedRhiExecutionBatch::GatheredSubmission gathered;
 	std::vector<std::shared_ptr<const void>> keep;  // the tickets' recordings
+	std::vector<uint32_t> epochs;                   // the tickets' epochs
 	uint32_t tickets = 0;  // the tickets whose groups it holds
 	uint64_t joins = 0;    // statistics: groups joined since the last TakeSubmitCarryJoins
 	bool Active() const noexcept { return !gathered.lists.empty(); }
 	void Clear() {
 		gathered.Clear();
 		keep.clear();
+		epochs.clear();
 		tickets = 0;
 		firstSignal = 0;
 		queueSlot = UINT32_MAX;
@@ -1420,7 +1422,15 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 					// Between the held lists and this group's, when this group waited for a value the held group signals: a full
 					// memory barrier. Apart, that wait ordered this group's work after the held group's and made its writes
 					// visible. In one submission the wait goes, and the barrier takes its place.
-					if (waitsOnHeld) {
+					// The same without a wait: an epoch that runs twice in one submission uses its transient buffers again, and no
+					// barrier of its own orders that where submissions in a row are ordered (CompileQueue::orderRenderTargets).
+					const auto& queues = graph.structure->queues;
+					const bool runsAgain = groupQueue < queues.size() && !queues[groupQueue].orderRenderTargets
+						&& std::ranges::find(carry->epochs, ticket.epoch) != carry->epochs.end()
+						&& std::ranges::any_of(admission.backings.Span(), [](const compiler::PreparedBackingState& backing) {
+							return backing.aliasSize && !backing.shape.hasLayout && !backing.aliasContinues;
+						});
+					if (waitsOnHeld || runsAgain) {
 						auto allocation = std::make_shared<compiler::FrameCommandAllocation>();
 						allocation->pool = m_queueRegistry.GetSharedPool(static_cast<QueueSlotIndex>(static_cast<uint8_t>(groupQueue)));
 						allocation->pair = allocation->pool->Request();
@@ -1471,6 +1481,7 @@ bool RenderGraph::Impl::SubmitPersistentTicket(PersistentTicket& ticket, std::sp
 				carry->firstSignal = firstSignal;
 				carry->gathered = std::move(gathered);
 				carry->keep.push_back(segment.recording);
+				carry->epochs.push_back(ticket.epoch);
 				carry->tickets = joined ? carry->tickets + 1 : 1;
 				// Committed as submitted now, not when the held submission reaches the queue: the next ticket's preparation and
 				// recording read what these passes publish at their submission (a new version, for one), and the queue takes the

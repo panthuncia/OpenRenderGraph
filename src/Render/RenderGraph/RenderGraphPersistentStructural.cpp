@@ -514,7 +514,18 @@ void RenderGraph::Impl::AdvancePersistentStructuralBuild(std::vector<uint32_t>& 
 		}
 		if (applied) {
 			std::atomic_bool cancelled{false};
-			ready = replay.Build(compiler.synchronousCompileWorkspace, cancelled);
+			try {
+				ready = replay.Build(compiler.synchronousCompileWorkspace, cancelled);
+			} catch (const std::exception& e) {
+				// The replayed bindings can make slots share a backing, against the placement this build planned. Place again. The
+				// build is over then: a binding the plan makes belongs to this edit, not to the log.
+				if (state.aliasEdges.empty()) throw;
+				spdlog::warn("Persistent binding replay does not fit the build's alias placement ({}); placing again", e.what());
+				basic_telemetry::AddCounter("ORG.Persistent.BindingEditRealiases");
+				state.pending.reset();
+				ready = BuildPersistentStructural(replay);
+				++state.placementSerial;
+			}
 			if (!ready) throw std::runtime_error("Persistent structural build failed to replay binding edits");
 		}
 		BT_ZONE_VALUE(static_cast<int64_t>(applied));

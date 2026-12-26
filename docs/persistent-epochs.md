@@ -240,7 +240,9 @@ from there through the ledgers.
     It is then submitted and committed with nothing admitted in between.
 -   **The body is ledger-independent.** An open plan keeps the entry barriers out of the body (`PreparedBatchBarriers`
     `textures`/`buffers`/`acquired`). What is left (`beforePass`, `afterPass`, an aliased backing's entry from
-    Undefined) depends on the compiled graph alone, so a body can be recorded ahead and submitted again.
+    Undefined) depends on the compiled graph alone, so a body can be recorded ahead and submitted again. Both halves of a
+    handoff between two queues of the graph are in it: the acquire that repeats the release is `BeforePass::acquires`. So is, on
+    Vulkan, the wait of a transient buffer's first use for its own last execution.
 -   **Shared body plans.** Since a body's barriers depend only on the compiled graph, the backings and the execution kind,
     `SynchronousAdmission::PreparePlan` plans them once per backing set and every later plan shares that plan
     (`CachedBody`). The ledgers' grids are read for it once per graph build, not once per ticket.
@@ -807,6 +809,10 @@ What stays separate:
 -   **Rebind slots** (`IDynamicDeclaredResources::RebindsConcreteResources`) and **job graph parameters**
     (`GraphDesc::Parameter`). Pointing one at another resource may make two slots share a backing, or stop sharing one,
     which changes the schedule. A frame rebinding may not do that, so these stay binding edits.
+    The new schedule can contradict the order the transients were placed for (say, by-level order ran a later-authored pass
+    first, and now it reads what an earlier-authored one writes). The frame then places them again, in the same preparation
+    (`ORG.Persistent.BindingEditRealiases`). While a structural build is pending, the frame waits for it and installs it
+    with the new bindings.
 -   **A version's backing is the versioned slot's alone.** A frame rebinding may not use a backing another slot of the
     graph binds, so a version must not also be declared directly or through another resolver.
 -   **A backing change while a structural build is pending** (fixed 2026-12-08, BF-43). A resize gives a buffer a new backing

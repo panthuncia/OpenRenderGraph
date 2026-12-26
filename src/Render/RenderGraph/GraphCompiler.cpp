@@ -8,6 +8,7 @@
 #include <array>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <BasicTelemetry/Tracy.h>
 #include <spdlog/spdlog.h>
@@ -22,6 +23,62 @@ std::string_view DiagnosticPassName(const GraphCompileStructure& structure, uint
 std::string_view DiagnosticResourceName(const GraphCompileStructure& structure, uint32_t resource) {
     return resource < structure.diagnosticResourceNames.size()
         ? std::string_view(structure.diagnosticResourceNames[resource]) : std::string_view{};
+}
+// One cycle of `edges`, pass by pass, with what makes each edge. `dependencies` are the access and authored edges among them.
+std::string DescribeCycle(const GraphCompileStructure& structure, const DependencyEdges& dependencies, const DependencyEdges& edges) {
+    const auto count = structure.passes.size();
+    std::vector<std::vector<uint32_t>> successors(count), predecessors(count);
+    std::vector<uint32_t> waits(count), ready;
+    for (const auto& [from, to] : edges) {
+        successors[from].push_back(to);
+        predecessors[to].push_back(from);
+        ++waits[to];
+    }
+    for (uint32_t pass = 0; pass < count; ++pass) if (!waits[pass]) ready.push_back(pass);
+    while (!ready.empty()) {
+        const auto pass = ready.back();
+        ready.pop_back();
+        for (const auto next : successors[pass]) if (!--waits[next]) ready.push_back(next);
+    }
+    // Every pass left has a predecessor left, so going back from one comes around.
+    const auto left = std::ranges::find_if(waits, [](uint32_t n) { return n != 0; });
+    if (left == waits.end()) return {};
+    std::vector<uint32_t> path{static_cast<uint32_t>(left - waits.begin())};
+    for (auto seen = path.end();;) {
+        const auto before = *std::ranges::find_if(predecessors[path.back()], [&](uint32_t pass) { return waits[pass] != 0; });
+        seen = std::ranges::find(path, before);
+        if (seen == path.end()) {
+            path.push_back(before);
+            continue;
+        }
+        path.erase(path.begin(), seen);
+        break;
+    }
+    std::ranges::reverse(path);
+    const auto name = [&](uint32_t pass) {
+        const auto label = DiagnosticPassName(structure, pass);
+        const auto slot = structure.passes[pass].preparedPassIndex;
+        return "pass " + std::to_string(slot == UINT32_MAX ? pass : slot) + (label.empty() ? std::string() : " '" + std::string(label) + "'");
+    };
+    const auto reason = [&](std::pair<uint32_t, uint32_t> edge) -> std::string {
+        if (std::ranges::find(dependencies, edge) == dependencies.end())
+            return std::ranges::find(structure.placementEdges, edge) != structure.placementEdges.end() ? "placement" : "kept order";
+        if (std::ranges::find(structure.explicitEdges, edge) != structure.explicitEdges.end()) return "authored or epoch";
+        const CompileAccess* shared = nullptr;
+        for (const auto& a : structure.passes[edge.first].accesses)
+            for (const auto& b : structure.passes[edge.second].accesses)
+                if (a.resourceIndex == b.resourceIndex && (!shared || a.write || b.write)) shared = &a;
+        if (!shared) return "access";
+        const auto label = DiagnosticResourceName(structure, shared->resourceIndex);
+        return "access to resource " + (label.empty() ? "ID " + std::to_string(structure.resourceIDs[shared->resourceIndex])
+            : "'" + std::string(label) + "'");
+    };
+    std::string text = name(path.front());
+    for (size_t i = 0; i < path.size(); ++i) {
+        const auto next = path[(i + 1) % path.size()];
+        text += " -> " + name(next) + " (" + reason({path[i], next}) + ")";
+    }
+    return text;
 }
 }
 
@@ -441,6 +498,16 @@ struct StateRegion {
     uint32_t step = UINT32_MAX;
 };
 
+// The state a use has on a queue: a copy layout is Common where copies leave textures there (CompileQueue::copyLayoutsCommon).
+CompileResourceState StateOnQueue(const GraphCompileStructure& s, uint32_t queue, const CompileStateUse& use) {
+    auto state = StateForShape(use.state, s.resourceShapes[use.resource]);
+    if (s.resourceShapes[use.resource].hasLayout && queue < s.queues.size() && s.queues[queue].copyLayoutsCommon
+        && (state.layout == static_cast<uint64_t>(rhi::ResourceLayout::CopySource)
+            || state.layout == static_cast<uint64_t>(rhi::ResourceLayout::CopyDest)))
+        state.layout = static_cast<uint64_t>(rhi::ResourceLayout::Common);
+    return state;
+}
+
 SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     std::span<const SymbolicBatch> batches, const std::atomic_bool& cancelled) {
     BT_ZONE_SCOPE("ORG.FreshCompile.SymbolicStates");
@@ -479,6 +546,7 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     for (size_t r = 0; r < regions.size(); ++r) if (s.resourceShapes[r].mips)
         regions[r].push_back({{0, s.resourceShapes[r].mips, 0, s.resourceShapes[r].slices}, {}});
     std::vector<StateRegion> next;
+    std::vector<uint32_t> cameFrom;  // per step, the step before it (StateRegion::step)
     // Per buffer, with more than one queue: each queue's last use since the last write, which is in it. (SymbolicStateStep::queueBefore)
     struct QueueUses {
         bool written = false;
@@ -512,11 +580,7 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
             if ((written[use.resource] || use.state.write)
                 && (accessEpoch[use.resource] != epoch || !(accessFlags[use.resource] & (use.state.write ? 2u : 1u))))
                 return "State use missing required hazard access";
-            auto state = StateForShape(use.state, s.resourceShapes[use.resource]);
-            if (s.resourceShapes[use.resource].hasLayout && batches[b].queue < s.queues.size() && s.queues[batches[b].queue].copyLayoutsCommon
-                && (state.layout == static_cast<uint64_t>(rhi::ResourceLayout::CopySource)
-                    || state.layout == static_cast<uint64_t>(rhi::ResourceLayout::CopyDest)))
-                state.layout = static_cast<uint64_t>(rhi::ResourceLayout::Common);
+            const auto state = StateOnQueue(s, batches[b].queue, use);
             next.clear();
             // The step of what is left of a previous range: reads through it may have widened it.
             const auto left = [&](const StateRegion& region) {
@@ -544,6 +608,7 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
                     step = static_cast<uint32_t>(plan.steps.size());
                     plan.steps.push_back({use.resource, b, previous.batch, overlap, left(previous), state,
                         passIndex, previous.pass, passIndex, b});
+                    cameFrom.push_back(previous.step);
                     if (!queueUses.empty() && !s.resourceShapes[use.resource].hasLayout && previous.batch != UINT32_MAX
                         && batches[previous.batch].queue != batches[b].queue) {
                         const auto& uses = queueUses[use.resource];
@@ -584,6 +649,11 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
         for (const auto& use : pass.exitStates) if (auto error = apply(use, true)) return fallback(error);
         }
     }
+    // A read of other cells may have widened a step after a later one left it. The step was entered in its whole state, so it is
+    // left from that too: an entry that finds the whole state (an earlier execution's reads) has no barrier, and the next step on
+    // the cell is then the one that waits for those reads.
+    for (size_t step = 0; step < cameFrom.size(); ++step)
+        if (cameFrom[step] != UINT32_MAX) plan.steps[step].before = plan.steps[cameFrom[step]].after;
     for (uint32_t r = 0; r < regions.size(); ++r) for (const auto& region : regions[r]) {
         if (region.batch == UINT32_MAX) continue;
         plan.finalStates.push_back({r, region.batch, region.range,
@@ -1015,7 +1085,7 @@ std::string ValidateSymbolicStates(const GraphCompileInput& input, const Schedul
         bool conflict = false;
         for (const auto& use : pass.entryStates) {
             if (!visit(use.resource, use.range, [&](CompileRange unit, Cell& cell) {
-                const auto state = StateForShape(use.state, s.resourceShapes[use.resource]);
+                const auto state = StateOnQueue(s, graph.batches[b].queue, use);
                 if (cell.batch == b && cell.pass == p) { conflict |= cell.state != state; return; }
                 if (SharesReadStep(state)) {
                     reads[use.resource].access |= state.access;
@@ -1039,7 +1109,7 @@ std::string ValidateSymbolicStates(const GraphCompileInput& input, const Schedul
         for (const auto& use : pass.exitStates) {
             if (!visit(use.resource, use.range, [&](CompileRange, Cell& cell) {
                 conflict |= cell.batch != b || cell.pass != p;
-                cell = {StateForShape(use.state, s.resourceShapes[use.resource]), b, p};
+                cell = {StateOnQueue(s, graph.batches[b].queue, use), b, p};
             })) return "Invalid oracle exit range";
         }
         if (conflict) return "Conflicting state declarations";
@@ -1184,7 +1254,8 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
                 [&] { return cancelled.load(std::memory_order_relaxed); },
                 m_indegrees, m_ready, result->topologicalOrder);
             if (topology == compiler::TopologyResult::Cycle)
-                throw std::runtime_error("Captured dependency graph contains a cycle");
+                throw std::runtime_error("Captured dependency graph contains a cycle: "
+                    + DescribeCycle(structure, *dependencies, result->schedulingEdges));
             return topology == compiler::TopologyResult::Complete;
         };
         // The order is made without the placement edges. Memory is placed for an order, so it must not decide the next one.

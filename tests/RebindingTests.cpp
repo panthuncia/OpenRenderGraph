@@ -4,6 +4,7 @@
 // ordered and transitioned against each other. A binding-only edit keeps the executable, so an edit that changes which slots
 // share a backing must not be one. These tests check that:
 // - such edits compile a new schedule, with the new orderings and transitions (checked by independent checkers);
+// - a merge against an alias placement's ordering fails by name, and the same edit builds once the ordering is cleared;
 // - edits that keep every sharing set (joint rotation, swaps) keep the executable;
 // - SplitSharingChanges takes exactly the sharing changes out of an edit, in whole sets, and refuses when it can't;
 // - ValidateSharedBackings catches an executable paired with bindings it didn't merge;
@@ -21,6 +22,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 using namespace org::persistent;
 using namespace org::compiler;
@@ -142,6 +144,29 @@ int TestMergeAddsDependency() {
     CHECK(step && step->before == kWrite && step->after == kRead && step->previousBatch == writerBatch);
     // The executable from before the merge doesn't merge the slots the new bindings share.
     CHECK(Rejects([&] { ValidateSharedBackings(*graph.initial->executable, merged->bindings); }));
+    return 0;
+}
+
+// The placement ran the reader before the writer, which nothing contradicted. The merge makes the reader wait for the writer:
+// the old ordering then closes a cycle. The failure names it, leaves the program as it was, and leaves the edit usable.
+int TestMergeAgainstPlacementOrdering() {
+    WriterReader graph;
+    auto place = graph.fixture.program.BeginEdit();
+    place.AddPlacementOrdering(graph.reader, graph.writer);
+    const auto placed = graph.fixture.Install(place);
+    CHECK(placed->executable->graph->schedulingEdges == DependencyEdges{{graph.reader.index, graph.writer.index}});
+    auto edit = graph.fixture.program.BeginEdit();
+    graph.fixture.Rebind(edit, graph.b, 1);
+    std::string message;
+    try { edit.Build(graph.fixture.workspace, graph.fixture.cancelled); } catch (const std::exception& error) { message = error.what(); }
+    CHECK(message.find("cycle") != std::string::npos);
+    CHECK(message.find("(placement)") != std::string::npos && message.find("(access to resource ID 1)") != std::string::npos);
+    CHECK(graph.fixture.program.Select() == placed);
+    edit.ClearPlacementOrderings();
+    const auto merged = graph.fixture.Install(edit);
+    CHECK(merged->executable->resourceSlots.size() == 1 && Valid(*merged));
+    const auto& after = *merged->executable->graph;
+    CHECK(Waits(after, BatchOf(after, graph.writer), BatchOf(after, graph.reader)));
     return 0;
 }
 
@@ -462,6 +487,7 @@ int TestRandomRebinds() {
 int main() {
     SetSharingValidation(true);
     if (const int line = TestMergeAddsDependency()) return line;
+    if (const int line = TestMergeAgainstPlacementOrdering()) return line;
     if (const int line = TestSplitRemovesDependency()) return line;
     if (const int line = TestJointRotationKeepsExecutable()) return line;
     if (const int line = TestSwapKeepsExecutable()) return line;

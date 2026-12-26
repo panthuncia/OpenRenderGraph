@@ -187,6 +187,7 @@ bool BarriersCover(const Schedule& graph, size_t& barrierBatches, const std::vec
 		barriers(planned.textures, planned.buffers);
 		barriers(planned.acquired, {});
 		for (uint32_t position = 0; position < graph.batches[batch].passes.size(); ++position) {
+			barriers(planned.beforePass[position].acquires, {});
 			barriers(planned.beforePass[position].textures, planned.beforePass[position].buffers);
 			const auto pass = graph.batches[batch].passes[position];
 			static const std::vector<CompileStateUse> none;
@@ -399,6 +400,32 @@ void BuffersAcrossQueues() {
 	}
 }
 
+// A read of one mip widens the step it shares with another mip, which a write has left by then. The write still waits for the whole
+// step: an entry that finds the texture in that state already has no barrier, so nothing else waits for the earlier execution's reads.
+void StepWidenedAfterItWasLeft() {
+	Graph graph;
+	const auto texture = graph.Resource({2, 1, true});
+	graph.Pass({{texture, kPixel, {0, 2, 0, 1}}});
+	const auto write = graph.Pass({{texture, kWrite, {0, 1, 0, 1}}});
+	graph.Pass({{texture, kCompute, {1, 1, 0, 1}}});
+	const auto& schedule = graph.Compile();
+	const uint64_t both = kPixel.sync | kCompute.sync;
+	CHECK(schedule.states.steps.size() == 2 && schedule.states.steps[0].after.sync == both);
+	PreparedBackingState backing;
+	backing.graphResourceID = 1;
+	backing.resource = {10, 1};
+	backing.shape = {2, 1, true};
+	// The earlier execution read both mips in both stages.
+	auto read = kPixel;
+	read.sync = both;
+	BackingStateAdmissionLedger ledger;
+	ledger.SeedUniform(backing.resource, backing.shape, read, 0);
+	const auto plan = ledger.Prepare(schedule, std::span(&backing, 1));
+	CHECK(plan.batches.size() == 1 && plan.batches[0].textures.empty());
+	const auto& before = plan.batches[0].beforePass[schedule.barrierPositionByPass[write]].textures;
+	CHECK(before.size() == 1 && static_cast<uint64_t>(before[0].beforeSync) == both);
+}
+
 // A transient buffer's first use waits for what used its memory before it.
 void TransientBuffers() {
 	Graph graph;
@@ -422,6 +449,18 @@ void TransientBuffers() {
 	CHECK(after.batches[0].buffers.size() == 1 && after.batches[0].buffers[0].buffer.index == 10 && after.batches[0].beforePass[0].buffers.empty());
 	const auto& barriers = plan.batches[0].beforePass[1].buffers;
 	CHECK(barriers.size() == 1 && barriers[0].buffer.index == 11 && barriers[0].beforeSync == S::All && barriers[0].afterSync == S::ComputeShading);
+	// Where a barrier alone orders submissions in a row, each execution waits for the one before it: once per buffer, in the body.
+	graph.input.structure.queues[0].orderRenderTargets = true;
+	const auto& ordering = graph.Compile();
+	for (const bool taken : {false, true}) {
+		const auto every = BackingStateAdmissionLedger{}.Prepare(ordering, backings,
+			taken ? std::span<const rhi::ResourceHandle>(&backings[0].resource, 1) : std::span<const rhi::ResourceHandle>{});
+		CHECK(every.batches[0].buffers.empty());
+		for (uint32_t i = 0; i < 2; ++i) {
+			const auto& own = every.batches[0].beforePass[i].buffers;
+			CHECK(own.size() == 1 && own[0].buffer.index == 10 + i && own[0].beforeSync == S::All && own[0].afterSync == S::ComputeShading);
+		}
+	}
 }
 
 // Whether `first` runs before `second` on a one-queue schedule.
@@ -580,6 +619,7 @@ int main() {
 	ReadGroups();
 	WaitGroups();
 	BuffersAcrossQueues();
+	StepWidenedAfterItWasLeft();
 	TransientBuffers();
 	RandomGraphs();
 	KeptOrder();

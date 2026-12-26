@@ -101,6 +101,8 @@ struct CompileQueue {
     bool copyLayoutsCommon = false;
     // Two passes in a row that render to one target need a barrier in between (Vulkan: render pass instances are ordered only by a
     // dependency). D3D12 orders render target writes by itself, and no other kind of write.
+    // Also: submissions in a row on the queue are ordered only by a barrier (Vulkan), so a transient buffer's first use waits for
+    // its own last execution. D3D12 finishes one ExecuteCommandLists' writes before the next one's work.
     bool orderRenderTargets = false;
     bool operator==(const CompileQueue&) const = default;
 };

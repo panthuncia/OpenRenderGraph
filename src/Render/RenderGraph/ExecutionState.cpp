@@ -428,16 +428,17 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     barrier.ownershipPeer = OwnershipPeerForQueue(previousQueue);
                     if (crossDevice) { toExternal(release, rhi::QueueOwnership::Release); toExternal(barrier, rhi::QueueOwnership::Acquire); }
                     afterProducer->textures.push_back(release);
-                    // Vulkan pairs the halves of a queue-family transfer exactly: the acquire repeats the release (to Common), at the
-                    // batch's entry, and the pass's own barrier takes the texture on from Common. A backend whose transfer collapses
-                    // (D3D12; one family; a concurrent resource) drops the acquire. An aliased texture keeps the acquire in its pass:
-                    // another occupant may use its memory earlier in the batch.
-                    if (!crossDevice && !captured.aliasSize) {
+                    // Vulkan pairs the halves of a queue-family transfer exactly: the acquire repeats the release (to Common), and
+                    // the pass's own barrier takes the texture on from Common, in the batch after it. A backend whose transfer
+                    // collapses (D3D12; one family; a concurrent resource) drops the acquire. It is the body's, as its release is:
+                    // a ticket's entry plan knows the entry steps alone. It stays at its pass, since another occupant may use an
+                    // aliased texture's memory earlier in the batch.
+                    if (!crossDevice) {
                         auto acquire = release;
                         acquire.texture = consumerHandle;
                         acquire.queueOwnership = rhi::QueueOwnership::Acquire;
                         acquire.ownershipPeer = OwnershipPeerForQueue(previousQueue);
-                        output.textures.push_back(acquire);
+                        beforePass.acquires.push_back(acquire);
                         barrier.queueOwnership = rhi::QueueOwnership::None;
                     }
                 }
@@ -562,8 +563,11 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
                     // the compiled graph alone), or one of an earlier execution.
                     const auto after = MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,
                         rhi::ResourceSyncState::All, afterSync);
-                    if (graph.reusesMemoryByPass[step.pass]) beforePass.buffers.push_back(after);
-                    if (wasInvalidated(handle)) output.buffers.push_back(after);
+                    // Where submissions are not ordered by themselves (Vulkan), its own last execution as well, even if nothing took
+                    // the memory in between. That barrier is always there, so it is the body's, and covers an earlier occupant too.
+                    const bool everyExecution = ordersTargets(consumerQueue);
+                    if (graph.reusesMemoryByPass[step.pass] || everyExecution) beforePass.buffers.push_back(after);
+                    if (wasInvalidated(handle) && !everyExecution) output.buffers.push_back(after);
                 } else if (!fixedHeapState && queueHandoff && !uniformBefore->write) {
                     // The ledger knows the last use alone, a read on another queue. It did not wait for the reads of this queue before it.
                     boundaryBuffers.push_back(MakeWholeBufferBarrier(consumerHandle, rhi::ResourceAccessType::Common, afterAccess,

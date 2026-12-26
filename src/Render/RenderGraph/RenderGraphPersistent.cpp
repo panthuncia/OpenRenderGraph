@@ -1648,8 +1648,32 @@ void RenderGraph::Impl::BindPersistentFrame(bool bootstrap) {
 			BT_ZONE_SCOPE("ORG.Persistent.InlineEditBuild");
 			if (m_sharingChangePolicy == SharingChangePolicy::Deferred) DeferSharingChanges(state, *edit);
 			std::atomic_bool cancelled{false};
-			auto ready = edit->Build(compiler.synchronousCompileWorkspace, cancelled);
-			if (!ready || !state.program.Install(*edit, ready)) throw std::runtime_error("Persistent edit failed to install");
+			std::shared_ptr<const persistent::SelectedPublication> ready;
+			try {
+				ready = edit->Build(compiler.synchronousCompileWorkspace, cancelled);
+			} catch (const std::exception& e) {
+				// An edit that changes which slots share a backing compiles a new schedule. The alias placement was planned for the old
+				// one: its orderings can contradict the new dependencies, or miss a transient's order against them. Place again. Any
+				// other failure fails there too.
+				if (state.aliasEdges.empty() && !state.pending) throw;
+				spdlog::warn("Persistent binding edit does not fit the alias placement ({}); placing again", e.what());
+				basic_telemetry::AddCounter("ORG.Persistent.BindingEditRealiases");
+			}
+			if (ready) {
+				if (!state.program.Install(*edit, ready)) throw std::runtime_error("Persistent edit failed to install");
+			} else if (state.pending) {
+				// The pending build has planned, or will plan, a placement of its own, and its log holds this edit's bindings. So it
+				// installs now, with them (AdvancePersistentStructuralBuild places again if they do not fit its placement either).
+				edit.reset();
+				DrainPersistentStructuralBuild(structural);
+				std::sort(structural.begin(), structural.end());
+				structural.erase(std::unique(structural.begin(), structural.end()), structural.end());
+			} else {
+				ready = BuildPersistentStructural(*edit);
+				if (!ready || !state.program.Install(*edit, ready)) throw std::runtime_error("Persistent edit failed to install");
+				++state.structuralBuilds;
+				++state.placementSerial;
+			}
 			++state.bindingBuilds;
 			if (rotated) basic_telemetry::AddCounter("ORG.Persistent.BindingEdits", static_cast<int64_t>(rotated));
 		}
