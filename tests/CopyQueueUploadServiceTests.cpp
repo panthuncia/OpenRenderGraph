@@ -11,7 +11,7 @@
 //    than the zero source, leaves the texture in Common and says so in its
 //    state tracker, and refuses an exclusive texture;
 //  - a texture fill queued while a commit moves its texture returns at once, and fills the texture's new memory.
-// Also, for its software device: what a free staged batch keeps, and a full descriptor heap.
+// Also, for its software device: what a free staged batch keeps, a texture with one SRV for its whole chain, and a full descriptor heap.
 
 #include <Render/Runtime/CopyQueueUploadService.h>
 #include "TestSupport.h"
@@ -456,6 +456,34 @@ int TestFreeStagedBatch(Harness& h) {
     return 0;
 }
 
+// A texture whose readers all take the whole chain has one slot, for the view of mip 0. Another mip's view is refused, not misread.
+int TestWholeChainView(Harness& h) {
+    constexpr uint16_t kMips = 5;
+    const auto make = [&](bool wholeChain) {
+        org::TextureDescription description{};
+        description.contentLifetime = rhi::ContentLifetime::Transient;
+        description.format = rhi::Format::R32G32B32A32_Float;
+        description.hasSRV = true;
+        description.wholeChainSrvOnly = wholeChain;
+        for (uint32_t mip = 0; mip < kMips; ++mip) description.imageDimensions.push_back({ 64u >> mip, 64u >> mip, 0, 0 });
+        return org::ExternalTextureResource::CreateShared(
+            MakeNativeTexture(h.device.Get(), 64, 64, kMips, rhi::QueueSharing::Exclusive, "WholeChain"), description);
+    };
+    const auto perMip = make(false), whole = make(true);
+    CHECK(perMip && whole && perMip->GetNumSRVMipLevels() == kMips && whole->GetNumSRVMipLevels() == 1);
+    CHECK(perMip->CaptureBindlessViews()->views.size() == kMips && whole->CaptureBindlessViews()->views.size() == 1);
+    CHECK(perMip->GetSRVInfo(4).slot.heap.valid() && whole->GetSRVInfo(0).slot.heap.valid());
+    CHECK(whole->CaptureBindlessViews()->Resolve({ org::BindlessViewKind::ShaderResource }).index == whole->GetSRVInfo(0).slot.index);
+    bool refused = false;
+    try {
+        (void)whole->GetSRVInfo(1);
+    } catch (const std::out_of_range&) {
+        refused = true;
+    }
+    CHECK(refused);
+    return 0;
+}
+
 // A full heap says so with its name and size, and has room again once a slot is released.
 int TestFullDescriptorHeap(Harness& h) {
     auto device = h.device.Get();
@@ -516,6 +544,7 @@ int main(int argc, char** argv) {
     if (const auto failure = TestTextureZeroFill(h)) return failure;
     if (const auto failure = TestTextureFillDuringMove(h)) return failure;
     if (const auto failure = TestFreeStagedBatch(h)) return failure;
+    if (const auto failure = TestWholeChainView(h)) return failure;
     if (const auto failure = TestFullDescriptorHeap(h)) return failure;
 
     h.service.Cleanup();

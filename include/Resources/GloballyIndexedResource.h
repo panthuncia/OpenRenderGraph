@@ -8,6 +8,10 @@
 #include "Resources/KeptSlots.h"
 #include "Resources/RelocationRecord.h"
 
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 
 // Implemented by DescriptorHeapManager.cpp. Keeping this small bridge here
 // avoids coupling every globally indexed resource to the singleton header.
@@ -123,11 +127,11 @@ public:
 
 	const ShaderVisibleIndexInfo& GetSRVInfo(unsigned int mip, unsigned int slice = 0) const { 
 		auto& info = GetDefaultSRVInfo();
-		return info[slice][mip]; 
+		return SrvAt(info, mip, slice);
 	}
 
 	const ShaderVisibleIndexInfo& GetSRVInfo(SRVViewType type, unsigned int mip, unsigned int slice = 0) const {
-		return m_SRVViews[static_cast<unsigned int>(type)].infos[slice][mip];
+		return SrvAt(m_SRVViews[static_cast<unsigned int>(type)].infos, mip, slice);
 	}
 
 	unsigned int GetNumSRVMipLevels() const {
@@ -358,6 +362,12 @@ protected:
 		}
 	}
 private:
+	// A view the resource was not given is a caller's error (TextureDescription::wholeChainSrvOnly gives mip 0's alone).
+	static const ShaderVisibleIndexInfo& SrvAt(const std::vector<std::vector<ShaderVisibleIndexInfo>>& infos, unsigned int mip, unsigned int slice) {
+		if (slice >= infos.size() || mip >= infos[slice].size())
+			throw std::out_of_range("The resource has no SRV of mip " + std::to_string(mip) + ", slice " + std::to_string(slice));
+		return infos[slice][mip];
+	}
 	void InvalidateDescriptorCapture() noexcept {
 		m_descriptorCaptureValid = false;
 		m_bindlessCaptureValid = false;

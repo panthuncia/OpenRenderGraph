@@ -56,6 +56,7 @@ DescriptorHeapManager::ViewRequirements BuildExternalTextureViews(
 	views.rtvFormat = description.rtvFormat;
 	views.dsvFormat = description.dsvFormat;
 	views.createSRV = description.hasSRV;
+	views.wholeChainSrvOnly = description.wholeChainSrvOnly;
 	views.createUAV = description.hasUAV;
 	views.createNonShaderVisibleUAV = description.hasNonShaderVisibleUAV;
 	views.createRTV = description.hasRTV;
@@ -107,7 +108,8 @@ bool ExternalTextureResource::IsStructurallyCompatible(const TextureDescription&
 		m_description.rtvFormat != description.rtvFormat || m_description.hasDSV != description.hasDSV ||
 		m_description.dsvFormat != description.dsvFormat || m_description.hasUAV != description.hasUAV ||
 		m_description.uavFormat != description.uavFormat || m_description.hasSRV != description.hasSRV ||
-		m_description.srvFormat != description.srvFormat || m_description.sampleCount != description.sampleCount ||
+		m_description.srvFormat != description.srvFormat || m_description.wholeChainSrvOnly != description.wholeChainSrvOnly ||
+		m_description.sampleCount != description.sampleCount ||
 		m_description.hasNonShaderVisibleUAV != description.hasNonShaderVisibleUAV)
 		return false;
 	for (size_t i = 0; i < description.imageDimensions.size(); ++i) {

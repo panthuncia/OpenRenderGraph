@@ -27,6 +27,22 @@ void RetireDescriptorSlotsForDeferredRelease(
 }
 
 namespace {
+	using TextureViews = DescriptorHeapManager::ViewRequirements::TextureViews;
+
+	// How many mips of a texture have an SRV that starts at them.
+	uint32_t SrvMips(const TextureViews& tex) {
+		return tex.wholeChainSrvOnly ? 1u : tex.mipLevels;
+	}
+
+	// How many mips the SRV that starts at `mip` reads.
+	uint32_t SrvMipLevels(const TextureViews& tex, uint32_t mip) {
+#if ORG_TEXTURE_SRV_INCLUDE_LOWER_MIPS
+		return tex.mipLevels - mip;
+#else
+		return tex.wholeChainSrvOnly ? tex.mipLevels - mip : 1u;
+#endif
+	}
+
 	// A depth format with a stencil plane: its 2D textures also get a stencil SRV (SRVViewType::Texture2DStencil).
 	bool HasStencilPlane(rhi::Format format) {
 		switch (format) {
@@ -637,7 +653,7 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
 
         if (tex->createSRV) {
             target.SetDefaultSRVViewType(srvViewType);
-            setSrvGrid(srvViewType, srvSlices, tex->mipLevels);
+            setSrvGrid(srvViewType, srvSlices, SrvMips(*tex));
 
             if (IsMultisampled(*tex)) {
                 if (tex->isArray) {
@@ -645,17 +661,17 @@ void DescriptorHeapManager::ReserveDescriptorSlotsUnlocked(
                 }
             }
             else if (tex->isArray && !tex->isCubemap) {
-                setSrvGrid(SRVViewType::Texture2DArrayFull, 1u, tex->mipLevels);
+                setSrvGrid(SRVViewType::Texture2DArrayFull, 1u, SrvMips(*tex));
             }
             else if (tex->isCubemap && tex->isArray) {
-                setSrvGrid(SRVViewType::TextureCubeArrayFull, 1u, tex->mipLevels);
+                setSrvGrid(SRVViewType::TextureCubeArrayFull, 1u, SrvMips(*tex));
             }
 
             if (tex->createCubemapAsArraySRV && tex->isCubemap) {
-                setSrvGrid(SRVViewType::Texture2DArray, 6u, tex->mipLevels);
+                setSrvGrid(SRVViewType::Texture2DArray, 6u, SrvMips(*tex));
             }
             if (WantsStencilSrv(*tex)) {
-                setSrvGrid(SRVViewType::Texture2DStencil, 1u, tex->mipLevels);
+                setSrvGrid(SRVViewType::Texture2DStencil, 1u, SrvMips(*tex));
             }
         }
 
@@ -772,13 +788,8 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
             const rhi::Format srvFormat = tex->srvFormat == rhi::Format::Unknown ? tex->baseFormat : tex->srvFormat;
             const uint32_t srvSlices = (tex->isArray || tex->isCubemap) ? tex->arraySize : 1u;
             for (uint32_t slice = 0; slice < srvSlices; ++slice) {
-                for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
-                    const uint32_t mipLevelsForView =
-#if ORG_TEXTURE_SRV_INCLUDE_LOWER_MIPS
-                        tex->mipLevels - mip;
-#else
-                        1u;
-#endif
+                for (uint32_t mip = 0; mip < SrvMips(*tex); ++mip) {
+                    const uint32_t mipLevelsForView = SrvMipLevels(*tex, mip);
 
                     rhi::SrvDesc srvDesc{};
                     srvDesc.formatOverride = srvFormat;
@@ -844,13 +855,8 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                 }
             }
             else if (tex->isArray && !tex->isCubemap) {
-                for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
-                    const uint32_t mipLevelsForView =
-#if ORG_TEXTURE_SRV_INCLUDE_LOWER_MIPS
-                        tex->mipLevels - mip;
-#else
-                        1u;
-#endif
+                for (uint32_t mip = 0; mip < SrvMips(*tex); ++mip) {
+                    const uint32_t mipLevelsForView = SrvMipLevels(*tex, mip);
 
                     rhi::SrvDesc srvDesc{};
                     srvDesc.formatOverride = srvFormat;
@@ -866,13 +872,8 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
                 }
             }
             else if (tex->isCubemap && tex->isArray) {
-                for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
-                    const uint32_t mipLevelsForView =
-#if ORG_TEXTURE_SRV_INCLUDE_LOWER_MIPS
-                        tex->mipLevels - mip;
-#else
-                        1u;
-#endif
+                for (uint32_t mip = 0; mip < SrvMips(*tex); ++mip) {
+                    const uint32_t mipLevelsForView = SrvMipLevels(*tex, mip);
 
                     rhi::SrvDesc srvDesc{};
                     srvDesc.formatOverride = srvFormat;
@@ -888,7 +889,7 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
             }
 
             if (WantsStencilSrv(*tex)) {
-                for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
+                for (uint32_t mip = 0; mip < SrvMips(*tex); ++mip) {
                     rhi::SrvDesc srvDesc{};
                     srvDesc.dimension = rhi::SrvDim::Texture2D;
                     srvDesc.tex2D.mostDetailedMip = mip;
@@ -901,13 +902,8 @@ void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(
 
             if (tex->createCubemapAsArraySRV && tex->isCubemap) {
                 for (uint32_t slice = 0; slice < 6u; ++slice) {
-                    for (uint32_t mip = 0; mip < tex->mipLevels; ++mip) {
-                        const uint32_t mipLevelsForView =
-#if ORG_TEXTURE_SRV_INCLUDE_LOWER_MIPS
-                            tex->mipLevels - mip;
-#else
-                            1u;
-#endif
+                    for (uint32_t mip = 0; mip < SrvMips(*tex); ++mip) {
+                        const uint32_t mipLevelsForView = SrvMipLevels(*tex, mip);
 
                         rhi::SrvDesc srvDesc{};
                         srvDesc.formatOverride = srvFormat;
