@@ -232,6 +232,9 @@ struct SymbolicStatePlan {
     // The final states a pass set itself (GraphPassStructure's exitStates): no step carries them, and they replace the `after` of
     // the exit step on their range.
     std::vector<SymbolicFinalState> passExits;
+    // The parts of a texture that no pass uses, for a texture some pass uses, with the batch of its first use. An execution that takes
+    // an aliased texture from Undefined leaves them undefined too (BackingStateAdmissionLedger::Prepare). Usually empty.
+    std::vector<SymbolicFinalState> unusedRanges;
 };
 
 struct Schedule {

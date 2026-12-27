@@ -738,6 +738,21 @@ PreparedExecutionBarrierPlan BackingStateAdmissionLedger::Prepare(
         output.committedStates.push_back({exit.range, exit.state});
         output.committedQueues.push_back(graph.batches[exit.batch].queue);
     }
+    // An aliased texture taken from Undefined loses the mips and slices this execution does not use as well: another occupant may have
+    // written their bytes. The execution is the memory's latest occupant from here on, so no activation tells a later epoch that uses
+    // one of them (PreparedBackingState::aliasContinues); its cell has to. All scopes: the next use waits for the memory's last one.
+    for (const auto& unused : graph.states.unusedRanges) {
+        const auto& captured = ordered[unused.resource];
+        if (!captured.aliasSize || !captured.resource.valid() || captured.exempt || captured.authoritativeIncoming
+            || !captured.deviceHandles.empty()) continue;
+        if (captured.aliasContinues && !wasInvalidated(captured.resource)) continue;
+        auto& output = result.batches[unused.batch];
+        output.committedResources.push_back(captured.resource);
+        output.committedIndices.push_back(unused.resource);
+        output.committedStates.push_back({unused.range, {static_cast<uint64_t>(rhi::ResourceAccessType::None),
+            static_cast<uint64_t>(rhi::ResourceLayout::Undefined), static_cast<uint64_t>(rhi::ResourceSyncState::All), false}});
+        output.committedQueues.push_back(UINT32_MAX);
+    }
     // The state a cell's last step leaves it in.
     const auto leaves = [&](const SymbolicStateStep& last, uint32_t mip, uint32_t slice) {
         for (const auto& exit : graph.states.passExits)
@@ -1278,8 +1293,7 @@ void BackingStateAdmissionLedger::CommitBatches(std::span<const PreparedBatchBar
                 || (!batch.committedSupersededAt.empty() && batch.committedSupersededAt.size() != batch.committedStates.size()))
                 throw std::invalid_argument("Invalid backing-state commit");
             const bool superseding = !batch.committedSupersededAt.empty();
-            // Seeds first: the first executions of a backing, and the aliased backings that enter from Undefined, whose grids are made
-            // again.
+            // Seeds first: the first executions of a backing (an existing grid stays), and authoritative states.
             if (!batch.seeds.empty()) SeedBatch(batch);
             for (size_t i = 0; i < batch.committedStates.size(); ++i) {
                 // A later batch committed here commits its cells again.

@@ -169,9 +169,9 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
     its preparation (a pass's `Prepare`, a bindless view it resolves, its recording). This covers the host thread's ticket
     preparation and `ExecuteFrame`'s `Update` and `Execute`.
 -   **What happens.** The epoch is marked failed. A failed build keeps the epoch's previous graph when it had a working one
-    (`EpochFailure::keptGraph`); otherwise the epoch runs nothing. `SubmitEpoch` and `ExecuteFrame` then throw
-    `EpochFailedError` for it, having submitted nothing. The host thread keeps running and the other epochs keep their
-    graphs and tickets. Recording requests for the epoch complete with the failure.
+    (`EpochFailure::keptGraph`), and the recordings made on it stay submittable; otherwise the epoch runs nothing.
+    `SubmitEpoch` and `ExecuteFrame` then throw `EpochFailedError` for it, having submitted nothing. The host thread keeps
+    running and the other epochs keep their graphs and tickets. Recording requests for the epoch complete with the failure.
 -   **How the owner hears.** `PollEpochFailures()` hands each failure to the callback set with
     `SetEpochFailedCallback`, on the owner thread. Call it where nothing of the epoch is in progress, for example before a
     frame decides what its epochs run. A failure of a build the epoch has since replaced is dropped.
@@ -202,7 +202,8 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
     -   A resource marked `Resource::SetContentAcrossRuns` keeps its contents between the runs of a repeated epoch.
 
     Either one still enters from Undefined when another transient used its bytes since its last use, for example when the
-    earlier epoch did not run.
+    earlier epoch did not run. This holds for each mip and slice: when an execution takes a texture from Undefined, the ones it
+    does not use are undefined for the later epochs too.
 -   A new frame placement takes effect in every graph at once, when the application says so. The host proposes one
     (`ProposedFramePlacement`) and changes nothing. The application has the graphs it changes built for it (`BuildForPlacement`),
     makes new versions of the versioned resources it moves (`ChangedVersions`, `MaterializeAtPlacement`), stages the graphs, records
@@ -336,6 +337,8 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
     -   `Desc::mergeTicketSubmissions` also groups the tickets queued at the submission thread.
         `Desc::holdTicketSubmissions` lets the thread wait for more of them while the GPU still has work queued. The group
         ends when a queue runs out of work, when a present or a seal is queued, or when a thread waits for a ticket.
+        A ticket that joins a held submission starts with a full barrier when it waited for the held work. On D3D12 it also does when it
+        takes a transient buffer without its contents that a held ticket of any epoch used.
 -   **Uploads.** The uploads go to the graphics queue, ahead of the ticket. They ride in the ticket's first queue submission
     when the ticket is not external, has one segment and every batch is on the graphics queue. A batch on another queue waits
     for them only when it uses what they write.
@@ -512,7 +515,7 @@ submission thread instead of submitting it itself (O-M7-1). The calling thread k
 
 With `Desc::executeOnSubmissionThread`, every graph's external client (`RenderGraph::GetExternalClient`) gets the host's router
 (`ExternalSubmitRouter`, `ExternalClient::Desc::router`). An `ExternalClient::Submit` made off the thread while the thread still
-has entries queued (or while the calling thread holds entries back, `HoldSubmissions`) is split:
+has entries queued (or while the calling thread holds entries back, `HoldSubmissions`, which are then pushed first) is split:
 
 -   `Record` runs at once, on the calling thread: the caller's commands, the publication built from the accesses, the backings
     current then. The caller's by-reference captures are only valid during the call, so this part cannot wait.

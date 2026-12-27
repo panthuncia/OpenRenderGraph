@@ -36,8 +36,8 @@ public:
 	// Whether a submission made on the calling thread now must go behind the thread's queue: something is queued that it must
 	// follow (or the calling thread holds entries back, GraphHost::HoldSubmissions). False on the submission thread itself.
 	virtual bool MustQueue() const = 0;
-	// Pushes `submit` behind what is queued (or with what the calling thread holds). False when the thread takes no more
-	// work (the host's end): the caller submits itself then.
+	// Pushes `submit` at once, behind what is queued and what the calling thread holds (pushed first). False when the thread takes
+	// no more work (the host's end): the caller submits itself then.
 	virtual bool Queue(std::function<void()> submit) = 0;
 	// Whether the calling thread is the submission thread.
 	virtual bool OnThread() const = 0;

@@ -514,7 +514,7 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     SymbolicStatePlan plan;
     auto fallback = [&](const char* reason) {
         BT_ZONE_SCOPE("ORG.FreshCompile.StateFallback");
-        plan.steps.clear(); plan.finalStates.clear(); plan.passExits.clear(); plan.fallbackReason = reason;
+        plan.steps.clear(); plan.finalStates.clear(); plan.passExits.clear(); plan.unusedRanges.clear(); plan.fallbackReason = reason;
         BT_ZONE_TEXT(plan.fallbackReason.data(), plan.fallbackReason.size());
         // A bounded set of literal reasons: diagnostic attempts include jobs
         // later cancelled/coalesced, unlike the coordinator acceptance counts.
@@ -655,7 +655,13 @@ SymbolicStatePlan BuildStatePlan(const GraphCompileStructure& s,
     for (size_t step = 0; step < cameFrom.size(); ++step)
         if (cameFrom[step] != UINT32_MAX) plan.steps[step].before = plan.steps[cameFrom[step]].after;
     for (uint32_t r = 0; r < regions.size(); ++r) for (const auto& region : regions[r]) {
-        if (region.batch == UINT32_MAX) continue;
+        if (region.batch == UINT32_MAX) {
+            // Unused, in a texture that is used elsewhere.
+            if (s.resourceShapes[r].hasLayout && regions[r].size() > 1)
+                if (const auto first = std::ranges::find(plan.steps, r, &SymbolicStateStep::resource); first != plan.steps.end())
+                    plan.unusedRanges.push_back({r, first->batch, region.range, {}});
+            continue;
+        }
         plan.finalStates.push_back({r, region.batch, region.range,
             region.step == UINT32_MAX ? region.state : plan.steps[region.step].after});
         if (region.step == UINT32_MAX) plan.passExits.push_back(plan.finalStates.back());
@@ -1525,6 +1531,7 @@ std::shared_ptr<const Schedule> CompileWorkspace::Compile(
             }
         }
         for (const auto& exit : result->states.passExits) ++result->stateDeltaCapacityByBatch.at(exit.batch);
+        for (const auto& unused : result->states.unusedRanges) ++result->stateDeltaCapacityByBatch.at(unused.batch);
         }
     }
     // The renderer compiles a fresh graph every frame. Replaying the complete

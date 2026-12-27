@@ -452,7 +452,7 @@ public:
 	// that touches the graphs: it waits for frame slots, prepares, admits and records tickets, completes them
 	// in submission order and retires finished work. The render thread calls SubmitEpoch instead of
 	// ExecuteFrame. Each ticket is admitted when it is submitted. Empty stops it (and waits for the thread); an
-	// epoch's rebuild pauses that epoch alone.
+	// epoch's rebuild pauses that epoch alone. The recordings made before a call are no candidates after it: ask for them again.
 	// revisionEpochs (a subset of epochs): recorded ahead for a revision (RequestEpochRecording) and submitted with that
 	// recording (SubmitEpoch's recording). Their tickets carry the admission alone; nothing about them is recorded or prepared
 	// again at submission. They need Desc::reuseRecordings' replayable recordings.
@@ -856,8 +856,9 @@ public:
 	// Render owner: holds back what this thread hands the submission thread (tickets, closures) until the matching
 	// ReleaseSubmissions, then hands it over in one push. Tickets that arrive together are finished as one group, so their queue
 	// submissions can share one vkQueueSubmit. Calls nest; the outermost release pushes. A drain or a SubmittedPoint on this
-	// thread pushes what is held first, so this thread never waits for an entry it still holds. Hold only across work
-	// that ends soon and never waits for the GPU work it holds back.
+	// thread pushes what is held first, so this thread never waits for an entry it still holds. So does an ExternalClient submission
+	// on this thread that goes behind held or queued work: its values must reach the thread in order, so it is not held, and it splits
+	// the group. Hold only across work that ends soon and never waits for the GPU work it holds back.
 	void HoldSubmissions();
 	void ReleaseSubmissions();
 	// HoldSubmissions for a scope.

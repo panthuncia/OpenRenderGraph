@@ -4356,7 +4356,6 @@ void GraphHost::Impl::StartAsync() {
 							}
 							state->inHand[index] = 0;
 							state->outstanding[index].reset();
-							state->liveRecordings[index].clear();
 							state->liveKept[index].clear();
 							state->contentsBound[index].clear();
 							state->contentsRecordings[index].clear();
@@ -4386,6 +4385,11 @@ void GraphHost::Impl::StartAsync() {
 								state->paused[index] = 0;
 								state->generation[index] = generation;
 								state->inHand[index] = 0;
+								// The recordings made on the graph it has now stay its tickets' candidates: a failed build keeps its graph.
+								std::erase_if(state->liveRecordings[index], [&](const auto& weak) {
+									const auto recording = weak.lock();
+									return !recording || recording->buildGeneration != state->generation[index];
+								});
 							}
 						break;
 					}
@@ -5678,13 +5682,17 @@ bool GraphHost::Impl::ExternalRouter::Queue(std::function<void()> submit) {
 	SubmitQueue::Entry entry;
 	entry.kind = SubmitQueue::Entry::Kind::Closure;
 	entry.closure = std::move(submit);
-	{
-		std::scoped_lock queueLock(target->mutex);
-		++target->stats.externalQueued;
-	}
 	// Not under the router's mutex: a full queue waits for room here, while the thread may call MustQueue for a submission of
 	// a pass it records.
-	PushOrHold(*target, std::move(entry));
+	{
+		std::unique_lock queueLock(target->mutex);
+		++target->stats.externalQueued;
+		// Never held back: its client has reserved its timeline value, and another thread's next one would pass it. What this thread
+		// holds goes first, so the submission stays behind it.
+		if (target->holder == std::this_thread::get_id()) PushHeld(*target, queueLock);
+		std::array<SubmitQueue::Entry, 1> one{std::move(entry)};
+		PushSubmitEntries(*target, queueLock, one);
+	}
 	{
 		std::scoped_lock lock(mutex);
 		--pushing;
