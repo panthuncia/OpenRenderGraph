@@ -30,7 +30,8 @@ class Resource;
 // - Parts (Create): one region per lease index, with fixed parts. Each copy also copies a stamp from the client's latch,
 //   so a run the client did not commit is never read as one it did. A region is read when the lease's next run commits.
 // - Lists (CreateList): one growable, count-prefixed part per stable run, for an event list a GPU pass appends to. The
-//   client writes the stamp into the list's header. A region is read when its stable run commits again.
+//   client writes the stamp into the list's header. A region is read when its stable run commits again, or
+//   when the client knows that its run is done (ReadList).
 // - Regions (CreateRegions): one fixed region per stable run, which the client's passes copy into and the client reads
 //   when it knows the region's last copy is done. The client's own stamp, copied with the data, says which run it is.
 //
@@ -113,6 +114,9 @@ public:
 	// In the client's commit. Reads the region's last committed run, whose lease has retired, and calls read once for it.
 	// Then stamps this run. The client writes the returned stamp at the list's stampOffset with a zero count. Nothing waits.
 	ListCommit CommitList(const RunRef& run, const std::function<void(const ListRead&)>& read);
+	// Reads a region whose last committed run is done, without another commit: a rebuilt graph's run may never commit again.
+	// The caller knows the run is done. The region's next commit then has nothing to read. Any thread.
+	void ReadList(uint32_t region, const std::function<void(const ListRead&)>& read);
 	// The largest count a read saw past its list. The list grows to it, and what was left out is appended again. Any thread.
 	uint32_t Wanted() const;
 	// A list's or a region readback's region count.
