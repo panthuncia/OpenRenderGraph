@@ -5429,12 +5429,25 @@ void GraphHost::Impl::RunSubmitThread() {
 			const bool merge = tickets > 1;
 			// The sequencer stays held across the group: no other submitter's work comes between a held submission and the ticket
 			// that joins it (a wait on a value the held one signals would then never end).
-			std::unique_lock<std::recursive_mutex> sequencer;
-			if (merge && !queue.failed.load(std::memory_order_acquire)) {
+			runtime::SequencerLock sequencer;
+			const auto holdSequencer = [&] {
+				if (!merge || queue.failed.load(std::memory_order_acquire)) return;
 				auto& first = *group.front().async;
 				sequencer = m_instances[first.instanceOf[group.front().commit->index]].graph->Internals().HoldPersistentSequencer();
-			}
+			};
 			DeferredPosts posts;
+			// The group's last held submission, then the completions, in order, once the sequencer is free (the host's thread
+			// takes it to retire runs).
+			const auto settle = [&] {
+				uint32_t held = 0;
+				if (!RenderGraph::Impl::FlushSubmitCarry(*m_submitCarry, &held))
+					FailSubmitThread(*group.front().async, group.front().commit->index, "a held queue submission was refused");
+				if (sequencer.owns_lock()) sequencer.unlock();
+				for (auto& message : posts.messages)
+					(void)group.front().async->Post(message, message.kind == Async::Message::Kind::Submitted);
+				posts.messages.clear();
+				joined += RenderGraph::Impl::TakeSubmitCarryJoins(*m_submitCarry);
+			};
 			AsyncStats stats{};
 			size_t seen = 0;
 			for (auto& member : group) {
@@ -5446,6 +5459,16 @@ void GraphHost::Impl::RunSubmitThread() {
 				++seen;
 				auto& async = *member.async;
 				auto& commit = *member.commit;
+				// The late recording may wait for work of threads that need the sequencer first. So it is waited for with nothing
+				// held: what the group has so far goes out, and the group goes on after it.
+				if (merge && !queue.failed.load(std::memory_order_acquire) && commit.ticket && commit.ticket->lateJob && !commit.ticket->lateJob->Done()) {
+					if (sequencer.owns_lock()) {
+						basic_telemetry::AddCounter("ORG.Host.GroupsSplitForLateRecording");
+						settle();
+					}
+					org::JoinLateRecording(*commit.ticket->lateJob);
+				}
+				if (!sequencer.owns_lock()) holdSequencer();
 				if (queue.failed.load(std::memory_order_acquire)) {
 					// After a failure nothing more is submitted. The ticket goes back to the host's thread unadmitted, which frees its lease.
 					// Its execution's reader stops waiting for it.
@@ -5471,17 +5494,7 @@ void GraphHost::Impl::RunSubmitThread() {
 					FailSubmitThread(async, commit.index, "an unknown exception");
 				}
 			}
-			if (merge) {
-				// The group's last held submission, then the completions, in order, once the sequencer is free (the host's thread
-				// takes it to retire runs).
-				uint32_t held = 0;
-				if (!RenderGraph::Impl::FlushSubmitCarry(*m_submitCarry, &held))
-					FailSubmitThread(*group.front().async, group.front().commit->index, "a held queue submission was refused");
-				if (sequencer.owns_lock()) sequencer.unlock();
-				for (auto& message : posts.messages)
-					(void)group.front().async->Post(message, message.kind == Async::Message::Kind::Submitted);
-				joined = RenderGraph::Impl::TakeSubmitCarryJoins(*m_submitCarry);
-			}
+			if (merge) settle();
 			for (auto& member : group) {
 				if (isTicket(member)) continue;
 				member.marker->passed.store(true, std::memory_order_release);
@@ -5648,6 +5661,7 @@ bool GraphHost::DrainSubmissions(const char* why) {
 	std::unique_lock lock(queue->mutex);
 	// The thread's own work (a pass recorded there that reaches a drain) is already in order.
 	if (std::this_thread::get_id() == queue->threadId) return false;
+	runtime::NoteLateWait("the submission thread (DrainSubmissions)");
 	// What this thread holds goes first, or the drain would wait for entries never pushed.
 	if (queue->holder == std::this_thread::get_id()) PushHeld(*queue, lock);
 	const auto target = queue->pushed;
@@ -5945,12 +5959,9 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	BT_ZONE_VALUE(async.epochs[commit.index]);
 	const auto index = commit.index;
 	auto& ticket = commit.ticket;
-	// The ticket's late recording is done when the finish ends, whichever way: a failure before the admission drops the ticket
-	// without waiting for it otherwise.
-	struct JoinLate {
-		std::shared_ptr<LateRecordingJob> job;
-		~JoinLate() { if (job) org::JoinLateRecording(*job); }
-	} joinLate{ticket ? ticket->lateJob : nullptr};
+	// The ticket's late recording is waited for first, before the sequencer: its gates may open only after a thread that needs the
+	// sequencer has gone on. Nothing below waits for it.
+	if (ticket && ticket->lateJob && !ticket->lateJob->Done()) org::JoinLateRecording(*ticket->lateJob);
 	// The ticket's context for the hooks its submission calls. Its execution's reader is told once the segments are added, or
 	// the finish failed.
 	struct Finishing {

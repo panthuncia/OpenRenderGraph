@@ -15,6 +15,8 @@ option(OPENRENDERGRAPH_ENABLE_MEMCHECK "Build ORG's side of BasicRHI's memory wr
 # The GPU memory ledger (OpenRenderGraph/GpuMemoryLedger.h) and BasicRHI's memory tap that feeds it. Off builds none of either:
 # owners' calls (GpuLedger.h) are empty.
 option(OPENRENDERGRAPH_ENABLE_GPU_LEDGER "Build the GPU memory ledger" OFF)
+# Reports a thread that waits for a later stage of the frame, or while it holds the sequencer (Render/Runtime/WaitOrder.h).
+option(OPENRENDERGRAPH_ENABLE_WAIT_ORDER_CHECK "Build the check of the frame's waits" ${OPENRENDERGRAPH_BUILD_TESTS})
 if(OPENRENDERGRAPH_ENABLE_GPU_LEDGER)
     set(BASICRHI_ENABLE_MEMORY_TAP ON CACHE BOOL "" FORCE)
 endif()
@@ -164,10 +166,12 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/BindingTable.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/ResourceCleanupQueue.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/Deleter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/Runtime/WaitOrder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/OwnedDescriptorBinding.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/BindingTable.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Runtime/ResourceCleanupQueue.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Runtime/Deleter.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Render/Runtime/WaitOrder.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PublicationBindingBundle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/PreparedTablePublisher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Render/RecordingContext.cpp"
@@ -293,6 +297,7 @@ if(OPENRENDERGRAPH_ENABLE_MEMCHECK)
 else()
     target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_MEMCHECK=0)
 endif()
+target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_WAIT_ORDER_CHECK=$<BOOL:${OPENRENDERGRAPH_ENABLE_WAIT_ORDER_CHECK}>)
 target_compile_definitions(OpenRenderGraph PUBLIC ORG_ENABLE_GPU_LEDGER=$<BOOL:${OPENRENDERGRAPH_ENABLE_GPU_LEDGER}>)
 
 target_precompile_headers(OpenRenderGraph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h")
@@ -945,6 +950,10 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.ReuseInline COMMAND OpenRenderGraphPersistentVulkanHostTests reuse inline)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.RevisionInline COMMAND OpenRenderGraphPersistentVulkanHostTests revision inline)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.RevisionOpenInline COMMAND OpenRenderGraphPersistentVulkanHostTests revision open inline)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LateGate COMMAND OpenRenderGraphPersistentVulkanHostTests revision late-gate)
+            set_tests_properties(OpenRenderGraphPersistentVulkanHostTests.LateGate PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LateGateGroup COMMAND OpenRenderGraphPersistentVulkanHostTests hold late-gate)
+            set_tests_properties(OpenRenderGraphPersistentVulkanHostTests.LateGateGroup PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Split COMMAND OpenRenderGraphPersistentVulkanHostTests split)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.SplitOpen COMMAND OpenRenderGraphPersistentVulkanHostTests split open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Stream COMMAND OpenRenderGraphPersistentVulkanHostTests stream)

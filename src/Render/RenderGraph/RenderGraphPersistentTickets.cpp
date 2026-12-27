@@ -472,7 +472,7 @@ void CommitTicketSegment(persistent::SynchronousAdmission& admission, uint32_t e
 }
 }
 
-std::unique_lock<std::recursive_mutex> RenderGraph::Impl::HoldPersistentSequencer() const {
+runtime::SequencerLock RenderGraph::Impl::HoldPersistentSequencer() const {
 	BT_ZONE_SCOPE("ORG.Persistent.HoldSequencer");
 	if (!m_compilerState || !m_compilerState->persistent || !m_compilerState->persistent->admission)
 		throw std::logic_error("The persistent sequencer before the graph executed");
@@ -506,7 +506,7 @@ void RenderGraph::Impl::AdmitPersistentTicket(PersistentTicket& ticket, std::spa
 
 void RenderGraph::Impl::AbandonPersistentTicketAdmission(PersistentTicket& ticket) {
 	// A worker may still record the ticket's late batches: they read what the admission and the passes hold.
-	if (ticket.lateJob) JoinLateRecording(*ticket.lateJob);
+	if (ticket.lateJob && !ticket.lateJob->Done()) JoinLateRecording(*ticket.lateJob);
 	auto& state = *m_compilerState->persistent;
 	for (auto& segment : ticket.segments) {
 		if (segment.admitted && !segment.committed) state.admission->Abandon(segment.admission);

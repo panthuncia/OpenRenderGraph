@@ -1,6 +1,7 @@
 #include "LateRecorder.h"
 #include "Render/RenderGraph/RecordFrameStats.h"
 #include "Render/Runtime/LateRecordingThread.h"
+#include "Render/Runtime/WaitOrder.h"
 
 #include <BasicTelemetry/Telemetry.h>
 #include <BasicTelemetry/Tracy.h>
@@ -14,6 +15,7 @@
 namespace org {
 
 void JoinLateRecording(LateRecordingJob& a_job) noexcept {
+	runtime::NoteLateWait("a late recording");
 	if (a_job.Done()) return;
 	BT_ZONE_SCOPE("ORG.LateRecord.JoinWait");
 	const auto start = std::chrono::steady_clock::now();

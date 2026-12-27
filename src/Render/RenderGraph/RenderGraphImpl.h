@@ -50,6 +50,7 @@
 #include "Resources/PixelBuffer.h"
 #include "Resources/ResourceStateTracker.h"
 #include "Resources/TrackedAllocation.h"
+#include "Render/Runtime/WaitOrder.h"
 
 namespace org::compiler { struct ExecutionTimelinePoint; struct PreparedTimelineBinding; class PreparedRhiExecutionBatch; }
 namespace org { class LateRecordingJob; }
@@ -402,7 +403,7 @@ struct RenderGraph::Impl {
 	void AdmitPersistentTicket(PersistentTicket& ticket, std::span<const uint64_t> queueValues);
 	// An admitted ticket that will not be submitted: its admissions go (holding the sequencer).
 	void AbandonPersistentTicketAdmission(PersistentTicket& ticket);
-	std::unique_lock<std::recursive_mutex> HoldPersistentSequencer() const;
+	runtime::SequencerLock HoldPersistentSequencer() const;
 	// Ticket uploads, in two parts, for a host whose submissions run on another thread than the commits that queue uploads.
 	// TakePendingUploads runs on the upload service's owner thread, right after the commit: it takes everything the service holds
 	// for the next submission. Uploads queued later wait for the next take.

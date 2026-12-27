@@ -20,6 +20,7 @@
 #include <vector>
 #include <utility>
 #include "Render/PublicationBindingBundle.h"
+#include "Render/Runtime/WaitOrder.h"
 
 namespace org::persistent {
 
@@ -540,8 +541,9 @@ class ResourceSequencer {
 public:
     struct IncomingRevision { uint64_t revision = 0; compiler::ExecutionTimelinePoint completion; };
     // Recursive: an execution holds it from its admission through its submission and commit (SynchronousAdmission::HoldSequencer),
-    // across the admission's own calls.
-    std::recursive_mutex mutex;
+    // across the admission's own calls. A thread that holds it never waits for late recording, another thread's submission or
+    // the GPU (WaitOrder.h).
+    runtime::SequencerMutex mutex;
     compiler::BackingStateAdmissionLedger states;
     compiler::BackingAccessAdmissionLedger accesses;
     compiler::AliasAccessAdmissionLedger aliases;
@@ -628,12 +630,12 @@ public:
     void Readmit(FrameAdmission& frame);
     // Every call of the admission takes the sequencer's lock (recursive): a host prepares tickets on one thread and admits and
     // commits them on another.
-    std::unique_lock<std::recursive_mutex> HoldSequencer() const {
+    runtime::SequencerLock HoldSequencer() const {
         return std::unique_lock(m_sequencer->mutex);
     }
-    // The sequencer if no other thread holds it. A submission holds it through its recording, so a retirement pass that
+    // The sequencer if no other thread holds it. A submission holds it until it is committed, so a retirement pass that
     // would wait for it comes back later instead.
-    std::unique_lock<std::recursive_mutex> TryHoldSequencer() const {
+    runtime::SequencerLock TryHoldSequencer() const {
         return std::unique_lock(m_sequencer->mutex, std::try_to_lock);
     }
     void Commit(const FrameAdmission& frame, const compiler::GraphExecutionTimeline& receipt,
