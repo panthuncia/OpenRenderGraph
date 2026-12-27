@@ -148,6 +148,7 @@ public:
 
     // Get the index of the sampler in the descriptor heap
     UINT GetDescriptorIndex(runtime::IDescriptorService& descriptorService) const;
+    const rhi::SamplerDesc& GetDesc() const { return m_samplerDesc; }
 
     static std::shared_ptr<Sampler> GetDefaultSampler();
 	static std::shared_ptr<Sampler> GetDefaultShadowSampler();

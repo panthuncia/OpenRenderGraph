@@ -117,8 +117,10 @@ struct ContributorHost::Impl : std::enable_shared_from_this<Impl> {
 	std::shared_ptr<GenerationLease> current;
 	std::vector<std::shared_ptr<const PassSource>> currentPasses;
 	std::unordered_map<std::string, std::pair<ORGResourceDesc, std::shared_ptr<Resource>>> resources;
+	// What the last compile was made for, also one that failed.
 	Extents builtExtents{};
 	bool hasRelativeResources = false;
+	std::vector<std::weak_ptr<Resource>> builtExports; // by desc.exports
 	uint64_t nextGeneration = 1;
 	std::atomic<uint64_t> activeGeneration{0};
 };
@@ -545,8 +547,12 @@ public:
 	void GatherStructuralPasses(RenderGraph&, std::vector<ExternalPassDesc>& out) override {
 		auto& host = *m_host;
 		const auto extents = host.desc.extents ? host.desc.extents() : ContributorHost::Extents{};
-		if (!host.current || host.registry.HasPendingRebuild() || (host.hasRelativeResources && !SameExtents(extents, host.builtExtents)))
-			Compile(extents);
+		std::vector<std::shared_ptr<Resource>> exports;
+		exports.reserve(host.desc.exports.size());
+		for (const auto& source : host.desc.exports) exports.push_back(source.resource ? source.resource() : nullptr);
+		if (!host.current || host.registry.HasPendingRebuild() || (host.hasRelativeResources && !SameExtents(extents, host.builtExtents))
+			|| !std::ranges::equal(exports, host.builtExports, [](const auto& now, const auto& built) { return now == built.lock(); }))
+			Compile(extents, exports);
 		for (const auto& source : host.currentPasses) Emit(source, out);
 	}
 
@@ -556,14 +562,19 @@ private:
 			&& a.outputWidth == b.outputWidth && a.outputHeight == b.outputHeight;
 	}
 
-	void Compile(const ContributorHost::Extents& extents) {
+	// a_exports: what each of the host's exports is now, by desc.exports.
+	void Compile(const ContributorHost::Extents& extents, const std::vector<std::shared_ptr<Resource>>& a_exports) {
 		auto& host = *m_host;
 		const uint64_t generation = host.nextGeneration++;
 		ContributorRegistry::Candidate candidate;
 		const auto status = host.registry.Compile(generation, extents.renderWidth, extents.renderHeight,
 			extents.outputWidth, extents.outputHeight, candidate);
+		// Also of a compile that fails: Poll asks for the next one when the extents change again.
+		host.builtExtents = extents;
+		host.hasRelativeResources = host.registry.HasRelativeResources();
+		host.builtExports.assign(a_exports.begin(), a_exports.end());
 		if (status != ORG_RG_OK) {
-			spdlog::error("Contributors: build {} failed ({}); their passes are left out until one asks to rebuild", generation,
+			spdlog::error("Contributors: build {} failed ({}); their passes are left out until one asks to rebuild or the extents change", generation,
 				static_cast<int>(status));
 			host.current.reset();
 			host.currentPasses.clear();
@@ -588,7 +599,6 @@ private:
 			shape.mipLevels = (std::max)(1u, source.desc.mipLevels);
 			shapes[source.id] = shape;
 		}
-		host.hasRelativeResources = false;
 		std::unordered_map<std::string, std::pair<ORGResourceDesc, std::shared_ptr<Resource>>> kept;
 		for (const auto& resource : candidate.resources) {
 			try {
@@ -601,11 +611,8 @@ private:
 				spdlog::error("Contributors: {}", error.what());
 			}
 		}
-		for (const auto& source : host.registry.Exports()) {
-			const auto found = std::ranges::find(host.desc.exports, source.id, &ContributorHost::Export::id);
-			if (found != host.desc.exports.end() && found->resource)
-				if (auto resource = found->resource()) resources[source.id] = std::move(resource);
-		}
+		for (size_t i = 0; i < a_exports.size(); ++i)
+			if (a_exports[i]) resources[host.desc.exports[i].id] = a_exports[i];
 		host.resources = std::move(kept);
 
 		std::vector<std::shared_ptr<const PassSource>> passes;
@@ -628,8 +635,6 @@ private:
 			}
 			passes.push_back(std::move(source));
 		}
-		host.hasRelativeResources = host.registry.HasRelativeResources();
-		host.builtExtents = extents;
 		host.current = lease;
 		host.currentPasses = std::move(passes);
 		host.activeGeneration.store(generation, std::memory_order_release);

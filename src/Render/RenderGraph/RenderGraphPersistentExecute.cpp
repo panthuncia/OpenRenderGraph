@@ -46,9 +46,11 @@ std::shared_ptr<RenderGraph::Impl::PersistentExecution> RenderGraph::Impl::TakeP
 
 void RenderGraph::Impl::ExecuteTakenPersistentFrame(PersistentExecution& execution, PassExecutionContext& context) {
 	BT_ZONE_SCOPE("ORG.Persistent.Execute");
-	if (!context.beginGpuPassRange && !context.endGpuPassRange && m_gpuPassRangeBegin && m_gpuPassRangeEnd) {
-		context.beginGpuPassRange = m_gpuPassRangeBegin;
-		context.endGpuPassRange = m_gpuPassRangeEnd;
+	if (!context.beginGpuPassRange && !context.endGpuPassRange) {
+		if (const auto ranges = GpuPassRanges()) {
+			context.beginGpuPassRange = ranges->begin;
+			context.endGpuPassRange = ranges->end;
+		}
 	}
 	ExecutePersistentRun(execution, context, true);
 }
@@ -360,6 +362,8 @@ void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 			if (!ahead->Empty()) run.ahead = std::move(ahead);
 		}
 	}
+	// Taken once: every list of the recording has the same callbacks, also when the owner thread sets others meanwhile.
+	const auto rangeCallbacks = GpuPassRanges();
 	std::array<std::shared_ptr<const compiler::OwnedRecordingGpuRanges>, 3> gpuPassRanges;  // per rhi::QueueKind
 	std::vector<size_t> demand(slotCount);
 	// An external epoch's ticket (SetExternalPersistentEpochs): its batches on the graphics queue are recorded into secondaries,
@@ -474,10 +478,10 @@ void RenderGraph::Impl::RecordPersistentSegment(PersistentSegmentRun& run) {
 			job.recording.statistics = statistics;
 			run.recordingStatistics.push_back(std::move(statistics));
 		}
-		if (m_gpuPassRangeBegin && m_gpuPassRangeEnd) {
+		if (rangeCallbacks) {
 			auto& ranges = gpuPassRanges[static_cast<size_t>(rhiKind)];
 			if (!ranges) {
-				ranges = std::make_shared<compiler::OwnedRecordingGpuRanges>(compiler::OwnedRecordingGpuRanges{m_gpuPassRangeBegin, m_gpuPassRangeEnd,
+				ranges = std::make_shared<compiler::OwnedRecordingGpuRanges>(compiler::OwnedRecordingGpuRanges{rangeCallbacks->begin, rangeCallbacks->end,
 					rhiKind == rhi::QueueKind::Graphics ? "Graphics" : rhiKind == rhi::QueueKind::Compute ? "Compute" : "Copy"});
 			}
 			job.recording.gpuPassRanges = ranges;

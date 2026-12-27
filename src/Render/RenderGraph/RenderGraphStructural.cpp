@@ -65,7 +65,6 @@ RenderGraph::Impl::AnyPassAndResources RenderGraph::Impl::MaterializeExternalPas
 			b.pass = rp;
 			b.built_ = true;
 			b.params = {};
-			b.params.isGeometryPass = d.isGeometryPass;
 			// The pass keeps its extension's bindings, so its later redeclarations and its registry view translate the same way.
 			// Its declarations translate through the scope applied on this thread. Only the graph's lookups take host names:
 			// - _declaredIds, and so identifierSet, keep the logical names. The pass's registry view checks access by the names
@@ -95,8 +94,8 @@ RenderGraph::Impl::AnyPassAndResources RenderGraph::Impl::MaterializeExternalPas
 			par.explicitExternalWaitsBeforeTransitions = b.params.externalWaitsBeforeTransitions;
 			par.resources.externalWaitsBeforeTransitions = b.params.externalWaitsBeforeTransitions;
 			par.resources.externalWaitBindingsBeforeTransitions = b.params.externalWaitBindingsBeforeTransitions;
-			par.resources.isGeometryPass = b.params.isGeometryPass;
 			// Set on the description, or by the pass on the builder while it declared.
+			par.resources.isGeometryPass = d.isGeometryPass || b.m_isGeometryPass;
 			par.resources.mayNotWrite = d.mayNotWrite || b.params.mayNotWrite;
 			// The same for recording at execution. Before this, a pass that set it on the builder was recorded ahead, and a kept
 			// recording then submitted its commands again without recording it.
@@ -105,6 +104,8 @@ RenderGraph::Impl::AnyPassAndResources RenderGraph::Impl::MaterializeExternalPas
 			par.resources.preferredQueueKind = ResolveExternalPreferredQueueKind(d);
 			par.resources.queueAssignmentPolicy = ResolveExternalQueueAssignmentPolicy(d);
 			par.resources.queueName = d.queueName;
+			// The description decides the queue, but has no device or backend: only the pass names one, on the builder.
+			par.resources.backendAffinity = b.m_backendAffinity;
 			par.resources.moduleBindings = std::move(scope);
 			if (logStructuralMaterialize) {
 				spdlog::info("RG structural materialize render pass='{}' referenced resources begin", d.name);

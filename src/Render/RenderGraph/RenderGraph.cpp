@@ -223,8 +223,7 @@ Runtime& RenderGraph::GetRuntime() const noexcept { return *m_impl->m_runtime; }
 const DeviceRegistry& RenderGraph::GetDeviceRegistry() const noexcept { return m_impl->m_backendDevices; }
 DeviceInstanceId RenderGraph::GetPrimaryDeviceInstance() const noexcept { return m_impl->m_backendDevices.PrimaryId(); }
 void RenderGraph::SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end) {
-	m_impl->m_gpuPassRangeBegin = std::move(begin);
-	m_impl->m_gpuPassRangeEnd = std::move(end);
+	m_impl->m_gpuPassRanges.store(Impl::MakeGpuPassRanges(std::move(begin), std::move(end)), std::memory_order_release);
 }
 const PersistentExecuteTimings& RenderGraph::LastPersistentExecuteTimings() const noexcept { return m_impl->m_lastPersistentExecuteTimings; }
 const PersistentUpdateTimings& RenderGraph::LastPersistentUpdateTimings() const noexcept { return m_impl->m_lastPersistentUpdateTimings; }
@@ -1231,13 +1230,6 @@ void RenderGraph::SetPassTechnique(std::string passName, std::string techniquePa
 	m_impl->m_passTechniquePathsByName[std::move(passName)] = std::move(techniquePath);
 }
 
-void RenderGraph::AddExplicitPassDependency(std::string beforePass, std::string afterPass) {
-	if (beforePass.empty() || afterPass.empty() || beforePass == afterPass) {
-		return;
-	}
-	m_impl->m_structuralExplicitAfterByName.emplace_back(std::move(beforePass), std::move(afterPass));
-}
-
 std::string RenderGraph::Impl::GetTechniquePathForPassName(std::string_view passName) const {
 	if (passName.empty()) {
 		return {};
@@ -1518,9 +1510,11 @@ void RenderGraph::Impl::UpdateOnPreparationOwner(const UpdateExecutionContext& c
 
 
 void RenderGraph::Impl::Execute(PassExecutionContext& context) {
-	if (!context.beginGpuPassRange && !context.endGpuPassRange && m_gpuPassRangeBegin && m_gpuPassRangeEnd) {
-		context.beginGpuPassRange = m_gpuPassRangeBegin;
-		context.endGpuPassRange = m_gpuPassRangeEnd;
+	if (!context.beginGpuPassRange && !context.endGpuPassRange) {
+		if (const auto ranges = GpuPassRanges()) {
+			context.beginGpuPassRange = ranges->begin;
+			context.endGpuPassRange = ranges->end;
+		}
 	}
 	if (m_compilerState->frameProductionStopped)
 		throw std::logic_error("Frame production has stopped");
@@ -1707,6 +1701,11 @@ void RenderGraph::RegisterResolvedResourceAlias(
 void RenderGraph::Impl::NoteLookup(ResourceIdentifier const& rid) {
 	std::scoped_lock lock(m_lookupMutex);
 	m_lookedUp.insert(rid);
+}
+
+std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> RenderGraph::Impl::TakeLookups() {
+	std::scoped_lock lock(m_lookupMutex);
+	return std::exchange(m_lookedUp, {});
 }
 
 bool RenderGraph::LookedUp(ResourceIdentifier const& rid) const {
@@ -1917,6 +1916,8 @@ RenderPassBuilder& RenderGraph::GetOrCreateRenderPassBuilder(std::string const& 
 		if (it->second->Kind() != PassBuilderKind::Render) {
 			throw std::runtime_error("Pass builder name collision (render/compute/copy): " + name);
 		}
+		// A builder kept from an earlier build: its name is taken for the rest of this one.
+		m_impl->m_passNamesSeenThisReset.insert(name);
 		m_impl->m_passBuilderOrder.push_back(it->second.get());
 		return static_cast<RenderPassBuilder&>(*(it->second));
 	}
