@@ -168,9 +168,10 @@ void StagedUploadBatch::ReleasePagesFrom(size_t kept) noexcept {
 }
 
 void StagedUploadBatch::TrimIdle() noexcept {
-    if (m_pages.empty() || !m_entries.empty() || !m_textures.empty()) return;
-    if (s_resets.load(std::memory_order_relaxed) - m_lastReset < kIdleResets) return;
+    ForgetPayload();
+    if (m_pages.empty() || s_resets.load(std::memory_order_relaxed) - m_lastReset < kIdleResets) return;
     ReleasePagesFrom(0);
+    m_current = 0;
     for (auto& recent : m_recentPages) recent = 0;
 }
 
@@ -187,6 +188,10 @@ void StagedUploadBatch::Reset() {
     m_lastReset = s_resets.fetch_add(1, std::memory_order_relaxed) + 1;
     for (auto& page : m_pages) page.used = 0;
     m_current = 0;
+    ForgetPayload();
+}
+
+void StagedUploadBatch::ForgetPayload() noexcept {
     m_entries.clear();
     m_textures.clear();
     m_holds.clear();

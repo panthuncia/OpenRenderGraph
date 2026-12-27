@@ -25,6 +25,7 @@ struct DescriptorViewRequirements {
         rhi::Format dsvFormat = rhi::Format::Unknown;
 
         bool createSRV = true;
+        bool wholeChainSrvOnly = false;  // TextureDescription::wholeChainSrvOnly
         bool createUAV = false;
         bool createNonShaderVisibleUAV = false;
         bool createRTV = false;

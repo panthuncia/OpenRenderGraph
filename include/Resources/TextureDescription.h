@@ -42,6 +42,9 @@ struct TextureDescription {
     rhi::Format uavFormat = rhi::Format::Unknown;
 	bool hasSRV = false;
     rhi::Format srvFormat = rhi::Format::Unknown;
+	// Every reader takes the whole mip chain, so each SRV kind and slice gets the view of mip 0 alone instead of one per mip: one
+	// descriptor slot for a plain 2D texture. Asking for another mip's SRV throws. For an imported texture (ExternalTextureResource).
+	bool wholeChainSrvOnly = false;
 	// Formats views of the texture may use besides its own (D3D12 castable formats). A block-compressed texture listing an
 	// uncompressed format of its block size (BC7 and R32G32B32A32_UINT) can be written through a UAV of one texel per block,
 	// where rhi::EnhancedBarriersFeatureInfo::relaxedFormatCasting allows it.

@@ -203,7 +203,9 @@ private:
 	struct SlotState;
 	struct PublicationCache;
 	struct Submission;
-	void RetireLocked();
+	// Lets go of what finished submissions kept. The ledgers' part needs the sequencer. When another thread holds it, that part is left to
+	// a later call, unless `wait`.
+	void RetireLocked(bool wait = false);
 	SlotState& Slot(uint32_t slot);
 	std::shared_ptr<ExternalSubmitRouter> Router();
 	// The submission thread's part of a queued submission.
@@ -231,6 +233,7 @@ private:
 		uint64_t value = 0;
 	};
 	std::deque<InFlight> m_inFlight;
+	bool m_ledgerRetirementDue = false;  // completions the ledgers were not told yet
 	// Queued submissions (Desc::router). m_queueMutex orders the values reserved on m_queuedTimelines with the pushes, so each
 	// slot's queued timeline is signalled in increasing order. m_routerMutex guards m_desc.router.
 	std::mutex m_routerMutex;

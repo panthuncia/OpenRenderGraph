@@ -164,10 +164,11 @@ int TestCreatedInFlight() {
         Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "Old");
         Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, {}, { Object(1) });
         Place(*ledger, Object(2), 128, 256, kBuffer, kTransient, "New", Completed(4));
-        CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
+        CHECK(Findings(*ledger, {}));
         // Its first use on the queue the old occupant was in flight on: the queue orders the two.
         Submit(*ledger, { rhi::QueueKind::Graphics, 6, 2 }, {}, { Object(2) });
         CHECK(Census(*ledger).createsOrdered == 1 && Census(*ledger).createsCrossQueue == 0);
+        CHECK(Findings(*ledger, {}));
     }
     // Each queue counts on its own: graphics far ahead does not cover a use on compute.
     {
@@ -175,10 +176,11 @@ int TestCreatedInFlight() {
         Place(*ledger, Object(1), 0, 256, kBuffer, kTransient, "Old");
         Submit(*ledger, { rhi::QueueKind::Compute, 5, 1 }, {}, { Object(1) });
         Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "New", Completed(100, 4));
-        CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
+        CHECK(Findings(*ledger, {}));
         // First used on graphics while the old occupant is in flight on compute: no one queue orders them.
         Submit(*ledger, { rhi::QueueKind::Graphics, 101, 2 }, {}, { Object(2) });
         CHECK(Census(*ledger).createsOrdered == 0 && Census(*ledger).createsCrossQueue == 1);
+        CHECK(Findings(*ledger, { { Check::CreatedInFlight, 1 } }));
     }
     return 0;
 }
@@ -775,6 +777,8 @@ int End(const std::string& mistake) {
     Submit(*ledger, { rhi::QueueKind::Graphics, 5, 1 }, {}, { Object(1) });
     if (strict || mistake == "create") {
         Place(*ledger, Object(2), 0, 256, kBuffer, kTransient, "New", Completed(4));
+        // The first use decides without the strict switch: on another queue nothing orders it.
+        if (!strict) Submit(*ledger, { rhi::QueueKind::Compute, 1, 2 }, {}, { Object(2) });
     } else if (mistake == "free") {
         ledger->Freed(Object(1), Completed(4));
     } else if (mistake == "bake") {

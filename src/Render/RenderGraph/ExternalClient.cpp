@@ -112,7 +112,7 @@ ExternalClient::~ExternalClient() {
 		if (!slot || !slot->timeline || slot->next == 1) continue;
 		slot->timeline->HostWait(slot->next - 1);
 	}
-	RetireLocked();
+	RetireLocked(true);
 	// A timeline reads its last value a moment before the submission that signals it counts as complete. Vulkan allows a
 	// semaphore to be destroyed only after that, and other queues may still run work that waited on it. So the timelines go
 	// to the deferred deletions, which destroy them once every queue is past all of that work.
@@ -190,15 +190,14 @@ void ExternalClient::Retire() {
 	RetireLocked();
 }
 
-void ExternalClient::RetireLocked() {
+void ExternalClient::RetireLocked(bool wait) {
 	std::vector<compiler::ExecutionTimelinePoint> completed;
-	bool advanced = false;
 	for (auto& slot : m_slots) {
 		if (!slot || !slot->timeline) continue;
 		const auto value = (std::min)(slot->timeline->GetCompletedValue(), slot->next - 1);
-		advanced = advanced || value > slot->retired;
+		m_ledgerRetirementDue = m_ledgerRetirementDue || value > slot->retired;
 		slot->retired = (std::max)(slot->retired, value);
-		completed.push_back({slot->identity, (std::min)(value, m_admission->Submitted(slot->identity))});
+		completed.push_back({slot->identity, value});
 		while (!slot->running.empty() && slot->running.front().first <= value) {
 			slot->pool->Recycle(std::move(slot->running.front().second), 0);
 			slot->running.pop_front();
@@ -207,7 +206,12 @@ void ExternalClient::RetireLocked() {
 	}
 	while (!m_inFlight.empty() && m_slots[m_inFlight.front().slot]->timeline->GetCompletedValue() >= m_inFlight.front().value)
 		m_inFlight.pop_front();
-	if (advanced) m_admission->RetireCompleted(completed);
+	if (!m_ledgerRetirementDue) return;
+	const auto sequencer = wait ? m_admission->HoldSequencer() : m_admission->TryHoldSequencer();
+	if (!sequencer.owns_lock()) return;
+	for (auto& point : completed) point.value = (std::min)(point.value, m_admission->Submitted(point.timeline));
+	m_admission->RetireCompleted(completed);
+	m_ledgerRetirementDue = false;
 }
 
 // What Record took for SubmitRecorded.
@@ -481,8 +485,9 @@ ExternalClient::Signal ExternalClient::SubmitRecorded(std::shared_ptr<Recorded> 
 	while (m_admission->RetainedFrames() + 1 >= m_desc.capacity && !m_inFlight.empty()) {
 		BT_ZONE_SCOPE("ORG.ExternalClient.WaitForCapacity");
 		const auto oldest = m_inFlight.front();
+		runtime::NoteLateWait("the GPU (an external client's oldest submission)");
 		m_slots[oldest.slot]->timeline->HostWait(oldest.value);
-		RetireLocked();
+		RetireLocked(true);
 	}
 	const auto& publication = recorded->publication;
 	auto& body = recorded->body;
@@ -750,8 +755,9 @@ ExternalClient::Signal ExternalClient::SubmitExclusive(uint32_t slotIndex, const
 	while (m_inFlight.size() >= m_desc.capacity) {
 		BT_ZONE_SCOPE("ORG.ExternalClient.WaitForCapacity");
 		const auto oldest = m_inFlight.front();
+		runtime::NoteLateWait("the GPU (an external client's oldest submission)");
 		m_slots[oldest.slot]->timeline->HostWait(oldest.value);
-		RetireLocked();
+		RetireLocked(true);
 	}
 	basic_telemetry::AddCounter("ORG.ExternalClient.Accesses", static_cast<int64_t>(taken.entries.size()));
 	bool buffers = false;

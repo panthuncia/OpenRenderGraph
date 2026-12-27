@@ -9,6 +9,7 @@
 #include <vector>
 #include <mutex>
 #include <memory>
+#include <string>
 
 
 namespace org {
@@ -76,6 +77,13 @@ private:
     };
     struct Lease;
     void ReleaseLease(UINT index, uint64_t generation);
+    // Call these with the allocation lock.
+    std::string Use() const;
+    void NoteTail();
+    [[noreturn]] void ThrowFull(const char* wanted);
+    std::string m_name;
+    bool m_warnedNearlyFull = false;
+    bool m_loggedFull = false;
     std::vector<SlotState> m_slots;
     std::vector<UINT> m_freePairs;  // first slots of released pairs
     rhi::DescriptorHeapType m_type;

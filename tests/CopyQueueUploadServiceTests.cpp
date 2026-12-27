@@ -11,10 +11,13 @@
 //    than the zero source, leaves the texture in Common and says so in its
 //    state tracker, and refuses an exclusive texture;
 //  - a texture fill queued while a commit moves its texture returns at once, and fills the texture's new memory.
+// Also, for its software device: what a free staged batch keeps, a texture with one SRV for its whole chain, and a full descriptor heap.
 
 #include <Render/Runtime/CopyQueueUploadService.h>
 #include "TestSupport.h"
+#include <Render/DescriptorHeap.h>
 #include <Render/Runtime/RuntimeDevice.h>
+#include <Render/Runtime/StagedUploadBatch.h>
 #include <Resources/ExternalBufferResource.h>
 #include <Resources/ExternalTextureResource.h>
 #include <Resources/ResourceStateTracker.h>
@@ -29,6 +32,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -418,6 +424,86 @@ int TestTextureFillDuringMove(Harness& h) {
     return 0;
 }
 
+// A batch its pool alone holds, passed over because another serves every payload.
+int TestFreeStagedBatch(Harness& h) {
+    constexpr uint64_t kBytes = 4096;
+    const auto bytes = Pattern(kBytes, 3);
+    auto passedOver = org::runtime::StagedUploadBatch::Create(kBytes * 4);
+    auto picked = org::runtime::StagedUploadBatch::Create(kBytes * 4);
+    const auto fill = [&]() -> std::weak_ptr<org::ExternalBufferResource> {
+        auto target = MakeDeviceBuffer(h.device.Get(), kBytes, "StagedTarget");
+        if (target) passedOver->Stage(org::runtime::UploadTarget::FromShared(target), 0, bytes.data(), kBytes);
+        return target;
+    };
+    passedOver->Reset();
+    auto target = fill();
+    CHECK(!target.expired() && passedOver->PageCount() == 1);
+    // It lets go of the target at once, and keeps the page for the next burst.
+    passedOver->TrimIdle();
+    CHECK(target.expired() && passedOver->Empty() && passedOver->Bytes() == 0 && passedOver->PageCount() == 1);
+    // Used, then passed over until it is idle: the page goes too.
+    passedOver->Reset();
+    target = fill();
+    for (int i = 0; i < 5000; ++i) picked->Reset();
+    CHECK(passedOver->PageCount() == 1);
+    passedOver->TrimIdle();
+    CHECK(target.expired() && passedOver->PageCount() == 0 && passedOver->PageBytes() == 0);
+    // It takes a payload again.
+    passedOver->Reset();
+    target = fill();
+    CHECK(!target.expired() && passedOver->Entries().size() == 1 && passedOver->PageCount() == 1);
+    CHECK(passedOver->Entries()[0].pageOffset == 0);
+    return 0;
+}
+
+// A texture whose readers all take the whole chain has one slot, for the view of mip 0. Another mip's view is refused, not misread.
+int TestWholeChainView(Harness& h) {
+    constexpr uint16_t kMips = 5;
+    const auto make = [&](bool wholeChain) {
+        org::TextureDescription description{};
+        description.contentLifetime = rhi::ContentLifetime::Transient;
+        description.format = rhi::Format::R32G32B32A32_Float;
+        description.hasSRV = true;
+        description.wholeChainSrvOnly = wholeChain;
+        for (uint32_t mip = 0; mip < kMips; ++mip) description.imageDimensions.push_back({ 64u >> mip, 64u >> mip, 0, 0 });
+        return org::ExternalTextureResource::CreateShared(
+            MakeNativeTexture(h.device.Get(), 64, 64, kMips, rhi::QueueSharing::Exclusive, "WholeChain"), description);
+    };
+    const auto perMip = make(false), whole = make(true);
+    CHECK(perMip && whole && perMip->GetNumSRVMipLevels() == kMips && whole->GetNumSRVMipLevels() == 1);
+    CHECK(perMip->CaptureBindlessViews()->views.size() == kMips && whole->CaptureBindlessViews()->views.size() == 1);
+    CHECK(perMip->GetSRVInfo(4).slot.heap.valid() && whole->GetSRVInfo(0).slot.heap.valid());
+    CHECK(whole->CaptureBindlessViews()->Resolve({ org::BindlessViewKind::ShaderResource }).index == whole->GetSRVInfo(0).slot.index);
+    bool refused = false;
+    try {
+        (void)whole->GetSRVInfo(1);
+    } catch (const std::out_of_range&) {
+        refused = true;
+    }
+    CHECK(refused);
+    return 0;
+}
+
+// A full heap says so with its name and size, and has room again once a slot is released.
+int TestFullDescriptorHeap(Harness& h) {
+    auto device = h.device.Get();
+    // Slot 0 of a shader-visible resource heap is never given out.
+    const auto heap = std::make_shared<org::DescriptorHeap>(device, rhi::DescriptorHeapType::CbvSrvUav, 8, true, "SmallHeap");
+    std::vector<UINT> slots;
+    for (int i = 0; i < 7; ++i) slots.push_back(heap->AllocateDescriptor());
+    std::string message;
+    try {
+        (void)heap->AllocateDescriptor();
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    CHECK(message.find("SmallHeap") != std::string::npos && message.find("8 of 8") != std::string::npos);
+    CHECK(heap->AllocateDescriptorPair() == 0);
+    heap->ReleaseDescriptor(slots[3]);
+    CHECK(heap->AllocateDescriptor() == slots[3]);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -457,6 +543,9 @@ int main(int argc, char** argv) {
     if (const auto failure = TestSignalEntries(h)) return failure;
     if (const auto failure = TestTextureZeroFill(h)) return failure;
     if (const auto failure = TestTextureFillDuringMove(h)) return failure;
+    if (const auto failure = TestFreeStagedBatch(h)) return failure;
+    if (const auto failure = TestWholeChainView(h)) return failure;
+    if (const auto failure = TestFullDescriptorHeap(h)) return failure;
 
     h.service.Cleanup();
     CHECK(!h.service.Initialized());

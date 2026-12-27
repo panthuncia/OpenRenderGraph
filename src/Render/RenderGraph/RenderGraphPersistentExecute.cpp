@@ -631,7 +631,7 @@ void RenderGraph::Impl::SubmitPersistentSegment(PersistentSegmentRun& run) {
 	const auto& options = run.execution.options;
 	const auto& graph = *segment.publication->executable->graph;
 	std::shared_ptr<const compiler::GraphExecutionTimeline> execution;
-	std::unique_lock<std::recursive_mutex> sequencer;
+	runtime::SequencerLock sequencer;
 	// What this execution submitted goes back to the registry before the sequencer is released, on a throw as well: when a later
 	// batch fails, the earlier ones have signalled their values, and the next graph on these timelines must not signal them again.
 	struct PublishSubmitted {
@@ -1319,8 +1319,12 @@ void RenderGraph::Impl::RetirePersistentExecutions(CompletedTimelineValues* know
 		lowest = (std::min)(lowest, value);
 		return true;
 	};
-	bool skippable = fewSlots && !admissionDeferred && state.timelines->LowestRetainedSignals(watch.lowest)
-		&& state.admission->LowestRetainedCompletions(identities, watch.lowest);
+	bool skippable = fewSlots && !admissionDeferred && state.timelines->LowestRetainedSignals(watch.lowest);
+	if (skippable) {
+		// Without the sequencer nothing can be ruled out, and the next pass looks again.
+		const auto sequencer = state.admission->TryHoldSequencer();
+		skippable = sequencer.owns_lock() && state.admission->LowestRetainedCompletions(identities, watch.lowest);
+	}
 	for (const auto& lease : state.trailingLeases) skippable = skippable && lower(lease.first.timeline, lease.first.value);
 	for (const auto& record : state.pendingExecutions) {
 		// A handle with no signal is released by the next full pass.

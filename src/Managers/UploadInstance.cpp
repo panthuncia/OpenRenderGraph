@@ -910,11 +910,10 @@ bool UploadInstance::TakeStagedUploads(uint32_t frameIndex, std::vector<std::sha
 }
 
 namespace {
-	// Producer batches' pages. A batch whose last payload passed kMaxReusedBatchBytes is dropped once free rather than kept
+	// Producer batches' pages. A batch whose last payload passed kMaxReusedBytes is dropped once free rather than kept
 	// with all its pages, and at most kIdleProducerBatches free batches stay pooled. A pooled batch no payload picks lets go of its
 	// pages (TrimIdle).
 	constexpr size_t kProducerPageBytes = size_t{ 4 } << 20;
-	constexpr size_t kMaxReusedBatchBytes = size_t{ 32 } << 20;
 	constexpr size_t kIdleProducerBatches = 2;
 }
 
@@ -926,11 +925,11 @@ void UploadInstance::StageProducer(const std::function<void(org::runtime::Staged
 			size_t idle = 0;
 			for (auto it = m_producerPool.begin(); it != m_producerPool.end();) {
 				const bool free = it->use_count() == 1;
-				if (free && !m_producerBatch && (*it)->Bytes() <= kMaxReusedBatchBytes) {
+				if (free && !m_producerBatch && (*it)->Bytes() <= org::runtime::StagedUploadBatch::kMaxReusedBytes) {
 					m_producerBatch = *it;
 					m_producerBatch->Reset();
 					++it;
-				} else if (free && (++idle > kIdleProducerBatches || (*it)->Bytes() > kMaxReusedBatchBytes)) {
+				} else if (free && (++idle > kIdleProducerBatches || (*it)->Bytes() > org::runtime::StagedUploadBatch::kMaxReusedBytes)) {
 					it = m_producerPool.erase(it);
 				} else {
 					if (free) (*it)->TrimIdle();

@@ -63,6 +63,9 @@ public:
         std::vector<TextureCopy> copies;
     };
 
+    // A pool drops a free batch whose last payload was larger, rather than keep it with all its pages.
+    static constexpr size_t kMaxReusedBytes = size_t{32} << 20;
+
     // pageSize: the size of each upload page the batch allocates (a larger entry gets a page of its own).
     static std::shared_ptr<StagedUploadBatch> Create(size_t pageSize = size_t{4} << 20);
     ~StagedUploadBatch();
@@ -85,8 +88,9 @@ public:
     // filled, and lets go of the rest: a load's burst fills many pages, and a batch kept for reuse would hold them through the play
     // that follows, where a payload fills one or two.
     void Reset();
-    // Lets go of every page of a free batch that no reset of any batch picked for its last kIdleResets resets: a pooled batch that
-    // only a burst needed. A producer that keeps batches calls it on the free ones it passes over. The batch stays usable.
+    // For a free batch that a producer passes over: only the producer holds it, so the GPU is past its copies. Forgets the payload, so
+    // that the batch keeps no buffer or texture alive that its owners have left. Also lets go of every page once no reset of any batch
+    // picked this one for its last kIdleResets resets: only a burst needed it. The batch stays usable, after a Reset.
     void TrimIdle() noexcept;
     // Lets the targets move again (relocation::Hold). A staged target may not be replaced before its bytes are copied: they would go to
     // the resource its users have left. Called once the copies are recorded: from then on the list they are in orders the move
@@ -139,6 +143,8 @@ private:
     };
     // `size` bytes at an `alignment` multiple in a page, and the page.
     std::byte* Allocate(size_t size, size_t alignment, std::shared_ptr<Buffer>& outPage, size_t& outOffset);
+    // Clears the entries and what they hold. The pages stay, with their use counts, which the next Reset reads.
+    void ForgetPayload() noexcept;
     // Unmaps and lets go of the pages from `kept` on. Copies already recorded keep their own references to the buffers.
     void ReleasePagesFrom(size_t kept) noexcept;
     std::vector<Page> m_pages;

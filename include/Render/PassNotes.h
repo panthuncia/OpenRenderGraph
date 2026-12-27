@@ -6,7 +6,7 @@
 #include <span>
 #include <string_view>
 
-#include <rhi_notes.h>
+#include <rhi.h>
 
 namespace org {
 

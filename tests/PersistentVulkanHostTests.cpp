@@ -32,6 +32,7 @@
 #include "OpenRenderGraph/Capture.h"
 #include "OpenRenderGraph/GraphHost.h"
 #include "Render/RenderGraph/LateRecording.h"
+#include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/LatchBlock.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
@@ -399,6 +400,38 @@ private:
 	std::shared_ptr<org::ExternalTextureResource> m_hostTexture;
 };
 
+// "late-gate" (with "revision" or "hold"): the copy pass's record gate opens only once another thread has held the sequencer, as a job
+// of the application that submits work on the way to the pass's inputs does. That thread starts when the test lets it (`start`), so that
+// the submission thread is already waiting for the recording. A submission that waits with the sequencer held is a miss, not a hang.
+struct LateGate {
+	std::shared_ptr<org::persistent::ResourceSequencer> sequencer;
+	std::atomic<bool> start{true};
+	std::atomic<uint32_t> opened{0}, missed{0};
+	// The gates of one group open one after another: `step` milliseconds more for each.
+	std::atomic<uint32_t> asked{0};
+	uint32_t step = 0;
+	void Open(std::function<void()> open) {
+		std::thread([this, open = std::move(open), wait = 20 + step * asked.fetch_add(1, std::memory_order_relaxed)] {
+			while (!start.load(std::memory_order_acquire)) start.wait(false, std::memory_order_acquire);
+			std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			std::unique_lock lock(sequencer->mutex, std::defer_lock);
+			while (!lock.try_lock() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			(lock.owns_lock() ? opened : missed).fetch_add(1, std::memory_order_relaxed);
+			if (lock.owns_lock()) lock.unlock();
+			open();
+		}).detach();
+	}
+};
+LateGate* g_lateGate = nullptr;
+// A wait in the wrong order fails the test, also one that would not have blocked.
+void FailOnWaitOrder() {
+	org::runtime::SetWaitOrderHooks({nullptr, [](std::string_view what) {
+		std::fprintf(stderr, "wait order: %.*s\n", static_cast<int>(what.size()), what.data());
+		std::_Exit(1);
+	}});
+}
+
 struct CopyBindings { org::ResourceBindingToken source, destination; };
 class CopyToHostPass final : public org::TypedRenderGraphPass<CopyToHostPass, org::EmptyPassFrameData, CopyBindings> {
 public:
@@ -424,6 +457,11 @@ public:
 		if (std::this_thread::get_id() != g_revisionOwner.load(std::memory_order_acquire))
 			if (const auto* act = g_atPreparedRevision.exchange(nullptr, std::memory_order_acq_rel)) (*act)();
 		out.push_back(m_destinationRevision->load(std::memory_order_acquire));
+	}
+	static bool RecordOnWorker() { return g_lateGate != nullptr; }
+	static void WhenRecordable(const CopyBindings&, const org::EmptyPassFrameData&, const org::PassRecordContext&, std::function<void()> open) {
+		if (g_lateGate) g_lateGate->Open(std::move(open));
+		else open();
 	}
 	static void Record(const CopyBindings& bindings, org::PassRecordContext& recording) {
 		if (g_failCopyRecord.exchange(0, std::memory_order_acq_rel)) throw std::runtime_error("test: the copy pass fails to record");
@@ -554,8 +592,9 @@ public:
 		std::shared_ptr<org::ExternalBufferResource> output;
 		org::QueueKind writeQueue = org::QueueKind::Graphics;
 	};
-	ArenaExtension(std::vector<Epoch> epochs, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision)
-		: m_epochs(std::move(epochs)), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)) {}
+	ArenaExtension(std::vector<Epoch> epochs, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision,
+		bool lateCopy = false)
+		: m_epochs(std::move(epochs)), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)), m_lateCopy(lateCopy) {}
 	void PrepareForBuild(org::RenderGraph& graph) override {
 		for (const auto& epoch : m_epochs) {
 			const auto suffix = std::to_string(epoch.epoch);
@@ -570,15 +609,18 @@ public:
 			out.push_back(org::RenderGraph::ExternalPassDesc::Compute("test.arena.write." + suffix,
 				std::static_pointer_cast<org::RenderPass>(std::make_shared<WritePass>(epoch.input, epoch.scratch, m_program, nullptr, epoch.writeQueue)))
 				.PreferQueue(epoch.writeQueue).Epoch(epoch.epoch));
-			out.push_back(org::RenderGraph::ExternalPassDesc::Copy("test.arena.copy." + suffix,
+			auto copy = org::RenderGraph::ExternalPassDesc::Copy("test.arena.copy." + suffix,
 				std::static_pointer_cast<org::RenderPass>(std::make_shared<CopyToHostPass>(epoch.scratch, epoch.output, m_outputRevision)))
-				.Epoch(epoch.epoch));
+				.Epoch(epoch.epoch);
+			if (m_lateCopy) copy.RecordAtExecution();
+			out.push_back(std::move(copy));
 		}
 	}
 private:
 	std::vector<Epoch> m_epochs;
 	std::shared_ptr<const ComputeProgram> m_program;
 	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
+	bool m_lateCopy = false;
 };
 
 // "several": one transient, auto-aliased, that the graphs of two epochs use. Epoch 0 writes it and copies it to its host buffer.
@@ -1085,7 +1127,9 @@ static int Run(int argc, char** argv) {
 	// "inline" anywhere (alone: the synchronous frames): the copy pass is recorded at execution, inline (GraphHost::
 	// SetInlineAtExecution). Each submission records it into a primary list of the graph's and submits it in its place. Nothing
 	// is taken or executed by the test.
-	bool inlineLate = false;
+	// "revision late-gate": "revision inline" with late recording workers and a submission thread that merges tickets (LateGate).
+	const bool lateGate = argc > 2 && std::strcmp(argv[2], "late-gate") == 0;
+	bool inlineLate = lateGate;
 	for (int arg = 1; arg < argc; ++arg) inlineLate = inlineLate || std::strcmp(argv[arg], "inline") == 0;
 	// "thread" after "stream": the host finishes the tickets on its submission thread (Desc::submissionThread). Each frame submits
 	// two tickets before it takes their execution, which is handed out at once and filled in there (ExternalEpochExecution::
@@ -2479,7 +2523,15 @@ static int Run(int argc, char** argv) {
 			const auto writeQueue = org::QueueKind::Graphics;
 			{
 				org::GraphHost host({.runtime = runtime, .framesInFlight = 4, .epochOrder = {0, 1}, .submissionThread = true,
-					.mergeTicketSubmissions = true, .holdTicketSubmissions = true});
+					.mergeTicketSubmissions = true, .holdTicketSubmissions = !lateGate});
+				LateGate gated;
+				if (lateGate) {
+					gated.sequencer = runtime->Sequencer();
+					g_lateGate = &gated;
+					FailOnWaitOrder();
+					host.SetLateRecording(org::GraphHost::LateRecording::Worker);
+					host.SetInlineAtExecution(true);
+				}
 				auto program = CreateProgram(device.Get());
 				REQUIRE(program, "compute program");
 				std::vector<ArenaExtension::Epoch> epochs;
@@ -2514,7 +2566,7 @@ static int Run(int argc, char** argv) {
 					};
 				};
 				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
-				host.AddExtension("test.arena", [&] { return std::make_unique<ArenaExtension>(epochs, program, outputRevision); });
+				host.AddExtension("test.arena", [&] { return std::make_unique<ArenaExtension>(epochs, program, outputRevision, lateGate); });
 				host.SetAsyncEpochs({0, 1});
 				const auto submit = [&](uint32_t epoch, uint32_t value) {
 					values[epoch] = value;
@@ -2553,6 +2605,42 @@ static int Run(int argc, char** argv) {
 				submit(1, 2);
 				host.DrainSubmissions("test: warm");
 				REQUIRE(device->WaitIdle() == rhi::Result::Ok, "idle");
+				if (lateGate) {
+					// Two tickets in one group: the submission thread is held until both are queued, and the second one's gate opens only
+					// after the first has been finished, with the group still open.
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the next tickets are ready
+					(void)counted();
+					total = {};
+					// `recorded`: both are recorded before the submission thread goes on, so nothing is waited for.
+					const auto group = [&](uint32_t value, bool recorded) -> int {
+						gated.asked.store(0, std::memory_order_relaxed);
+						gated.step = recorded ? 0 : 200;
+						gated.start.store(recorded, std::memory_order_release);
+						const auto held = HoldSubmissionThread(host);
+						submit(0, value);
+						std::this_thread::sleep_for(std::chrono::milliseconds(20));
+						submit(1, value + 1);
+						if (recorded) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+						OpenGate(held);
+						gated.start.store(true, std::memory_order_release);
+						gated.start.notify_all();
+						host.DrainSubmissions("test: a group of late recordings");
+						REQUIRE(device->WaitIdle() == rhi::Result::Ok && Matches(first, value) && Matches(second, value + 1), "a group of tickets with late recordings");
+						REQUIRE(counted().tickets == 2 && total.groups == 1, "both tickets in one group");
+						std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the next tickets are ready
+						(void)counted();
+						total = {};
+						return 0;
+					};
+					if (const int failed = group(700, false)) return failed;
+					if (const int failed = group(800, true)) return failed;
+					std::printf("late gate: %u opened, %u missed\n", gated.opened.load(), gated.missed.load());
+					REQUIRE(gated.opened.load() == 6 && !gated.missed.load(), "a group waits for a late recording without the sequencer");
+					host.SetAsyncEpochs({});
+					host.DestroyGraph();
+					std::fflush(stdout);
+					std::_Exit(0);
+				}
 				// A closure ends the group: both tickets before it go in one, and they go before it.
 				if (const int failed = fill(1, 100)) return failed;
 				submit(1, 200);
@@ -3600,8 +3688,19 @@ static int Run(int argc, char** argv) {
 		auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan,
 			.tasks = std::make_shared<org::test::TestTaskService>(2)});
 		org::GraphHost host(WithSyncSubmit({.runtime = runtime,
-			.queueBoundary = {.entry = true, .exit = true}, .epochOrder = {0}, .reuseRecordings = reuse || revision}));
-		const auto waitIdle = [&] { return WaitHostIdle(host, device.Get()); };
+			.queueBoundary = {.entry = true, .exit = true}, .epochOrder = {0}, .reuseRecordings = reuse || revision,
+			.submissionThread = lateGate, .mergeTicketSubmissions = lateGate}));
+		const auto waitIdle = [&] {
+			if (lateGate) host.DrainSubmissions("test: a device wait");
+			return WaitHostIdle(host, device.Get());
+		};
+		LateGate gated;
+		if (lateGate) {
+			gated.sequencer = runtime->Sequencer();
+			g_lateGate = &gated;
+			FailOnWaitOrder();
+			host.SetLateRecording(org::GraphHost::LateRecording::Worker);
+		}
 		if (inlineLate) {
 			host.SetInlineAtExecution(true);
 			// Neither a synchronous epoch's late batch, recorded at its submission, nor a ticket's, recorded after its commit, is a fallback.
@@ -3696,6 +3795,13 @@ static int Run(int argc, char** argv) {
 					REQUIRE(!inlineLate || g_copyRecords.load(std::memory_order_relaxed) == copies + 1,
 						"a kept recording's inline late pass is recorded again at each submission");
 					REQUIRE(!host.TakeExternalExecution(), "an inline epoch hands no execution back");
+				}
+				if (lateGate) {
+					std::printf("late gate: %u opened, %u missed\n", gated.opened.load(), gated.missed.load());
+					REQUIRE(gated.opened.load() == 6 && !gated.missed.load(), "no submission waits for a late recording while it holds the sequencer");
+					std::fflush(stdout);
+					host.DrainSubmissions("test: the end");
+					std::_Exit(0);
 				}
 				// Growth as a new version. A revision names the grown target. It is recorded while the frames still submit the old
 				// one. Each recording resolved its own version, with its own publication and bindings. Each ticket admits both
