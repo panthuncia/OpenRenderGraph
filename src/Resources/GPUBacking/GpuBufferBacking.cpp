@@ -9,6 +9,7 @@
 #include <BasicTelemetry/Tracy.h>
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/OutOfMemory.h"
 #include "Resources/RelocationRecord.h"
 
 
@@ -138,9 +139,11 @@ GpuBufferBacking::GpuBufferBacking(
             m_memoryGroup = group;
         }
         if (!rhi::IsOk(result)) {
-            throw std::runtime_error(std::string("Failed to create committed buffer resource backing '") + (name ? name : "") + "' (" +
+            const auto what = std::string("Failed to create committed buffer resource backing '") + (name ? name : "") + "' (" +
                 std::to_string(bufferSize) + " bytes, heap " + std::to_string(static_cast<int>(accessType)) +
-                (unorderedAccess ? ", unordered access" : "") + "): " + rhi::ResultName(result));
+                (unorderedAccess ? ", unordered access" : "") + "): " + rhi::ResultName(result);
+            if (result == rhi::Result::OutOfMemory) throw OutOfMemory(what);
+            throw std::runtime_error(what);
         }
     }
 

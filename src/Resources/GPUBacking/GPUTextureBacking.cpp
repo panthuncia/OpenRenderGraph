@@ -9,6 +9,7 @@
 #include "Managers/Singletons/UploadManager.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Resources/MemoryStatisticsComponents.h"
+#include "Resources/OutOfMemory.h"
 #include "Resources/RelocationRecord.h"
 #include <rhi_interop.h>
 
@@ -288,7 +289,9 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 		}
 		if (!rhi::IsOk(result)) {
 			if (compaction) throw relocation::NoRoom("no hole for the texture");
-			throw std::runtime_error("Failed to create committed texture resource backing");
+			const auto what = std::string("Failed to create committed texture resource backing: ") + rhi::ResultName(result);
+			if (result == rhi::Result::OutOfMemory) throw OutOfMemory(what);
+			throw std::runtime_error(what);
 		}
 		const rhi::ResidencyPriority priority = desc.residencyPriority.value_or(
 			desc.hasRTV || desc.hasDSV || desc.hasUAV ? rhi::ResidencyPriorityHigh : rhi::ResidencyPriorityNormal);
