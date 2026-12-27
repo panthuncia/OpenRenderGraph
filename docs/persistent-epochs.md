@@ -60,7 +60,7 @@ submission point is an **epoch**.
         caller drops the graph and builds again. Recording timestamps are a build input instead: a graph keeps the mode it was
         built with, and a change only requests a rebuild.
     -   Builds of different epochs may run in parallel, and so may two builds of one epoch. Each makes a graph of its own;
-        only one that started after the attached graph's build can be attached.
+        only one that started after the builds of the attached and the staged graph can be attached.
     -   A dropped `EpochGraph` never takes anything from the attached graphs, also after its transients were placed at its build
         (`PlaceEpochGraphs`). A frame placement records every graph that binds a placed resource (the one that placed it and
         each newer build that found it in place and claimed it); a graph's end gives the placement back only when no other
@@ -86,7 +86,7 @@ submission point is an **epoch**.
     -   The staged graph's first recording places its transients. That may move a transient the attached graph binds. So staging
         freezes the attached graph (`RenderGraph::FreezeAliasedBindings`): it keeps the backings it bound for the transients it placed, and
         its kept recordings still submit. It records nothing new: a request for the attached generation while a graph is staged completes
-        with `EpochRecordingDropped`. A frozen graph is only ever replaced.
+        with `EpochRecordingDropped`. A frozen graph is only ever replaced, so `DropStagedEpochGraphs` asks for a rebuild.
     -   A transient another graph placed in an alias pool (the graph being replaced, a staged graph replaced in its turn, private pools
         included) counts as an ORG transient in the next plan, not as materialized by someone else: the new graph places it again in
         its own plan and binds that placement in the same structural edit. Before, such a transient kept the other graph's placement, and
@@ -107,7 +107,8 @@ submission point is an **epoch**.
         (`StaleAliasPlacementEpochs`): the staged graph's placement is what grew the pool.
     -   Requests made before the build started are answered at the staging, not at the attach, so an application's build loop does not
         build the epoch again while its staged graph waits.
-    -   Without async epochs, or for an epoch with no graph yet, staging attaches at once (`StageResult::attached`).
+    -   For an epoch with no graph yet, staging attaches at once (`StageResult::attached`). Without async epochs the graph is staged
+        too, but nothing is frozen and the requests are answered at the attach, so dropping it leaves them open.
     -   Generations stay unique: every attach and every staging takes one above the highest given out (`Instance::lastGeneration`), so a
         recording of a dropped staged graph never matches a later build.
     -   `BuildsOf(epoch)` reads the epoch's attached and staged generations as one pair, on any thread. The owner publishes the pair at
@@ -140,7 +141,8 @@ submission point is an **epoch**.
     gathers. An extension that only some epochs use names them (`AddExtension(id, factory, epochs)`): the other graphs
     never make it, and adding it again rebuilds only its epochs. An extension made into a graph of one epoch gathers only
     that epoch's passes (`rg.PassEpochFilter()`). A name whose meaning changed (a resource registered under a new name)
-    rebuilds only the graphs that looked it up (`RequestRebuildFor(id)`, `RenderGraph::LookedUp`).
+    rebuilds only the graphs that looked it up (`RequestRebuildFor(id)`, `RenderGraph::LookedUp`), staged ones included. A build
+    in progress is asked at its staging or attach, and its epoch is built once more when it looked the name up.
 -   **Graph access.** `Graph(epoch)` gives an epoch's graph, `Graph()` the first one; `GraphCount`, `GraphAt`, `EpochAt`
     enumerate them. The runtime's services (uploads, descriptors, tasks) are shared by all of them.
 
@@ -167,9 +169,9 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
     its preparation (a pass's `Prepare`, a bindless view it resolves, its recording). This covers the host thread's ticket
     preparation and `ExecuteFrame`'s `Update` and `Execute`.
 -   **What happens.** The epoch is marked failed. A failed build keeps the epoch's previous graph when it had a working one
-    (`EpochFailure::keptGraph`); otherwise the epoch runs nothing. `SubmitEpoch` and `ExecuteFrame` then throw
-    `EpochFailedError` for it, having submitted nothing. The host thread keeps running and the other epochs keep their
-    graphs and tickets. Recording requests for the epoch complete with the failure.
+    (`EpochFailure::keptGraph`), and the recordings made on it stay submittable; otherwise the epoch runs nothing.
+    `SubmitEpoch` and `ExecuteFrame` then throw `EpochFailedError` for it, having submitted nothing. The host thread keeps
+    running and the other epochs keep their graphs and tickets. Recording requests for the epoch complete with the failure.
 -   **How the owner hears.** `PollEpochFailures()` hands each failure to the callback set with
     `SetEpochFailedCallback`, on the owner thread. Call it where nothing of the epoch is in progress, for example before a
     frame decides what its epochs run. A failure of a build the epoch has since replaced is dropped.
@@ -200,7 +202,8 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
     -   A resource marked `Resource::SetContentAcrossRuns` keeps its contents between the runs of a repeated epoch.
 
     Either one still enters from Undefined when another transient used its bytes since its last use, for example when the
-    earlier epoch did not run.
+    earlier epoch did not run. This holds for each mip and slice: when an execution takes a texture from Undefined, the ones it
+    does not use are undefined for the later epochs too.
 -   A new frame placement takes effect in every graph at once, when the application says so. The host proposes one
     (`ProposedFramePlacement`) and changes nothing. The application has the graphs it changes built for it (`BuildForPlacement`),
     makes new versions of the versioned resources it moves (`ChangedVersions`, `MaterializeAtPlacement`), stages the graphs, records
@@ -242,7 +245,8 @@ from there through the ledgers.
     `textures`/`buffers`/`acquired`). What is left (`beforePass`, `afterPass`, an aliased backing's entry from
     Undefined) depends on the compiled graph alone, so a body can be recorded ahead and submitted again. Both halves of a
     handoff between two queues of the graph are in it: the acquire that repeats the release is `BeforePass::acquires`. So is, on
-    Vulkan, the wait of a transient buffer's first use for its own last execution.
+    Vulkan, the wait of a transient buffer's first use for its own last execution. A placed buffer that continues from an
+    earlier execution (`aliasContinues`) waits for the memory's other occupant in its entry barriers instead, on every backend.
 -   **Shared body plans.** Since a body's barriers depend only on the compiled graph, the backings and the execution kind,
     `SynchronousAdmission::PreparePlan` plans them once per backing set and every later plan shares that plan
     (`CachedBody`). The ledgers' grids are read for it once per graph build, not once per ticket.
@@ -333,6 +337,8 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
     -   `Desc::mergeTicketSubmissions` also groups the tickets queued at the submission thread.
         `Desc::holdTicketSubmissions` lets the thread wait for more of them while the GPU still has work queued. The group
         ends when a queue runs out of work, when a present or a seal is queued, or when a thread waits for a ticket.
+        A ticket that joins a held submission starts with a full barrier when it waited for the held work. On D3D12 it also does when it
+        takes a transient buffer without its contents that a held ticket of any epoch used.
 -   **Uploads.** The uploads go to the graphics queue, ahead of the ticket. They ride in the ticket's first queue submission
     when the ticket is not external, has one segment and every batch is on the graphics queue. A batch on another queue waits
     for them only when it uses what they write.
@@ -509,7 +515,7 @@ submission thread instead of submitting it itself (O-M7-1). The calling thread k
 
 With `Desc::executeOnSubmissionThread`, every graph's external client (`RenderGraph::GetExternalClient`) gets the host's router
 (`ExternalSubmitRouter`, `ExternalClient::Desc::router`). An `ExternalClient::Submit` made off the thread while the thread still
-has entries queued (or while the calling thread holds entries back, `HoldSubmissions`) is split:
+has entries queued (or while the calling thread holds entries back, `HoldSubmissions`, which are then pushed first) is split:
 
 -   `Record` runs at once, on the calling thread: the caller's commands, the publication built from the accesses, the backings
     current then. The caller's by-reference captures are only valid during the call, so this part cannot wait.

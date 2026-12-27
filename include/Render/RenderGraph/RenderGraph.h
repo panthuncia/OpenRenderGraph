@@ -173,7 +173,8 @@ public:
 	void AddRenderPass(std::shared_ptr<RenderPass> pass, RenderPassParameters& resources, std::string name = "", std::vector<ResolverSnapshot> resolverSnapshots = {});
 	// GPU ranges around every pass this graph records (a GPU profiler's, e.g. Telemetry/NvPerfCapture): used by an
 	// execution whose context brings none of its own, which is how a host that builds the context itself
-	// (GraphHost, persistent tickets) gets them. Set before executions that should carry them.
+	// (GraphHost, persistent tickets) gets them. Set before executions that should carry them. In a
+	// GraphHost's graph they come before the host's.
 	void SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end);
 	// Persistent execution: the graph runs from a selected persistent publication, rebuilt only by structural edits.
 	// Upload passes (immediate-mode commands) are submitted through the external client before it.
@@ -401,9 +402,6 @@ public:
 	void RegisterResolver(ResourceIdentifier id, const std::shared_ptr<IResourceResolver>& resolver);
 	std::shared_ptr<IResourceResolver> RequestResolver(ResourceIdentifier const& rid, bool allowFailure = false);
 	void SetPassTechnique(std::string passName, std::string techniquePath);
-	// Adds a structural ordering edge from `beforePass` to `afterPass`.
-	// Both passes must exist when the graph is compiled.
-	void AddExplicitPassDependency(std::string beforePass, std::string afterPass);
 
 	// The resource registered under rid (RegisterResource), or null. Unlike RequestResourcePtr it asks no provider and is not
 	// a lookup (WasLookedUp), so a host can check a registration before it adds its own. The building thread only.

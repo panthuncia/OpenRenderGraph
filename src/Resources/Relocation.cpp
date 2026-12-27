@@ -1124,19 +1124,21 @@ void Service::PostponeForeign(Relocation& relocation, IgnoreReason reason) {
 }
 
 void Service::KeepForeign(Relocation&& relocation) {
-    const auto older = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& waiting) { return waiting.resource.get(); });
-    if (older == m_foreignWaiting.end()) {
+    const auto waiting = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& each) { return each.resource.get(); });
+    if (waiting == m_foreignWaiting.end()) {
         m_foreignWaiting.push_back(std::move(relocation));
         return;
     }
+    // The later move may wait already: it was refused while the older one was under way, and that one failed after it.
+    if (relocation.foreignOrder < waiting->foreignOrder) std::swap(relocation, *waiting);
     // The resource goes straight to the newest storage. It still uses the storage the older move leaves, and the API may still read
     // the one in between, so both are let go with the newest move.
     struct Skipped {
         std::shared_ptr<const void> left, between;
         rhi::ResourcePtr next;
     };
-    relocation.retired = std::make_shared<Skipped>(std::move(older->retired), std::move(relocation.retired), std::move(older->next));
-    *older = std::move(relocation);
+    relocation.retired = std::make_shared<Skipped>(std::move(waiting->retired), std::move(relocation.retired), std::move(waiting->next));
+    *waiting = std::move(relocation);
 }
 
 size_t Service::AdoptForeignWaiting(const CommitContext& context) {
@@ -1532,6 +1534,7 @@ size_t Service::Commit(const CommitContext& context) {
             // A newer move of a resource whose older one still waits takes the older one's place, and has its chance in this commit.
             for (auto& relocation : pending) {
                 if (relocation.source != Source::External || !relocation.resource) continue;
+                relocation.foreignOrder = ++m_foreignOrder;
                 const auto older = std::ranges::find(m_foreignWaiting, relocation.resource.get(), [](const Relocation& waiting) { return waiting.resource.get(); });
                 if (older == m_foreignWaiting.end()) continue;
                 if (!HasReadyPoint(relocation)) relocation.ready = older->ready;  // reached no later than its own data

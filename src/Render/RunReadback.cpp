@@ -460,6 +460,13 @@ RunReadback::ListCommit RunReadback::CommitList(const RunRef& run, const std::fu
 	return out;
 }
 
+void RunReadback::ReadList(uint32_t region, const std::function<void(const ListRead&)>& read) {
+	auto& state = *m_state;
+	const std::scoped_lock lock(state.mutex);
+	if (region >= state.runs.size() || !std::exchange(state.runs[region].committed, false)) return;
+	state.HarvestList(region, state.runs[region].stamp, read);
+}
+
 uint32_t RunReadback::Wanted() const {
 	return m_state->wanted.load(std::memory_order_acquire);
 }

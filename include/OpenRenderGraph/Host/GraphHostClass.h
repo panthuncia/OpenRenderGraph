@@ -158,8 +158,12 @@ public:
 	/**
 	 * @brief The graphs that looked id up by name (RenderGraph::LookedUp, found or not) are built again; the others keep theirs.
 	 * For a name whose meaning changed without anything being dropped: a resource registered under a new name, which no graph that
-	 * never asked for it needs. A graph that still holds a resource being dropped needs RequestRebuild instead. Returns how many
-	 * epochs were marked.
+	 * never asked for it needs. A graph that still holds a resource being dropped needs RequestRebuild instead.
+	 *
+	 * Staged graphs count too. A build in progress, or one its caller still holds, is asked at its staging or attach: when it
+	 * looked id up, its epoch's rebuild stays requested then. A build that failed counts until a graph of its epoch whose build
+	 * started later is attached: BuildIfRequested's, or one its caller gave to StageEpochGraph or AttachEpochGraph, which refuse
+	 * it. Owner thread. Returns how many epochs were marked now.
 	 */
 	size_t RequestRebuildFor(const ResourceIdentifier& id, std::string_view reason = {}) noexcept;
 	// Pass and barrier-batch timestamps in the recordings kept across frames (RenderGraph::Impl::SetPersistentRecordingTimestamps),
@@ -264,7 +268,7 @@ public:
 	 * - the build failed,
 	 * - the host's configuration changed since the build started: an extension of the epoch added or removed, its epoch made
 	 *   external or not, the frame-wait timeline, the queue boundary, DestroyGraph,
-	 * - the epoch runs a graph whose build started after this one's.
+	 * - the epoch runs, or has staged, a graph whose build started after this one's.
 	 */
 	AttachResult AttachEpochGraph(std::unique_ptr<EpochGraph>& graph);
 	using StageResult = org::StageResult;
@@ -346,6 +350,9 @@ public:
 	/**
 	 * @brief Owner thread, where no epoch is being submitted: retires the staged graphs of these epochs (a refused set the caller
 	 * gives up). An epoch with nothing staged, or not the host's, is skipped. Returns how many staged graphs were dropped.
+	 *
+	 * With async epochs each one's rebuild is requested again: its staging answered the requests, and the attached graph stays
+	 * frozen until another replaces it.
 	 */
 	size_t DropStagedEpochGraphs(std::span<const uint32_t> epochs);
 	/**
@@ -417,9 +424,11 @@ public:
 	// ticket submitted after it with a lower one. What a submitter keeps from reuse until its work is done retires on this.
 	using RetiredCallback = std::function<void(uint64_t submissions)>;
 	void SetRetiredCallback(RetiredCallback callback);
+	// Both may be replaced at any time. With async epochs, a call of the one replaced may still be running when the setter returns.
 
-	// GPU ranges around every pass (RenderGraph::SetGpuPassRangeCallbacks), kept across rebuilds. Set them while no
-	// frame executes: the host's thread reads them when it prepares.
+	// GPU ranges around every pass (RenderGraph::SetGpuPassRangeCallbacks), on every graph of the host, staged and
+	// later ones included. Each recording takes the pair once, so they may be replaced at any time. The old pair may still be
+	// called until the executions handed over before have recorded (DrainSubmissions): what it captures lives until then.
 	void SetGpuPassRangeCallbacks(GpuPassRangeBegin begin, GpuPassRangeEnd end);
 
 	// Builds if needed, then prepares and submits one frame. hostData is visible to
@@ -443,7 +452,7 @@ public:
 	// that touches the graphs: it waits for frame slots, prepares, admits and records tickets, completes them
 	// in submission order and retires finished work. The render thread calls SubmitEpoch instead of
 	// ExecuteFrame. Each ticket is admitted when it is submitted. Empty stops it (and waits for the thread); an
-	// epoch's rebuild pauses that epoch alone.
+	// epoch's rebuild pauses that epoch alone. The recordings made before a call are no candidates after it: ask for them again.
 	// revisionEpochs (a subset of epochs): recorded ahead for a revision (RequestEpochRecording) and submitted with that
 	// recording (SubmitEpoch's recording). Their tickets carry the admission alone; nothing about them is recorded or prepared
 	// again at submission. They need Desc::reuseRecordings' replayable recordings.
@@ -847,8 +856,9 @@ public:
 	// Render owner: holds back what this thread hands the submission thread (tickets, closures) until the matching
 	// ReleaseSubmissions, then hands it over in one push. Tickets that arrive together are finished as one group, so their queue
 	// submissions can share one vkQueueSubmit. Calls nest; the outermost release pushes. A drain or a SubmittedPoint on this
-	// thread pushes what is held first, so this thread never waits for an entry it still holds. Hold only across work
-	// that ends soon and never waits for the GPU work it holds back.
+	// thread pushes what is held first, so this thread never waits for an entry it still holds. So does an ExternalClient submission
+	// on this thread that goes behind held or queued work: its values must reach the thread in order, so it is not held, and it splits
+	// the group. Hold only across work that ends soon and never waits for the GPU work it holds back.
 	void HoldSubmissions();
 	void ReleaseSubmissions();
 	// HoldSubmissions for a scope.

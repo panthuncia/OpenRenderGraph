@@ -28,7 +28,7 @@ namespace org {
 
 namespace {
 	size_t AlignUpSizeT(const size_t v, const size_t a) noexcept {
-		return (v + (a - 1)) & ~(a - 1);
+		return (v + (a - 1)) / a * a;
 	}
 
 	bool UploadTelemetryLoggingEnabled() {
@@ -721,7 +721,8 @@ void UploadInstance::UploadTextureSubresourcesPrepared(UploadTarget target, rhi:
 	std::vector<uint64_t> sequences;
 	if (!preparedPage) preparedPage = PrepareDedicatedPage(static_cast<size_t>(plan.totalSize));
 	{
-		AllocateUploadRegion(static_cast<size_t>(plan.totalSize), /*alignment*/512, uploadBuffer, uploadBaseOffset, std::move(preparedPage));
+		AllocateUploadRegion(static_cast<size_t>(plan.totalSize), static_cast<size_t>(plan.placementAlignment), uploadBuffer, uploadBaseOffset,
+			std::move(preparedPage));
 		sequences.reserve(plan.footprints.size());
 		for (const auto& fp : plan.footprints) {
 			rhi::CopyableFootprint copyFootprint;

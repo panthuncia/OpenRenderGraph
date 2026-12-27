@@ -2681,7 +2681,7 @@ static int Run(int argc, char** argv) {
 				org::GraphHost::FramePlacementSettings settings;
 				settings.enabled = true;
 				settings.settleMilliseconds = 20;
-				settings.missingEpochMilliseconds = 100;
+				settings.missingEpochMilliseconds = 10000;  // both epochs report; a busy machine may take long
 				settings.restMilliseconds = 20;
 				settings.compactMilliseconds = 0;
 				settings.checkUses = true;

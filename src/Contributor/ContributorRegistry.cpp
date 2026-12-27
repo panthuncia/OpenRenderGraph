@@ -476,9 +476,9 @@ ORGStatus ContributorRegistry::Compile(uint64_t generation, uint32_t renderWidth
 	for (const auto& source : exports_) exports.push_back({0, 0, source.id, ExportResourceDesc(source.desc)});
 	std::unordered_map<std::string, Resource*> resources;
 	for (auto& resource : exports) resources.emplace(resource.id, &resource);
-	bool relative = false;
+	// Before anything below fails: at other extents the same declarations may compile (a zero extent has no texture).
+	relativeResources_ = std::ranges::any_of(candidate.resources, [](const Resource& resource) { return resource.desc.sizing != ORG_RG_SIZE_ABSOLUTE; });
 	for (auto& resource : candidate.resources) {
-		relative = relative || resource.desc.sizing != ORG_RG_SIZE_ABSOLUTE;
 		if (!resources.emplace(resource.id, &resource).second) {
 			SetDiagnostic(resource.contributor, ORG_RG_E_DUPLICATE_ID, 2, generation, "Duplicate resource identifier: " + resource.id);
 			return ORG_RG_E_DUPLICATE_ID;
@@ -703,7 +703,6 @@ ORGStatus ContributorRegistry::Compile(uint64_t generation, uint32_t renderWidth
 	}
 	// Ordering and cycle detection intentionally remain authoritative in ORG's
 	// dependency compiler. The contributor layer only validates symbolic inputs.
-	relativeResources_ = relative;
 	output = std::move(candidate);
 	failure.registry = nullptr;
 	return ORG_RG_OK;

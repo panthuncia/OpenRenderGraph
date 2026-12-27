@@ -9,10 +9,25 @@
 #include "Render/LatchBlock.h"
 #include "../Render/RenderGraph/RenderGraphImpl.h"
 #include "LateRecorder.h"
+#include "Resources/ResourceIdentifier.h"
+
+#include <unordered_set>
+#include <utility>
 
 namespace org {
 
 class FramePlacement;
+
+namespace detail {
+
+// The names a graph whose build failed looked up before it failed (GraphHost::RequestRebuildFor).
+struct LookedUpNames {
+	explicit LookedUpNames(std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> lookedUp) : names(std::move(lookedUp)) {}
+
+	std::unordered_set<ResourceIdentifier, ResourceIdentifier::Hasher> names;
+};
+
+} // namespace detail
 
 struct GraphHost::Impl {
 	Impl(GraphHost& host, Desc desc);
@@ -45,6 +60,9 @@ struct GraphHost::Impl {
 		std::unique_ptr<EpochGraph> staged;
 		uint64_t stagedGeneration = 0;
 		uint64_t lastGeneration = 0;
+		// The names its last failed build looked up, and that build's serial (NoteFailedBuild). Null once a later build is attached.
+		std::shared_ptr<const detail::LookedUpNames> failedLookups;
+		uint64_t failedSerial = 0;
 	};
 	// Owner thread, the host's thread holding or stopped: retires the instance's staged graph and clears the host thread's view of it.
 	void RetireStaged(size_t index);
@@ -129,13 +147,18 @@ struct GraphHost::Impl {
 	// anew. The one it replaces goes to the retired graphs once the new one is built. False when the build failed: the old graph is
 	// kept (or there is none), the failure is reported (PollEpochFailures), and nothing is thrown. Host-wide errors still throw.
 	bool BuildInstance(size_t index);
+	// After a failed BuildInstance, whose graph is gone: a build in place points the shared upload service at its own registry. Back
+	// to the kept graph's, else another instance's, else none.
+	void RestoreUploadContext(size_t index) noexcept;
 	// What a build of one instance is made from, taken under m_configMutex (any thread).
 	struct BuildInputs;
 	// attached: the graph runs at once, so it is for the layout the host runs whatever BuildForPlacement says.
 	BuildInputs SnapshotBuildInputs(size_t index, bool attached);
 	// Any thread: makes the instance's graph from a snapshot, through Setup. With detached it also runs the first build
-	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure.
-	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads);
+	// (RenderGraph::Impl::PrepareFirstPersistentBuild) and defers the shared setup steps. Throws on failure, with the names the
+	// graph looked up in failedLookups.
+	std::unique_ptr<RenderGraph> MakeGraph(const BuildInputs& inputs, bool detached, detail::HostUploadExtension** uploads,
+		std::shared_ptr<const detail::LookedUpNames>& failedLookups);
 	// Owner thread, the instance not in the host's thread's hands: the graph replaces the instance's. The old one is retired by
 	// the work submitted so far.
 	void InstallGraph(size_t index, std::unique_ptr<RenderGraph> graph, uint64_t serial, std::shared_ptr<FramePlacementPin> placement,
@@ -167,12 +190,30 @@ struct GraphHost::Impl {
 	static bool ExtensionInEpoch(const Registered& extension, uint32_t epoch) noexcept;
 	// Marks the instance's graph for a rebuild and records why (Instance::rebuildReasons).
 	static void MarkRebuild(Instance& instance, std::string_view reason) noexcept;
+	// Owner thread: the names RequestRebuildFor was called with while builds were held (built or in progress, not attached), each
+	// with the last build serial given out then. A build of that serial or an earlier one may have looked the name up before.
+	struct LateLookup {
+		ResourceIdentifier id;
+		std::string reason;
+		uint64_t serial = 0;
+	};
+	std::vector<LateLookup> m_lateLookups;
+	// Every EpochGraph shares it from before its build starts, so a use count of one means that no build is held.
+	const std::shared_ptr<const char> m_heldBuilds = std::make_shared<const char>('\0');
+	// Owner thread: `graph`, built as `built`, answers the rebuilds requested before its build started. Later ones stay, and so does
+	// one for a name it looked up (m_lateLookups).
+	void AnswerRequests(Instance& instance, const RenderGraph& graph, const EpochGraph& built) noexcept;
+	// Owner thread: a build of the instance failed. Its lookups are kept for RequestRebuildFor, and a name it looked up that was
+	// requested while it was held (m_lateLookups) marks the instance now.
+	void NoteFailedBuild(Instance& instance, const EpochGraph& built) noexcept;
+	// Owner thread: whether the build may still become the instance's graph (attached), or why not. The staged graph passes too.
+	AttachResult CheckBuild(const Instance& instance, const EpochGraph& built) noexcept;
 	// Marks the graphs the extension is made into.
 	void RequestRebuildOf(const Registered& extension, std::string_view reason) noexcept;
 	// Moves the configuration of the instances the extension is made into. With m_configMutex held.
 	void NoteConfigurationOf(const Registered& extension) noexcept;
 	// Guards what a build on another thread reads: m_extensions, m_externalEpochs, m_inlineAtExecution, m_frameWaitTimeline,
-	// the GPU pass range callbacks, m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
+	// m_timelines and m_aliasArena. The owner thread writes them under it, and reads them without it.
 	mutable std::mutex m_configMutex;
 	RenderExtent m_renderExtent{};  // SetRenderExtent's, under m_configMutex
 	std::atomic<uint64_t> m_hostConfiguration{0};  // host-wide changes that a graph is built with (EpochGraph)
@@ -298,11 +339,12 @@ struct GraphHost::Impl {
 	std::atomic<bool> m_scheduleTrace{false};
 	bool m_explicitBuilds = false;
 	uint64_t m_frameNumber = 0;
-	CompletedFrameCallback m_completedFrame;
-	RetiredCallback m_retired;
+	// Called on the async host's thread while the owner thread may set others: each is replaced whole. Null: none.
+	std::atomic<std::shared_ptr<const CompletedFrameCallback>> m_completedFrame;
+	std::atomic<std::shared_ptr<const RetiredCallback>> m_retired;
 	uint64_t m_submissions = 0;  // submitting thread (SubmissionsMade)
-	GpuPassRangeBegin m_gpuPassRangeBegin;
-	GpuPassRangeEnd m_gpuPassRangeEnd;
+	// Every graph follows it, staged and detached ones too (RenderGraph::Impl::FollowGpuPassRanges).
+	const std::shared_ptr<RenderGraph::Impl::GpuPassRangeSource> m_gpuPassRanges = std::make_shared<RenderGraph::Impl::GpuPassRangeSource>();
 	FrameTimings m_lastTimings{};
 	uint64_t m_lastHostFrame = 0;
 	std::shared_ptr<rhi::TimelinePtr> m_frameWaitTimeline;  // SetFrameWaitTimeline

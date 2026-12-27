@@ -87,7 +87,7 @@ public:
 	ORGStatus RequestRebuild(ORGRegistrationHandle) noexcept;
 	ORGStatus GetDiagnostic(ORGRegistrationHandle, ORGDiagnostic*) const noexcept;
 	bool HasPendingRebuild() const noexcept;
-	// Whether the last successful compile sized a resource against the render or output extent.
+	// Whether the last compile, also one that failed over its declarations, had a resource sized against the render or output extent.
 	bool HasRelativeResources() const noexcept { return relativeResources_; }
 	ORGStatus Compile(uint64_t generation, uint32_t renderWidth, uint32_t renderHeight,
 		uint32_t outputWidth, uint32_t outputHeight, Candidate&) noexcept;

@@ -885,13 +885,24 @@ void persistent_impl::ReleaseOwnAliasPlacements(const std::unordered_map<Resourc
 
 namespace {
 std::mutex g_legacyInteropMutex;
-std::unordered_set<const void*> g_legacyInterop;
+// By address, with a weak owner, as AliasPlacedRecord: a resource made at the address of a destroyed one is not used so.
+struct LegacyInteropRecord {
+	std::weak_ptr<const Resource> owner;
+	bool unowned = false;  // the resource had no shared owner when it was recorded, so liveness cannot be checked
+	bool Stale() const noexcept { return !unowned && owner.expired(); }
+};
+std::unordered_map<const void*, LegacyInteropRecord> g_legacyInterop;
 std::atomic<uint64_t> g_legacyInteropSerial{0};
 }
 
-bool persistent_impl::NoteLegacyInterop(const void* resource) {
+bool persistent_impl::NoteLegacyInterop(const Resource* resource) {
 	std::lock_guard lock(g_legacyInteropMutex);
-	if (!g_legacyInterop.insert(resource).second) return false;
+	if (const auto found = g_legacyInterop.find(resource); found != g_legacyInterop.end() && !found->second.Stale()) return false;
+	// Textures are remade at a resize: the records of the old ones go when a new one comes.
+	std::erase_if(g_legacyInterop, [](const auto& entry) { return entry.second.Stale(); });
+	LegacyInteropRecord record{resource->weak_from_this(), false};
+	record.unowned = record.owner.expired();
+	g_legacyInterop.insert_or_assign(resource, std::move(record));
 	g_legacyInteropSerial.fetch_add(1, std::memory_order_acq_rel);
 	return true;
 }
@@ -900,7 +911,8 @@ uint64_t persistent_impl::LegacyInteropSerial() noexcept { return g_legacyIntero
 
 bool persistent_impl::IsLegacyInterop(const void* resource) {
 	std::lock_guard lock(g_legacyInteropMutex);
-	return g_legacyInterop.contains(resource);
+	const auto found = g_legacyInterop.find(resource);
+	return found != g_legacyInterop.end() && !found->second.Stale();
 }
 
 bool persistent_impl::IsAliasPlacedAnywhere(const void* resource) { return AliasPlacedAnywhere(resource); }

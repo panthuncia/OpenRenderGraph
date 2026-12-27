@@ -119,6 +119,9 @@ struct Relocation {
     uint64_t oldAddress = 0;
     uint64_t newAddress = 0;
     Source source = Source::Owner;
+    // Imports: its place among the moves the service was given, set by Commit. Of two moves of one resource the later one is where the
+    // contents are.
+    uint64_t foreignOrder = 0;
     // Set by Commit when it will not adopt the relocation (its resource is gone, its backing changed, its copy failed, or a queue
     // could not be made to wait for the copy). A source reads it in EndCommit.
     bool skipped = false;
@@ -383,7 +386,8 @@ private:
     bool AdoptReversion(Batch& batch, size_t index);
     // Owner thread, at the start of a commit: the foreign moves earlier commits had to leave. Returns how many were adopted.
     size_t AdoptForeignWaiting(const CommitContext& context);
-    // Keeps a foreign move for the next commit, in place of an older one of the same resource that still waits.
+    // Keeps a foreign move for the next commit. With another one of the same resource that waits already, the later of the two
+    // (Relocation::foreignOrder) is kept, whichever came here first.
     void KeepForeign(Relocation&& relocation);
 
     std::mutex m_sourcesMutex;
@@ -420,6 +424,7 @@ private:
     std::vector<std::weak_ptr<const std::vector<LeftVersion>>> m_retiring;  // what earlier commits retired, until the GPU is past it
     // Foreign moves whose wait could not be submitted, or whose resource something held. At most one per resource. Owner thread.
     std::vector<Relocation> m_foreignWaiting;
+    uint64_t m_foreignOrder = 0;  // Relocation::foreignOrder of the last one polled
 };
 
 inline Service& GetService() { return Service::Get(); }

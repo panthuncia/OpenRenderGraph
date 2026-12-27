@@ -130,19 +130,22 @@ int CheckedFrames(Host& host, uint32_t count, uint32_t& last) {
 	return 0;
 }
 
-// Frames without a wait until the module is unloaded.
+// Frames without a wait until the module is unloaded. The old graph's packets go on worker threads, which these frames do not
+// wait for, so how many frames it takes says nothing.
 int UnloadInFlight(Host& host, LoadedContributor& module, uint32_t& frames) {
 	host.Frame();
 	module.BeginUnload();
 	// Its generation is in the installed graph: it cannot go yet.
 	CHECK(!module.TryUnload() && IsLoaded(kSample));
-	ORGContributorModuleSampleCounts counts{};
-	for (frames = 0; frames < 200; ++frames) {
-		counts = Report();
-		if (module.TryUnload()) break;
-		host.Frame();
-	}
-	CHECK(frames < 200 && !IsLoaded(kSample));
+	// Kept in the process past the unload, to read its counts as they are then: a packet may go right before it.
+	const HMODULE kept = LoadLibraryW((g_folder / kSample).c_str());
+	CHECK(kept);
+	frames = 0;
+	bool unloaded = false;
+	for (const org::test::Deadline deadline; !(unloaded = module.TryUnload()) && !deadline.Passed(); ++frames) host.Frame();
+	const auto counts = Report();
+	FreeLibrary(kept);
+	CHECK(unloaded && !IsLoaded(kSample));
 	CHECK(counts.retiredWithPackets == 0 && counts.destroyed == counts.prepared && counts.retired == counts.activated);
 	return 0;
 }
