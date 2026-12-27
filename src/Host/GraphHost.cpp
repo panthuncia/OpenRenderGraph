@@ -49,6 +49,7 @@
 #include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "Resources/OutOfMemory.h"
 #include "../Render/RenderGraph/AliasPacking.h"
 #include "../Render/RenderGraph/PlacementUseCheck.h"
 #include "../Render/RenderGraph/RenderGraphPersistentState.h"
@@ -1922,6 +1923,9 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 		result->m_requests = inputs.requests;
 		result->m_serial = inputs.serial;
 		result->m_graph = m_impl->MakeGraph(inputs, true, &result->m_uploads);
+	} catch (const OutOfMemory& e) {
+		result->m_error = e.what();
+		result->m_refusedBytes = (std::max)(e.bytes, uint64_t{1});
 	} catch (const std::exception& e) {
 		result->m_error = e.what();
 	} catch (...) {
@@ -2420,6 +2424,7 @@ size_t GraphHost::PlaceEpochGraphs(std::span<EpochGraph* const> graphs) {
 		} catch (const std::exception& e) {
 			// Half placed: the graph cannot be attached. It never ran, so dropping it touches nothing the running graphs use.
 			graph->m_error = std::string("its alias placement at the build failed: ") + e.what();
+			if (const auto* refused = dynamic_cast<const OutOfMemory*>(&e)) graph->m_refusedBytes = (std::max)(refused->bytes, uint64_t{1});
 			graph->m_uploads = nullptr;
 			graph->m_graph.reset();
 			why = graph->m_error;

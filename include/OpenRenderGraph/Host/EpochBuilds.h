@@ -30,6 +30,8 @@ public:
 	/** @brief False when the build failed. Error says why, and there is nothing to attach. */
 	bool Built() const noexcept { return static_cast<bool>(m_graph); }
 	const std::string& Error() const noexcept { return m_error; }
+	/** @brief How much memory the device refused the build, at least 1. 0 when it failed for another reason, or not at all. */
+	uint64_t RefusedBytes() const noexcept { return m_refusedBytes; }
 	/** @brief The build's CPU time, on the thread that built it. */
 	double BuildMilliseconds() const noexcept { return m_buildMs; }
 	/** @brief The graph, for diagnostics before it is attached (its schedule trace, say). Null when the build failed. */
@@ -45,6 +47,7 @@ private:
 	uint64_t m_hostConfiguration = 0, m_epochConfiguration = 0, m_requests = 0, m_serial = 0;
 	std::shared_ptr<FramePlacementPin> m_placement;  // the frame placement it was built for (FramePlacementSettings::staged)
 	std::string m_reason, m_error;
+	uint64_t m_refusedBytes = 0;
 	double m_buildMs = 0.0;
 };
 
