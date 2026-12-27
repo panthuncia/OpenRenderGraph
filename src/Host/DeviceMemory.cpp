@@ -131,6 +131,26 @@ void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexce
     }
 }
 
+void SetLocalReserve(uint64_t bytes) noexcept
+{
+    if (auto* allocator = DeviceManager::GetInstance().GetAllocator()) {
+        allocator->SetLocalReserve(bytes);
+    }
+}
+
+bool Relieve() noexcept
+{
+    rhi::ma::ReleasedBlocks video{}, system{};
+    (void)ReleaseEmptyBlocks(rhi::MemorySegmentGroup::Local, video);
+    (void)ReleaseEmptyBlocks(rhi::MemorySegmentGroup::NonLocal, system);
+    return video.blocks || system.blocks;
+}
+
+rhi::Result CreateCommittedResource(rhi::Device device, const rhi::ResourceDesc& desc, rhi::ResourcePtr& out) noexcept
+{
+    return WithRelief([&] { return device.CreateCommittedResource(desc, out); });
+}
+
 bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept
 {
     auto* allocator = DeviceManager::GetInstance().GetAllocator();

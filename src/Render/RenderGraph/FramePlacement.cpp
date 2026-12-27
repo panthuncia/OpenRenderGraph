@@ -14,6 +14,7 @@
 #include "AliasPacking.h"
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "Resources/OutOfMemory.h"
 #include "OpenRenderGraph/GpuLedger.h"
 #include "OpenRenderGraph/Switches.h"
 #include "Render/RenderGraph/Aliasing/RenderGraphAliasingSubsystem.h"
@@ -614,8 +615,8 @@ std::shared_ptr<const AliasHeapGeneration> FramePlacementMemory::Acquire(const F
 		.Set<MemoryStatisticsComponents::ResourceUsage>({"RenderGraph alias pools"})
 		.Set<MemoryStatisticsComponents::AliasingPool>({block.poolID});
 	TrackedHandle allocation;
-	if (!rhi::IsOk(DeviceManager::GetInstance().AllocateMemoryTracked(allocDesc, allocInfo, allocation, trackDesc)))
-		throw std::runtime_error("Failed to allocate frame placement memory");
+	if (const auto result = DeviceManager::GetInstance().AllocateMemoryTracked(allocDesc, allocInfo, allocation, trackDesc); !rhi::IsOk(result))
+		ThrowNotMade(result, "Failed to allocate frame placement memory", block.capacity);
 	// Frame targets and per-frame working memory: over the OS budget, the costliest to leave in system memory.
 	DeviceManager::GetInstance().SetResidencyPriority(allocation, rhi::ResidencyPriorityHigh);
 	gpu_ledger::NoteOwner(allocation.GetAllocation(),

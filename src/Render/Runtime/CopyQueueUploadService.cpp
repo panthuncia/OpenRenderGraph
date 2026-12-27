@@ -15,6 +15,7 @@
 #include <BasicTelemetry/Telemetry.h>
 #include <BasicTelemetry/Tracy.h>
 
+#include "OpenRenderGraph/DeviceMemory.h"
 #include "OpenRenderGraph/Runtime.h"
 #include "Resources/PixelBuffer.h"
 #include "Resources/Relocation.h"
@@ -207,7 +208,7 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Cre
 	page->index = m_nextPageIndex.fetch_add(1, std::memory_order_relaxed);
 	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, capacity, rhi::HeapType::Upload, {}, m_config.debugName.c_str());
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
-	if (rhi::Failed(m_device.CreateCommittedResource(desc, page->buffer)) || !page->buffer) {
+	if (rhi::Failed(memory::CreateCommittedResource(m_device, desc, page->buffer)) || !page->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': upload page creation failed bytes={}", m_config.debugName, capacity);
 		return {};
 	}
@@ -510,7 +511,7 @@ std::shared_ptr<const CopyQueueUploadService::ZeroSource> CopyQueueUploadService
 	source->bytes = kZeroSourceBytes;
 	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads zero source");
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
-	if (rhi::Failed(m_device.CreateCommittedResource(desc, source->buffer)) || !source->buffer) {
+	if (rhi::Failed(memory::CreateCommittedResource(m_device, desc, source->buffer)) || !source->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': zero source creation failed bytes={}", m_config.debugName, source->bytes);
 		return {};
 	}
@@ -621,7 +622,7 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueTextureFill(or
 	source->bytes = info.totalBytes;
 	auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, source->bytes, rhi::HeapType::Upload, {}, "CopyQueueUploads texture fill");
 	desc.queueSharing = rhi::QueueSharing::Concurrent;
-	if (rhi::Failed(m_device.CreateCommittedResource(desc, source->buffer)) || !source->buffer) {
+	if (rhi::Failed(memory::CreateCommittedResource(m_device, desc, source->buffer)) || !source->buffer) {
 		spdlog::error("CopyQueueUploadService '{}': the fill buffer of '{}' could not be made ({} bytes)", m_config.debugName, texture.GetName(),
 			source->bytes);
 		return {};

@@ -240,7 +240,7 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 			m_textureHandle,
 			trackDesc);
 		if (!rhi::IsOk(result)) {
-			throw std::runtime_error("Failed to create aliased texture resource backing");
+			ThrowNotMade(result, "Failed to create aliased texture resource backing", allocInfo.sizeInBytes);
 		}
 		m_textureHandle.RetainLifetimeOwner(placement->heap);
 	}
@@ -289,9 +289,7 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 		}
 		if (!rhi::IsOk(result)) {
 			if (compaction) throw relocation::NoRoom("no hole for the texture");
-			const auto what = std::string("Failed to create committed texture resource backing: ") + rhi::ResultName(result);
-			if (result == rhi::Result::OutOfMemory) throw OutOfMemory(what);
-			throw std::runtime_error(what);
+			ThrowNotMade(result, "Failed to create committed texture resource backing", allocInfo.sizeInBytes);
 		}
 		const rhi::ResidencyPriority priority = desc.residencyPriority.value_or(
 			desc.hasRTV || desc.hasDSV || desc.hasUAV ? rhi::ResidencyPriorityHigh : rhi::ResidencyPriorityNormal);

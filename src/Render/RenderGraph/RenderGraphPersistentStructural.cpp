@@ -1,6 +1,7 @@
 // Persistent execution, structural builds: representations, inline and worker-side builds, and alias placement.
 #include "RenderGraphPersistentState.h"
 #include "PlacementUseCheck.h"
+#include "Resources/OutOfMemory.h"
 #include "Resources/RelocationRecord.h"
 #include "OpenRenderGraph/GpuLedger.h"
 #include <rhi_interop_dx12.h>
@@ -1800,7 +1801,7 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 				BT_ZONE_SCOPE("ORG.Persistent.RealizeAliasPool");
 				return DeviceManager::GetInstance().AllocateMemoryTracked(allocDesc, allocInfo, fresh, trackDesc);
 			}();
-			if (!rhi::IsOk(result)) throw std::runtime_error("Failed to allocate persistent alias pool memory");
+			if (!rhi::IsOk(result)) ThrowNotMade(result, "Failed to allocate persistent alias pool memory", capacity);
 			// Frame targets and per-frame working buffers: over the OS budget, the costliest to leave in system memory.
 			DeviceManager::GetInstance().SetResidencyPriority(fresh, rhi::ResidencyPriorityHigh);
 			gpu_ledger::NoteOwner(fresh.GetAllocation(),

@@ -3,6 +3,8 @@
 #include <rhi_interop_dx12.h>
 #include <rhi_interop_vulkan.h>
 
+#include "OpenRenderGraph/DeviceMemory.h"
+
 namespace org {
 
 rhi::Result InteropAllocator::CreateCommittedD3D12Vulkan(
@@ -22,7 +24,7 @@ rhi::Result InteropAllocator::CreateCommittedD3D12Vulkan(
 		!rhi::vulkan::query_d3d12_texture_support(vulkan.device, sharedDescription).supported)
 		return rhi::Result::Unsupported;
 
-	auto result = d3d12.device.CreateCommittedResource(sharedDescription, output.canonical);
+	auto result = memory::CreateCommittedResource(d3d12.device, sharedDescription, output.canonical);
 	if (rhi::Failed(result)) return result;
 
 	rhi::ExternalHandle handle{};
