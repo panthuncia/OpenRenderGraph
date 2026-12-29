@@ -1,0 +1,145 @@
+// The device side of a slab buffer: a reserved buffer, a heap for each slab, and the copy queue that maps them.
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <utility>
+
+#include <rhi_feature_info.h>
+#include <rhi_helpers.h>
+#include <spdlog/spdlog.h>
+
+#include "Managers/Singletons/DeletionManager.h"
+#include "Managers/Singletons/DeviceManager.h"
+#include "Resources/Buffers/Buffer.h"
+#include "Resources/Buffers/SlabBuffer.h"
+
+namespace org {
+
+namespace {
+
+// Runs a function when the last reference goes.
+struct AtEnd {
+	std::function<void()> then;
+	~AtEnd() { then(); }
+};
+
+class SlabDeviceMemory final : public SlabMemory {
+public:
+	explicit SlabDeviceMemory(const SlabBufferDesc& desc) : m_name(desc.name), m_slabBytes(desc.slabBytes), m_priority(desc.residencyPriority) {
+		auto& devices = DeviceManager::GetInstance();
+		m_device = devices.GetDevice();
+		ResourceAllocationFeatureInfo features{};
+		m_onDemand = m_device.QueryFeatureInfo(&features.header) == rhi::Result::Ok && features.reservedBuffers;
+		m_buffer = Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Persistent, rhi::HeapType::DeviceLocal, desc.limitBytes, desc.unorderedAccess);
+		if (desc.use == SlabUse::AccelerationStructure) m_buffer->SetAccelerationStructureStorage(true);
+		if (m_onDemand) {
+			m_heaps = std::make_shared<std::vector<rhi::HeapPtr>>(desc.limitBytes / desc.slabBytes);
+			// The heaps go after the buffer they are mapped into, however long a frame keeps it.
+			m_buffer->SetReservedMemory(m_heaps);
+			if (rhi::Failed(m_device.CreateTimeline(m_timeline, 0, "slab mapping"))) throw std::runtime_error("No timeline for slab buffer '" + desc.name + "'");
+			m_queue = devices.GetCopyQueue() ? devices.GetCopyQueue() : devices.GetGraphicsQueue();
+		} else {
+			m_buffer->SetOwnMemory(true);
+			if (desc.residencyPriority) m_buffer->SetResidencyPriority(*desc.residencyPriority);
+		}
+		m_buffer->SetName(desc.name);
+		m_buffer->Materialize();
+	}
+
+	Given Give(SlabRun run) override {
+		using Clock = std::chrono::steady_clock;
+		const auto ms = [](Clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
+		if (!m_onDemand) return { true };
+		Given given{};
+		const auto start = Clock::now();
+		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab) {
+			// The driver clears new memory unless told not to. The owner writes before it reads.
+			const rhi::HeapDesc desc{ .sizeBytes = m_slabBytes, .memory = rhi::HeapType::DeviceLocal,
+				.flags = rhi::HeapFlags::AllowOnlyBuffers | rhi::HeapFlags::CreateNotZeroed, .debugName = m_name.c_str() };
+			auto& heap = (*m_heaps)[slab];
+			const auto result = m_device.CreateHeap(desc, heap);
+			if (rhi::Failed(result) || !heap) {
+				spdlog::warn("Slab buffer '{}': no heap of {} MiB for slab {} ({})", m_name, m_slabBytes >> 20, slab, rhi::ResultName(result));
+				Drop(run);
+				return given;
+			}
+			if (m_priority) {
+				rhi::PageableRef pageable(heap->GetHandle());
+				(void)m_device.SetResidencyPriority(rhi::Span<rhi::PageableRef>{ &pageable, 1u }, *m_priority);
+			}
+		}
+		const auto made = Clock::now();
+		given.heapMs = ms(made - start);
+		bool mapped = true;
+		for (uint32_t slab = run.first; slab < run.first + run.count && mapped; ++slab) mapped = Tiles(slab, (*m_heaps)[slab]->GetHandle());
+		// Other queues see the tiles once the copy queue has passed the update.
+		mapped = Passed() && mapped;
+		given.mapMs = ms(Clock::now() - made);
+		if (!mapped) {
+			spdlog::error("Slab buffer '{}': slabs {} to {} could not be mapped", m_name, run.first, run.first + run.count - 1);
+			m_held += run.count;  // Take counts them out
+			Take(run);
+			return given;
+		}
+		given.ok = true;
+		NoteBytes(run.count, 0);
+		return given;
+	}
+
+	void Take(SlabRun run) override {
+		if (!m_onDemand) return;
+		bool passed = true;
+		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab)
+			if ((*m_heaps)[slab]) passed = Tiles(slab, {}) && passed;
+		// Without the fence nobody knows when the queue is past the update. Then the heaps stay until the buffer goes.
+		if (!Passed() || !passed) return;
+		NoteBytes(0, Drop(run));
+	}
+
+	void AfterEveryQueue(std::function<void()> then) override { DeletionManager::GetInstance().MarkForRelease(std::make_shared<AtEnd>(std::move(then))); }
+	const std::shared_ptr<Buffer>& Resource() const override { return m_buffer; }
+	bool OnDemand() const override { return m_onDemand; }
+
+private:
+	bool Tiles(uint32_t slab, rhi::HeapHandle heap) {
+		return rhi::IsOk(m_queue.UpdateBufferTiles({ m_buffer->GetAPIResource().GetHandle(), slab * uint64_t{ m_slabBytes }, m_slabBytes, heap, 0 }));
+	}
+	bool Passed() {
+		const uint64_t value = ++m_value;
+		return rhi::IsOk(m_queue.Signal({ m_timeline->GetHandle(), value })) && rhi::IsOk(m_timeline->HostWait(value));
+	}
+	uint32_t Drop(SlabRun run) {
+		uint32_t dropped = 0;
+		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab) {
+			if (!(*m_heaps)[slab]) continue;
+			(*m_heaps)[slab].Reset();
+			++dropped;
+		}
+		return dropped;
+	}
+	// The memory statistics show what the buffer holds, not its address range.
+	void NoteBytes(uint32_t given, uint32_t taken) {
+		m_held += given;
+		m_held -= taken;
+		m_buffer->NoteHeldBytes(m_held * uint64_t{ m_slabBytes });
+	}
+
+	std::string m_name;
+	uint32_t m_slabBytes = 0;
+	std::optional<rhi::ResidencyPriority> m_priority;
+	rhi::Device m_device;
+	rhi::Queue m_queue;
+	bool m_onDemand = false;
+	std::shared_ptr<Buffer> m_buffer;
+	// Below: the worker's alone.
+	std::shared_ptr<std::vector<rhi::HeapPtr>> m_heaps;  // one a slab, empty without memory
+	rhi::TimelinePtr m_timeline;
+	uint64_t m_value = 0;
+	uint32_t m_held = 0;
+};
+
+} // namespace
+
+SlabBuffer::SlabBuffer(const SlabBufferDesc& desc) : SlabBuffer(desc, std::make_shared<SlabDeviceMemory>(desc)) {}
+
+} // namespace org

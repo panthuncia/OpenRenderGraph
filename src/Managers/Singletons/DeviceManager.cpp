@@ -139,6 +139,23 @@ rhi::Result DeviceManager::CreateAliasingResourceTracked(
     return result;
 }
 
+rhi::Result DeviceManager::CreateReservedBufferTracked(const rhi::ResourceDesc& desc, TrackedHandle& out, const AllocationTrackDesc& track) const noexcept {
+    std::scoped_lock lock(m_resourceCreationMutex);
+    rhi::ResourcePtr resource;
+    auto device = m_device.Get();
+    const auto result = device.CreateReservedBuffer(desc, resource);
+    if (!rhi::IsOk(result)) {
+        out = {};
+        return result;
+    }
+    TrackedEntityToken token;
+    if (s_trackingHooks.createTrackingToken) token = s_trackingHooks.createTrackingToken(track.existing);
+    token.ApplyAttachBundle(EntityComponentBundle().Set<MemoryStatisticsComponents::MemSizeBytes>({ uint64_t{ 0 } }));
+    token.ApplyAttachBundle(track.attach);
+    out = TrackedHandle::FromResource(std::move(resource), std::move(token));
+    return result;
+}
+
 void DeviceManager::SetResidencyPriority(TrackedHandle& allocation, rhi::ResidencyPriority priority) const noexcept {
     if (!m_device) return;
     rhi::HeapHandle heap{};

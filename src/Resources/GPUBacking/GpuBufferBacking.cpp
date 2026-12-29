@@ -153,6 +153,28 @@ GpuBufferBacking::GpuBufferBacking(
     UpdateLiveAllocName(name);
 }
 
+std::unique_ptr<GpuBufferBacking> GpuBufferBacking::CreateReserved(rhi::ContentLifetime lifetime, uint64_t bufferSize, uint64_t owningResourceID,
+    bool unorderedAccess, rhi::ResourceFlags extraFlags, std::shared_ptr<const void> heaps) {
+    std::unique_ptr<GpuBufferBacking> backing(new GpuBufferBacking());
+    backing->m_accessType = rhi::HeapType::DeviceLocal;
+    rhi::ResourceDesc desc = rhi::helpers::ResourceDesc::Buffer(lifetime, bufferSize);
+    desc.queueSharing = rhi::QueueSharing::Concurrent;
+    desc.resourceFlags |= extraFlags;
+    if (unorderedAccess) desc.resourceFlags |= rhi::ResourceFlags::RF_AllowUnorderedAccess;
+    desc.heapType = rhi::HeapType::DeviceLocal;
+    AllocationTrackDesc trackDesc(owningResourceID);
+    // No bytes yet: BufferBase::NoteHeldBytes says when that changes.
+    trackDesc.attach.Set<MemoryStatisticsComponents::ResourceType>({ rhi::ResourceType::Buffer })
+        .Set<MemoryStatisticsComponents::HeapKind>({ rhi::HeapType::DeviceLocal })
+        .Set<MemoryStatisticsComponents::ResourceID>({ owningResourceID });
+    const auto result = DeviceManager::GetInstance().CreateReservedBufferTracked(desc, backing->m_bufferAllocation, trackDesc);
+    if (!rhi::IsOk(result)) throw std::runtime_error(std::string("Failed to create a reserved buffer (") + std::to_string(bufferSize) + " bytes): " + rhi::ResultName(result));
+    backing->m_bufferAllocation.RetainLifetimeOwner(std::move(heaps));
+    backing->m_size = bufferSize;
+    backing->RegisterLiveAlloc();
+    return backing;
+}
+
 GpuBufferBacking::~GpuBufferBacking() {
     auto name = UnregisterLiveAlloc();
     if (m_bufferAllocation) {

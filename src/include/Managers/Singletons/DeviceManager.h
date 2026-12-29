@@ -73,6 +73,9 @@ public:
 		TrackedHandle& out,
 		std::optional<AllocationTrackDesc> trackDesc) const noexcept;
 
+	// Create a buffer without memory (rhi::Device::CreateReservedBuffer) and track it with an entity.
+	rhi::Result CreateReservedBufferTracked(const rhi::ResourceDesc& desc, TrackedHandle& out, const AllocationTrackDesc& track) const noexcept;
+
 	// Create a resource the caller owns outright, with no tracking entity (org::memory::CreateAllocatedResource). Any thread.
 	rhi::Result CreateResourceUntracked(
 		const rhi::ma::AllocationDesc& allocDesc,

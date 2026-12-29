@@ -265,6 +265,9 @@ add_library(OpenRenderGraph STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/PixelBuffer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/Buffer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/DynamicBufferBase.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/SlabBuffer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Buffers/SlabDeviceMemory.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/Resources/Buffers/SlabBuffer.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/ResourceStateTracker.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/Sampler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Resources/GPUBacking/GpuBufferBacking.cpp"
@@ -509,6 +512,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_link_libraries(OpenRenderGraphBlockReportTests PRIVATE OpenRenderGraph)
     _org_provide_backend_runtime(OpenRenderGraphBlockReportTests)
     add_test(NAME OpenRenderGraphBlockReportTests COMMAND OpenRenderGraphBlockReportTests)
+    # A slab buffer's slabs against a model, on memory made up here (no device).
+    add_executable(OpenRenderGraphSlabBufferTests tests/SlabBufferTests.cpp)
+    target_compile_features(OpenRenderGraphSlabBufferTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphSlabBufferTests PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphSlabBufferTests)
+    add_test(NAME OpenRenderGraphSlabBufferTests COMMAND OpenRenderGraphSlabBufferTests)
     # How a range pool's pages are filled and used again (no device).
     add_executable(OpenRenderGraphRangeAppendTests tests/RangeAppendTests.cpp)
     target_compile_features(OpenRenderGraphRangeAppendTests PRIVATE cxx_std_23)
@@ -542,6 +551,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
         Render/RenderGraph/RenderGraphTypes.h
         RenderPasses/Base/TypedRenderGraphPass.h
         Resources/Buffers/Buffer.h
+        Resources/Buffers/SlabBuffer.h
         Resources/ExternalTextureResource.h)
     set(_org_narrow_sources)
     foreach(_header IN LISTS _org_narrow_headers)

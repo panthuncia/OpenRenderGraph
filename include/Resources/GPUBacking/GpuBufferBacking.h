@@ -53,6 +53,10 @@ public:
 		return sp;
 	}
 
+	// A device-local buffer without memory (BufferBase::SetReservedMemory).
+	static std::unique_ptr<GpuBufferBacking> CreateReserved(rhi::ContentLifetime lifetime, uint64_t bufferSize, uint64_t owningResourceID, bool unorderedAccess,
+		rhi::ResourceFlags extraFlags, std::shared_ptr<const void> heaps);
+
 	~GpuBufferBacking();
 	rhi::HeapType m_accessType;
 	TrackedHandle m_bufferAllocation;
@@ -103,6 +107,7 @@ public:
 	uint64_t GetAliasSize() const { return m_aliasSize; }
 
 private:
+	GpuBufferBacking() = default;
 
 	GpuBufferBacking(
 		rhi::ContentLifetime lifetime,

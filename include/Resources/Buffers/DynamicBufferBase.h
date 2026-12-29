@@ -188,6 +188,12 @@ public:
     // The buffer's backings are memory allocations of their own, in no block. Call it before Materialize. For a few large buffers
     // whose memory should go back as soon as they go.
     void SetOwnMemory(bool own) noexcept { m_ownMemory = own; }
+    // The buffer's backing is address space only (rhi::Device::CreateReservedBuffer). Whoever sets this gives its tiles memory and takes it
+    // away (SlabBuffer). The backing keeps `heaps` until the GPU is done with it. Call it before Materialize. Such a buffer never
+    // moves and is never placed over another.
+    void SetReservedMemory(std::shared_ptr<const void> heaps) noexcept { m_reservedHeaps = std::move(heaps); }
+    // Any thread. How much memory a reserved buffer holds now, for the memory statistics.
+    void NoteHeldBytes(uint64_t bytes);
     /**
      * @brief The group SetMemoryGroup chose. Unset, it is Mapped for a buffer on a host-visible heap (Upload, Readback, GPUUpload),
      * which the CPU maps and which therefore never moves, and Default otherwise.
@@ -294,6 +300,7 @@ protected:
     std::optional<rhi::ResidencyPriority> m_residencyPriority;
     MemoryGroup m_memoryGroup = MemoryGroup::Default;
     bool m_ownMemory = false;
+    std::shared_ptr<const void> m_reservedHeaps;  // SetReservedMemory
 
 private:
     // Two graphs that share a buffer may materialize it at the same time (RenderGraph::Impl::MaterializeUnmaterializedResources).

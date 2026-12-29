@@ -20,6 +20,7 @@
 #include "Managers/Singletons/DeviceManager.h"
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
+#include "Resources/MemoryStatisticsComponents.h"
 #include "Resources/ExternalBackingResource.h"
 #include "Render/Runtime/IUploadService.h"
 #include "Render/Runtime/UploadPolicyServiceAccess.h"
@@ -580,6 +581,10 @@ void BufferBase::Materialize(const MaterializeOptions* options) {
             nullptr,
             BackingResourceFlags());
     }
+    else if (m_reservedHeaps) {
+        m_dataBuffer = GpuBufferBacking::CreateReserved(RequiredContentLifetime(), m_bufferSize, GetGlobalResourceID(), m_unorderedAccess,
+            BackingResourceFlags(), m_reservedHeaps);
+    }
     else {
         m_dataBuffer = GpuBufferBacking::CreateUnique(
             RequiredContentLifetime(),
@@ -617,7 +622,7 @@ std::unique_ptr<GpuBufferBacking> BufferBase::MakeRelocationBacking(bool compact
     // Only the description is read under the lock: whoever asks for the buffer's memory must not wait for an allocation. A backing
     // that changed meanwhile has another generation, so this one is never taken.
     std::unique_lock lock(m_materializationMutex);
-    if (!m_dataBuffer || m_dataBuffer->GetAliasHeap()) return {};
+    if (!m_dataBuffer || m_dataBuffer->GetAliasHeap() || m_reservedHeaps) return {};
     const auto lifetime = RequiredContentLifetime();
     const auto accessType = m_accessType;
     const auto size = m_bufferSize;
@@ -938,6 +943,11 @@ std::shared_ptr<org::runtime::IUploadService> BufferBase::RetainBufferUploadServ
 void BufferBase::UploadBufferData(const void* data, size_t size, org::runtime::UploadTarget target,
     size_t offset, const char* file, int line) const {
     RetainBufferUploadService()->UploadData(data, size, std::move(target), offset, file, line);
+}
+
+void BufferBase::NoteHeldBytes(uint64_t bytes) {
+    std::scoped_lock lock(m_materializationMutex);
+    ApplyMetadataToBacking(EntityComponentBundle().Set<MemoryStatisticsComponents::MemSizeBytes>({ bytes }));
 }
 
 void BufferBase::ApplyMetadataToBacking(const EntityComponentBundle& bundle) {
