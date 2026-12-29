@@ -69,6 +69,9 @@ public:
     virtual OwnedDescriptorBinding CreateOwnedShaderResourceView(std::shared_ptr<const void>,
         rhi::Resource, std::shared_ptr<const void>, const rhi::SrvDesc&) { return {}; }
     virtual OwnedDescriptorBinding CreateOwnedSampler(std::shared_ptr<const void>, const rhi::SamplerDesc&) { return {}; }
+    // The one sampler of a description, made on first use and kept while the service lives: equal descriptions give the same
+    // descriptor. Any thread; a lookup takes no lock. Empty when it cannot be made, which the next call tries again.
+    virtual OwnedDescriptorBinding SharedSampler(std::shared_ptr<const void> /*deviceOwner*/, const rhi::SamplerDesc&) { return {}; }
     // A null descriptor of `kind` (NullSrvDesc): shaders that read it get zeros. Each call makes a new descriptor, so keep
     // the binding. Empty when the service has no owned views, or when the device cannot make null descriptors (Vulkan
     // without VK_EXT_robustness2's nullDescriptor).
