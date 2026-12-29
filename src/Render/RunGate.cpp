@@ -60,8 +60,8 @@ std::shared_ptr<LatchBlock> RunGate::CreateLatch(std::string_view name, uint32_t
 
 RunGate::RunGate(std::shared_ptr<LatchBlock> latch, uint32_t entries)
 	: m_latch(std::move(latch)), m_entries(entries), m_words((entries + 63) / 64) {
-	m_open = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(Runtime::kMaxSlots) * m_words);
-	m_listed = std::make_unique<std::atomic<bool>[]>(Runtime::kMaxSlots);
+	m_blocks = std::make_unique<std::atomic<Block*>[]>((Runtime::kMaxSlots + kBlockLeases - 1) / kBlockLeases);
+	MakeBlock(0);
 	const std::lock_guard lock(GatesMutex());
 	auto& gates = Gates();
 	auto& free = FreeGateSlots();
@@ -83,6 +83,23 @@ RunGate::~RunGate() {
 	slot.gate = nullptr;
 	++slot.generation;
 	FreeGateSlots().push_back(m_slot);
+	for (uint32_t i = 0; i < (Runtime::kMaxSlots + kBlockLeases - 1) / kBlockLeases; ++i) delete m_blocks[i].load(std::memory_order_acquire);
+}
+
+RunGate::Block& RunGate::MakeBlock(uint32_t lease) const {
+	auto& place = m_blocks[lease / kBlockLeases];
+	if (auto* block = place.load(std::memory_order_acquire)) return *block;
+	auto made = std::make_unique<Block>();
+	made->open = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(kBlockLeases) * m_words);
+	// The writer of another lease of this block may make it too. The first one stays.
+	Block* found = nullptr;
+	if (place.compare_exchange_strong(found, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) return *made.release();
+	return *found;
+}
+
+bool RunGate::IsListed(uint32_t lease) const noexcept {
+	const auto* block = FindBlock(lease);
+	return block && block->listed[lease % kBlockLeases].load(std::memory_order_relaxed);
 }
 
 void RunGate::CopyOpenAll(const RunRef& from, const RunRef& to) {
@@ -94,14 +111,14 @@ void RunGate::CopyOpenAll(const RunRef& from, const RunRef& to) {
 	for (const auto& listed : target) {
 		if (!Alive(listed)) continue;
 		const auto* gate = listed.gate;
-		if (!gate->m_listed[from.lease].load(std::memory_order_relaxed)) gate->CopyOpen(from, to);
-		gate->m_listed[to.lease].store(false, std::memory_order_relaxed);
+		if (!gate->IsListed(from.lease)) gate->CopyOpen(from, to);
+		gate->MakeBlock(to.lease).listed[to.lease % kBlockLeases].store(false, std::memory_order_relaxed);
 	}
 	target.clear();
 	for (const auto& listed : source) {
 		if (!Alive(listed)) continue;
 		listed.gate->CopyOpen(from, to);
-		listed.gate->m_listed[to.lease].store(true, std::memory_order_relaxed);
+		listed.gate->MakeBlock(to.lease).listed[to.lease % kBlockLeases].store(true, std::memory_order_relaxed);
 		target.push_back(listed);
 	}
 }
@@ -113,9 +130,11 @@ void RunGate::ClearOpenAll(const RunRef& run) {
 	for (const auto& listed : touched) {
 		if (!Alive(listed)) continue;
 		const auto* gate = listed.gate;
-		for (uint32_t i = 0; i < gate->m_words; ++i)
-			gate->m_open[static_cast<size_t>(run.lease) * gate->m_words + i].store(0, std::memory_order_release);
-		gate->m_listed[run.lease].store(false, std::memory_order_relaxed);
+		auto* block = gate->FindBlock(run.lease);
+		if (!block) continue;
+		auto* row = gate->Row(*block, run.lease);
+		for (uint32_t i = 0; i < gate->m_words; ++i) row[i].store(0, std::memory_order_release);
+		block->listed[run.lease % kBlockLeases].store(false, std::memory_order_relaxed);
 	}
 	touched.clear();
 }
@@ -124,7 +143,12 @@ void RunGate::Write(const RunRef& run, uint32_t entry, const std::array<uint32_t
 	if (entry >= m_entries) return;
 	m_latch->Write(run, Offset(entry), std::as_bytes(std::span(words)));
 	if (run.lease >= Runtime::kMaxSlots) return;
-	auto& word = m_open[static_cast<size_t>(run.lease) * m_words + entry / 64];
+	auto* block = FindBlock(run.lease);
+	if (!block) {
+		if (!work) return;
+		block = &MakeBlock(run.lease);
+	}
+	auto& word = Row(*block, run.lease)[entry / 64];
 	const uint64_t bit = uint64_t{1} << (entry % 64);
 	// Only this thread writes the lease's words (the ownership rule), so a load and a store replace a locked read-modify-write.
 	// Readers on other threads (IsOpen) read after the window closes, and the hand-off that follows orders them.
@@ -133,9 +157,10 @@ void RunGate::Write(const RunRef& run, uint32_t entry, const std::array<uint32_t
 		if (old & bit) return;
 		word.store(old | bit, std::memory_order_release);
 		// Listed already, unless this is the gate's first opening at the lease since its clear.
-		if (!m_listed[run.lease].load(std::memory_order_relaxed)) {
+		auto& isListed = block->listed[run.lease % kBlockLeases];
+		if (!isListed.load(std::memory_order_relaxed)) {
 			Touched(run.lease).push_back(Listed{this, m_slot, m_slotGeneration});
-			m_listed[run.lease].store(true, std::memory_order_relaxed);
+			isListed.store(true, std::memory_order_relaxed);
 		}
 	} else if (old & bit) {
 		word.store(old & ~bit, std::memory_order_release);
@@ -146,19 +171,31 @@ void RunGate::Close(const RunRef& run) const {
 	// Only what was opened is cleared in a staging run, so the stage's copy moves only the entries opened since.
 	m_latch->Zero(run);
 	if (run.lease >= Runtime::kMaxSlots) return;
-	for (uint32_t i = 0; i < m_words; ++i) m_open[static_cast<size_t>(run.lease) * m_words + i].store(0, std::memory_order_release);
+	auto* block = FindBlock(run.lease);
+	if (!block) return;
+	auto* row = Row(*block, run.lease);
+	for (uint32_t i = 0; i < m_words; ++i) row[i].store(0, std::memory_order_release);
 }
 
 void RunGate::CopyOpen(const RunRef& from, const RunRef& to) const {
 	if (from.lease >= Runtime::kMaxSlots || to.lease >= Runtime::kMaxSlots || from.lease == to.lease) return;
+	auto* source = FindBlock(from.lease);
+	auto* target = FindBlock(to.lease);
+	if (!target) {
+		if (!source) return;
+		target = &MakeBlock(to.lease);
+	}
+	const auto* sourceRow = source ? Row(*source, from.lease) : nullptr;
+	auto* targetRow = Row(*target, to.lease);
 	for (uint32_t i = 0; i < m_words; ++i)
-		m_open[static_cast<size_t>(to.lease) * m_words + i].store(m_open[static_cast<size_t>(from.lease) * m_words + i].load(std::memory_order_acquire),
-			std::memory_order_release);
+		targetRow[i].store(sourceRow ? sourceRow[i].load(std::memory_order_acquire) : 0, std::memory_order_release);
 }
 
 bool RunGate::IsOpen(const RunRef& run, uint32_t entry) const {
 	if (entry >= m_entries || run.lease >= Runtime::kMaxSlots) return true;
-	const auto word = m_open[static_cast<size_t>(run.lease) * m_words + entry / 64].load(std::memory_order_acquire);
+	auto* block = FindBlock(run.lease);
+	if (!block) return false;
+	const auto word = Row(*block, run.lease)[entry / 64].load(std::memory_order_acquire);
 	return ((word >> (entry % 64)) & 1) != 0;
 }
 

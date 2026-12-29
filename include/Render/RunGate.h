@@ -94,12 +94,25 @@ private:
 
 	std::shared_ptr<LatchBlock> m_latch;
 	uint32_t m_entries = 0;
-	// A bit per entry the run opened with work, one row per lease index.
+	// A lease index's row: a bit per entry the run opened with work, m_words of them.
 	// Close clears a row at each run's start, and the run is over before the lease index is reused.
 	uint32_t m_words = 0;
-	std::unique_ptr<std::atomic<uint64_t>[]> m_open;
-	// By lease index: the gate is in that lease's list of gates opened since the last ClearOpenAll. The lease's writer.
-	std::unique_ptr<std::atomic<bool>[]> m_listed;
+	// The rows of kBlockLeases lease indices. Hosts use the lowest free lease index, so most gates only ever need the first block.
+	static constexpr uint32_t kBlockLeases = 64;
+	struct Block {
+		std::unique_ptr<std::atomic<uint64_t>[]> open;
+		// The gate is in that lease's list of gates opened since the last ClearOpenAll. The lease's writer.
+		std::array<std::atomic<bool>, kBlockLeases> listed{};
+	};
+	// The first block is made with the gate, another when a run first opens an entry at one of its leases. A missing block's
+	// entries are all closed. Blocks stay until the gate dies.
+	std::unique_ptr<std::atomic<Block*>[]> m_blocks;
+
+	Block* FindBlock(uint32_t lease) const noexcept { return m_blocks[lease / kBlockLeases].load(std::memory_order_acquire); }
+	Block& MakeBlock(uint32_t lease) const;
+	// The lease's row in its block.
+	std::atomic<uint64_t>* Row(Block& block, uint32_t lease) const noexcept { return &block.open[static_cast<size_t>(lease % kBlockLeases) * m_words]; }
+	bool IsListed(uint32_t lease) const noexcept;
 	// The gate's slot in the registry of live gates, and the slot's generation while the gate holds it.
 	uint32_t m_slot = 0;
 	uint32_t m_slotGeneration = 0;
