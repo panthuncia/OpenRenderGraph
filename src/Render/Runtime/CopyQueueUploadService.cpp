@@ -51,11 +51,6 @@ namespace {
 		std::map<size_t, size_t> m_ranges;
 	};
 
-	uint64_t NextEpoch() noexcept {
-		static std::atomic<uint64_t> last{ 0 };
-		return last.fetch_add(1, std::memory_order_relaxed) + 1;
-	}
-
 	size_t AlignUp(size_t value, size_t alignment) noexcept {
 		return (value + alignment - 1) & ~(alignment - 1);
 	}
@@ -130,6 +125,8 @@ CopyQueueUploadService::CopyQueueUploadService() = default;
 
 CopyQueueUploadService::~CopyQueueUploadService() {
 	Cleanup();
+	// A producer may have put a page back after an earlier Cleanup.
+	for (auto& slot : m_openPages) TakeOpenPage(slot);
 	std::lock_guard lock(m_wakeHandle->mutex);
 	m_wakeHandle->service = nullptr;
 }
@@ -139,19 +136,6 @@ bool CopyQueueUploadService::AnyWatched() const {
 		for (const auto& copy : batch.copies)
 			if (copy.ticket && copy.ticket->Watched()) return true;
 	return false;
-}
-
-CopyQueueUploadService::ThreadSlot& CopyQueueUploadService::Slot() {
-	// One open page per producer thread. The epoch invalidates slots that
-	// outlive a Cleanup/Initialize cycle, and those another service filled.
-	// So no page of an old device or of another service is ever written to.
-	static thread_local ThreadSlot slot;
-	const auto epoch = m_epoch.load(std::memory_order_acquire);
-	if (slot.epoch != epoch) {
-		slot.page.reset();
-		slot.epoch = epoch;
-	}
-	return slot;
 }
 
 void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue, Config config) {
@@ -193,7 +177,6 @@ void CopyQueueUploadService::Initialize(rhi::Device device, rhi::Queue copyQueue
 		m_wakeHandle->service = this;
 	}
 
-	m_epoch.store(NextEpoch(), std::memory_order_release);
 	m_initialized.store(true, std::memory_order_release);
 	m_submitter = std::jthread([this](std::stop_token stopToken) { SubmitterMain(stopToken); });
 }
@@ -216,6 +199,7 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Cre
 		std::lock_guard lock(m_pageMutex);
 		m_allPages.push_back(page);
 	}
+	m_livePages.fetch_add(1, std::memory_order_acq_rel);
 	{
 		std::lock_guard lock(m_statsMutex);
 		++m_stats.pagesCreated;
@@ -239,6 +223,58 @@ std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::Acq
 	// Pages a batch in flight holds come back only when the submitter completes it: it waits on the GPU for them from now on.
 	if (held && !m_pageWanted.exchange(true, std::memory_order_acq_rel)) Wake();
 	return CreatePage(m_config.pageBytes, false);
+}
+
+std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::TakeOpenPage(std::atomic<StagingPage*>& slot) noexcept {
+	if (!slot.load(std::memory_order_relaxed)) return {};
+	// Acquire: the bytes and the tail the last holder wrote are visible to this one.
+	auto* page = slot.exchange(nullptr, std::memory_order_acquire);
+	return page ? std::move(page->self) : nullptr;
+}
+
+std::shared_ptr<CopyQueueUploadService::StagingPage> CopyQueueUploadService::TakePage(size_t bytes) {
+	for (auto& slot : m_openPages) {
+		auto page = TakeOpenPage(slot);
+		// A page a Cleanup emptied is dropped, not closed: closed pages are used again.
+		if (!page || !page->buffer) continue;
+		if (page->tail + bytes <= page->capacity) return page;
+		ClosePage(std::move(page));
+		break;
+	}
+	return AcquirePage();
+}
+
+void CopyQueueUploadService::PutBackPage(std::shared_ptr<StagingPage> page) {
+	auto* raw = page.get();
+	raw->self = std::move(page);
+	for (auto& slot : m_openPages) {
+		StagingPage* empty = nullptr;
+		if (!slot.load(std::memory_order_relaxed) && slot.compare_exchange_strong(empty, raw, std::memory_order_release, std::memory_order_relaxed)) return;
+	}
+	ClosePage(std::move(raw->self));
+}
+
+void CopyQueueUploadService::FreeIdlePages() {
+	if (m_livePages.load(std::memory_order_acquire) <= m_config.maxIdlePages) return;
+	std::vector<std::shared_ptr<StagingPage>> freed; // released after the lock
+	for (auto& slot : m_openPages) {
+		auto page = TakeOpenPage(slot);
+		if (!page || !page->buffer) continue;
+		// A producer staged into it and has not queued the copy yet. Its batch's completion comes back here.
+		if (page->pendingRegions.load(std::memory_order_acquire) != 0) {
+			PutBackPage(std::move(page));
+			continue;
+		}
+		page->tail = 0;
+		std::lock_guard lock(m_pageMutex);
+		m_freePages.push_back(std::move(page));
+	}
+	std::lock_guard lock(m_pageMutex);
+	while (m_freePages.size() > m_config.maxIdlePages) {
+		freed.push_back(std::move(m_freePages.back()));
+		m_freePages.pop_back();
+		m_livePages.fetch_sub(1, std::memory_order_acq_rel);
+	}
 }
 
 void CopyQueueUploadService::ClosePage(std::shared_ptr<StagingPage> page) {
@@ -268,6 +304,7 @@ bool CopyQueueUploadService::RetirePages() {
 		std::lock_guard lock(m_pageMutex);
 		if (page->dedicated || page->capacity != m_config.pageBytes || m_freePages.size() >= m_config.maxFreePages) {
 			++dropped;
+			m_livePages.fetch_sub(1, std::memory_order_acq_rel);
 			continue; // released with the last reference
 		}
 		page->tail = 0;
@@ -292,20 +329,9 @@ bool CopyQueueUploadService::RetirePages() {
 bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> segments,
 	size_t& segmentIndex, size_t& segmentOffset, size_t chunkBytes,
 	std::shared_ptr<StagingPage>& outPage, size_t& outOffset) {
-	std::shared_ptr<StagingPage> page;
-	size_t offset = 0;
-	auto& slot = Slot();
-	// A page a Cleanup emptied is dropped, not closed: closed pages are used again.
-	if (slot.page && !slot.page->buffer) slot.page.reset();
-	if (slot.page && slot.page->tail + chunkBytes > slot.page->capacity) {
-		ClosePage(std::move(slot.page));
-	}
-	if (!slot.page) {
-		slot.page = AcquirePage();
-		if (!slot.page) return false;
-	}
-	page = slot.page;
-	offset = page->tail;
+	auto page = TakePage(chunkBytes);
+	if (!page) return false;
+	const size_t offset = page->tail;
 	page->tail = AlignUp(offset + chunkBytes, kRegionAlignment);
 	page->pendingRegions.fetch_add(1, std::memory_order_acq_rel);
 
@@ -313,6 +339,7 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 	page->buffer->Map(&mapped, 0, page->capacity);
 	if (!mapped) {
 		page->pendingRegions.fetch_sub(1, std::memory_order_acq_rel);
+		PutBackPage(std::move(page));
 		spdlog::error("CopyQueueUploadService '{}': upload page map failed", m_config.debugName);
 		return false;
 	}
@@ -333,7 +360,8 @@ bool CopyQueueUploadService::StageChunk(std::span<const StreamingUploadSegment> 
 		}
 	}
 	page->buffer->Unmap(offset, chunkBytes);
-	outPage = std::move(page);
+	outPage = page;
+	PutBackPage(std::move(page));
 	outOffset = offset;
 	return written == chunkBytes;
 }
@@ -402,46 +430,41 @@ std::shared_ptr<TrackedUploadTicket> CopyQueueUploadService::QueueBufferUploadRa
 	BT_ZONE_SCOPE("CopyQueueUploadService::QueueBufferUploadRanges");
 	BT_ZONE_VALUE(static_cast<int64_t>(totalSize));
 
-	// Create one entry per staging page that the ranges land on. These are the producer thread's pages, taken the
-	// same way StageChunk takes them. Each page is mapped once while it takes ranges, with one copy region per range.
+	// Create one entry per staging page that the ranges land on. The pages are taken the same way StageChunk takes
+	// them. Each page is mapped once while it takes ranges, with one copy region per range.
 	// The ticket rides on the last entry. Batches complete in order, so the ticket completes after every range.
 	auto ticket = std::make_shared<TrackedUploadTicket>();
 	const auto queued = std::chrono::steady_clock::now();
-	auto& slot = Slot();
 	PendingCopy entry;
 	uint8_t* mapped = nullptr;
 	size_t mappedFrom = 0;
 	size_t writtenEnd = 0;
 	bool pushed = false;
-	// Opens an entry on the thread's page and maps the page. It takes a new page when the bytes do not fit.
+	// Opens an entry on a page with room for the bytes and maps the page. The page is this call's until closeEntry.
 	// rangeCount is the number of ranges the entry may take.
 	const auto openEntry = [&](size_t bytes, size_t rangeCount) -> bool {
-		if (slot.page && !slot.page->buffer) slot.page.reset();
-		if (slot.page && slot.page->tail + bytes > slot.page->capacity) {
-			ClosePage(std::move(slot.page));
-		}
-		if (!slot.page) {
-			slot.page = AcquirePage();
-			if (!slot.page) return false;
-		}
+		auto page = TakePage(bytes);
+		if (!page) return false;
 		void* pointer = nullptr;
-		slot.page->buffer->Map(&pointer, 0, slot.page->capacity);
+		page->buffer->Map(&pointer, 0, page->capacity);
 		if (!pointer) {
+			PutBackPage(std::move(page));
 			spdlog::error("CopyQueueUploadService '{}': upload page map failed", m_config.debugName);
 			return false;
 		}
-		slot.page->pendingRegions.fetch_add(1, std::memory_order_acq_rel);
-		entry.page = slot.page;
+		page->pendingRegions.fetch_add(1, std::memory_order_acq_rel);
 		entry.destination = destination.resource;
 		entry.queued = queued;
 		entry.regions.reserve(rangeCount);
 		mapped = static_cast<uint8_t*>(pointer);
-		mappedFrom = writtenEnd = slot.page->tail;
+		mappedFrom = writtenEnd = page->tail;
+		entry.page = std::move(page);
 		return true;
 	};
 	// Unmaps the bytes written to the open entry, then pushes the entry onto the intake.
 	const auto closeEntry = [&](bool last) {
 		entry.page->buffer->Unmap(mappedFrom, writtenEnd - mappedFrom);
+		PutBackPage(entry.page);
 		if (last) entry.ticket = ticket;
 		Enqueue(std::move(entry));
 		entry = PendingCopy{};
@@ -1120,7 +1143,10 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			if (!pagesHeld) m_pageWanted.store(false, std::memory_order_release);
 			if (m_inFlight.empty() && !m_carried) {
 				m_holdsEntries.store(false, std::memory_order_release);
-				if (m_intake.Count() == 0) NotifyIdle();
+				if (m_intake.Count() == 0) {
+					NotifyIdle();
+					FreeIdlePages();
+				}
 			}
 			if (stopToken.stop_requested() && m_inFlight.empty()) break;
 			if (submittedAny) continue;
@@ -1128,7 +1154,7 @@ void CopyQueueUploadService::SubmitterMain(std::stop_token stopToken) {
 			// unless something needs a completion now: then the oldest batch's completion ends the sleep too.
 			const bool slotsFull = m_inFlight.size() >= m_config.maxInFlightBatches && (m_intake.Count() != 0 || m_carried);
 			const bool needCompletion = slotsFull || (pagesHeld && m_pageWanted.load(std::memory_order_acquire)) ||
-				m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested() || AnyWatched();
+				m_livePages.load(std::memory_order_acquire) > m_config.maxIdlePages || m_idleWaiters.load(std::memory_order_acquire) != 0 || stopToken.stop_requested() || AnyWatched();
 			rhi::TimelinePoint oldest{};
 			uint32_t points = 0;
 			if (!m_inFlight.empty() && needCompletion) {
@@ -1224,18 +1250,19 @@ void CopyQueueUploadService::Cleanup() {
 		std::lock_guard lock(m_zeroMutex);
 		m_zeroSource.reset();
 	}
-	m_epoch.store(NextEpoch(), std::memory_order_release); // invalidate every thread's open page
+	for (auto& slot : m_openPages) TakeOpenPage(slot);
 	{
 		std::lock_guard lock(m_pageMutex);
 		m_freePages.clear();
 		m_closedPages.clear();
-		// A producer thread's open page may outlive this call in its thread
-		// slot. Drop the GPU buffer now so nothing outlives the device.
+		// A producer that staged during this call may still hold a page or put
+		// it back. Drop the GPU buffer now so nothing outlives the device.
 		for (auto& weak : m_allPages) {
 			if (auto page = weak.lock()) page->buffer.Reset();
 		}
 		m_allPages.clear();
 	}
+	m_livePages.store(0, std::memory_order_release);
 	m_timeline.reset();
 }
 
