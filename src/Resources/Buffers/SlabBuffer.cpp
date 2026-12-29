@@ -28,7 +28,7 @@ struct SlabBuffer::State {
 	std::vector<SlabRun> ready, failed;
 	SlabFigures figures;
 	uint64_t slabBytes = 0;
-	bool working = false;  // the worker is at one of its runs
+	uint32_t working = 0;  // of its runs, those the worker is at
 	bool closed = false;   // the slab buffer is gone: queued work does nothing
 
 	void Set(SlabRun run, Slab to) {
@@ -64,43 +64,53 @@ public:
 	}
 	Worker() : m_thread([this](std::stop_token stop) { Run(stop); }) {}
 
-	// Runs the job for a slab buffer, unless that one is gone by then.
-	void Post(std::shared_ptr<State> state, std::function<void()> job) {
+	// Runs a job for a slab buffer, unless that one is gone by then: first `ask`, then, once the asks of a few jobs are through, `finish`.
+	void Post(std::shared_ptr<State> state, std::function<void()> ask, std::function<void()> finish) {
 		{
 			std::scoped_lock lock(m_mutex);
-			m_jobs.push_back({ std::move(state), std::move(job) });
+			m_jobs.push_back({ std::move(state), std::move(ask), std::move(finish) });
 		}
 		m_wake.notify_one();
 	}
 
 private:
+	// So many jobs wait for the mapping queue together. While scenes load that queue is busy, and a wait can take a frame; the first
+	// job of a batch also waits for the heaps of the others.
+	static constexpr size_t kBatch = 16;
+
 	struct Job {
 		std::shared_ptr<State> state;
-		std::function<void()> run;
+		std::function<void()> ask, finish;
 	};
 
 	void Run(std::stop_token stop) {
 		for (;;) {
-			Job job;
+			std::vector<Job> batch;
 			{
 				std::unique_lock lock(m_mutex);
 				if (!m_wake.wait(lock, stop, [&] { return !m_jobs.empty(); })) return;
-				job = std::move(m_jobs.front());
-				m_jobs.pop_front();
+				while (!m_jobs.empty() && batch.size() < kBatch) {
+					batch.push_back(std::move(m_jobs.front()));
+					m_jobs.pop_front();
+				}
 			}
-			{
+			std::erase_if(batch, [](const Job& job) {
 				std::scoped_lock lock(job.state->mutex);
-				if (job.state->closed) continue;
-				job.state->working = true;
+				if (!job.state->closed) ++job.state->working;
+				return job.state->closed;
+			});
+			for (const Job& job : batch) job.ask();
+			for (Job& job : batch) {
+				job.finish();
+				// What the job holds goes before the slab buffer's destructor goes on.
+				job.ask = {};
+				job.finish = {};
+				{
+					std::scoped_lock lock(job.state->mutex);
+					--job.state->working;
+				}
+				job.state->idle.notify_all();
 			}
-			job.run();
-			// What the job holds goes before the slab buffer's destructor goes on.
-			job.run = {};
-			{
-				std::scoped_lock lock(job.state->mutex);
-				job.state->working = false;
-			}
-			job.state->idle.notify_all();
 		}
 	}
 
@@ -124,7 +134,7 @@ SlabBuffer::SlabBuffer(const SlabBufferDesc& desc, std::shared_ptr<SlabMemory> m
 SlabBuffer::~SlabBuffer() {
 	std::unique_lock lock(m_state->mutex);
 	m_state->closed = true;
-	m_state->idle.wait(lock, [&] { return !m_state->working; });
+	m_state->idle.wait(lock, [&] { return m_state->working == 0; });
 }
 
 std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs) {
@@ -138,9 +148,22 @@ std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs) {
 		run.count = slabs;
 		m_state->Set(run, Slab::Mapping);
 	}
-	m_worker->Post(m_state, [state = m_state.get(), memory = m_memory, run, asked = Clock::now()] {
-		const auto start = Clock::now();
-		const auto given = memory->Give(run);
+	struct Asked {
+		Clock::time_point at, start;
+		SlabMemory::Given given;
+	};
+	auto asked = std::make_shared<Asked>(Asked{ .at = Clock::now() });
+	m_worker->Post(m_state, [asked, memory = m_memory, run] {
+		asked->start = Clock::now();
+		asked->given = memory->Give(run);
+	}, [asked, state = m_state.get(), memory = m_memory, run] {
+		auto& given = asked->given;
+		const auto made = Clock::now();
+		if (!memory->Settle() && given.ok) {
+			memory->Take(run);
+			(void)memory->Settle();
+			given.ok = false;
+		}
 		const auto end = Clock::now();
 		std::scoped_lock lock(state->mutex);
 		auto& figures = state->figures;
@@ -148,9 +171,9 @@ std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs) {
 		(given.ok ? state->ready : state->failed).push_back(run);
 		(given.ok ? figures.mappedSlabs : figures.failedSlabs) += run.count;
 		figures.heapMs += given.heapMs;
-		figures.mapMs += given.mapMs;
-		figures.longestMs = std::max(figures.longestMs, Ms(end - start));
-		figures.longestWaitMs = std::max(figures.longestWaitMs, Ms(end - asked));
+		figures.mapMs += Ms(end - made);
+		figures.longestMs = std::max(figures.longestMs, Ms(end - asked->start));
+		figures.longestWaitMs = std::max(figures.longestWaitMs, Ms(end - asked->at));
 	});
 	return run;
 }
@@ -169,8 +192,8 @@ void SlabBuffer::Release(SlabRun run) {
 		auto held = memory.lock();
 		if (!state || !thread || !held) return;
 		auto* target = state.get();
-		thread->Post(std::move(state), [target, held = std::move(held), run] {
-			held->Take(run);
+		thread->Post(std::move(state), [held, run] { held->Take(run); }, [target, held, run] {
+			(void)held->Settle();
 			std::scoped_lock lock(target->mutex);
 			target->Set(run, Slab::Absent);
 		});

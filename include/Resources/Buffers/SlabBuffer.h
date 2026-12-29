@@ -45,8 +45,8 @@ struct SlabFigures {
 	uint64_t failedSlabs = 0;    // since the start
 	// The worker's time for the slabs mapped since the start.
 	double heapMs = 0.0;
-	double mapMs = 0.0;
-	double longestMs = 0.0;      // one run, from its heaps to the reached fence
+	double mapMs = 0.0;          // waiting for the mappings, which runs asked for together share
+	double longestMs = 0.0;      // one batch of runs, from the first heap to the reached fence
 	// From Acquire to memory the owner can use, the longest so far.
 	double longestWaitMs = 0.0;
 	// False where the device has no reserved buffers. Then the whole limit has memory from the start.
@@ -59,13 +59,16 @@ public:
 	struct Given {
 		bool ok = false;
 		double heapMs = 0.0;
-		double mapMs = 0.0;
 	};
 	virtual ~SlabMemory() = default;
-	// Worker thread. Gives each slab a heap and returns once other queues see the memory. On failure no slab of the run has any.
+	// Worker thread. Gives each slab a heap and asks for the mapping. Nobody may use the memory before Settle. On failure no slab of the
+	// run has any.
 	virtual Given Give(SlabRun run) = 0;
-	// Worker thread, once no queue uses the slabs. Takes the memory away and frees the heaps.
+	// Worker thread, once no queue uses the slabs. Asks for the memory to be taken away.
 	virtual void Take(SlabRun run) = 0;
+	// Worker thread. Returns once every queue sees what Give and Take asked for; the heaps taken away are free then. False: nobody
+	// knows whether they do.
+	virtual bool Settle() { return true; }
 	// Any thread. Calls back once every queue is past the work submitted so far, on any thread.
 	virtual void AfterEveryQueue(std::function<void()> then) = 0;
 	virtual const std::shared_ptr<Buffer>& Resource() const = 0;
@@ -80,7 +83,8 @@ public:
  *
  *   absent -> Acquire -> mapping -> TakeReady -> the owner uses it -> Release -> retiring -> absent
  *
- * Heaps are made, mapped and freed on a worker thread that all slab buffers share, one run at a time. No call waits for it.
+ * Heaps are made, mapped and freed on a worker thread that all slab buffers share. Runs that wait for it together share the wait for
+ * the queue that maps them. No call waits for the worker.
  *
  * The owner must not touch a slab before TakeReady names it. It must stop all new use before Release. Work submitted before
  * Release may still read the slab.

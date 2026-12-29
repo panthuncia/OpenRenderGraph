@@ -52,6 +52,9 @@ public:
 		if (!m_onDemand) return { true };
 		Given given{};
 		const auto start = Clock::now();
+		// Heaps of an earlier life whose unmapping never settled.
+		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab)
+			if ((*m_heaps)[slab]) return given;
 		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab) {
 			// The driver clears new memory unless told not to. The owner writes before it reads.
 			const rhi::HeapDesc desc{ .sizeBytes = m_slabBytes, .memory = rhi::HeapType::DeviceLocal,
@@ -68,32 +71,39 @@ public:
 				(void)m_device.SetResidencyPriority(rhi::Span<rhi::PageableRef>{ &pageable, 1u }, *m_priority);
 			}
 		}
-		const auto made = Clock::now();
-		given.heapMs = ms(made - start);
+		given.heapMs = ms(Clock::now() - start);
+		NoteBytes(run.count, 0);
 		bool mapped = true;
 		for (uint32_t slab = run.first; slab < run.first + run.count && mapped; ++slab) mapped = Tiles(slab, (*m_heaps)[slab]->GetHandle());
-		// Other queues see the tiles once the copy queue has passed the update.
-		mapped = Passed() && mapped;
-		given.mapMs = ms(Clock::now() - made);
+		m_unsettled = true;
 		if (!mapped) {
 			spdlog::error("Slab buffer '{}': slabs {} to {} could not be mapped", m_name, run.first, run.first + run.count - 1);
-			m_held += run.count;  // Take counts them out
 			Take(run);
 			return given;
 		}
 		given.ok = true;
-		NoteBytes(run.count, 0);
 		return given;
 	}
 
 	void Take(SlabRun run) override {
 		if (!m_onDemand) return;
-		bool passed = true;
+		bool asked = true;
 		for (uint32_t slab = run.first; slab < run.first + run.count; ++slab)
-			if ((*m_heaps)[slab]) passed = Tiles(slab, {}) && passed;
-		// Without the fence nobody knows when the queue is past the update. Then the heaps stay until the buffer goes.
-		if (!Passed() || !passed) return;
-		NoteBytes(0, Drop(run));
+			if ((*m_heaps)[slab]) asked = Tiles(slab, {}) && asked;
+		m_unsettled = true;
+		// Heaps that may still be mapped stay until the buffer goes.
+		if (asked) m_taken.push_back(run);
+	}
+
+	bool Settle() override {
+		if (!m_unsettled) return m_settled;
+		m_unsettled = false;
+		// Other queues see the tiles once the copy queue has passed the update. Without the fence nobody knows when that is.
+		const uint64_t value = ++m_value;
+		m_settled = rhi::IsOk(m_queue.Signal({ m_timeline->GetHandle(), value })) && rhi::IsOk(m_timeline->HostWait(value));
+		if (!m_settled) return false;
+		for (const SlabRun run : std::exchange(m_taken, {})) NoteBytes(0, Drop(run));
+		return true;
 	}
 
 	void AfterEveryQueue(std::function<void()> then) override { DeletionManager::GetInstance().MarkForRelease(std::make_shared<AtEnd>(std::move(then))); }
@@ -103,10 +113,6 @@ public:
 private:
 	bool Tiles(uint32_t slab, rhi::HeapHandle heap) {
 		return rhi::IsOk(m_queue.UpdateBufferTiles({ m_buffer->GetAPIResource().GetHandle(), slab * uint64_t{ m_slabBytes }, m_slabBytes, heap, 0 }));
-	}
-	bool Passed() {
-		const uint64_t value = ++m_value;
-		return rhi::IsOk(m_queue.Signal({ m_timeline->GetHandle(), value })) && rhi::IsOk(m_timeline->HostWait(value));
 	}
 	uint32_t Drop(SlabRun run) {
 		uint32_t dropped = 0;
@@ -136,6 +142,9 @@ private:
 	rhi::TimelinePtr m_timeline;
 	uint64_t m_value = 0;
 	uint32_t m_held = 0;
+	std::vector<SlabRun> m_taken;  // unmapped, their heaps free once that has settled
+	bool m_unsettled = false;
+	bool m_settled = true;
 };
 
 } // namespace

@@ -47,7 +47,15 @@ public:
 			ENSURE(m_heaps.alive.emplace(m_mapped[slab], m_use).second);
 		}
 		m_heaps.atWork = false;
-		return { ok, 0.5, 0.25 };
+		if (ok)
+			for (uint32_t slab = run.first; slab < run.first + run.count; ++slab) m_unsettled.insert(slab);
+		return { ok, 0.5 };
+	}
+	bool Settle() override {
+		std::scoped_lock lock(m_mutex);
+		if (!m_unsettled.empty()) ++settles;
+		m_unsettled.clear();
+		return true;
 	}
 	void Take(SlabRun run) override {
 		std::scoped_lock lock(m_mutex, m_heaps.mutex);
@@ -79,11 +87,12 @@ public:
 	}
 	bool Mapped(uint32_t slab) {
 		std::scoped_lock lock(m_mutex);
-		return m_mapped[slab] != 0;
+		return m_mapped[slab] != 0 && !m_unsettled.contains(slab);
 	}
 
 	std::atomic<uint32_t> failNext{ 0 };  // n: the n-th run from now gets no heap
 	std::atomic<bool> hold{ false };      // the worker is slow
+	std::atomic<uint32_t> settles{ 0 };   // waits for mappings
 
 private:
 	Heaps& m_heaps;
@@ -91,7 +100,7 @@ private:
 	const bool m_onDemand;
 	std::mutex m_mutex;
 	std::vector<uint64_t> m_mapped;
-	std::set<uint32_t> m_passed;
+	std::set<uint32_t> m_passed, m_unsettled;
 	std::vector<std::function<void()>> m_waiting;
 	std::shared_ptr<Buffer> m_resource;
 };
@@ -245,6 +254,18 @@ int FailedHeap() {
 	CHECK(buffer.Figures().failedSlabs == 2 && buffer.Figures().mappedBytes == 0);
 	const auto run = buffer.Acquire(2);
 	CHECK(run && run->first == 0 && Settled(buffer) && buffer.TakeReady().size() == 1);
+	return 0;
+}
+
+// Runs asked for while the worker is busy wait for the mapping queue together.
+int RunsShareTheWait() {
+	Heaps heaps;
+	auto memory = std::make_shared<FakeMemory>(heaps, SlabUse::Buffer, 12);
+	SlabBuffer buffer(Desc(12), memory);
+	memory->hold = true;
+	for (uint32_t i = 0; i < 12; ++i) CHECK(buffer.Acquire().has_value());
+	CHECK(Settled(buffer) && buffer.TakeReady().size() == 12);
+	CHECK(memory->settles <= 2);  // the first may have been under way alone
 	return 0;
 }
 
