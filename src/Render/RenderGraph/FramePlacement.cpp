@@ -262,6 +262,30 @@ const FramePlacementVersion::Use* FramePlacementVersion::Entry::UseIn(uint32_t e
 	return nullptr;
 }
 
+FramePlacementVersion::Peak FramePlacementVersion::PeakOfClass(uint8_t memoryClass) const {
+	const auto counts = [&](const Entry& entry) { return entry.placed && alias::AliasClassKind(entry.memoryClass) == memoryClass; };
+	// The live bytes change where a lifetime begins and one position after it ends.
+	std::map<uint32_t, int64_t> changes;
+	for (const auto& entry : m_entries) {
+		if (!counts(entry)) continue;
+		changes[entry.frameFirst] += static_cast<int64_t>(entry.size);
+		changes[entry.frameLast + 1] -= static_cast<int64_t>(entry.size);
+	}
+	Peak peak;
+	int64_t live = 0;
+	for (const auto& [position, change] : changes) {
+		live += change;
+		if (live <= static_cast<int64_t>(peak.bytes)) continue;
+		peak.bytes = static_cast<uint64_t>(live);
+		peak.position = position;
+	}
+	if (peak.bytes == 0) return peak;
+	for (uint32_t i = 0; i < m_entries.size(); ++i)
+		if (counts(m_entries[i]) && m_entries[i].frameFirst <= peak.position && peak.position <= m_entries[i].frameLast) peak.entries.push_back(i);
+	std::ranges::stable_sort(peak.entries, std::ranges::greater{}, [&](uint32_t i) { return m_entries[i].size; });
+	return peak;
+}
+
 std::shared_ptr<FramePlacementVersion> FramePlacementVersion::Compute(const FramePlacementInputs& inputs, uint64_t id) {
 	auto version = std::make_shared<FramePlacementVersion>();
 	version->m_id = id;

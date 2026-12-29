@@ -1286,6 +1286,14 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		summary.pooledBytesByClass = requiredByClass;
 		summary.pooledBytes = requiredBytes;
 		summary.framePlacedBytes = framePlacedBytes;
+		summary.passNames.resize(nextRank);
+		{
+			std::unordered_map<uint32_t, const std::string*> nameBySlot;
+			for (const auto& main : state.mainPasses) nameBySlot.emplace(main.id.index, &main.name);
+			for (uint32_t p = 0; p < structure.passes.size(); ++p)
+				if (const auto found = nameBySlot.find(structure.passes[p].preparedPassIndex); rank[p] != UINT32_MAX && found != nameBySlot.end())
+					summary.passNames[rank[p]] = *found->second;
+		}
 		summary.uses.reserve(candidates.size());
 		for (const auto& c : candidates) {
 			if (c.firstUse == UINT32_MAX || !c.direct) continue;

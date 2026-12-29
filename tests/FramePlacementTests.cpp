@@ -193,6 +193,18 @@ int TestStablePlacement() {
 
 int TestFramePlacementCompute() {
 	if (const int line = TestStablePlacement()) return line;
+	// The peak: the first position where the most bytes live, over every epoch, and what lives there.
+	{
+		const auto version = org::FramePlacementVersion::Compute(
+			Inputs({Summary(1, 4, {Use(1, 100, 0, 2, 8 * kMB), Use(2, 200, 2, 3, 4 * kMB)}),
+				Summary(2, 6, {Use(3, 300, 0, 2, 6 * kMB), Use(4, 400, 2, 4, 16 * kMB), Use(5, 500, 3, 5, 2 * kMB)})}), 1);
+		const auto peak = version->PeakOfClass(1);
+		ENSURE(peak.bytes == 22 * kMB && version->BytesOfClass(1) >= peak.bytes);
+		ENSURE(peak.position == version->Slots()[1].base + 2);
+		ENSURE(peak.entries.size() == 2);
+		ENSURE(version->Entries()[peak.entries[0]].objectId == 400 && version->Entries()[peak.entries[1]].objectId == 300);
+		ENSURE(version->PeakOfClass(3).entries.empty() && version->PeakOfClass(3).bytes == 0);
+	}
 	// Same keys in two epochs but different identities: two resources, one per epoch. Each is found by its epoch's key.
 	{
 		const auto version = org::FramePlacementVersion::Compute(

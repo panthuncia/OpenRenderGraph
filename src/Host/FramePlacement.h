@@ -116,6 +116,7 @@ private:
 	void KeepBlocksLocked();
 	void LogVersion(const FramePlacementVersion& version, const std::vector<std::shared_ptr<const PlacementSummary>>& summaries,
 		bool detailed) const;
+	static void LogPeaks(const FramePlacementVersion& version, const std::vector<std::shared_ptr<const PlacementSummary>>& summaries);
 
 	const std::vector<uint32_t> m_epochOrder;
 	mutable std::mutex m_mutex;

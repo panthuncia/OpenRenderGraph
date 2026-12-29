@@ -463,6 +463,7 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(s
 		}
 		// An unchanged layout keeps the version already proposed, so graphs built for it stand.
 		const bool newLayout = !m_latest || m_latest->LayoutHash() != version->LayoutHash();
+		const bool newPlaces = !m_latest || m_latest->PlacementHash() != version->PlacementHash();
 		if (newLayout || m_latest->BaseId() != version->BaseId()) {
 			m_latest = version;
 			KeepBlocksLocked();
@@ -471,9 +472,39 @@ std::optional<std::chrono::steady_clock::time_point> FramePlacement::RunLocked(s
 		const auto toLog = m_latest;
 		lock.unlock();
 		LogVersion(*toLog, summaries, detailed);
+		if (newPlaces) LogPeaks(*toLog, summaries);
 		lock.lock();
 	}
 	return std::nullopt;
+}
+
+// What sets the size of the frame's working memory: for each memory class the pass at which most of it is in use, and what lives there.
+void FramePlacement::LogPeaks(const FramePlacementVersion& version, const std::vector<std::shared_ptr<const PlacementSummary>>& summaries) {
+	static constexpr std::array<const char*, 4> kClasses{"", "buffers", "targets", "textures"};
+	static constexpr uint64_t kNamed = uint64_t{1} << 20;  // smaller ones are only counted
+	for (uint8_t memoryClass = 1; memoryClass < kClasses.size(); ++memoryClass) {
+		const auto peak = version.PeakOfClass(memoryClass);
+		if (peak.entries.empty()) continue;
+		std::string where = "?";
+		for (const auto& slot : version.Slots()) {
+			if (peak.position < slot.base || peak.position >= slot.base + slot.rankCount) continue;
+			const auto rank = peak.position - slot.base;
+			const auto summary = std::ranges::find(summaries, slot.epoch, [](const auto& s) { return s->epoch; });
+			where = std::format("epoch {} step {} of {} '{}'", slot.epoch, rank, slot.rankCount,
+				summary != summaries.end() && rank < (*summary)->passNames.size() ? (*summary)->passNames[rank] : std::string{});
+		}
+		std::string members;
+		uint64_t restBytes = 0;
+		size_t rest = 0;
+		for (const auto index : peak.entries) {
+			const auto& entry = version.Entries()[index];
+			if (entry.size >= kNamed) members += std::format("{}'{}' {:.2f}", members.empty() ? "" : ", ", entry.name, MB(entry.size));
+			else ++rest, restBytes += entry.size;
+		}
+		spdlog::info("Frame placement {} peak of {}: {:.2f} MB in use of {:.2f} MB at {}, {} resources: {}{} smaller ones {:.2f}", version.Id(),
+			kClasses[memoryClass], MB(peak.bytes), MB(version.BytesOfClass(memoryClass)), where, peak.entries.size(), members.empty() ? "" : members + ", ", rest,
+			MB(restBytes));
+	}
 }
 
 void FramePlacement::LogVersion(const FramePlacementVersion& version, const std::vector<std::shared_ptr<const PlacementSummary>>& summaries,

@@ -82,6 +82,8 @@ struct PlacementSummary {
 	// Passes in the epoch's schedule. Ranks run from 0 to rankCount - 1.
 	uint32_t rankCount = 0;
 	PlacementMemory memory = PlacementMemory::PrivatePools;
+	// The passes' names by rank, for logs. Not in the hash.
+	std::vector<std::string> passNames;
 	// One per candidate, sorted by key. Each key appears once (Finish merges repeated keys and makes them ineligible).
 	std::vector<PlacementUse> uses;
 	// What this graph's own pools needed in its plan, by memory class (index 1 to 3), and in total.
@@ -311,6 +313,13 @@ public:
 	/** @brief The blocks' capacities, in total and by memory class. */
 	uint64_t Bytes() const noexcept;
 	uint64_t BytesOfClass(uint8_t memoryClass) const noexcept;
+	/** @brief The step of the frame at which the placed resources of one memory class need the most. */
+	struct Peak {
+		uint32_t position = 0;          // on the frame's timeline; the first one with this many bytes
+		uint64_t bytes = 0;             // what lives there. The blocks are at least this large: packing may leave gaps
+		std::vector<uint32_t> entries;  // indices in Entries() of what lives there, largest first
+	};
+	Peak PeakOfClass(uint8_t memoryClass) const;
 	/** @brief The block's memory (FramePlacementMemory::Acquire). Any thread. Throws for a block the version does not have. */
 	std::shared_ptr<const AliasHeapGeneration> AcquireBlock(uint32_t block) const;
 	/** @brief Where its blocks' memory comes from. Before any AcquireBlock. */
