@@ -173,14 +173,14 @@ std::shared_ptr<const BufferVersion> VersionedBuffer::Make(std::shared_ptr<Buffe
     return version;
 }
 
-std::shared_ptr<const BufferVersion> VersionedBuffer::MakeStructured(uint32_t elements, bool keepSlots) {
+std::shared_ptr<const BufferVersion> VersionedBuffer::MakeStructured(uint32_t elements, bool keepSlots, std::shared_ptr<const void> owner) {
     Resource::ScopedECSRegistrationSuppression suppressECS;
     const auto replaced = Get();
     const ScopedSlotKeeping keeping(keepSlots ? replaced.get() : nullptr);
     auto next = replaced->UnmaterializedLike();
     next->ResizeStructured(elements);
     next->Materialize();
-    return Make(std::move(next));
+    return Make(std::move(next), std::move(owner));
 }
 
 std::shared_ptr<const BufferVersion> VersionedBuffer::MakeBytes(uint64_t bytes) {

@@ -189,8 +189,13 @@ int TestNewSlotsWithoutTheWorkaround(const org::Runtime& runtime) {
         CHECK(org::WriteKeptSlots(*third).kept == 0);
     }
     auto buffer = org::VersionedBuffer::Create(MakeStructuredBuffer());
-    const auto next = buffer->MakeStructured(kCount * 2);
+    const auto madeFor = std::make_shared<const int>(7);
+    const auto next = buffer->MakeStructured(kCount * 2, false, madeFor);
     CHECK(!next->buffer->SharedSlots() && !Overlap(Slots(ShaderViews(*buffer->Get())), Slots(ShaderViews(*next->buffer))));
+    // What its maker keeps with it becomes readable at the adoption.
+    CHECK(!buffer->Current()->owner);
+    buffer->Adopt(next);
+    CHECK(buffer->Current()->owner == madeFor);
     return 0;
 }
 
