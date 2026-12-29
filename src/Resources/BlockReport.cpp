@@ -615,7 +615,9 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
     size_t listed = 0, unlisted = 0;
     for (size_t b = 0; b < blocks.size(); ++b) {
         const auto& block = blocks[b];
-        if (block.ifWritten != Fate::Blocked && block.ifWritten != Fate::NoHole) continue;
+        // A nearly empty block is worth a line whatever keeps it: the names say what to give memory of its own, or a class that may move.
+        const bool thin = block.used && block.used < block.size / 4;
+        if (block.ifWritten != Fate::Blocked && block.ifWritten != Fate::NoHole && !thin) continue;
         if (listed == mostBlocks) {
             ++unlisted;
             continue;
@@ -627,7 +629,7 @@ std::vector<std::string> BlockReport::Lines(size_t mostBlocks) const {
         // The largest of those that don't leave, and what is held for now.
         std::vector<const Resident*> staying;
         for (const auto& resident : block.residents)
-            if (resident.stays == Stays::Held || resident.stays > Stays::Written) staying.push_back(&resident);
+            if (resident.stays == Stays::Held || resident.stays > Stays::Written || (thin && resident.stays == Stays::Written)) staying.push_back(&resident);
         std::ranges::sort(staying, std::ranges::greater{}, &Resident::size);
         constexpr size_t kNamed = 6;
         for (size_t i = 0; i < staying.size() && i < kNamed; ++i) {

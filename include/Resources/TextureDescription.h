@@ -54,7 +54,8 @@ struct TextureDescription {
 	// leave in system memory, and normal otherwise. Placed in an alias pool, it has the pool's priority.
 	std::optional<rhi::ResidencyPriority> residencyPriority;
 
-	// StaticTextures or Default. The other groups are for buffers. A texture its pool refuses takes the allocator's own blocks.
+	// StaticTextures, EngineTextures or Default. The other groups are for buffers. A texture its pool refuses, or that is larger than its
+	// blocks, takes the allocator's own blocks.
 	MemoryGroup memoryGroup = MemoryGroup::Default;
 
 	bool generateMipMaps = false;

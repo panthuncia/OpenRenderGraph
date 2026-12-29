@@ -72,6 +72,11 @@ void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexce
 // Any thread. The allocator's blocks per segment group (index 0 video memory, 1 system memory). False without an allocator.
 bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
 
+// Before the host attaches a device. The size of the allocator's shared blocks (MemoryGroup::Default); 0 leaves its own, 64 MiB. A block
+// stays while anything in it lives, so after a peak each long-lived small buffer can hold a whole one: smaller blocks leave less behind.
+// What is larger than half a block gets memory of its own.
+void SetSharedBlockBytes(uint64_t bytes) noexcept;
+
 // Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
 // each pool keeps in reserve included. False, freeing nothing, without an allocator.
 bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;

@@ -388,6 +388,7 @@ void DeviceManager::Initialize(rhi::Device device) {
 
     rhi::ma::AllocatorDesc desc;
     desc.device = m_device.Get();
+    desc.preferredBlockSize = s_sharedBlockBytes;
     // Memory write validation pads every allocation in a block and is told where each one goes.
     if (const auto* memcheck = rhi::memcheck::Active()) {
         desc.guard.margin = memcheck->allocatorMargin;

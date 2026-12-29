@@ -266,7 +266,8 @@ void GpuTextureBacking::initialize(const TextureDescription& desc,
 		BT_ZONE_SCOPE("GPUTextureBacking::CreateResource");
 		// The pool takes plain sampled textures only (DeviceManager::MemoryGroupPool's heap flags).
 		const bool plain = !desc.hasRTV && !desc.hasDSV && !desc.hasUAV && !desc.hasNonShaderVisibleUAV && desc.sampleCount <= 1;
-		if (desc.memoryGroup == MemoryGroup::StaticTextures && plain)
+		if ((desc.memoryGroup == MemoryGroup::StaticTextures || desc.memoryGroup == MemoryGroup::EngineTextures) && plain
+			&& DeviceManager::MemoryGroupTakes(desc.memoryGroup, allocInfo.sizeInBytes))
 			allocationDesc.customPool = DeviceManager::GetInstance().MemoryGroupPool(desc.memoryGroup, allocationDesc.heapType);
 		if (allocationDesc.customPool) {
 			allocationBundle.Set<MemoryStatisticsComponents::AllocationGroup>({ desc.memoryGroup });

@@ -131,6 +131,11 @@ void SetBudgetLimit(rhi::MemorySegmentGroup segmentGroup, uint64_t bytes) noexce
     }
 }
 
+void SetSharedBlockBytes(uint64_t bytes) noexcept
+{
+    DeviceManager::SetSharedBlockBytes(bytes);
+}
+
 bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept
 {
     auto* allocator = DeviceManager::GetInstance().GetAllocator();

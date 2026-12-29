@@ -22,6 +22,8 @@ public:
 
     static DeviceManager& GetInstance();
 
+	/** @brief org::memory::SetSharedBlockBytes. */
+	static void SetSharedBlockBytes(uint64_t bytes) noexcept { s_sharedBlockBytes = bytes; }
 	static void SetTrackingHooks(TrackingHooks hooks) {
 		s_trackingHooks = std::move(hooks);
 	}
@@ -140,6 +142,7 @@ private:
 	rhi::Queue m_copyQueue;
 	rhi::ma::Allocator* m_allocator = nullptr;
 	mutable std::mutex m_resourceCreationMutex;
+	inline static uint64_t s_sharedBlockBytes = 0;
 	inline static TrackingHooks s_trackingHooks{};
 
 };
