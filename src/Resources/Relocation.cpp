@@ -592,6 +592,7 @@ Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std:
         m_stress.store(static_cast<uint32_t>(parsed), std::memory_order_release);
         if (parsed) spdlog::info("ORG relocation: ORG_RELOCATION_STRESS moves {} ReadOnly backings at each commit", parsed);
     }
+    m_stressCommits = ::org::runtime::SwitchNumber("ORG_RELOCATION_STRESS_FRAMES").value_or(0);
     // The seed sets where the stress switch's turn through the candidates starts, so a failing run can be repeated.
     if (const auto seed = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS_SEED"); seed && !seed->empty())
         m_stressSeed = std::strtoull(seed->c_str(), nullptr, 10);
@@ -605,6 +606,7 @@ Service::Service() : m_candidates(std::make_unique<Candidates>()), m_poison(std:
 
 void Service::RereadSwitches() noexcept {
     // Only the switches the source sets: an unset one leaves what the service has.
+    if (const auto commits = ::org::runtime::SwitchNumber("ORG_RELOCATION_STRESS_FRAMES")) m_stressCommits = *commits;
     if (const auto seed = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS_SEED"); seed && !seed->empty())
         SetStressSeed(std::strtoull(seed->c_str(), nullptr, 10));
     if (const auto stress = ::org::runtime::SwitchValue("ORG_RELOCATION_STRESS"); stress && !stress->empty())
@@ -1527,7 +1529,13 @@ size_t Service::Commit(const CommitContext& context) {
             }
             if (batch.polled.back().first == batch.polled.back().last) batch.polled.pop_back();
         }
-        if (const auto stress = Stress()) MakeStressRelocations(stress, pending);
+        if (const auto stress = Stress()) {
+            MakeStressRelocations(stress, pending);
+            if (m_stressCommits && --m_stressCommits == 0) {
+                spdlog::info("ORG relocation: the stress switch stops (ORG_RELOCATION_STRESS_FRAMES)");
+                SetStress(0);
+            }
+        }
         pollMs = MsSince(pollStart);
         if (!pending.empty()) {
             worked = true;

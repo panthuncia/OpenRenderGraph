@@ -409,6 +409,7 @@ private:
     // The stress switch's seed (ORG_RELOCATION_STRESS_SEED, or the clock): where its turn through the candidates starts.
     uint64_t m_stressSeed = 0;
     std::atomic<uint32_t> m_stress{0};
+    uint64_t m_stressCommits = 0;  // owner thread: the commits it still runs for (ORG_RELOCATION_STRESS_FRAMES), 0 for no end
     std::unique_ptr<Candidates> m_candidates;
     std::unique_ptr<Poison> m_poison;  // owner thread
     std::unique_ptr<GpuTimer> m_gpuTimer;  // owner thread
