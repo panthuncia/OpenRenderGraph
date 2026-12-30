@@ -6,8 +6,12 @@
 #include "OpenRenderGraph/Runtime.h"
 #include "Render/Runtime/ResourceCleanupQueue.h"
 #include "Resources/KeptSlots.h"
+#include "Resources/Resource.h"
 
 #include <chrono>
+#include <string>
+
+#include <spdlog/spdlog.h>
 
 namespace org::host {
 
@@ -34,11 +38,24 @@ SlotTakeover TakeOverSlots(GraphHost& host, std::span<Resource* const> resources
 	const auto submitted = Clock::now();
 	host.GetRuntime().WaitForShaderQueues();
 	const auto idle = Clock::now();
-	for (auto* resource : resources)
-		if (resource) (void)WriteKeptSlots(*resource);
+	std::string moved;
+	for (auto* resource : resources) {
+		if (!resource) continue;
+		const auto count = WriteKeptSlots(*resource);
+		result.slots.kept += count.kept;
+		result.slots.fresh += count.fresh;
+		if (count.fresh || !count.kept) {
+			if (!moved.empty()) moved += ", ";
+			moved += resource->GetName() + " (" + std::to_string(count.fresh) + " of " + std::to_string(count.kept + count.fresh) + ")";
+		}
+	}
 	result.submissionMs = ms(submitted - start);
 	result.gpuMs = ms(idle - submitted);
 	result.writeMs = ms(Clock::now() - idle);
+	spdlog::info("[ORG] NVIDIA D3D12 driver workaround, {} resources keep {} descriptor slots, {} slots are new [{}]; waited {:.2f} ms for the "
+				 "submission thread and {:.2f} ms for the GPU, wrote the slots in {:.2f} ms",
+				 resources.size(), result.slots.kept, result.slots.fresh, moved.empty() ? "none" : moved, result.submissionMs, result.gpuMs,
+				 result.writeMs);
 	return result;
 }
 
