@@ -105,6 +105,7 @@ Rewrite::Rewrite(std::shared_ptr<RangeItem> item) : m_item(std::move(item)), m_n
     ++m_item->m_writes;
     ++m_item->m_writing;
     range = m_item->Current();
+    if (range->m_origin) range->m_origin->written.store(true, std::memory_order_relaxed);
 }
 
 Rewrite::~Rewrite() {
@@ -354,8 +355,10 @@ std::shared_ptr<RangeItem> RangePool::MakeItem(std::shared_ptr<const Range> rang
     return item;
 }
 
-std::shared_ptr<RangeItem> RangePool::Create(const void* data, uint64_t bytes, const char* kind, runtime::IUploadService& uploads) {
+std::shared_ptr<RangeItem> RangePool::Create(const void* data, uint64_t bytes, const char* kind, runtime::IUploadService& uploads,
+    std::shared_ptr<const void> note) {
     auto range = Allocate(bytes, kind);
+    if (note) range->m_origin = std::make_shared<RangeOrigin>(std::move(note));
     uploads.UploadOwned(data, bytes, range->Size(), runtime::UploadTarget::FromShared(range->Resource()), range->Offset(), range);
     return MakeItem(std::move(range), bytes, kind);
 }
