@@ -1181,6 +1181,15 @@ static int Run(int argc, char** argv) {
 		if (rebinding) {
 			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan,
 				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				const auto owner = std::make_shared<const int>(0);
+				rhi::SamplerDesc description{};
+				const auto clamp = runtime->Descriptors()->SharedSampler(owner, description);
+				REQUIRE(clamp && runtime->Descriptors()->SharedSampler(owner, description).Index() == clamp.Index(), "one sampler per description");
+				description.addressU = rhi::AddressMode::Wrap;
+				const auto wrap = runtime->Descriptors()->SharedSampler(owner, description);
+				REQUIRE(wrap && wrap.Index() != clamp.Index(), "another description has its own sampler");
+			}
 			const int line = TestRebindingGpu(device.Get(), runtime);
 			runtime.reset();
 			if (line) std::printf("FAIL: rebinding (line %d)\n", line);
