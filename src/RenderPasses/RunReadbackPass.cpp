@@ -46,10 +46,11 @@ public:
 
 	static void Record(const RunReadbackBindings& bindings, const RunReadbackPrepared& prepared, PassRecordContext& recording) {
 		const auto& desc = *prepared.desc;
-		const auto run = recording.Run();
-		const uint32_t region = desc.readback ? desc.readback->RegionOf(run) : RunReadback::kNoRegion;
-		if (region == RunReadback::kNoRegion) return;
 		const auto& copies = prepared.copies;
+		const auto& readback = copies.readback ? copies.readback : desc.readback;
+		const auto run = recording.Run();
+		const uint32_t region = readback ? readback->RegionOf(run) : RunReadback::kNoRegion;
+		if (region == RunReadback::kNoRegion) return;
 		const bool readsLatch = std::ranges::any_of(copies.copies, [](const RunReadbackCopy& copy) { return copy.source == RunReadbackCopy::kLatch; });
 		if (readsLatch && !copies.latch) return;
 		if (desc.beforeCopies && !desc.beforeCopies(region, recording)) return;
@@ -59,10 +60,10 @@ public:
 		for (const auto& copy : copies.copies) {
 			if (copy.source == RunReadbackCopy::kLatch) {
 				if (!latch.buffer) continue;
-				desc.readback->RecordCopy(commands, region, copy.offset, latch.buffer->GetAPIResource().GetHandle(), latch.offset + copy.sourceOffset,
+				readback->RecordCopy(commands, region, copy.offset, latch.buffer->GetAPIResource().GetHandle(), latch.offset + copy.sourceOffset,
 					copy.bytes);
 			} else {
-				desc.readback->RecordCopy(commands, region, copy.offset, recording.Resolve(bindings.sources[copy.source]).GetHandle(), copy.sourceOffset,
+				readback->RecordCopy(commands, region, copy.offset, recording.Resolve(bindings.sources[copy.source]).GetHandle(), copy.sourceOffset,
 					copy.bytes);
 			}
 		}
