@@ -27,6 +27,8 @@ struct RunReadbackCopy {
 
 // What one run copies. The copies must depend only on the run, so a kept recording can replay them.
 struct RunReadbackCopies {
+	// The region readback of this run, in place of the pass's own. For sources whose size changes without a graph build.
+	std::shared_ptr<RunReadback> readback;
 	std::shared_ptr<const LatchBlock> latch;  // what kLatch copies read. Without it, a run with a kLatch copy copies nothing.
 	std::vector<RunReadbackCopy> copies;
 	bool operator==(const RunReadbackCopies&) const = default;
@@ -42,7 +44,7 @@ RunReadbackSource ReadbackSourceOf(T resource) {
 }
 
 struct RunReadbackPassDesc {
-	std::shared_ptr<RunReadback> readback;  // a region readback
+	std::shared_ptr<RunReadback> readback;  // a region readback. May be null when copies gives one for each run.
 	std::vector<RunReadbackSource> sources;
 	std::optional<QueueKind> queue;
 	// Called when the pass is prepared, once per run. Empty: every run copies fixed.
