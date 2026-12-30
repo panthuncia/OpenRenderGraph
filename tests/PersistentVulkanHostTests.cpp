@@ -4810,6 +4810,8 @@ static int Run(int argc, char** argv) {
 							"sync-submit: the queued external copy has not run before the thread passes the execution");
 						OpenGate(heldGate);
 						REQUIRE(reached(queued) && Matches(probe, value), "sync-submit: the queued external copy reads what the queued execution wrote");
+						// The GPU can finish before the submission thread has counted the submission.
+						for (const org::test::Deadline deadline; client.PendingQueuedSubmissions() && !deadline.Passed();) std::this_thread::yield();
 						REQUIRE(client.PendingQueuedSubmissions() == 0, "sync-submit: the queued external submission passed");
 						// Two in a row behind a queued execution: their values rise, and both run after it.
 						heldGate = HoldSubmissionThread(host);
