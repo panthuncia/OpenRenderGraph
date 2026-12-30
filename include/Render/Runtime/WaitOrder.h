@@ -10,7 +10,8 @@
 // waits only for stages before its own, and it never waits for late recording, the submission thread or the GPU while it holds the
 // runtime's sequencer, which any thread that submits work takes.
 //
-// With ORG_ENABLE_WAIT_ORDER_CHECK, NoteLateWait reports a wait that breaks this, whether or not it would have blocked this time.
+// With ORG_ENABLE_WAIT_ORDER_CHECK, NoteLateWait reports such a wait of a thread that holds the sequencer, whether or not it would
+// have blocked this time.
 // Without it, everything here is a plain mutex and empty calls.
 #ifndef ORG_ENABLE_WAIT_ORDER_CHECK
 #define ORG_ENABLE_WAIT_ORDER_CHECK 0
@@ -18,23 +19,19 @@
 
 namespace org::runtime {
 
-struct WaitOrderHooks {
-    // Whether the calling thread is in a job the frame's later stages wait for. Null: never.
-    bool (*inEarlyJob)() noexcept = nullptr;
-    // Called with what went wrong, on the waiting thread, before it waits. Null: it is logged.
-    void (*violation)(std::string_view message) = nullptr;
-};
+// Called with what went wrong, on the waiting thread, before it waits. Null: it is logged.
+using WaitOrderViolation = void (*)(std::string_view message);
 
 #if ORG_ENABLE_WAIT_ORDER_CHECK
 // At setup, before the threads it concerns run.
-void SetWaitOrderHooks(const WaitOrderHooks& hooks) noexcept;
+void SetWaitOrderViolation(WaitOrderViolation violation) noexcept;
 // Ahead of a wait for late recording, for the submission thread or for the GPU. `what` names the wait.
 void NoteLateWait(const char* what) noexcept;
 namespace detail {
 void NoteSequencer(int change) noexcept;
 }
 #else
-inline void SetWaitOrderHooks(const WaitOrderHooks&) noexcept {}
+inline void SetWaitOrderViolation(WaitOrderViolation) noexcept {}
 inline void NoteLateWait(const char*) noexcept {}
 namespace detail {
 inline void NoteSequencer(int) noexcept {}

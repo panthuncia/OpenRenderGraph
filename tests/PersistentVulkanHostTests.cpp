@@ -426,10 +426,10 @@ struct LateGate {
 LateGate* g_lateGate = nullptr;
 // A wait in the wrong order fails the test, also one that would not have blocked.
 void FailOnWaitOrder() {
-	org::runtime::SetWaitOrderHooks({nullptr, [](std::string_view what) {
+	org::runtime::SetWaitOrderViolation([](std::string_view what) {
 		std::fprintf(stderr, "wait order: %.*s\n", static_cast<int>(what.size()), what.data());
 		std::_Exit(1);
-	}});
+	});
 }
 
 struct CopyBindings { org::ResourceBindingToken source, destination; };
