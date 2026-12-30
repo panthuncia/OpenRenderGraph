@@ -55,8 +55,6 @@ const std::byte* MappedOf(Buffer& buffer, KeptMapping& kept) {
 }
 } // namespace
 
-static_assert(sizeof(RunReadback::Stamp) == 16);
-
 struct RunReadback::ListSet {
 	uint32_t items = 0;
 	uint64_t bytes = 0;              // one region: the header and every item
@@ -84,9 +82,8 @@ struct RunReadback::State {
 	std::vector<uint32_t> bases;     // by part, the stamp's offset in a region. The data follows at kAlign.
 	uint32_t stride = 0;             // one lease's region, or one stable run's
 
-	// The current build's latch and stamp offset. Render thread.
+	// A part readback's: each run's stamp. The host clears it for a run that is not committed, and 0 is no stamp.
 	std::shared_ptr<const LatchBlock> latch;
-	uint32_t stampOffset = 0;
 
 	mutable std::mutex mutex;
 	mutable std::vector<Run> runs;  // by lease index, or by region for a list
@@ -248,8 +245,6 @@ constexpr uint32_t TexturePitch(uint32_t width) { return (width * 16u + 255u) & 
 
 struct PartSpec {
 	std::shared_ptr<const RunReadback::State> state;
-	std::shared_ptr<const LatchBlock> latch;
-	uint32_t stamp = 0;  // the stamp's offset in the latch
 	uint32_t part = 0;
 	std::shared_ptr<Resource> source;
 	bool texture = false;
@@ -289,10 +284,10 @@ public:
 		auto& commands = recording.Commands();
 		const auto destination = state.buffer->GetAPIResource().GetHandle();
 		const uint64_t base = uint64_t(run.lease) * state.stride + state.bases[spec.part];
-		const auto latch = spec.latch->At(run);
+		const auto latch = state.latch->At(run);
 		// A host-only region (logged by At): nothing the GPU can copy from.
 		if (!latch.buffer) return;
-		commands.CopyBufferRegion(destination, base, latch.buffer->GetAPIResource().GetHandle(), latch.offset + spec.stamp, sizeof(uint32_t));
+		commands.CopyBufferRegion(destination, base, latch.buffer->GetAPIResource().GetHandle(), latch.offset, sizeof(uint32_t));
 		const auto source = recording.Resolve(bindings.source).GetHandle();
 		if (!spec.texture) {
 			commands.CopyBufferRegion(destination, base + kAlign, source, 0, state.sizes[spec.part]);
@@ -337,29 +332,24 @@ std::shared_ptr<RunReadback> RunReadback::Create(std::string_view name, std::vec
 	made->latestStamps.resize(parts.size());
 	made->buffer = MakeReadbackBuffer(*made, uint64_t(made->stride) * kLeases);
 	if (!made->buffer) return nullptr;
+	made->latch = LatchBlock::Create(made->name + ".stamp", sizeof(uint32_t));
 	made->Register();
 	return std::make_shared<RunReadback>(std::move(made));
 }
 
-void RunReadback::Bind(std::shared_ptr<const LatchBlock> latch, uint32_t stampOffset) {
-	m_state->latch = std::move(latch);
-	m_state->stampOffset = stampOffset;
-}
-
 std::function<std::shared_ptr<RenderPass>()> RunReadback::BufferPass(uint32_t part, std::shared_ptr<Resource> source, std::string& why) const {
-	if (part >= m_state->sizes.size() || !source || !m_state->latch) {
-		why = std::format("the readback {}: the part, its source or its Bind is missing", m_state->name);
+	if (part >= m_state->sizes.size() || !source) {
+		why = std::format("the readback {}: the part or its source is missing", m_state->name);
 		return {};
 	}
-	auto spec = std::make_shared<const PartSpec>(PartSpec{
-		.state = m_state, .latch = m_state->latch, .stamp = m_state->stampOffset, .part = part, .source = std::move(source)});
+	auto spec = std::make_shared<const PartSpec>(PartSpec{.state = m_state, .part = part, .source = std::move(source)});
 	return [spec]() -> std::shared_ptr<RenderPass> { return std::make_shared<PartPass>(spec); };
 }
 
 std::function<std::shared_ptr<RenderPass>()> RunReadback::TexturePass(uint32_t part, std::shared_ptr<Resource> source, uint32_t width,
 	uint32_t height, std::string& why) const {
-	if (part >= m_state->sizes.size() || !source || !m_state->latch) {
-		why = std::format("the readback {}: the part, its source or its Bind is missing", m_state->name);
+	if (part >= m_state->sizes.size() || !source) {
+		why = std::format("the readback {}: the part or its source is missing", m_state->name);
 		return {};
 	}
 	// Rows are 256-byte aligned, with room for 16 bytes a texel.
@@ -367,12 +357,12 @@ std::function<std::shared_ptr<RenderPass>()> RunReadback::TexturePass(uint32_t p
 		why = std::format("the readback {}: a {}x{} texture does not fit its part", m_state->name, width, height);
 		return {};
 	}
-	auto spec = std::make_shared<const PartSpec>(PartSpec{.state = m_state, .latch = m_state->latch, .stamp = m_state->stampOffset,
-		.part = part, .source = std::move(source), .texture = true, .width = width, .height = height});
+	auto spec = std::make_shared<const PartSpec>(PartSpec{
+		.state = m_state, .part = part, .source = std::move(source), .texture = true, .width = width, .height = height});
 	return [spec]() -> std::shared_ptr<RenderPass> { return std::make_shared<PartPass>(spec); };
 }
 
-uint32_t RunReadback::Commit(const RunRef& run) {
+uint32_t RunReadback::Commit(const RunRef& run, bool wanted) {
 	auto& state = *m_state;
 	const std::scoped_lock lock(state.mutex);
 	if (!state.CheckLease(run.lease)) return 0;
@@ -380,10 +370,13 @@ uint32_t RunReadback::Commit(const RunRef& run) {
 	// A leased run's last run on this index retired before the lease reopened. A stage's staging run holds nothing.
 	state.Harvest(run.lease);
 	const uint32_t stamp = state.NextStamp();
+	// A run whose copy is not wanted is committed all the same: that is what makes MoveStagingRun read the copy's last run.
+	// Its latch stays 0, so its own copy never matches.
+	if (wanted) state.latch->WriteValue(run, 0, stamp);
 	state.runs[run.lease] = {.ref = run, .stamp = stamp, .committed = true};
 	state.lastCommitted = run.lease;
 	state.NoteCommitted(run.lease);
-	return stamp;
+	return wanted ? stamp : 0;
 }
 
 void RunReadback::Executed(const GraphHost* host) {
