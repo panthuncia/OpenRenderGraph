@@ -1048,6 +1048,8 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		// use wrote, and why not.
 		bool scoreOk = false;
 		bool eligible = false;
+		// Eligible whatever its score. The score decides who gets a place, not whether a version may stay at the one it has.
+		bool placeable = false;
 		const char* ineligible = nullptr;
 		bool sizeUnknown = false; // The device gives no size for it, so no pool can place it.
 		// Placed from the host's frame placement (FramePlacementVersion): poolID and offset are its block's and its entry's.
@@ -1219,6 +1221,8 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		else if (c.shared) c.ineligible = "used on several devices";
 		else if (std::popcount(c.backendMask) > 1) c.ineligible = "multi-backend placement unsupported";
 		c.eligible = !c.ineligible;
+		c.placeable = c.firstUse != UINT32_MAX && !c.sizeUnknown && c.direct && !c.manualPool && mode != AutoAliasMode::Off && !c.shared
+			&& std::popcount(c.backendMask) <= 1;
 		if (c.firstUse == UINT32_MAX) { c.exclusion = "unused"; }
 		else if (c.sizeUnknown) { c.exclusion = "the device gives no size for it"; }
 		else if (!c.direct) { c.exclusion = "group member"; }
@@ -1319,7 +1323,8 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 
 	// Frame placement (SetFramePlacementSource). A candidate the graph's layout covers takes the layout's offset in its block instead of
 	// a place in this graph's pools. Covered means:
-	// - the planner would pool it on one backend if its first use wrote (eligible),
+	// - the planner would pool it on one backend if its first use wrote (eligible), or it is a version the layout places for this
+	//   epoch: that one lies in the layout's bytes already, also when its score in this graph is too low for a place,
 	// - the version has its entry, found by its identity, or else by its key in this epoch (a rebuilt graph's new resource),
 	// - the version placed it,
 	// - in the frame's first epoch that uses it, its first use here is a guaranteed write.
@@ -1350,18 +1355,21 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		const bool repeatedSlot = slot != framePlacement->Slots().end() && slot->repeated;
 		const uint32_t lastRank = nextRank ? nextRank - 1 : 0;
 		for (auto& c : candidates) {
-			// A version the layout places for other epochs only: they give its bytes to others before or after this epoch's use. It
-			// leaves them at once, and the next layout knows this use.
-			if (c.version && c.firstUse != UINT32_MAX) {
-				const auto* known = entryByObject(*framePlacement, c);
-				if (known && known->placed && !known->UseIn(epoch)) {
-					withhold(c);
-					c.versionDeclined = true;
-					c.evicted = true;
-					continue;
-				}
+			// A version lies where the layout places it, whatever this plan decides. So it either takes that place here, which orders
+			// it with the other occupants of its bytes, or it leaves them at once. The next layout knows this graph's uses.
+			const auto* versionEntry = c.version && c.firstUse != UINT32_MAX ? entryByObject(*framePlacement, c) : nullptr;
+			const bool versionPlaced = versionEntry && versionEntry->placed;
+			const auto evict = [&] {
+				withhold(c);
+				c.versionDeclined = true;
+				c.evicted = true;
+			};
+			// Placed for other epochs only: they give its bytes to others before or after this epoch's use.
+			if (versionPlaced && (!versionEntry->UseIn(epoch) || !c.placeable)) {
+				evict();
+				continue;
 			}
-			if (!c.eligible) continue;
+			if (!c.eligible && !versionPlaced) continue;
 			// A layout that waits for the host's adoption never places a transient several epochs' graphs use: one graph would move
 			// it under the others. It gets memory of its own, also when an earlier plan of another graph placed it for itself. The
 			// version may know it, or the one it replaced, from one epoch only.
@@ -1418,6 +1426,9 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 				c.offset = entry->offset;
 				framePlacedBytes += c.sizeBytes;
 				++framePlacedCount;
+			} else if (versionPlaced) {
+				// Its first use here reads or may not write, or it keeps its contents across runs, which this layout did not plan.
+				evict();
 			} else if (entry->MultiEpoch()) {
 				// Other epochs use it too, but the version does not place it (a first use that reads, a gated first write).
 				withhold(c);

@@ -217,6 +217,10 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
 -   When an epoch starts to use a versioned resource that the layout places for other epochs only, the resource leaves its place
     at once for memory of its own: its bytes may belong to another resource around that use. The move does not keep its contents, and
     the next layout knows the use. Test: `PersistentVulkanHostTests declined` and `declined versioned`.
+-   A version lies where the layout placed it, whatever a rebuilt graph's plan thinks of it. So the plan either gives it that place, which
+    orders its passes with those of the other resources in its bytes, or takes it out at once. A score that is too low in the rebuilt
+    graph (a pass list that makes its passes critical) is no reason to skip it: it keeps its place until the next layout. Test:
+    `PersistentVulkanHostTests low-score`.
 -   A new frame placement leaves every resource where it was if it can: one that comes, goes or changes size moves no other. Its
     blocks keep their memory, and what does not fit goes in a new block. A version of a versioned resource counts as its slot, so
     adopting one of the same size changes no placement. `PlacementHash` tells whether anything has to move.
