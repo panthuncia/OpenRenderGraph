@@ -35,8 +35,7 @@ namespace runtime { class Deleter; }
 //   never hold a run's chunk. A freed pinned region is reused only once the GPU reached the point it was freed at.
 // - An oversize region (AcquireOversize) has a chunk of its own, of kChunkBytes or more: a client's staging data, such as
 //   vertices or texture rows, which may be larger than a chunk. It starts at the chunk's first byte. It is freed as a
-//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits. Its chunk
-//   is in the arena's memory or in host memory (OversizeMemory).
+//   pinned region is, when its last holder lets it go, and its chunk is then reused for the next one that fits.
 //
 // A new chunk is new memory, and the GPU can read new memory only in work submitted after it was made. A batch already
 // submitted, waiting on a semaphore the CPU signals later, must not read a region made after its submission: the driver
@@ -61,12 +60,6 @@ public:
 	// upload heap is at least kMinDeviceUploadHeapBytes, else Upload (host memory). The arena, latch blocks and CS's engine
 	// buffer ring all use it. Decided once.
 	static rhi::HeapType DeviceUploadHeap();
-
-	// Where an oversize region's chunk lives.
-	// - Arena: the arena's memory, device-local host-visible where the device has it. The GPU reads it at video memory speed, and
-	//   the CPU writes it over the bus.
-	// - Host: host memory. The CPU writes it at memory speed, the GPU reads it over the bus, and it takes no video memory.
-	enum class OversizeMemory : uint8_t { Arena, Host };
 
 	struct Region {
 		Buffer* buffer = nullptr;  // the chunk, alive while the region is
@@ -115,13 +108,13 @@ public:
 	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region. A driver free can block, so
 	// it goes on the runtime's deleter thread.
 	void ReleaseAfterGpu(std::shared_ptr<const void> owner);
-	// An oversize region of at least `bytes`, in a chunk of its own in `memory`: the smallest empty oversize chunk there that
+	// An oversize region of at least `bytes`, in a chunk of its own: the smallest empty oversize chunk that
 	// holds it and is at most twice the size a new one would be, else a new one (kChunkBytes or the next power of two, past
 	// kLargeOversizeBytes the next kLargeStep). Its offset
 	// is 0, so the chunk's view reads it from its start. It is not zeroed. The last holder frees it, through FreePinned, so the
 	// holder must be what the GPU work that reads it retains (RecordingContext::Retain). Throws when it cannot be made. The arena
 	// must be owned by a shared_ptr.
-	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes, OversizeMemory memory = OversizeMemory::Arena);
+	std::shared_ptr<const Region> AcquireOversize(uint64_t bytes);
 	// The host retired the run's lease: its regions are free.
 	void ReleaseRun(uint32_t lease, uint32_t generation);
 	// Whether the run's lease retired: a region asked for it now would be memory the arena hands to other runs. A stable run
@@ -129,16 +122,11 @@ public:
 	bool Retired(const RunRef& run) const noexcept;
 
 	// Makes empty oversize chunks ahead of a client's next, larger region size, so the thread that later takes them does not make
-	// them: chunks for regions of `bytes` in `memory`, as many as the arena has chunks there for regions of `likeBytes` (the count
+	// them: chunks for regions of `bytes`, as many as the arena has chunks for regions of `likeBytes` (the count
 	// the client's current size needed). It runs the driver allocations on the calling thread, without the arena's lock. Its chunks,
 	// and empty ones of that size already there, stay until a region takes them or the next Prewarm names another size: Trim
 	// leaves them alone. One call at a time; a call while another runs does nothing. Returns how many chunks it made. Any thread.
-	uint32_t Prewarm(uint64_t bytes, uint64_t likeBytes, OversizeMemory memory = OversizeMemory::Arena);
-	// Makes empty oversize chunks for regions of `bytes` in `memory` until `count` empty ones are there, for a client that takes
-	// several regions of one size and is about to take more. It reserves nothing: Trim treats the chunks as any empty chunk. It runs
-	// the driver allocations on the calling thread, without the arena's lock. Shares Prewarm's one-call-at-a-time rule. Returns how
-	// many chunks it made. Any thread.
-	uint32_t PrewarmEmpty(uint64_t bytes, uint32_t count, OversizeMemory memory = OversizeMemory::Arena);
+	uint32_t Prewarm(uint64_t bytes, uint64_t likeBytes);
 
 	// Frees empty chunks past what the arena keeps: per kind, one spare and empty bytes up to what the kind has in use (or a small
 	// floor), the most recently used first. The host calls it once a frame.
@@ -165,9 +153,9 @@ private:
 
 	enum class Kind : uint8_t { Run, Pinned, Oversize };
 	// A new chunk, not in the arena yet. Takes no lock. number names it.
-	std::unique_ptr<Chunk> MakeChunk(uint32_t bytes, Kind kind, OversizeMemory memory, size_t number);
+	std::unique_ptr<Chunk> MakeChunk(uint32_t bytes, Kind kind, size_t number);
 	Chunk* AddChunkLocked(std::unique_ptr<Chunk> chunk);
-	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind, OversizeMemory memory = OversizeMemory::Arena);
+	Chunk* MakeChunkLocked(uint32_t bytes, Kind kind);
 	Region TakeLocked(bool pinned, uint32_t bytes, Chunk** taken = nullptr);
 	void FreeLocked(Chunk& chunk, uint32_t size);
 	void ReleaseRunLocked(RunRegions& run);
