@@ -196,10 +196,6 @@ std::string RenderGraph::Impl::PersistentRecordingDifference(const PersistentRec
 			return "'" + x[i].graphResourceKey + "' in another place";
 		compared.aliased += x[i].aliasSize != 0;
 	}
-	const bool named = a.snapshot->passes.size() == a.revisions.size();
-	for (size_t i = 0; i < a.revisions.size(); ++i)
-		if (a.revisions[i].second != b.revisions[i].second)
-			compared.changedPasses.push_back(named ? std::string(a.snapshot->passes[i].DebugName()) : std::string("?"));
 	return {};
 }
 
