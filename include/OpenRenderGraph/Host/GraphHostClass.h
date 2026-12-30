@@ -772,23 +772,12 @@ public:
 	/**
 	 * @brief Submitting thread: the run the host may write per-run data for now (LatchBlock regions, CPU payloads). Inside
 	 * SubmitEpoch's beforeSubmit, the ticket's run; inside ExecuteFrame's beforePrepare, the execution's run; otherwise the run
-	 * UseRun named; otherwise the external run (BeginExternalRun) when one is active; otherwise the last run submitted, which is
-	 * logged: that run's values may already be on the GPU, so a write there is late. RecordingContext::Run names the same run.
+	 * UseRun named; otherwise the last run submitted, which is logged: that run's values may already be on the GPU, so a write
+	 * there is late. RecordingContext::Run names the same run.
 	 * Each source counts only on the thread that set it, so the answer is the calling thread's own run. A thread without a run
 	 * window gets the logged fallback, never a run another thread is writing through its window.
 	 */
 	RunRef CurrentRun() const noexcept;
-	/**
-	 * @brief Submitting thread: a client that records work reading its LatchBlocks outside the host's executions (into another
-	 * submitter's command buffer, such as a CPU pipeline's or a translation layer's own list) opens a run of its own. CurrentRun() returns
-	 * it from now until EndExternalRun, except inside a ticket's beforeSubmit. The run's lease retires once `timeline` reaches
-	 * `value`, which the client signals after its last work that reads the run (its frame's end, maybe later than this call). Its
-	 * upload pages are taken now (what was staged since the last submission), and every descriptor slot, resource or backing
-	 * retired from now on waits for the point too. Opening another external run replaces this one as CurrentRun(); both stay
-	 * leased until their points.
-	 */
-	RunRef BeginExternalRun(std::shared_ptr<rhi::TimelinePtr> timeline, uint64_t value);
-	void EndExternalRun() noexcept;
 	// The host frame number of the last execution (ExecuteFrame or SubmitEpoch); the completed-frame
 	// callback reports frames by it.
 	uint64_t LastHostFrame() const noexcept;

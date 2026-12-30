@@ -17,6 +17,7 @@
 namespace org {
 
 class Buffer;
+namespace runtime { class Deleter; }
 
 // The memory every LatchBlock region lives in: one arena per runtime (Runtime::Arena), host-visible and persistently
 // mapped. Shaders read it as a ByteAddressBuffer or, at kAlignment offsets, as a constant buffer (Region::ConstantView). It is also
@@ -98,8 +99,9 @@ public:
 	// How a freed pinned region waits for the GPU: the frontier at the free, and how to test it. Without one, a freed
 	// region is reused at once (a runtime shutting down). A region freed while an assignment scope is open takes its
 	// frontier at the first later retire after every scope open at the free has closed (runtime::AssignmentGate).
+	// The owners of ReleaseAfterGpu go on the deleter's thread, or, without one, on the thread that retires them.
 	void SetFrontier(std::function<runtime::SubmissionFrontier()> frontier, runtime::PointReached reached,
-		runtime::AssignmentGate gate = {});
+		runtime::AssignmentGate gate = {}, std::shared_ptr<runtime::Deleter> deleter = {});
 
 	// A zeroed region of `bytes` (rounded up to kAlignment) for the run. A leased run's is freed with its lease
 	// (ReleaseRun). A stable run's is pinned: the caller frees it with FreePinned.
@@ -110,7 +112,8 @@ public:
 	// Keeps `owner` until the leased run's lease retires (ReleaseRun), for memory the run's latch values name. A stable run never
 	// retires, so it is refused (std::invalid_argument): its holder keeps the owner itself and lets it go through ReleaseAfterGpu.
 	void HoldForRun(const RunRef& run, std::shared_ptr<const void> owner);
-	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region.
+	// Lets `owner` go once the GPU reached what was submitted until now, as FreePinned does for a region. A driver free can block, so
+	// it goes on the runtime's deleter thread.
 	void ReleaseAfterGpu(std::shared_ptr<const void> owner);
 	// An oversize region of at least `bytes`, in a chunk of its own in `memory`: the smallest empty oversize chunk there that
 	// holds it and is at most twice the size a new one would be, else a new one (kChunkBytes or the next power of two, past
@@ -185,6 +188,7 @@ private:
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;
 	runtime::AssignmentGate m_gate;
+	std::shared_ptr<runtime::Deleter> m_deleter;
 	Stats m_stats{};
 	uint64_t m_takes = 0;  // counts regions put into chunks, for Chunk::lastTaken
 	std::atomic<bool> m_prewarming{false};  // a Prewarm runs
