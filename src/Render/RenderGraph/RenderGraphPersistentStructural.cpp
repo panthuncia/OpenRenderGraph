@@ -575,9 +575,7 @@ void RenderGraph::Impl::RetireIdlePersistentAliasPools(PersistentExecutionState&
 	auto& pools = state.aliasArena->pools;
 	for (auto it = pools.begin(); it != pools.end();) {
 		auto& pool = it->second;
-		// Idle for every graph: none places into it.
-		if (!pool.required.empty() || !pool.idleSinceFrame || state.frameNumber < pool.idleSinceFrame
-			|| state.frameNumber - pool.idleSinceFrame < retireFrames) { ++it; continue; }
+		if (!pool.IdleFor(&state, state.frameNumber, retireFrames)) { ++it; continue; }
 		spdlog::info("Persistent alias pool retired: pool={:#x} capacity={} idleFrames={}", it->first, pool.capacityBytes,
 			state.frameNumber - pool.idleSinceFrame);
 		basic_telemetry::AddCounter("ORG.Persistent.AliasPoolRetirements");
@@ -1751,7 +1749,6 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 		auto& pool = aliasPools[poolID];
 		pool.shared = sharedPool;
 		plannedPools.insert(poolID);
-		pool.idleSinceFrame = 0;
 		pool.required[&state] = heapEnd;
 		const auto needed = PersistentAliasArena::Required(pool);
 		const auto withHeadroom = static_cast<uint64_t>(std::ceil(static_cast<double>(needed) * headroom));
@@ -1852,7 +1849,6 @@ bool RenderGraph::Impl::PlanPersistentAliasPlacement(persistent::GraphEditTransa
 	for (auto& [poolID, pool] : aliasPools) {
 		if (plannedPools.contains(poolID)) continue;
 		pool.required.erase(&state);
-		if (pool.required.empty() && !pool.idleSinceFrame) pool.idleSinceFrame = (std::max)(state.frameNumber, uint64_t{1});
 	}
 
 	// Apply: orderings, then bindings.

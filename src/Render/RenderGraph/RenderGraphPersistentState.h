@@ -567,8 +567,7 @@ struct RenderGraph::Impl::PersistentInstanceState {
 		frameRegions.clear();
 		if (!aliasArena) return;
 		std::lock_guard lock(aliasArena->mutex);
-		for (auto& [id, pool] : aliasArena->pools) pool.required.erase(this);
-		aliasArena->stale.erase(this);
+		aliasArena->Forget(this);
 	}
 	bool aliasPlacementsReleased = false;
 	struct AliasPlacementRecord {

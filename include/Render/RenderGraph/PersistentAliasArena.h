@@ -34,8 +34,32 @@ public:
 		bool shared = false;
 		// Each graph's latest requirement (its plan's heap end), by the graph's state.
 		std::unordered_map<const void*, uint64_t> required;
-		uint64_t idleSinceFrame = 0;  // The frame the last graph placed into it stopped placing; 0 while placed into.
+
+		// Whether no graph has placed into it for `frames` frames. Every graph of the arena asks once per frame it prepares, with its
+		// own frame number. Those numbers can not be compared between graphs, so the first one that finds the pool idle counts.
+		bool IdleFor(const void* graph, uint64_t frame, uint64_t frames) noexcept {
+			if (!required.empty()) {
+				idleCounter = nullptr;
+				return false;
+			}
+			if (!idleCounter) {
+				idleCounter = graph;
+				idleSinceFrame = frame;
+			}
+			return idleCounter == graph && frame - idleSinceFrame >= frames;
+		}
+		const void* idleCounter = nullptr;
+		uint64_t idleSinceFrame = 0;
 	};
+
+	// Under the mutex, when a graph's state ends: it places into no pool, and counts for none.
+	void Forget(const void* graph) noexcept {
+		for (auto& [id, pool] : pools) {
+			pool.required.erase(graph);
+			if (pool.idleCounter == graph) pool.idleCounter = nullptr;
+		}
+		stale.erase(graph);
+	}
 
 	static std::shared_ptr<PersistentAliasArena> Create() { return std::make_shared<PersistentAliasArena>(); }
 

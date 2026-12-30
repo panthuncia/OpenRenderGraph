@@ -594,6 +594,12 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     add_executable(OpenRenderGraphAliasPackingTests tests/AliasPackingTests.cpp src/Render/RenderGraph/AliasPacking.cpp)
     target_compile_features(OpenRenderGraphAliasPackingTests PRIVATE cxx_std_23)
     add_test(NAME OpenRenderGraphAliasPackingTests COMMAND OpenRenderGraphAliasPackingTests)
+    # When the memory of an idle alias pool goes (no device).
+    add_executable(OpenRenderGraphAliasArenaTests tests/AliasArenaTests.cpp)
+    target_compile_features(OpenRenderGraphAliasArenaTests PRIVATE cxx_std_23)
+    target_link_libraries(OpenRenderGraphAliasArenaTests PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphAliasArenaTests)
+    add_test(NAME OpenRenderGraphAliasArenaTests COMMAND OpenRenderGraphAliasArenaTests)
     # The compiler's read groups and wait groups (no device).
     add_executable(OpenRenderGraphEventQueueTests tests/EventQueueTests.cpp)
     target_compile_features(OpenRenderGraphEventQueueTests PRIVATE cxx_std_23)
