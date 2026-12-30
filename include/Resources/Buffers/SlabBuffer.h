@@ -20,6 +20,13 @@ struct SlabRun {
 	bool operator==(const SlabRun&) const = default;
 };
 
+// Where Acquire puts a run. An owner with runs of two lengths takes the short ones from the end, and starts the long ones at multiples of their
+// length: then no more places for long ones are lost than have a short one in them.
+struct SlabPlace {
+	uint32_t every = 1;     // the run starts at a multiple of that
+	bool atTheEnd = false;  // the highest place with room, not the lowest
+};
+
 // What the memory is for. Memory with acceleration structures in it must not be in another buffer at the same time. Each slab buffer
 // makes heaps of its own and shares them with nobody, so this can't happen between two of them.
 enum class SlabUse : uint8_t { Buffer, AccelerationStructure };
@@ -28,7 +35,7 @@ struct SlabBufferDesc {
 	std::string name;
 	// The size of the address range. It takes no video memory by itself.
 	uint64_t limitBytes = 0;
-	// A multiple of 64 KiB. Each slab gets a heap of its own, so what a slab gives back is free at once.
+	// A multiple of 64 KiB. Each run gets a heap of its own, so what it gives back is free at once.
 	uint32_t slabBytes = 0;
 	SlabUse use = SlabUse::Buffer;
 	bool unorderedAccess = true;
@@ -61,7 +68,7 @@ public:
 		double heapMs = 0.0;
 	};
 	virtual ~SlabMemory() = default;
-	// Worker thread. Gives each slab a heap and asks for the mapping. Nobody may use the memory before Settle. On failure no slab of the
+	// Worker thread. Gives the run a heap and asks for the mapping. Nobody may use the memory before Settle. On failure no slab of the
 	// run has any.
 	virtual Given Give(SlabRun run) = 0;
 	// Worker thread, once no queue uses the slabs. Asks for the memory to be taken away.
@@ -107,9 +114,11 @@ public:
 	uint32_t SlabCount() const noexcept { return m_slabCount; }
 	uint32_t SlabBytes() const noexcept { return m_slabBytes; }
 
-	// Asks for memory for that many slabs in a row, at the lowest place with room. Nothing without room.
-	std::optional<SlabRun> Acquire(uint32_t slabs = 1);
-	// Gives slabs back, a whole run or a part of one. They must have been ready.
+	// Asks for memory for that many slabs in a row. Nothing without room.
+	std::optional<SlabRun> Acquire(uint32_t slabs = 1, SlabPlace place = {});
+	// Whether Acquire would find room.
+	bool Fits(uint32_t slabs, SlabPlace place = {}) const;
+	// Gives slabs back, a whole run or a part of one, whose memory is free when the rest has gone too. They must have been ready.
 	void Release(SlabRun run);
 	// The runs that got their memory since the last call, as they were acquired.
 	std::vector<SlabRun> TakeReady();
@@ -124,6 +133,7 @@ public:
 
 private:
 	class Worker;
+	std::optional<uint32_t> Room(uint32_t slabs, SlabPlace place) const; // under the state's lock
 	uint32_t m_slabCount = 0;
 	uint32_t m_slabBytes = 0;
 	std::shared_ptr<SlabMemory> m_memory;

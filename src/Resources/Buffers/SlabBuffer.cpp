@@ -137,15 +137,30 @@ SlabBuffer::~SlabBuffer() {
 	m_state->idle.wait(lock, [&] { return m_state->working == 0; });
 }
 
-std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs) {
+std::optional<uint32_t> SlabBuffer::Room(uint32_t slabs, SlabPlace place) const {
+	uint32_t length = 0; // of the absent slabs that end the way so far
+	for (uint32_t step = 0; step < m_slabCount; ++step) {
+		const uint32_t slab = place.atTheEnd ? m_slabCount - 1 - step : step;
+		length = m_state->slabs[slab] == Slab::Absent ? length + 1 : 0;
+		const uint32_t first = place.atTheEnd ? slab : slab + 1 - slabs;
+		if (length >= slabs && first % place.every == 0) return first;
+	}
+	return {};
+}
+
+bool SlabBuffer::Fits(uint32_t slabs, SlabPlace place) const {
+	std::scoped_lock lock(m_state->mutex);
+	return Room(slabs, place).has_value();
+}
+
+std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs, SlabPlace place) {
 	if (!slabs) return {};
-	SlabRun run{};
+	SlabRun run{ .count = slabs };
 	{
 		std::scoped_lock lock(m_state->mutex);
-		uint32_t length = 0;
-		for (uint32_t slab = 0; slab < m_slabCount && length < slabs; ++slab) length = m_state->slabs[slab] == Slab::Absent ? length + 1 : (run.first = slab + 1, 0);
-		if (length < slabs) return {};
-		run.count = slabs;
+		const auto first = Room(slabs, place);
+		if (!first) return {};
+		run.first = *first;
 		m_state->Set(run, Slab::Mapping);
 	}
 	struct Asked {

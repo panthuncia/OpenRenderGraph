@@ -156,8 +156,8 @@ int RandomAgainstModel(uint32_t seed) {
 		case 1: {
 			const uint32_t want = 1 + random() % 3;
 			if (random() % 8 == 0) side.memory->failNext = 1;
-			if (const auto run = side.buffer->Acquire(want)) {
-				CHECK(run->count == want);
+			if (const auto run = side.buffer->Acquire(want, { .every = random() % 2 ? want : 1, .atTheEnd = random() % 2 == 0 })) {
+				CHECK(run->count == want && run->first + want <= kSlabs);
 				fill(side, *run, 0, 'c');
 			}
 			break;
@@ -242,6 +242,20 @@ int MemoryWaitsForTheQueues() {
 	return 0;
 }
 
+// Runs come from either end, and what Fits says is what Acquire finds.
+int BothEnds() {
+	Heaps heaps;
+	SlabBuffer buffer(Desc(8), std::make_shared<FakeMemory>(heaps, SlabUse::Buffer, 8));
+	const auto at = [&](uint32_t slabs, bool atTheEnd) { const auto run = buffer.Acquire(slabs, { .atTheEnd = atTheEnd }); return run && run->count == slabs ? static_cast<int>(run->first) : -1; };
+	CHECK(buffer.Fits(8) && !buffer.Fits(9));
+	CHECK(at(2, false) == 0 && at(1, true) == 7 && at(2, true) == 5);
+	CHECK(buffer.Fits(3) && !buffer.Fits(4) && at(4, false) == -1 && at(4, true) == -1);
+	CHECK(buffer.Fits(2, { .every = 2 }) && !buffer.Fits(3, { .every = 4 }) && !buffer.Fits(3, { .every = 4, .atTheEnd = true }));
+	CHECK(at(3, true) == 2 && !buffer.Fits(1) && at(1, false) == -1);
+	CHECK(Settled(buffer));
+	return 0;
+}
+
 int FailedHeap() {
 	Heaps heaps;
 	auto memory = std::make_shared<FakeMemory>(heaps, SlabUse::Buffer, 4);
@@ -308,6 +322,7 @@ int main() {
 	for (uint32_t seed = 1; seed <= 12; ++seed)
 		if (const int line = RandomAgainstModel(seed)) return line;
 	if (const int line = MemoryWaitsForTheQueues()) return line;
+	if (const int line = BothEnds()) return line;
 	if (const int line = FailedHeap()) return line;
 	if (const int line = GoneWithWorkLeft()) return line;
 	if (const int line = BadSizes()) return line;
