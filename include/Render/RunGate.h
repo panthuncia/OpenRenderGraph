@@ -118,30 +118,4 @@ private:
 	uint32_t m_slotGeneration = 0;
 };
 
-// Work that runs until one run with it submits, such as a first fill or clear, through a RunGate entry.
-// The client's commit opens its entry while the work is pending, and the run's executed callback ends it. Keep one per
-// registration, so a new registration runs the work again. The work must be safe to run twice. The client must stay active
-// while Pending(), so its commit runs. One thread: the host's writing thread.
-class FirstRun {
-public:
-	bool Pending() const noexcept { return m_pending; }
-
-	// In the commit: opens `entry` of the run with x * y * z groups while the work is pending. A copy or clear takes one group.
-	void Open(const RunGate& gate, const RunRef& run, uint32_t entry, uint32_t x = 1, uint32_t y = 1, uint32_t z = 1) {
-		m_opened = m_pending;
-		if (m_pending) gate.OpenDispatch(run, entry, x, y, z);
-	}
-
-	// In the executed callback: the run submitted. True when its commit had opened the work, which is then done.
-	bool Executed() {
-		if (!std::exchange(m_opened, false)) return false;
-		m_pending = false;
-		return true;
-	}
-
-private:
-	bool m_pending = true;  // no run whose commit opened the work has submitted yet
-	bool m_opened = false;  // the last commit opened the work
-};
-
 } // namespace org
