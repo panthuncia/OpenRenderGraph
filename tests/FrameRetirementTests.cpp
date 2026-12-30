@@ -167,6 +167,41 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
     }
 
     {
+        // Each freed slot wakes one waiter, the oldest first, and nobody waits while a slot is free. Slot 0 is reserved.
+        auto heap = std::make_shared<org::DescriptorHeap>(device,
+            rhi::DescriptorHeapType::CbvSrvUav, 3, true, "Freed slot wakes");
+        std::vector<int> woken;
+        const auto wait = [&](int id) { return heap->WakeWhenFreed([&woken, id] { woken.push_back(id); }); };
+        const auto first = heap->AllocateDescriptor();
+        CHECK(!wait(0));
+        const auto second = heap->AllocateDescriptor();
+        bool full = false;
+        try { (void)heap->AllocateDescriptor(); } catch (const org::DescriptorHeapFull&) { full = true; }
+        CHECK(full);
+        CHECK(wait(1) && wait(2) && wait(3));
+        CHECK(woken.empty());
+        heap->ReleaseDescriptor(first);
+        CHECK(woken == std::vector<int>{ 1 });
+        CHECK(!wait(4));
+        // A slot that a lease still holds is freed with the lease.
+        auto lease = heap->CaptureDescriptorLease(second);
+        heap->ReleaseDescriptor(second);
+        CHECK(woken.size() == 1);
+        lease.reset();
+        CHECK((woken == std::vector<int>{ 1, 2 }));
+        // The waiter may take the slot at once.
+        const auto third = heap->AllocateDescriptor();
+        const auto fourth = heap->AllocateDescriptor();
+        uint32_t taken = 0;
+        CHECK(heap->WakeWhenFreed([&] { taken = heap->AllocateDescriptor(); }));
+        heap->ReleaseDescriptor(third);
+        CHECK(woken.back() == 3 && !taken);
+        CHECK(heap->AllocateDescriptor() == third);
+        heap->ReleaseDescriptor(fourth);
+        CHECK(taken == fourth);
+    }
+
+    {
         // A range takes fresh consecutive slots from the tail, never the free list. Slot 0 of a shader-visible
         // resource heap is reserved, so the first slot handed out is 1.
         auto heap = std::make_shared<org::DescriptorHeap>(device,

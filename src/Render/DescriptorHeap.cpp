@@ -97,7 +97,7 @@ void DescriptorHeap::NoteTail() {
 void DescriptorHeap::ThrowFull(const char* wanted) {
     const auto message = std::string("Out of descriptor heap space for ") + wanted + ": " + Use();
     if (!std::exchange(m_loggedFull, true)) spdlog::error("DescriptorHeap: {} (logged once)", message);
-    throw std::runtime_error(message);
+    throw DescriptorHeapFull(message);
 }
 
 UINT DescriptorHeap::AllocateDescriptor() {
@@ -160,25 +160,46 @@ bool DescriptorHeap::ShareDescriptor(UINT index) {
     return true;
 }
 
-void DescriptorHeap::ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner) {
+bool DescriptorHeap::WakeWhenFreed(std::function<void()> wake) {
     std::lock_guard lock(m_allocationMutex);
-    if (index >= m_slots.size() || !m_slots[index].allocated)
-        throw std::logic_error("Descriptor slot released more than once or out of range");
-    auto& slot = m_slots[index];
-    if (slot.sharers) {
-        --slot.sharers;
-        return;
+    if (!m_freeIndices.empty() || m_numDescriptorsAllocated < m_totalSize) return false;
+    m_waiters.push_back(std::move(wake));
+    return true;
+}
+
+std::function<void()> DescriptorHeap::TakeWaiter() {
+    if (m_waiters.empty()) return {};
+    auto wake = std::move(m_waiters.front());
+    m_waiters.pop_front();
+    return wake;
+}
+
+void DescriptorHeap::ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner) {
+    std::function<void()> wake;
+    {
+        std::lock_guard lock(m_allocationMutex);
+        if (index >= m_slots.size() || !m_slots[index].allocated)
+            throw std::logic_error("Descriptor slot released more than once or out of range");
+        auto& slot = m_slots[index];
+        if (slot.sharers) {
+            --slot.sharers;
+            return;
+        }
+        slot.allocated = false;
+        if (slot.lease.expired()) {
+            m_freeIndices.push(index);
+            wake = TakeWaiter();
+        } else {
+            slot.awaitingLease = true;
+            slot.retiredOwner = std::move(owner);
+        }
     }
-    slot.allocated = false;
-    if (slot.lease.expired()) m_freeIndices.push(index);
-    else {
-        slot.awaitingLease = true;
-        slot.retiredOwner = std::move(owner);
-    }
+    if (wake) wake();
 }
 
 void DescriptorHeap::ReleaseLease(UINT index, uint64_t generation) {
     std::shared_ptr<const void> owner;
+    std::function<void()> wake;
     {
         std::lock_guard lock(m_allocationMutex);
         auto& slot = m_slots[index];
@@ -188,7 +209,9 @@ void DescriptorHeap::ReleaseLease(UINT index, uint64_t generation) {
         slot.awaitingLease = false;
         owner = std::move(slot.retiredOwner);
         m_freeIndices.push(index);
+        wake = TakeWaiter();
     }
+    if (wake) wake();
     // Releasing an imported owner may retire other resources or descriptors.
     // Do that outside the heap lock.
 }

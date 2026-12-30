@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -58,6 +59,11 @@ public:
 	virtual std::vector<rhi::DescriptorSlot> AllocateDescriptorSlotRange(rhi::DescriptorHeapType, bool /*shaderVisible*/, uint32_t /*count*/) {
 		return {};
 	}
+	/**
+	 * @brief DescriptorHeap::WakeWhenFreed for the heap of the shader resource views. False, with `wake` not kept, when it has a free slot, or
+	 * when the service cannot tell.
+	 */
+	virtual bool WakeWhenSlotFreed(std::function<void()> /*wake*/) { return false; }
 	virtual void RetireDescriptorSlot(rhi::DescriptorSlot slot) = 0;
 	// Retire an extension-owned view and its backing at the same GPU completion
 	// point as its descriptor. Outstanding CPU descriptor leases also retain the

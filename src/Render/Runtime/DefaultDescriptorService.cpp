@@ -2,11 +2,14 @@
 
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "Render/DescriptorHeap.h"
 #include "Resources/Sampler.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 
 namespace org::runtime {
 
@@ -68,6 +71,11 @@ public:
 
 	std::vector<rhi::DescriptorSlot> AllocateDescriptorSlotRange(rhi::DescriptorHeapType type, bool shaderVisible, uint32_t count) override {
 		return DescriptorHeapManager::GetInstance().AllocateDescriptorRange(type, shaderVisible, count);
+	}
+
+	bool WakeWhenSlotFreed(std::function<void()> wake) override {
+		const auto heap = DescriptorHeapManager::GetInstance().GetCBVSRVUAVHeap();
+		return heap && heap->WakeWhenFreed(std::move(wake));
 	}
 
 	void RetireDescriptorSlot(rhi::DescriptorSlot slot) override {
