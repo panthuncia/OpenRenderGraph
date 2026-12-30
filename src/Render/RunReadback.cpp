@@ -1,5 +1,7 @@
 #include "Render/RunReadback.h"
 
+#include "OpenRenderGraph/Host/GpuPoint.h"
+#include "OpenRenderGraph/Host/HostAccess.h"
 #include "Render/LatchBlock.h"
 #include "Render/PassBuilders.h"
 #include "RenderPasses/Base/TypedRenderGraphPass.h"
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -67,6 +70,9 @@ struct RunReadback::State {
 		RunRef ref;
 		uint32_t stamp = 0;
 		bool committed = false, submitted = false;
+		// For Poll. The host's seals when the run was submitted, and the point of a later seal, which covers the run.
+		std::optional<uint64_t> seals;
+		std::optional<GpuPoint> done;
 	};
 
 	std::string name;
@@ -177,6 +183,8 @@ struct RunReadback::State {
 			std::memcpy(&written, region + bases[part], sizeof(written));
 			// Another stamp means this part's pass was not in the run, or a later uncommitted run wrote over it.
 			if (written != run.stamp) continue;
+			// Poll may have read a newer run before this one.
+			if (static_cast<int32_t>(run.stamp - latestStamps[part]) < 0) continue;
 			const auto* data = region + bases[part] + kAlign;
 			latest[part].assign(data, data + sizes[part]);
 			latestStamps[part] = run.stamp;
@@ -378,9 +386,25 @@ uint32_t RunReadback::Commit(const RunRef& run) {
 	return stamp;
 }
 
-void RunReadback::Executed() {
+void RunReadback::Executed(const GraphHost* host) {
 	const std::scoped_lock lock(m_state->mutex);
-	if (m_state->lastCommitted < m_state->runs.size()) m_state->runs[m_state->lastCommitted].submitted = true;
+	if (m_state->lastCommitted >= m_state->runs.size()) return;
+	auto& run = m_state->runs[m_state->lastCommitted];
+	// A later tap that committed nothing must not move this run's seals.
+	if (run.submitted) return;
+	run.submitted = true;
+	if (host) run.seals = host::Seals(*host);
+}
+
+void RunReadback::Poll(const GraphHost& host) {
+	const std::scoped_lock lock(m_state->mutex);
+	const uint64_t seals = host::Seals(host);
+	for (uint32_t lease = 0; lease < m_state->runs.size(); ++lease) {
+		auto& run = m_state->runs[lease];
+		if (!run.seals || seals <= *run.seals) continue;
+		if (!run.done) run.done = host::SealedPoint(host);
+		if (run.done->Reached()) m_state->Harvest(lease);
+	}
 }
 
 std::vector<std::byte> RunReadback::Take(uint32_t part, uint32_t* stamp) {

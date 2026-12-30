@@ -27,6 +27,7 @@ runtime::IDescriptorService* Descriptors(GraphHost& host) noexcept { return host
 std::shared_ptr<runtime::ResourceCleanupQueue> ResourceCleanup(const GraphHost& host) { return host.ResourceCleanup(); }
 GpuPoint SubmittedPoint(const GraphHost& host) { return host.SubmittedPoint(); }
 GpuPoint SealedPoint(const GraphHost& host) { return host.SealedPoint(); }
+uint64_t Seals(const GraphHost& host) noexcept { return host.Seals(); }
 EpochBuilds BuildsOf(const GraphHost& host, uint32_t epoch) noexcept { return host.BuildsOf(epoch); }
 
 SlotTakeover TakeOverSlots(GraphHost& host, std::span<Resource* const> resources) {

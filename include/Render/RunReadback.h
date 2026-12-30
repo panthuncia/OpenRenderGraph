@@ -15,6 +15,7 @@
 
 namespace org {
 
+class GraphHost;
 class LatchBlock;
 class RenderPass;
 class Resource;
@@ -28,7 +29,8 @@ class Resource;
 //
 // Three schemes share the regions:
 // - Parts (Create): one region per lease index, with fixed parts. Each copy also copies a stamp from the client's latch,
-//   so a run the client did not commit is never read as one it did. A region is read when the lease's next run commits.
+//   so a run the client did not commit is never read as one it did. A region is read when the lease's next run commits, or
+//   earlier by Poll.
 // - Lists (CreateList): one growable, count-prefixed part per stable run, for an event list a GPU pass appends to. The
 //   client writes the stamp into the list's header. A region is read when its stable run commits again, or
 //   when the client knows that its run is done (ReadList).
@@ -68,8 +70,11 @@ public:
 	// client writes into run's latch as a Stamp. Stamps grow by one each commit. 0 when the run's lease is past the regions.
 	uint32_t Commit(const RunRef& run);
 
-	// In the client's executed callback: the run last committed was submitted.
-	void Executed();
+	// In the client's executed callback: the run last committed was submitted. Poll reads only runs that name their host here.
+	void Executed(const GraphHost* host = nullptr);
+
+	// Reads the submitted runs whose GPU work is done, before their leases come round. Nothing waits. The submitting thread.
+	void Poll(const GraphHost& host);
 
 	// The newest copy of part part read since the last Take, and its run's stamp. Empty when none arrived.
 	std::vector<std::byte> Take(uint32_t part, uint32_t* stamp = nullptr);

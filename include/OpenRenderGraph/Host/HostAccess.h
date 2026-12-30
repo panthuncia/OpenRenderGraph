@@ -43,6 +43,7 @@ std::shared_ptr<runtime::ResourceCleanupQueue> ResourceCleanup(const GraphHost& 
 // Host/GpuPoint.h defines the points.
 GpuPoint SubmittedPoint(const GraphHost& host);
 GpuPoint SealedPoint(const GraphHost& host);
+uint64_t Seals(const GraphHost& host) noexcept;
 // Host/EpochBuilds.h defines the builds.
 EpochBuilds BuildsOf(const GraphHost& host, uint32_t epoch) noexcept;
 
