@@ -14,6 +14,10 @@
 #include "Render/RenderGraph/PersistentGraph.h"
 #include "Render/RunRef.h"
 
+namespace org {
+class GraphHost;
+}
+
 // What happened while a capture takes a frame, in order. The threads that submit work push events and take no lock. One reader drains
 // them when the frame is over (FrameCapture.h).
 namespace org::capture {
@@ -83,6 +87,9 @@ void NoteValues(uint32_t epoch, const RunRef& run);
 
 // Work the capture cannot see, such as a vendor library's own submission. touched: what it reads or writes.
 void NoteOpaque(std::string_view name, std::span<const rhi::ResourceHandle> touched);
+
+// A frame boundary, on the host's render thread: a dropped capture lets go of what it holds of the graphs.
+void ReleaseDropped(GraphHost& host);
 
 // The serial of the last log a list's recording made through this capture, 0 without one.
 uint64_t SerialOf(rhi::CommandListHandle list) noexcept;

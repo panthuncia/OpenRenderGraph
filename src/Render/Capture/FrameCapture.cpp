@@ -1288,6 +1288,10 @@ void Cancel(GraphHost&) {
 	if (s_current) s_current->cancelled.store(true, std::memory_order_release);
 }
 
+void ReleaseDropped(GraphHost& host) {
+	if (s_current && s_current->cancelled.load(std::memory_order_relaxed)) (void)Poll(host);
+}
+
 void Write(const FrameRecord& record, const std::filesystem::path& directory, WriteResult& result) {
 	for (const auto& file : record.files) {
 		const auto path = directory / std::filesystem::path(file.name);

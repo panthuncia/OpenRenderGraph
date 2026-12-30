@@ -798,7 +798,8 @@ public:
 	// With a submission thread, it drains the thread first, so the sealed point is complete. With Desc::queuedSeals it queues the
 	// seal on the thread instead, behind the tickets queued so far.
 	// Seals SubmittedPoint's current value as SealedPoint, and counts a frame boundary (Seals): a run is waited for only once a seal
-	// came after it. Also trims the frame arena's idle chunks, then commits pending relocations (CommitRelocations): the seal is
+	// came after it. Also releases what a dropped capture holds, trims the frame arena's idle chunks, then commits pending
+	// relocations (CommitRelocations): the seal is
 	// the frame boundary, and no preparation of the next frame has started on this thread.
 	void SealSubmitted();
 	/**

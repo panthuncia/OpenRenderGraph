@@ -2693,6 +2693,7 @@ void GraphHost::SealSubmitted() {
 		m_impl->m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
 		m_impl->PassSeal(nullptr);
 	}
+	capture::ReleaseDropped(*this);
 	// Once a frame: chunks the runs in flight have not needed for a while go.
 	if (const auto& arena = m_impl->m_desc.runtime->Arena()) arena->Trim();
 	// The frame boundary: relocations switch here, before the next frame prepares anything.
