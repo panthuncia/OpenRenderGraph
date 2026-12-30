@@ -141,9 +141,6 @@ struct ContentsRequest {
 	uint64_t hostBytes = 1ull << 30;
 	uint64_t bufferBytes = 1ull << 20;  // of one buffer: its first part
 	uint32_t slices = 6;  // of one array: the written slices with a picture of their own
-	// For a debugger that captures the run: called on the submitting thread just before (true) and after (false) a run with copies is
-	// submitted. That run then shares no queue submission with other runs.
-	std::function<void(bool)> around;
 };
 
 struct ContentsRecord {

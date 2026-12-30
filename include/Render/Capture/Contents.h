@@ -182,7 +182,6 @@ public:
 		return m_gate->armed && !m_gate->claimed.exchange(true, std::memory_order_acq_rel);
 	}
 
-	const std::function<void(bool)>& Around() const noexcept { return m_request->around; }
 
 	// Compares the commands of the lists recorded ahead with those of the recording it stands in for (their logs).
 	void CompareCommands(const PersistentRecording& first, const PersistentRecording& copies);
