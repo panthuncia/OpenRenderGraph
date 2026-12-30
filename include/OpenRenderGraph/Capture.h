@@ -77,7 +77,8 @@ State Poll(GraphHost& host);
 std::shared_ptr<const FrameRecord> Take(GraphHost& host);
 // Why Poll said Failed.
 std::string Failure();
-// Drops the capture, in any state. What it holds of the graphs is released by the later calls of Poll, so the host polls until Idle.
+// Drops the capture, in any state. The host has nothing more to do: SealSubmitted releases what it holds of the graphs, once that is
+// safe. Until then Begin refuses.
 void Cancel(GraphHost& host);
 // The reduce shader of one kind of format, which the host compiles. It reads one mip and slice as a Texture2DArray and writes, from the
 // first word of a structured buffer of uints: per group of 8 by 8 cells its smallest and largest values (4 words each), its NaN and
@@ -141,9 +142,6 @@ struct ContentsRequest {
 	uint64_t hostBytes = 1ull << 30;
 	uint64_t bufferBytes = 1ull << 20;  // of one buffer: its first part
 	uint32_t slices = 6;  // of one array: the written slices with a picture of their own
-	// For a debugger that captures the run: called on the submitting thread just before (true) and after (false) a run with copies is
-	// submitted. That run then shares no queue submission with other runs.
-	std::function<void(bool)> around;
 };
 
 struct ContentsRecord {

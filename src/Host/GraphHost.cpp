@@ -2693,6 +2693,7 @@ void GraphHost::SealSubmitted() {
 		m_impl->m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
 		m_impl->PassSeal(nullptr);
 	}
+	capture::ReleaseDropped(*this);
 	// Once a frame: chunks the runs in flight have not needed for a while go.
 	if (const auto& arena = m_impl->m_desc.runtime->Arena()) arena->Trim();
 	// The frame boundary: relocations switch here, before the next frame prepares anything.
@@ -6143,16 +6144,8 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	try {
 		// Submits and commits, or abandons its admission itself.
 		abandonUnsubmitted.ticket = nullptr;
-		const auto recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
-		const bool around = recording && recording->contents && recording->contents->Around();
-		if (around) {
-			if (carry && !RenderGraph::Impl::FlushSubmitCarry(*carry)) throw std::runtime_error("the queue refused the submission held before a captured run");
-			carryOut = false;
-			recording->contents->Around()(true);
-		}
 		ok = graph.Internals().SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
 			external && recorded, carry, carryOut, uploads.lists.empty() ? nullptr : &uploads);
-		if (around) recording->contents->Around()(false);
 	} catch (...) {
 		// The queue may have accepted a prefix of this ticket. Completion is
 		// unknown, so preserve both owners until device teardown.
