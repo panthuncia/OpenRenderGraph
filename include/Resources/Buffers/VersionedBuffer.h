@@ -94,8 +94,8 @@ public:
     // entity, as a pooled backing is (Resource::ScopedECSRegistrationSuppression), because a producer's thread may not
     // touch the host's world.
     // With keepSlots, the new version takes the current one's descriptor slots. Whoever adopts it must first call WriteKeptSlots, once
-    // no submitted list can read the current version (Resources/KeptSlots.h).
-    std::shared_ptr<const BufferVersion> MakeStructured(uint32_t elements, bool keepSlots = false);
+    // no submitted list can read the current version (Resources/KeptSlots.h). `owner` is kept alive with the version, as in Make.
+    std::shared_ptr<const BufferVersion> MakeStructured(uint32_t elements, bool keepSlots = false, std::shared_ptr<const void> owner = {});
     std::shared_ptr<const BufferVersion> MakeBytes(uint64_t bytes);
     std::shared_ptr<const BufferVersion> GrowStructured(uint32_t elements);
     std::shared_ptr<const BufferVersion> GrowBytes(uint64_t bytes);
