@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <rhi.h>
@@ -31,6 +32,14 @@ struct Door;
 struct PageHost;
 struct Rewrite;
 }
+
+// Where an object's bytes came from, for whoever has to explain them later. All ranges the object ever has share it. Any thread.
+struct RangeOrigin {
+    explicit RangeOrigin(std::shared_ptr<const void> creatorsNote) : note(std::move(creatorsNote)) {}
+    const std::shared_ptr<const void> note;  // what the creator gave (RangePool::Create)
+    std::atomic<uint32_t> moves{0};          // how often the compactor moved it
+    std::atomic<bool> written{false};        // RangePool::Write has changed the bytes since
+};
 
 // Storage for many small objects that are written once and then nearly always only read, such as meshes. They lie one after the other
 // in large device-local buffers (pages), so thousands of them are a few buffers to the device and the allocator.
@@ -69,6 +78,9 @@ public:
     void HandOut() const noexcept;
     bool HandedOut() const noexcept { return m_handedOut.load(std::memory_order_acquire); }
 
+    // Null when the object was made without a note.
+    const RangeOrigin* Origin() const noexcept { return m_origin.get(); }
+
     void Copied() const noexcept override { m_settled.store(true, std::memory_order_release); }
 
 private:
@@ -85,6 +97,7 @@ private:
     std::shared_ptr<ranges::Core> m_keep;  // for a buffer of its own. A page keeps the pool's core itself
     void* m_page = nullptr;                // its page, with a reference
     const char* m_kind = "";
+    mutable std::shared_ptr<RangeOrigin> m_origin;  // written before its object has the range
     mutable std::atomic<bool> m_settled{false};
     mutable std::atomic<bool> m_handedOut{false};
     mutable std::atomic<bool> m_current{false};  // some object's
@@ -173,8 +186,9 @@ public:
     uint64_t ReleaseKeptPages() noexcept { return 0; }
 
     // Any thread. An object with a copy of `bytes` bytes of `data`, which the next upload brings to the GPU. `kind` is a static string
-    // for reports. Throws for a size of 0, for one above Largest, and when the memory can't be had.
-    std::shared_ptr<RangeItem> Create(const void* data, uint64_t bytes, const char* kind, runtime::IUploadService& uploads);
+    // for reports, and `note` is for the caller (Range::Origin). Throws for a size of 0, for one above Largest, and when the memory can't be had.
+    std::shared_ptr<RangeItem> Create(const void* data, uint64_t bytes, const char* kind, runtime::IUploadService& uploads,
+        std::shared_ptr<const void> note = {});
     // Any thread. Writes `bytes` bytes at `offset` of an object, which the next upload brings to the GPU. A move of the object that is
     // under way is dropped, since its copy may miss them. Readers hear of it through ReadMoves. Throws when they don't lie in the object.
     static void Write(const std::shared_ptr<RangeItem>& item, uint64_t offset, const void* data, uint64_t bytes, runtime::IUploadService& uploads);
