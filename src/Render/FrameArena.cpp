@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
 #include "Managers/Singletons/DeviceManager.h"
+#include "Render/Runtime/Deleter.h"
 #include "Resources/Buffers/Buffer.h"
 
 #include <rhi_feature_info.h>
@@ -64,12 +66,13 @@ FrameArena::~FrameArena() {
 }
 
 void FrameArena::SetFrontier(std::function<runtime::SubmissionFrontier()> frontier, runtime::PointReached reached,
-	runtime::AssignmentGate gate) {
+	runtime::AssignmentGate gate, std::shared_ptr<runtime::Deleter> deleter) {
 	Owners dropped;
 	std::scoped_lock lock(m_mutex);
 	m_frontier = std::move(frontier);
 	m_reached = std::move(reached);
 	m_gate = std::move(gate);
+	m_deleter = std::move(deleter);
 	if (!m_frontier) RetirePendingLocked(true);
 	dropped.swap(m_dropped);
 }
@@ -406,6 +409,7 @@ void FrameArena::ReleaseRun(uint32_t lease, uint32_t generation) {
 }
 
 void FrameArena::RetirePendingLocked(bool all) {
+	Owners owners;
 	std::erase_if(m_pending, [&](PendingFree& pending) {
 		if (!all && pending.open) {
 			if (!m_frontier || !m_gate.ClosedBefore(pending.mark)) return false;
@@ -414,9 +418,12 @@ void FrameArena::RetirePendingLocked(bool all) {
 		}
 		if (!all && !runtime::Reached(pending.frontier, m_reached)) return false;
 		if (pending.chunk) FreeLocked(*pending.chunk, pending.size);
-		if (pending.owner) m_dropped.push_back(std::move(pending.owner));
+		if (pending.owner) owners.push_back(std::move(pending.owner));
 		return true;
 	});
+	if (owners.empty()) return;
+	if (m_deleter) m_deleter->Post(std::make_shared<Owners>(std::move(owners)), "owners released after the GPU");
+	else std::ranges::move(owners, std::back_inserter(m_dropped));
 }
 
 void FrameArena::Trim() {

@@ -413,7 +413,7 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
 -   **Owners.** `LatchBlock::Write` may name an owner, such as the staging buffer the values point at. A leased run keeps it
     until its lease retires (`FrameArena::HoldForRun`). A stable run keeps it until the region is next cleared, copied over
     or written at the same offset, all of which happen only once the run's last submission is done. A dying block's owners
-    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`).
+    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`), on the runtime's deleter thread.
 -   **One writer per lease.** A lease index has at most one writer at a time: the thread that holds the lease's write window.
     The host opens the window where a run is written. That is `CommitTicket` from the copy's reset to the end of
     `beforeSubmit`, `PrepareTicket` while it clears a kept copy, `ExecuteFrame` up to the end of `beforePrepare`, and

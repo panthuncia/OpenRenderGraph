@@ -184,7 +184,7 @@ void Runtime::Initialize() {
 
 	// Freed pinned regions wait for the GPU like deferred deletions do.
 	m_arena = std::make_shared<FrameArena>();
-	m_arena->SetFrontier([this] { return Frontier(); }, [this](const runtime::SubmittedPoint& point) { return Reached(point); }, Gate());
+	m_arena->SetFrontier([this] { return Frontier(); }, [this](const runtime::SubmittedPoint& point) { return Reached(point); }, Gate(), m_deleter);
 
 	m_descriptors = runtime::CreateDefaultDescriptorService();
 	m_settings = runtime::CreateDefaultRenderGraphSettingsService();
