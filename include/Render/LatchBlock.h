@@ -56,7 +56,7 @@ class Buffer;
 //    - CommitTicket, from the reset of a published copy to the end of beforeSubmit (the render owner),
 //    - PrepareTicket, while it clears a live epoch's kept copy (the host's thread),
 //    - ExecuteFrame, from the clear of a kept copy to the end of beforePrepare (the owner thread),
-//    - UseRun until EndHeldRun, and BeginExternalRun until EndExternalRun.
+//    - UseRun until EndHeldRun.
 //    A client that gathers a run's values over a longer span, such as a staging run filled during a frame, opens its own
 //    window (OpenWrites, CloseWrites).
 //  - Every write to the lease happens inside its window, on the window's thread. That covers Write, WriteValue, Bytes, Zero,
@@ -71,7 +71,7 @@ class Buffer;
 //
 // Contract:
 //  - The host writes a run's region only from the run's start (GraphHost::CurrentRun inside its beforeSubmit or
-//    ExecuteFrame's beforePrepare, or an external run) until the run is submitted.
+//    ExecuteFrame's beforePrepare) until the run is submitted.
 //  - Readers see the host writes made before the submission. The memory is host-coherent, and queue submission makes
 //    the writes available.
 //  - The graph's state tracking ignores the block. It is not a graph resource, and it needs no declaration, barriers

@@ -117,14 +117,6 @@ public:
 	struct RelayedPoint { uint64_t identity = 0; rhi::TimelinePoint point{}; };
 	RelayedPoint RelayWaits(const void* owner, const void* consumer, std::span<const rhi::TimelinePoint> points);
 
-	// A value an external stream signals after work of its own that may use ORG objects: a host's frame timeline signalled
-	// in its command stream after the frame's last use (GraphHost::BeginExternalRun). No ORG queue sees that work. The
-	// frontier covers the latest value noted per timeline, so a deferred deletion waits for it. The value may still be
-	// unsignalled, or not yet submitted: retirement waits until the GPU reaches it. So the stream must signal it (or a later
-	// value) eventually, or deferred deletions wait forever. Its owner calls NoteTimelineDestroyed before destroying the
-	// timeline. Any thread.
-	void NoteExternalPoint(const rhi::Timeline& timeline, uint64_t value);
-
 	// Held by a submitter from taking values on the host's shared timelines until it publishes them (GraphHost::SubmitTicket).
 	// Meanwhile the work that signals them may already be queued, and Frontier would miss them: a release waits for the
 	// scopes open at it to close before it takes its frontier (Gate). Any thread.
@@ -253,8 +245,6 @@ private:
 	std::vector<std::pair<void*, rhi::TimelineHandle>> m_retiredTimelines;
 	// RegisterAssignedTimeline's timelines and the next value each gives out. Guarded by m_queuesMutex.
 	std::vector<std::pair<std::shared_ptr<rhi::TimelinePtr>, std::shared_ptr<const std::atomic<uint64_t>>>> m_assignedTimelines;
-	// NoteExternalPoint's latest point per timeline. Guarded by m_queuesMutex.
-	std::vector<runtime::SubmittedPoint> m_externalPoints;
 	// Open AssignmentScopes by id, and the next id. Ids grow, so a release's mark is the first id it does not wait for.
 	uint64_t OpenAssignment();
 	void CloseAssignment(uint64_t a_id);

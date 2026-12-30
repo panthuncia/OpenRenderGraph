@@ -81,23 +81,19 @@ public:
 		uint64_t oldestSerial = 0;  // the oldest waiting release's serial, 0 with none: one that stays the oldest is stuck
 		std::vector<uint64_t> resourceIDs;
 	};
-	// Installs the runtime's frontier, which every release waits for. PublishQueueFenceSnapshot adds more points for work
-	// submitted outside the runtime's queues. The frontier is called under the descriptor mutation lock.
+	// Installs the runtime's frontier, which every release waits for. It is called under the descriptor mutation lock.
 	// gate tells when a frontier is complete: a release made while an assignment scope is open (values handed out but not yet
 	// published, a submission still queued on a host's submission thread) takes the frontier at the first processing after
 	// every scope open at it has closed (runtime::AssignmentGate). Without a gate, the frontier always is complete.
 	void SetFrontier(std::function<runtime::SubmissionFrontier()> frontier, runtime::PointReached reached,
 		runtime::AssignmentGate gate = {});
-	void PublishQueueFenceSnapshot(std::vector<QueueFenceSnapshotPoint> fenceSnapshot);
-	std::vector<QueueFenceSnapshotPoint> GetQueueFenceSnapshot() const;
 	void ProcessDeferredReleases(uint32_t frameIndex);
 	// ProcessDeferredReleases, with the released objects handed back instead of destroyed: their destruction can free driver
 	// objects, which the caller may want on another thread. The descriptor slots are released here. Null when none is ready.
 	std::shared_ptr<void> ProcessDeferredReleasesElsewhere();
 	DeferredReleaseStats GetDeferredReleaseStats();
 	// The caller must have waited for the device to become idle. Releases every
-	// pending object and forgets queue-fence snapshots before their owning queue
-	// registry destroys and recreates its timelines. Returns how many releases it processed.
+	// pending object before the owning queue registry destroys and recreates its timelines. Returns how many releases it processed.
 	uint64_t DrainDeferredReleasesAfterDeviceIdle();
 
 	rhi::DescriptorHeap GetSRVDescriptorHeap(BackendInstanceId backendInstance = BackendInstanceId::Primary) const;
@@ -183,7 +179,6 @@ private:
 	}
 	std::vector<DeferredRelease> m_deferredReleases;
 	std::unordered_set<const Resource*> m_deferredResourcePointers;
-	std::vector<QueueFenceSnapshotPoint> m_latestQueueFenceSnapshot;
 	std::function<runtime::SubmissionFrontier()> m_frontier;
 	runtime::PointReached m_reached;
 	runtime::AssignmentGate m_gate;

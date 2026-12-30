@@ -56,7 +56,6 @@ struct HostRunMemoryStats {
 	uint32_t leasesInFlight = 0;  // open or submitted, not retired (published copies' leases while in use)
 	uint32_t leasesPeak = 0;      // the most in flight since the last call
 	uint32_t leaseIndices = 0;    // lease indices made (the high water of runs in flight, plus the published copies)
-	uint32_t externalRuns = 0;    // of leasesInFlight, external runs (BeginExternalRun)
 	uint32_t copyLeases = 0;      // published copies' leases (revision-driven epochs times framesInFlight)
 	uint32_t statisticsRanges = 0;  // statistics query ranges held (IStatisticsService::FrameCapacity)
 	FrameArena::Stats arena{};

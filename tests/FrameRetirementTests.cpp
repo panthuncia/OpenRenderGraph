@@ -79,27 +79,16 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
 
         auto& retirement = org::DescriptorHeapManager::GetInstance();
         retirement.Initialize();
-        rhi::TimelinePtr descriptorDone;
-        CHECK(device.CreateTimeline(descriptorDone, 0, "Owned descriptor retirement") == rhi::Result::Ok);
         const auto ownedSlot = retirement.AllocateDescriptorSlot(rhi::DescriptorHeapType::CbvSrvUav, true);
         auto cpuLease = retirement.GetCBVSRVUAVHeap()->CaptureDescriptorLease(ownedSlot.index);
         auto ownedView = std::make_shared<int>(17);
         std::weak_ptr<int> ownedViewWeak = ownedView;
-        retirement.PublishQueueFenceSnapshot({{descriptorDone.Get(), 1}});
         retirement.RetireDescriptorSlotWithOwner(ownedSlot, std::move(ownedView));
-        retirement.ProcessDeferredReleases(0);
-        CHECK(!ownedViewWeak.expired());
-        auto descriptorQueue = device.GetQueue(rhi::QueueKind::Graphics);
-        CHECK(descriptorQueue.Signal({descriptorDone.Get().GetHandle(), 1}) == rhi::Result::Ok);
-        CHECK(descriptorDone.Get().HostWait(1, 60000) == rhi::Result::Ok);
+        CHECK(device.WaitIdle() == rhi::Result::Ok);
         retirement.ProcessDeferredReleases(0);
         CHECK(!ownedViewWeak.expired()); // GPU completion alone cannot release a CPU-retained owner.
         cpuLease.reset();
         CHECK(ownedViewWeak.expired());
-        // The next publication forgets the reached point (a destroyed timeline's counts as reached).
-        retirement.PublishQueueFenceSnapshot({});
-        for (const auto& point : retirement.GetQueueFenceSnapshot())
-            CHECK(point.timeline.GetHandle().index != descriptorDone.Get().GetHandle().index);
         // The service's range: consecutive slots of the shader-visible heap, each retired on its own.
         const auto range = retirement.AllocateDescriptorRange(rhi::DescriptorHeapType::CbvSrvUav, true, 3);
         CHECK(range.size() == 3);
