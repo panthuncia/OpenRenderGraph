@@ -733,10 +733,6 @@ std::shared_ptr<const ContentsRecord> BuildContents(const ContentsSession& sessi
 		json.Key("commands");
 		json.BeginObject();
 		Field(json, "lists", run.comparedLists);
-		json.Key("changedPasses");
-		json.BeginArray();
-		for (const auto& pass : run.changedPasses) json.WriteString(pass);
-		json.EndArray();
 		json.Key("notCompared");
 		json.BeginArray();
 		for (const auto batch : run.uncompared) json.WriteNumber(uint64_t{batch});

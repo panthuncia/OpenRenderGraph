@@ -188,8 +188,6 @@ public:
 
 	std::vector<std::shared_ptr<const ContentsList>> lists;
 	uint32_t resources = 0, aliased = 0;  // the backings compared with the first recording's
-	// Passes whose preparation depends on something that changed since the first recording was made.
-	std::vector<std::string> changedPasses;
 	// CompareCommands: lists compared, those with other commands, and the words that differ in the rest (indices of descriptors made anew).
 	uint32_t comparedLists = 0, otherCommands = 0, comparedWords = 0, otherWords = 0;
 	// Batches without two whole logs to compare: a late batch's list, or a log cut at its limit.
