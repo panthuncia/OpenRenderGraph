@@ -146,7 +146,6 @@ void DescriptorHeapManager::Initialize() {
     m_resourceCleanup = runtime::ResourceCleanupQueue::Create();
     m_deferredReleases.clear();
     m_deferredResourcePointers.clear();
-    m_latestQueueFenceSnapshot.clear();
     const ShaderVisibleCapacities capacities = QueryShaderVisibleCapacities(device);
 
     m_cbvSrvUavHeap = std::make_shared<DescriptorHeap>(
@@ -328,54 +327,11 @@ void DescriptorHeapManager::CaptureFencesUnlocked(DeferredRelease& release) cons
 }
 
 std::vector<DescriptorHeapManager::QueueFenceSnapshotPoint> DescriptorHeapManager::ReleaseFencesUnlocked() const {
-    std::vector<QueueFenceSnapshotPoint> fences = m_latestQueueFenceSnapshot;
+    std::vector<QueueFenceSnapshotPoint> fences;
     if (m_frontier)
         for (auto& point : m_frontier())
             fences.push_back({ .timeline = point.timeline, .value = point.value });
     return fences;
-}
-
-void DescriptorHeapManager::PublishQueueFenceSnapshot(std::vector<QueueFenceSnapshotPoint> fenceSnapshot) {
-    std::scoped_lock lock(m_descriptorMutationMutex);
-    fenceSnapshot.erase(
-        std::remove_if(
-            fenceSnapshot.begin(),
-            fenceSnapshot.end(),
-            [](const QueueFenceSnapshotPoint& point) {
-                return !point.timeline.IsValid() || point.value == 0 || point.value == UINT64_MAX;
-            }),
-        fenceSnapshot.end());
-    // A reached point holds no release back, and the runtime counts a destroyed timeline's as reached. Dropping them keeps the
-    // list to the timelines in use.
-    if (m_reached) {
-        std::erase_if(m_latestQueueFenceSnapshot, [this](const QueueFenceSnapshotPoint& point) {
-            return m_reached({ point.timeline, point.value });
-        });
-    }
-    // Callers publish only values that were actually submitted. Keep the last
-    // known signal for queues that were idle this frame. Otherwise a queue that
-    // is idle for one frame would drop its earlier in-flight work from the set
-    // of work that retirement waits for.
-    for (auto& published : fenceSnapshot) {
-        const auto publishedHandle = published.timeline.GetHandle();
-        auto existing = std::find_if(
-            m_latestQueueFenceSnapshot.begin(),
-            m_latestQueueFenceSnapshot.end(),
-            [&](const QueueFenceSnapshotPoint& point) {
-                if (!point.timeline.IsValid()) {
-                    return false;
-                }
-                const auto existingHandle = point.timeline.GetHandle();
-                return existingHandle.index == publishedHandle.index &&
-                    existingHandle.generation == publishedHandle.generation;
-            });
-        if (existing == m_latestQueueFenceSnapshot.end()) {
-            m_latestQueueFenceSnapshot.push_back(std::move(published));
-        }
-        else if (published.value > existing->value) {
-            *existing = std::move(published);
-        }
-    }
 }
 
 void DescriptorHeapManager::RetireExecutionLease(std::shared_ptr<const void> lease) {
@@ -516,7 +472,6 @@ uint64_t DescriptorHeapManager::DrainDeferredReleasesAfterDeviceIdle() {
     for (;;) {
         {
             std::scoped_lock lock(m_descriptorMutationMutex);
-            m_latestQueueFenceSnapshot.clear();
             if (m_deferredReleases.empty()) {
                 m_deferredResourcePointers.clear();
                 break;
@@ -738,11 +693,6 @@ void DescriptorHeapManager::UpdateDescriptorContents(
 {
     std::scoped_lock lock(m_descriptorMutationMutex);
     UpdateDescriptorContentsUnlocked(target, apiResource, req, backendInstance);
-}
-
-std::vector<DescriptorHeapManager::QueueFenceSnapshotPoint> DescriptorHeapManager::GetQueueFenceSnapshot() const {
-	std::scoped_lock lock(m_descriptorMutationMutex);
-	return m_latestQueueFenceSnapshot;
 }
 
 void DescriptorHeapManager::UpdateDescriptorContentsUnlocked(

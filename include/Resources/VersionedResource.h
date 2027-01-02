@@ -24,7 +24,8 @@ struct ResourceVersion {
     uint64_t number = 0;
     std::shared_ptr<Resource> resource;
     std::shared_ptr<const ResolverDeclarationState> declaration;  // what a preparation resolving this version declares
-    // What keeps the version's backing, such as the lease of a pooled backing. It is released with the version.
+    // What its maker keeps with it, such as the lease of a pooled backing or what its contents were made for. It is released with
+    // the version.
     std::shared_ptr<const void> owner;
     // A late-bound version only (VersionedBuffer::PublishLate): its entry in the upload planner's map.
     std::shared_ptr<void> publication;

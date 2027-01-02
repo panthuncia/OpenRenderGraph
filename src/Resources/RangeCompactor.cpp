@@ -342,6 +342,8 @@ size_t Core::Switch(Batch& done) {
             // The new range goes with the batch, and the page is chosen again later.
             if (!door.held || item->m_writes != move.writes || move.from->HandedOut()) continue;
             Enter(*move.to);
+            move.to->m_origin = move.from->m_origin;
+            if (move.to->m_origin) move.to->m_origin->moves.fetch_add(1, std::memory_order_relaxed);
             item->m_current.store(move.to, std::memory_order_release);
         }
         Leave(*move.from);

@@ -161,7 +161,7 @@ struct World {
         }
     }
     org::runtime::IUploadService& Uploads() { return *runtime->Uploads(); }
-    Item Make(uint64_t seed, uint64_t bytes, const char* kind = "test") { return pool->Create(BytesOf(seed, bytes).data(), bytes, kind, Uploads()); }
+    Item Make(uint64_t seed, uint64_t bytes, const char* kind = "test") { return pool->Create(BytesOf(seed, bytes).data(), bytes, kind, Uploads(), std::make_shared<uint64_t>(seed)); }
 
     // Copies a range's bytes back through its place in its buffer.
     std::vector<uint8_t> Read(const org::Range& range) {
@@ -628,6 +628,10 @@ int RunSettles(rhi::Device device) {
     CHECK(report.left.size() == 1 && report.left[0].seconds > 0 && !report.left[0].handedOut);
     CHECK(std::ranges::count_if(report.pages, [](const auto& page) { return page.handedOut == 1; }) == 1);
     CHECK(world.Right(*held, kept[0].seed, kept[0].bytes));
+    // The new range knows what the object was made with, and both count the moves.
+    const auto* origin = kept[0].item->Current()->Origin();
+    CHECK(origin && origin == held->Origin() && *static_cast<const uint64_t*>(origin->note.get()) == kept[0].seed);
+    CHECK(origin->moves.load() >= 1 && !origin->written.load() && !outside->Origin()->moves.load());
     for (const auto& object : kept) CHECK(world.Right(*object.item->Current(), object.seed, object.bytes));
     for (const auto& line : report.Lines()) CHECK(line.find("FAULT") == std::string::npos);
     CHECK(!world.pool->Misses());
@@ -735,6 +739,7 @@ int RunWritten(rhi::Device device) {
             const auto& item = moving.objects[i].item;
             if (i % 2) moved += item->Current() != before[i];
             else CHECK(item->Current() == before[i] && item->Contents() != names[i / 2]);
+            CHECK(before[i]->Origin()->written.load() == (i % 2 == 0));
         }
         CHECK(moved && moving.objects[1].item->Current() == handed && handed == before[1]);
         CHECK(moving.AllRight());

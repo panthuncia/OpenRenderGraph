@@ -314,7 +314,7 @@ struct GraphHost::Impl {
 	};
 	std::vector<std::optional<ThreadFailure>> m_threadFailures;
 	// Opens a live lease (or, at Runtime::kMaxSlots, null). With m_leaseMutex held.
-	RunLease* OpenLeaseLocked(bool external);
+	RunLease* OpenLeaseLocked();
 	// Opens a live lease. At Runtime::kMaxSlots in flight, waits for the oldest sealed run and retires it first (throws when none
 	// is sealed). Then sizes the statistics ranges for its index. The thread that retires runs.
 	RunLease& OpenLease(Async* state);
@@ -390,7 +390,6 @@ struct GraphHost::Impl {
 	RunRef m_syncRun{}, m_asyncRun{};
 	// The caller's update context during ExecuteFrame(const UpdateExecutionContext&), null otherwise.
 	const UpdateExecutionContext* m_frameContext = nullptr;
-	std::optional<RunRef> m_externalRun;
 	std::optional<RunRef> m_heldRun;  // UseRun's, until EndHeldRun
 	// m_heldRun changes: the calling thread's latch write window moves with it (LatchBlock::OpenWrites).
 	void HoldRun(std::optional<RunRef> run) noexcept {
@@ -402,13 +401,9 @@ struct GraphHost::Impl {
 	// The threads that set CurrentRun's sources, 0 when unset. CurrentRun answers with the calling thread's own run, and reads a
 	// source only when the calling thread set it, so a call from another thread never takes a run that thread is writing.
 	std::atomic<uint32_t> m_heldRunThread{0};      // HoldRun
-	std::atomic<uint32_t> m_externalRunThread{0};  // BeginExternalRun, until EndExternalRun
 	std::atomic<uint32_t> m_submittingThread{0};   // CommitTicket, during beforeSubmit
 	std::atomic<uint32_t> m_preparingThread{0};    // ExecuteFrame, during beforePrepare
 	static uint32_t ThisThread() noexcept { return CurrentThreadNumber(); }
-	// Submitting thread, with async epochs: what releases at an external run's start retired, handed to the host's thread with the
-	// next submission (its driver frees take the device's memory locks).
-	std::vector<std::shared_ptr<void>> m_externalRetired;
 	std::vector<uint32_t> m_asyncEpochs;  // restarted with these after a rebuild
 	std::vector<uint32_t> m_revisionEpochs;
 	std::vector<uint32_t> m_stagedEpochs;  // SetStagedEpochs

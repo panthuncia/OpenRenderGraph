@@ -49,6 +49,7 @@
 #include "Resources/RangePool.h"
 #include "Resources/Relocation.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "Resources/OutOfMemory.h"
 #include "../Render/RenderGraph/AliasPacking.h"
 #include "../Render/RenderGraph/PlacementUseCheck.h"
 #include "../Render/RenderGraph/RenderGraphPersistentState.h"
@@ -163,10 +164,9 @@ struct GraphHost::Impl::RunLease {
 	uint32_t generation = 0;  // bumped at every opening, so two runs of the index differ (RunRef::generation)
 	State state = State::Free;
 	uint32_t copy = RunRef::kNoCopy;  // a published copy's lease: never on the free list, reused by its epoch's copies alone
-	bool external = false;            // BeginExternalRun's: its client signals its point, and nothing of it is recorded here
 	TimelinePoints points;            // Submitted: every queue's value at the run's last batch
 	uint64_t hostFrame = 0;
-	uint64_t submission = 0;  // its number (SubmissionsMade), 0 for an external run
+	uint64_t submission = 0;  // its number (SubmissionsMade)
 	uint64_t seal = 0;        // the seals before it was submitted (Seals)
 	std::shared_ptr<void> keepAlive;            // the uploads' staging and the submission's handoff lists
 	std::shared_ptr<const void> resourceOwner;  // what the caller pinned for the run (SubmitEpoch's resourceOwner)
@@ -496,8 +496,7 @@ struct GraphHost::Impl::TicketCommit {
 	std::shared_ptr<RenderGraph::Impl::PersistentTicket> ticket;
 	RunRef run{};
 	bool external = false;  // an external epoch's ticket (RenderGraph::Impl::IsExternalPersistentEpoch)
-	// What retired at the commit (the runtime's deletion queues, external runs' releases), destroyed on the host's thread once
-	// the submission completes.
+	// What retired at the commit (the runtime's deletion queues), destroyed on the host's thread once the submission completes.
 	std::shared_ptr<void> retired;
 	std::shared_ptr<const void> resourceOwner;
 	uint64_t number = 0;     // the submission's number (SubmissionsMade)
@@ -883,14 +882,11 @@ RunRef GraphHost::CurrentRun() const noexcept {
 		const uint32_t self = Impl::ThisThread();
 		const auto& host = *m_impl;
 		const bool submitting = host.m_submittingThread.load(std::memory_order_relaxed) == self;
-		if (!submitting) {
-			if (host.m_heldRunThread.load(std::memory_order_relaxed) == self && host.m_heldRun) return *host.m_heldRun;
-			if (host.m_externalRunThread.load(std::memory_order_relaxed) == self && host.m_externalRun) return *host.m_externalRun;
-		}
+		if (!submitting && host.m_heldRunThread.load(std::memory_order_relaxed) == self && host.m_heldRun) return *host.m_heldRun;
 		if (!submitting && host.m_preparingThread.load(std::memory_order_relaxed) != self) {
 			// No window on this thread. The fallback is the last run, which may belong to the thread that has a window.
 			const bool elsewhere = host.m_submittingThread.load(std::memory_order_relaxed) || host.m_preparingThread.load(std::memory_order_relaxed)
-				|| host.m_heldRunThread.load(std::memory_order_relaxed) || host.m_externalRunThread.load(std::memory_order_relaxed);
+				|| host.m_heldRunThread.load(std::memory_order_relaxed);
 			host.NoteCurrentRunFallback(elsewhere);
 		}
 		return host.m_async ? host.m_asyncRun : host.m_syncRun;
@@ -898,11 +894,6 @@ RunRef GraphHost::CurrentRun() const noexcept {
 	// The run is the host's, not the calling thread's: a caller without the run's write window would write another thread's run.
 	if (LatchBlock::OwnerCheckLevel()) LatchBlock::CheckOwner(run.lease, "GraphHost::CurrentRun", nullptr);
 	return run;
-}
-void GraphHost::EndExternalRun() noexcept {
-	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
-	m_impl->m_externalRun.reset();
-	m_impl->m_externalRunThread.store(0, std::memory_order_relaxed);
 }
 uint64_t GraphHost::LastHostFrame() const noexcept { return m_impl->m_lastHostFrame; }
 uint64_t GraphHost::SubmissionsMade() const noexcept { return m_impl->m_submissions; }
@@ -930,7 +921,7 @@ void GraphHost::SetKeptBatchReuse(bool on) noexcept { m_impl->m_keptBatchReuse =
 
 // ---- run leases ----
 
-GraphHost::Impl::RunLease* GraphHost::Impl::OpenLeaseLocked(bool external) {
+GraphHost::Impl::RunLease* GraphHost::Impl::OpenLeaseLocked() {
 	RunLease* lease = nullptr;
 	if (!m_freeLeases.empty()) {
 		lease = m_leaseStore[m_freeLeases.back()].get();
@@ -946,7 +937,6 @@ GraphHost::Impl::RunLease* GraphHost::Impl::OpenLeaseLocked(bool external) {
 	// Generation 0 means "not a leased run" (RunRef::Leased).
 	if (++lease->generation == 0) lease->generation = 1;
 	lease->state = RunLease::State::Open;
-	lease->external = external;
 	lease->points.clear();
 	lease->hostFrame = lease->submission = lease->seal = 0;
 	m_leasesPeak = (std::max)(m_leasesPeak, ++m_leasesInFlight);
@@ -959,13 +949,13 @@ GraphHost::Impl::RunLease& GraphHost::Impl::OpenLease(Async* state) {
 		RunLease* oldest = nullptr;
 		{
 			std::scoped_lock lock(m_leaseMutex);
-			lease = OpenLeaseLocked(false);
+			lease = OpenLeaseLocked();
 			// Every index is in flight: the oldest sealed run is waited for (backpressure, never a run that may still be in the
 			// host's stream). Never reached in practice: Runtime::kMaxSlots runs in flight.
 			if (!lease) {
 				const uint64_t seals = m_seals.load(std::memory_order_acquire);
 				for (auto* submitted : m_submittedLeases)
-					if (!submitted->external && submitted->state == RunLease::State::Submitted && (submitted->seal < seals || seals == 0)) {
+					if (submitted->state == RunLease::State::Submitted && (submitted->seal < seals || seals == 0)) {
 						oldest = submitted;
 						break;
 					}
@@ -1023,7 +1013,7 @@ std::vector<GraphHost::Impl::RunLease*>& GraphHost::Impl::CopyLeases(uint32_t ep
 void GraphHost::Impl::RetireLease(RunLease& lease, Async* state) {
 	// The run's queries were resolved by its submission: read them back now. The runtime's statistics, which every graph shares
 	// (a graph's own pointer may be in the middle of a rebuild).
-	if (!lease.external && lease.submission)
+	if (lease.submission)
 		if (const auto& stats = m_desc.runtime->Statistics()) {
 			// Every queue's: a run's async compute passes resolve into the compute queue's range of the run's index. With several
 			// epochs a frame (several runs), only the run's retirement knows its index. The callback sees each queue's read.
@@ -1066,7 +1056,6 @@ void GraphHost::Impl::ReleaseLease(RunLease& lease, Async* state) {
 	if (lease.state != RunLease::State::Free) --m_leasesInFlight;
 	if (lease.state != RunLease::State::Free && lease.copy == RunRef::kNoCopy) m_freeLeases.push_back(lease.index);
 	lease.state = RunLease::State::Free;
-	lease.external = false;
 }
 
 uint64_t GraphHost::Impl::RetiredSubmissionsLocked(uint64_t seen) const {
@@ -1101,42 +1090,6 @@ size_t GraphHost::Impl::RetireReachedLeases(Async* state) {
 	return reached.size();
 }
 
-RunRef GraphHost::BeginExternalRun(std::shared_ptr<rhi::TimelinePtr> timeline, uint64_t value) {
-	if (!timeline || !*timeline || !value) throw std::invalid_argument("BeginExternalRun needs the client's timeline and the value it signals");
-	Impl::RunLease* lease = nullptr;
-	{
-		std::scoped_lock lock(m_impl->m_leaseMutex);
-		lease = m_impl->OpenLeaseLocked(true);
-		if (!lease) throw std::runtime_error("GraphHost: no lease index left for an external run");
-		// Submitted at once: the client's point is its completion, whenever the client signals it.
-		lease->points.emplace_back(timeline, value);
-		lease->state = Impl::RunLease::State::Submitted;
-		m_impl->m_submittedLeases.push_back(lease);
-	}
-	if (m_impl->m_externalRun) LatchBlock::CloseWrites(m_impl->m_externalRun->lease);
-	m_impl->m_externalRun = lease->Ref();
-	m_impl->m_externalRunThread.store(Impl::ThisThread(), std::memory_order_relaxed);
-	LatchBlock::OpenWrites(lease->index);
-	// The client's own work may use ORG objects too (draws in its stream that read a graph's buffers). No ORG queue sees that
-	// work, so deferred deletions and descriptor releases wait for its value.
-	DescriptorHeapManager::GetInstance().PublishQueueFenceSnapshot({ DescriptorHeapManager::QueueFenceSnapshotPoint{ .timeline = timeline->Get(), .value = value } });
-	m_impl->m_desc.runtime->NoteExternalPoint(timeline->Get(), value);
-	// The run's upload pages: what was staged since the last submission is the client's run's now. Its index's last run retired.
-	auto* graph = m_impl->AnyGraph();
-	auto* uploads = graph ? graph->GetUploadService() : nullptr;
-	if (!uploads) return *m_impl->m_externalRun;
-	uploads->ProcessDeferredReleases(lease->index);
-	if (!m_impl->m_async) {
-		m_impl->m_desc.runtime->Retire();
-		return *m_impl->m_externalRun;
-	}
-	if (auto retired = m_impl->m_desc.runtime->RetireElsewhere()) m_impl->m_externalRetired.push_back(std::move(retired));
-	// No submission came to take them for a while: they go to the runtime's deleter rather than being kept.
-	if (m_impl->m_externalRetired.size() > 16)
-		for (auto& retired : std::exchange(m_impl->m_externalRetired, {})) m_impl->m_desc.runtime->DestroyDetached(std::move(retired), "an external run's deferred deletions");
-	return *m_impl->m_externalRun;
-}
-
 GraphHost::RunMemoryStats GraphHost::TakeRunMemoryStats() {
 	RunMemoryStats stats;
 	{
@@ -1144,7 +1097,6 @@ GraphHost::RunMemoryStats GraphHost::TakeRunMemoryStats() {
 		stats.leasesInFlight = m_impl->m_leasesInFlight;
 		stats.leasesPeak = std::exchange(m_impl->m_leasesPeak, m_impl->m_leasesInFlight);
 		stats.leaseIndices = static_cast<uint32_t>(m_impl->m_leaseStore.size());
-		for (const auto* lease : m_impl->m_submittedLeases) stats.externalRuns += lease->external ? 1u : 0u;
 		for (const auto& [epoch, copies] : m_impl->m_copyLeases) stats.copyLeases += static_cast<uint32_t>(copies.size());
 	}
 	if (const auto& statistics = m_impl->m_desc.runtime->Statistics()) stats.statisticsRanges = statistics->FrameCapacity();
@@ -1479,13 +1431,12 @@ void GraphHost::DestroyGraph() {
 		if (instance.graph) instance.graph->StopFrameProduction();
 	// Adopted devices wait on their own timelines only (never the whole device).
 	(void)m_impl->m_device.WaitIdle();
-	// Every run of the host's own is done: their leases retire. An external run waits for its client's point.
+	// Every run is done: their leases retire.
 	{
 		std::vector<Impl::RunLease*> runs;
 		{
 			std::scoped_lock lock(m_impl->m_leaseMutex);
-			for (auto* lease : m_impl->m_submittedLeases)
-				if (!lease->external) runs.push_back(lease);
+			runs = m_impl->m_submittedLeases;
 		}
 		for (auto* lease : runs) {
 			for (const auto& [timeline, value] : lease->points) (void)(*timeline)->HostWait(value);
@@ -1495,7 +1446,6 @@ void GraphHost::DestroyGraph() {
 	m_impl->m_syncLeases.clear();
 	m_impl->m_syncPending.clear();
 	m_impl->m_epochPending.clear();
-	m_impl->m_externalRetired.clear();
 	for (auto& instance : m_impl->m_instances) {
 		// The next build starts afresh: a failure is the old graphs'.
 		instance.failed = false;
@@ -1983,6 +1933,9 @@ std::unique_ptr<GraphHost::EpochGraph> GraphHost::BuildEpochGraph(uint32_t epoch
 		result->m_requests = inputs.requests;
 		result->m_serial = inputs.serial;
 		result->m_graph = m_impl->MakeGraph(inputs, true, &result->m_uploads, result->m_failedLookups);
+	} catch (const OutOfMemory& e) {
+		result->m_error = e.what();
+		result->m_refusedBytes = (std::max)(e.bytes, uint64_t{1});
 	} catch (const std::exception& e) {
 		result->m_error = e.what();
 	} catch (...) {
@@ -2478,6 +2431,7 @@ size_t GraphHost::PlaceEpochGraphs(std::span<EpochGraph* const> graphs) {
 		} catch (const std::exception& e) {
 			// Half placed: the graph cannot be attached. It never ran, so dropping it touches nothing the running graphs use.
 			graph->m_error = std::string("its alias placement at the build failed: ") + e.what();
+			if (const auto* refused = dynamic_cast<const OutOfMemory*>(&e)) graph->m_refusedBytes = (std::max)(refused->bytes, uint64_t{1});
 			graph->m_uploads = nullptr;
 			graph->m_graph.reset();
 			why = graph->m_error;
@@ -2739,6 +2693,7 @@ void GraphHost::SealSubmitted() {
 		m_impl->m_sealsPushed.fetch_add(1, std::memory_order_seq_cst);
 		m_impl->PassSeal(nullptr);
 	}
+	capture::ReleaseDropped(*this);
 	// Once a frame: chunks the runs in flight have not needed for a while go.
 	if (const auto& arena = m_impl->m_desc.runtime->Arena()) arena->Trim();
 	// The frame boundary: relocations switch here, before the next frame prepares anything.
@@ -2994,7 +2949,7 @@ std::string GraphHost::DescribeAsyncState(bool a_pollTimelines) const {
 			out += " ...";
 			break;
 		}
-		out += " [" + n(lease->index) + (lease->external ? " external" : " #" + n(lease->submission)) + " s" + n(lease->seal);
+		out += " [" + n(lease->index) + " #" + n(lease->submission) + " s" + n(lease->seal);
 		for (const auto& [timeline, value] : lease->points)
 			if (timeline && *timeline)
 				out += " t" + n((*timeline)->GetHandle().index) + " " + n(value) + "/" + completed(*timeline);
@@ -3654,7 +3609,6 @@ GraphHost::Impl::RunLease& GraphHost::Impl::TakeSyncCopy(size_t index) {
 	std::scoped_lock lock(m_leaseMutex);
 	if (++lease->generation == 0) lease->generation = 1;
 	lease->state = RunLease::State::Open;
-	lease->external = false;
 	lease->points.clear();
 	lease->hostFrame = lease->submission = lease->seal = 0;
 	m_leasesPeak = (std::max)(m_leasesPeak, ++m_leasesInFlight);
@@ -3929,7 +3883,7 @@ void GraphHost::Impl::NoteCurrentRunFallback(bool elsewhere) const noexcept {
 	if (reports.fetch_add(1, std::memory_order_relaxed) >= 32) return;
 	try {
 		const RunRef run = m_async ? m_asyncRun : m_syncRun;
-		spdlog::error("GraphHost: CurrentRun() was asked on thread {} outside its run windows (beforeSubmit, beforePrepare, UseRun, an external run){}. "
+		spdlog::error("GraphHost: CurrentRun() was asked on thread {} outside its run windows (beforeSubmit, beforePrepare, UseRun){}. "
 			"It returns the last run, lease {} generation {} copy {}, whose values may already be on the GPU (logged 32 times)",
 			ThisThread(), elsewhere ? ", while another thread has a run window open: a write would land in that thread's run" : "",
 			run.lease, run.generation, run.copy == RunRef::kNoCopy ? -1 : static_cast<int64_t>(run.copy));
@@ -4514,8 +4468,6 @@ void GraphHost::Impl::StartAsync() {
 					{
 						std::scoped_lock lock(m_leaseMutex);
 						for (const auto* lease : m_submittedLeases) {
-							// An external run's point is its client's: it is retired at the next wake-up, never slept on.
-							if (lease->external) continue;
 							bool incomplete = false;
 							for (const auto& [timeline, value] : lease->points) {
 								const auto reached = (*timeline)->GetCompletedValue();
@@ -5311,14 +5263,13 @@ void GraphHost::Impl::StopAsync() {
 	m_frameNumber = (std::max)(m_frameNumber, async->hostFrame);
 	if (auto* graph = AnyGraph())
 		if (auto* uploads = graph->GetUploadService()) uploads->SetStagedUploadsRecordedDirectly(false);
-	// Every run of the host's own: its lists came from this state's pools, which go with it. Their work is waited for, then they
-	// retire. An external run waits for its client's point: it holds no lists, and whoever retires runs next retires it.
+	// Every run's lists came from this state's pools, which go with it. The runs' work is waited for, then they retire.
 	{
 		std::vector<RunLease*> runs;
 		{
 			std::scoped_lock lock(m_leaseMutex);
 			for (const auto& lease : m_leaseStore)
-				if (lease->state != RunLease::State::Free && !lease->external) runs.push_back(lease.get());
+				if (lease->state != RunLease::State::Free) runs.push_back(lease.get());
 		}
 		for (auto* lease : runs) {
 			bool complete = true;
@@ -5963,10 +5914,6 @@ GraphHost::Impl::TicketCommit GraphHost::Impl::CommitTicket(Async& async, uint32
 	commit.index = index;
 	commit.run = run;
 	commit.external = graph.Internals().IsExternalPersistentEpoch(async.epochs[index]);
-	if (!m_externalRetired.empty()) {
-		m_externalRetired.push_back(std::move(retired));
-		retired = std::make_shared<std::vector<std::shared_ptr<void>>>(std::exchange(m_externalRetired, {}));
-	}
 	commit.retired = std::move(retired);
 	commit.resourceOwner = std::move(resourceOwner);
 	commit.number = ++m_submissions;
@@ -6197,16 +6144,8 @@ void GraphHost::Impl::FinishTicket(Async& async, TicketCommit& commit, FrameTimi
 	try {
 		// Submits and commits, or abandons its admission itself.
 		abandonUnsubmitted.ticket = nullptr;
-		const auto recording = RenderGraph::Impl::PersistentTicketRecording(*ticket);
-		const bool around = recording && recording->contents && recording->contents->Around();
-		if (around) {
-			if (carry && !RenderGraph::Impl::FlushSubmitCarry(*carry)) throw std::runtime_error("the queue refused the submission held before a captured run");
-			carryOut = false;
-			recording->contents->Around()(true);
-		}
 		ok = graph.Internals().SubmitPersistentTicket(*ticket, async.queueValues, submitted.submission, submitted.uploadSignal, commit.frameWait,
 			external && recorded, carry, carryOut, uploads.lists.empty() ? nullptr : &uploads);
-		if (around) recording->contents->Around()(false);
 	} catch (...) {
 		// The queue may have accepted a prefix of this ticket. Completion is
 		// unknown, so preserve both owners until device teardown.

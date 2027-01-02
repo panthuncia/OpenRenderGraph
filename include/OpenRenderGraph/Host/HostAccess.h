@@ -11,6 +11,7 @@
 #include <rhi.h>
 
 #include "Render/RunRef.h"
+#include "Resources/KeptSlots.h"
 
 namespace org::runtime {
 class IDescriptorService;
@@ -42,22 +43,23 @@ std::shared_ptr<runtime::ResourceCleanupQueue> ResourceCleanup(const GraphHost& 
 // Host/GpuPoint.h defines the points.
 GpuPoint SubmittedPoint(const GraphHost& host);
 GpuPoint SealedPoint(const GraphHost& host);
+uint64_t Seals(const GraphHost& host) noexcept;
 // Host/EpochBuilds.h defines the builds.
 EpochBuilds BuildsOf(const GraphHost& host, uint32_t epoch) noexcept;
 
-
-/** @brief What TakeOverSlots waited for, in milliseconds. */
+/** @brief What TakeOverSlots waited for, in milliseconds, and the slots it wrote. */
 struct SlotTakeover {
 	bool blocked = false;     // the submission thread still had work
 	double submissionMs = 0;  // until the submission thread was empty
 	double gpuMs = 0;         // until the GPU had finished
 	double writeMs = 0;       // writing the views
+	KeptSlotCount slots;
 };
 /**
  * @brief Writes the views that `resources` kept back into the slots they share with the resources they replace
  * (Resources/KeptSlots.h). Before that it empties the submission thread, whose lists have not reached a queue yet, and waits until
  * the GPU has finished every submitted list. Afterwards the GPU is idle, so the new resources need no barrier against the old ones.
- * Owner thread, before anything that reads the new resources is submitted.
+ * Logs the counts, and names each resource with a slot that is new. Owner thread, before anything that reads the new resources is submitted.
  */
 SlotTakeover TakeOverSlots(GraphHost& host, std::span<Resource* const> resources);
 

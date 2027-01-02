@@ -77,9 +77,27 @@ bool BlockCensus(rhi::ma::BlockCensus census[2]) noexcept;
 // What is larger than half a block gets memory of its own.
 void SetSharedBlockBytes(uint64_t bytes) noexcept;
 
-// Host owner thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
+// Any thread. How much of the video memory budget spillable allocations leave free (rhi::ma::Allocator::SetLocalReserve).
+void SetLocalReserve(uint64_t bytes) noexcept;
+
+// Any thread. Frees every empty block of the segment group's pools (rhi::ma::Allocator::ReleaseEmptyBlocks), the one
 // each pool keeps in reserve included. False, freeing nothing, without an allocator.
 bool ReleaseEmptyBlocks(rhi::MemorySegmentGroup segmentGroup, rhi::ma::ReleasedBlocks& released) noexcept;
+
+// Any thread, under any lock but the allocator's. What a creation does when the device refused it memory: frees the allocator's empty
+// blocks. Whether it freed any, so that another try makes sense. The frees that wait in the driver queue need nothing: a refused
+// allocation empties it before it fails.
+bool Relieve() noexcept;
+
+// Any thread. Runs create, which returns an rhi::Result, once more when the device was out of memory and Relieve helped. It never waits.
+template <class Create>
+rhi::Result WithRelief(Create&& create) noexcept {
+    const auto result = create();
+    return result == rhi::Result::OutOfMemory && Relieve() ? create() : result;
+}
+
+// Any thread. rhi::Device::CreateCommittedResource with relief, for a resource outside the allocator.
+rhi::Result CreateCommittedResource(rhi::Device device, const rhi::ResourceDesc& desc, rhi::ResourcePtr& out) noexcept;
 
 // Any thread. The size of the memory a segment group's heaps hold (the card's VRAM for Local). 0 without an allocator.
 uint64_t MemoryCapacity(rhi::MemorySegmentGroup segmentGroup) noexcept;

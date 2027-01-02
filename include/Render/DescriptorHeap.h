@@ -5,7 +5,10 @@
 #include <wrl/client.h>
 #endif
 #include <rhi.h>
+#include <deque>
+#include <functional>
 #include <queue>
+#include <stdexcept>
 #include <vector>
 #include <mutex>
 #include <memory>
@@ -13,6 +16,12 @@
 
 
 namespace org {
+
+/** @brief A heap has no slot left. DescriptorHeap::WakeWhenFreed tells when to try again. */
+class DescriptorHeapFull : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class DescriptorHeap : public std::enable_shared_from_this<DescriptorHeap> {
 public:
@@ -25,6 +34,7 @@ public:
 
     rhi::DescriptorHeap GetHeap();
 
+    /** @throws DescriptorHeapFull */
     UINT AllocateDescriptor();
     /**
      * @brief Allocates `count` consecutive fresh slots and returns the first.
@@ -32,7 +42,7 @@ public:
      * The slots come from the never-used tail of the heap, not from the free list, so they are contiguous (one
      * descriptor table can cover them). Release each slot on its own with ReleaseDescriptor; released slots go to
      * the free list like any other.
-     * @throws std::runtime_error when the tail has fewer than `count` slots left.
+     * @throws DescriptorHeapFull when the tail has fewer than `count` slots left.
      */
     UINT AllocateDescriptorRange(UINT count);
     /**
@@ -42,6 +52,14 @@ public:
     bool ShareDescriptor(UINT index);
     /** @brief Releases one owner's use of a slot. The last one frees it. `owner` is kept as long as a lease holds the slot. */
     void ReleaseDescriptor(UINT index, std::shared_ptr<const void> owner = {});
+    /**
+     * @brief Calls `wake` once, when a slot is freed for AllocateDescriptor. Each freed slot wakes one waiter, the oldest first. False, with
+     * `wake` not kept, when a slot is free already.
+     *
+     * `wake` runs outside the heap's lock on the thread that frees the slot, which may hold other locks. It must not throw, and should only
+     * pass the news on. A heap that is destroyed drops its waiters.
+     */
+    bool WakeWhenFreed(std::function<void()> wake);
     /**
      * @brief Allocates two adjacent slots and returns the first, or 0 when the heap has no room.
      *
@@ -67,6 +85,7 @@ private:
     UINT m_numDescriptorsAllocated;
     uint32_t m_totalSize;
     std::queue<UINT> m_freeIndices;
+    std::deque<std::function<void()>> m_waiters;  // WakeWhenFreed
     struct SlotState {
         bool allocated = false;
         uint32_t sharers = 0;  // owners besides the first (ShareDescriptor)
@@ -78,6 +97,7 @@ private:
     struct Lease;
     void ReleaseLease(UINT index, uint64_t generation);
     // Call these with the allocation lock.
+    std::function<void()> TakeWaiter();  // empty when nobody waits
     std::string Use() const;
     void NoteTail();
     [[noreturn]] void ThrowFull(const char* wanted);

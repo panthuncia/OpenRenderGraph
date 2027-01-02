@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -25,18 +26,22 @@ namespace org { class Resource; }
 namespace org::runtime {
 
 // A copy-queue upload service shared by every worker thread.
-// - Producers stage their bytes into a persistently mapped upload page. Each
-//   producer thread has one active page, bump allocated, with no lock. Then
-//   the producer pushes a copy descriptor onto a lock-free MPSC queue.
+// - Producers stage their bytes into a persistently mapped upload page, bump
+//   allocated. A producer takes an open page for itself while it stages and
+//   puts it back for the next one, with no lock. So there are as many open pages
+//   as threads that ever staged at the same moment. Then the producer pushes a
+//   copy descriptor onto a lock-free MPSC queue.
 // - One submitter thread batches the descriptors into copy lists. It submits
 //   them on the copy queue with its own timeline, keeps several batches in
 //   flight, and completes tickets as the timeline passes them when it next
 //   wakes. It sleeps on a wake the producers give (rhi::CompletionWait), and on
 //   the oldest batch's value only when it needs a completion: every batch slot
 //   is taken while work waits, a producer needs a page that a batch in flight
-//   holds, a ticket in flight has a subscriber, WaitIdle waits, or Cleanup
-//   stops it.
+//   holds, more pages exist than an idle service keeps, a ticket in flight has
+//   a subscriber, WaitIdle waits, or Cleanup stops it.
 // - A page is recycled when every region it carried has completed on the GPU.
+//   When the last batch completes and nothing is queued, the pages past
+//   Config::maxIdlePages are freed.
 // Every backend records the same barriers: Common -> CopyDest -> Common, and
 // Common -> CopySource -> Common for buffer copy sources. Correctness across
 // queue families comes from QueueSharing::Concurrent destinations and sources.
@@ -48,6 +53,7 @@ public:
         size_t maxBatchBytes = size_t{ 16 } << 20;
         size_t maxBatchCopies = 256;
         size_t maxFreePages = 8;
+        size_t maxIdlePages = 2; // what stays while nothing is queued or in flight
         std::string debugName = "CopyQueueUploads";
     };
 
@@ -150,8 +156,9 @@ private:
     struct StagingPage {
         rhi::ResourcePtr buffer;
         size_t capacity = 0;
-        size_t tail = 0; // owner (producer) thread only while open
+        size_t tail = 0; // whoever took the page from m_openPages
         bool dedicated = false;
+        std::shared_ptr<StagingPage> self; // keeps the page while m_openPages names it
         uint64_t index = 0;
         std::atomic<uint32_t> pendingRegions{ 0 };
         std::atomic<bool> closed{ false };
@@ -215,16 +222,18 @@ private:
         size_t bytes = 0;
     };
 
-    struct ThreadSlot {
-        uint64_t epoch = 0;
-        std::shared_ptr<StagingPage> page;
-    };
-
 
     std::shared_ptr<const ZeroSource> AcquireZeroSource();
     std::shared_ptr<StagingPage> CreatePage(size_t capacity, bool dedicated);
     std::shared_ptr<StagingPage> AcquirePage();
     void ClosePage(std::shared_ptr<StagingPage> page);
+    // Takes an open page out of m_openPages, for the caller alone. Null when there is none.
+    std::shared_ptr<StagingPage> TakeOpenPage(std::atomic<StagingPage*>& slot) noexcept;
+    // A page with room for `bytes`, for the caller alone until PutBackPage. Null when none can be made.
+    std::shared_ptr<StagingPage> TakePage(size_t bytes);
+    void PutBackPage(std::shared_ptr<StagingPage> page);
+    // Nothing is queued or in flight: frees the pages past Config::maxIdlePages. The submitter's.
+    void FreeIdlePages();
     bool StageChunk(std::span<const StreamingUploadSegment> segments, size_t& segmentIndex, size_t& segmentOffset,
         size_t chunkBytes, std::shared_ptr<StagingPage>& outPage, size_t& outOffset);
     void Wake() noexcept;
@@ -240,14 +249,11 @@ private:
     bool RetirePages();
     CommandPair AcquireCommandPair();
     void RecycleCommandPair(CommandPair&& pair);
-    ThreadSlot& Slot();
 
     rhi::Device m_device{};
     rhi::Queue m_copyQueue{};
     Config m_config{};
     std::atomic<bool> m_initialized{ false };
-    // Of the thread slots that may serve this service. Unique in the process, as a slot is shared by every service.
-    std::atomic<uint64_t> m_epoch{ 0 };
 
     std::shared_ptr<rhi::TimelinePtr> m_timeline;
     std::atomic<uint64_t> m_nextTimelineValue{ 0 };
@@ -261,6 +267,12 @@ private:
     // For WaitIdle: set before the submitter takes an entry from the intake, cleared once it holds none, carried or in flight.
     // One flag, because an entry moves between those places and a reader of several could miss it on the way.
     std::atomic<bool> m_holdsEntries{ false };
+
+    // The pages with room that nobody stages into now. A producer swaps one out, and back in when it is done. It looks from the
+    // front, so the pages fill one after the other. With every slot taken, a page put back is closed.
+    std::array<std::atomic<StagingPage*>, 32> m_openPages{};
+    // The pages that exist, in use or not.
+    std::atomic<size_t> m_livePages{ 0 };
 
     // Page lists are touched once per page (16 MB), never per upload.
     mutable std::mutex m_pageMutex;

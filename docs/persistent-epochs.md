@@ -217,6 +217,10 @@ A failure while one epoch's graph is built or prepared stays with that epoch.
 -   When an epoch starts to use a versioned resource that the layout places for other epochs only, the resource leaves its place
     at once for memory of its own: its bytes may belong to another resource around that use. The move does not keep its contents, and
     the next layout knows the use. Test: `PersistentVulkanHostTests declined` and `declined versioned`.
+-   A version lies where the layout placed it, whatever a rebuilt graph's plan thinks of it. So the plan either gives it that place, which
+    orders its passes with those of the other resources in its bytes, or takes it out at once. A score that is too low in the rebuilt
+    graph (a pass list that makes its passes critical) is no reason to skip it: it keeps its place until the next layout. Test:
+    `PersistentVulkanHostTests low-score`.
 -   A new frame placement leaves every resource where it was if it can: one that comes, goes or changes size moves no other. Its
     blocks keep their memory, and what does not fit goes in a new block. A version of a versioned resource counts as its slot, so
     adopting one of the same size changes no placement. `PlacementHash` tells whether anything has to move.
@@ -356,7 +360,7 @@ thread calls `SubmitEpoch(epoch, beforeSubmit)` at each point instead of `Execut
 
 ### Run leases
 
-A **run** is one submission of an epoch: a `SubmitEpoch`, an `ExecuteFrame`, or a client's external run. Each run holds a
+A **run** is one submission of an epoch: a `SubmitEpoch` or an `ExecuteFrame`. Each run holds a
 **run lease** (`RunRef`: a lease index, a generation, and a copy index for a published copy). The lease owns what the run
 uses beyond its recording:
 
@@ -381,14 +385,9 @@ first out free list. So lease indices stay dense, and a table indexed by them fo
     boundaries are `SealSubmitted` calls: the host declares there that everything submitted so far is on the device. Only a
     run behind a seal (or done) is ever waited for.
 -   **`CurrentRun()`.** The run the host may write per-run data for: the ticket's inside `beforeSubmit`, the execution's
-    inside `ExecuteFrame`'s `beforePrepare`, otherwise the active external run. `RecordingContext::Run` names the same run,
+    inside `ExecuteFrame`'s `beforePrepare`, otherwise the one `UseRun` named. `RecordingContext::Run` names the same run,
     so a writer and a recorder agree on everything keyed by it.
--   **External runs.** `BeginExternalRun(timeline, value)` opens a lease for a client that records work reading its latch
-    regions outside the host's executions (DCLF's CPU pipeline records into DXVK's own list). The lease retires once the
-    client's `timeline` reaches `value`, which it signals after its last work. Its upload pages are taken at the call, and
-    every deferred deletion and descriptor release from then on waits for the point too. `EndExternalRun` ends it as
-    `CurrentRun`; opening another replaces it, and both stay leased until their points.
--   **Statistics.** `GraphHost::TakeRunMemoryStats`: leases in flight and their peak, lease indices made, external runs,
+-   **Statistics.** `GraphHost::TakeRunMemoryStats`: leases in flight and their peak, lease indices made,
     published copies' leases, statistics ranges, and the frame arena's chunks and live bytes.
 -   **Test.** `PersistentVulkanHostTests leases` (and `leases open`): an external epoch run six times a frame with two
     frames in flight, its executions held until the frame's end, runs without a deadlock, each run with a lease of its own,
@@ -418,11 +417,11 @@ in chunks of 256 KiB (more for a larger region). A chunk never moves and has one
 -   **Owners.** `LatchBlock::Write` may name an owner, such as the staging buffer the values point at. A leased run keeps it
     until its lease retires (`FrameArena::HoldForRun`). A stable run keeps it until the region is next cleared, copied over
     or written at the same offset, all of which happen only once the run's last submission is done. A dying block's owners
-    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`).
+    go once the GPU reached the frontier (`FrameArena::ReleaseAfterGpu`), on the runtime's deleter thread.
 -   **One writer per lease.** A lease index has at most one writer at a time: the thread that holds the lease's write window.
     The host opens the window where a run is written. That is `CommitTicket` from the copy's reset to the end of
-    `beforeSubmit`, `PrepareTicket` while it clears a kept copy, `ExecuteFrame` up to the end of `beforePrepare`, `UseRun`
-    until `EndHeldRun`, and an external run. A client that fills a staging run over a frame opens its own window
+    `beforeSubmit`, `PrepareTicket` while it clears a kept copy, `ExecuteFrame` up to the end of `beforePrepare`, and
+    `UseRun` until `EndHeldRun`. A client that fills a staging run over a frame opens its own window
     (`LatchBlock::OpenWrites`, `CloseWrites`). Every write to the lease happens inside the window, on its thread: block writes,
     run gate opens and closes, and the stable-run walks. A window moves to another thread only at a hand-off that already orders
     the threads: a ticket passed through the host's mailbox, the start of a task, or a park when render ownership changes
@@ -898,10 +897,6 @@ external-commands callbacks, so ORG's work does not end DXVK's list.
     -   A list whose set was replaced while it recorded writes and resolves no more queries. Its resolve would otherwise
         wait on the GPU for queries the new pool never wrote.
     -   Test: `TestAssignedTimelineRetirement` and `TestStatisticsPoolRetirement` (`tests/RuntimeTests.cpp`).
-    -   A host's own work outside the graphs can use ORG objects too: draws in its stream that read a graph's buffers.
-        `Runtime::NoteExternalPoint` names a value the stream signals after that work, and the frontier covers the latest one
-        per timeline. `GraphHost::BeginExternalRun` notes its value there as well as with the descriptor releases. The
-        stream must signal it, or deletions wait forever.
     -   A submission takes the queues' values, submits, then publishes them. A frontier taken in between misses them. So a
         deletion batch is not sealed while an `org::Runtime::AssignmentScope` is open (`SubmitTicket`, `ExecuteFrame`).
     -   No driver free on the host's thread. On Windows, freeing a GPU virtual address waits for the GPU. The GPU may wait for

@@ -15,7 +15,7 @@
 
 namespace org {
 
-class LatchBlock;
+class GraphHost;
 class RenderPass;
 class Resource;
 
@@ -27,10 +27,12 @@ class Resource;
 // Make one per reader and keep it across builds.
 //
 // Three schemes share the regions:
-// - Parts (Create): one region per lease index, with fixed parts. Each copy also copies a stamp from the client's latch,
-//   so a run the client did not commit is never read as one it did. A region is read when the lease's next run commits.
+// - Parts (Create): one region per lease index, with fixed parts. Each copy also copies a stamp that Commit wrote for the
+//   run, so a run the client did not commit is never read as one it did. A region is read when the lease's next run
+//   commits, or earlier by Poll.
 // - Lists (CreateList): one growable, count-prefixed part per stable run, for an event list a GPU pass appends to. The
-//   client writes the stamp into the list's header. A region is read when its stable run commits again.
+//   client writes the stamp into the list's header. A region is read when its stable run commits again, or
+//   when the client knows that its run is done (ReadList).
 // - Regions (CreateRegions): one fixed region per stable run, which the client's passes copy into and the client reads
 //   when it knows the region's last copy is done. The client's own stamp, copied with the data, says which run it is.
 //
@@ -41,19 +43,10 @@ public:
 	// Called with what went wrong. It may be called with the readback's lock held, so it must not call the readback.
 	using ErrorHandler = std::function<void(std::string_view)>;
 
-	// The latch bytes a run's stamp takes. The client writes it where Bind said, with the value Commit returns.
-	struct Stamp {
-		uint32_t value = 0;
-		uint32_t pad[3]{};
-	};
-
 	static constexpr uint32_t kNoRegion = UINT32_MAX;
 
 	// One part per copy, parts[i] bytes each.
 	static std::shared_ptr<RunReadback> Create(std::string_view name, std::vector<uint32_t> parts, ErrorHandler onError);
-
-	// At every build, before the passes: the client's latch, and the offset of the Stamp the client writes there.
-	void Bind(std::shared_ptr<const LatchBlock> latch, uint32_t stampOffset);
 
 	// A pass that copies the first bytes of buffer source into part part. Empty, with why, when it cannot be made.
 	std::function<std::shared_ptr<RenderPass>()> BufferPass(uint32_t part, std::shared_ptr<Resource> source, std::string& why) const;
@@ -63,12 +56,16 @@ public:
 	std::function<std::shared_ptr<RenderPass>()> TexturePass(uint32_t part, std::shared_ptr<Resource> source, uint32_t width,
 		uint32_t height, std::string& why) const;
 
-	// In the client's commit, before Take. Reads the lease's last run and stamps this run. Returns this run's stamp, which the
-	// client writes into run's latch as a Stamp. Stamps grow by one each commit. 0 when the run's lease is past the regions.
-	uint32_t Commit(const RunRef& run);
+	// In the client's commit, before Take, on the thread that may write run's latches. Reads the lease's last run and stamps this
+	// run. Returns the stamp. Stamps grow by one each commit. 0 when the run's lease is past the regions, or when wanted is
+	// false: the call then only reads the last run, and what this run copies is never read.
+	uint32_t Commit(const RunRef& run, bool wanted = true);
 
-	// In the client's executed callback: the run last committed was submitted.
-	void Executed();
+	// In the client's executed callback: the run last committed was submitted. Poll reads only runs that name their host here.
+	void Executed(const GraphHost* host = nullptr);
+
+	// Reads the submitted runs whose GPU work is done, before their leases come round. Nothing waits. The submitting thread.
+	void Poll(const GraphHost& host);
 
 	// The newest copy of part part read since the last Take, and its run's stamp. Empty when none arrived.
 	std::vector<std::byte> Take(uint32_t part, uint32_t* stamp = nullptr);
@@ -113,6 +110,9 @@ public:
 	// In the client's commit. Reads the region's last committed run, whose lease has retired, and calls read once for it.
 	// Then stamps this run. The client writes the returned stamp at the list's stampOffset with a zero count. Nothing waits.
 	ListCommit CommitList(const RunRef& run, const std::function<void(const ListRead&)>& read);
+	// Reads a region whose last committed run is done, without another commit: a rebuilt graph's run may never commit again.
+	// The caller knows the run is done. The region's next commit then has nothing to read. Any thread.
+	void ReadList(uint32_t region, const std::function<void(const ListRead&)>& read);
 	// The largest count a read saw past its list. The list grows to it, and what was left out is appended again. Any thread.
 	uint32_t Wanted() const;
 	// A list's or a region readback's region count.

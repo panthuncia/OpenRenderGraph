@@ -1,4 +1,4 @@
-// Run gates (RunGate) and first-run work (FirstRun): the latch words and open bits a run's commit writes, and their
+// Run gates (RunGate): the latch words and open bits a run's commit writes, and their
 // copy from a staging run. Needs a runtime with a frame arena (Runtime::Current).
 
 #include "OpenRenderGraph/Runtime.h"
@@ -80,18 +80,5 @@ int TestRunGates() {
 		replacement->Close(run);
 		replacement->Close(other);
 	}
-
-	// First-run work opens its entry until a run that opened it executes.
-	org::FirstRun first;
-	CHECK(first.Pending());
-	CHECK(!first.Executed());  // no commit opened it yet
-	CHECK(first.Pending());
-	first.Open(*gate, run, 2);
-	CHECK(gate->IsOpen(run, 2) && Word(*gate, run, 2, 0) == 1);
-	CHECK(first.Executed() && !first.Pending());
-	gate->Close(run);
-	first.Open(*gate, run, 2);
-	CHECK(!gate->IsOpen(run, 2) && !first.Executed());
-	gate->Close(run);
 	return 0;
 }

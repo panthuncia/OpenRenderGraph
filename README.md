@@ -196,6 +196,10 @@ ORG exposes service interfaces through `RenderGraph`:
 
 Integrators typically initialize needed services during startup, then consume them during update/execute and teardown.
 
+### Switches
+
+[docs/switches.md](docs/switches.md) lists the `ORG_*` switches for diagnosis and tests.
+
 ### Resource tracking (memory statistics)
 
 Every resource ORG creates gets an entity in a flecs world (its size, name, usage), which the memory view reads.

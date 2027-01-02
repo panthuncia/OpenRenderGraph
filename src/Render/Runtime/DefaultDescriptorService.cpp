@@ -2,6 +2,14 @@
 
 #include "Managers/Singletons/DescriptorHeapManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "Render/DescriptorHeap.h"
+#include "Resources/Sampler.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <utility>
 
 namespace org::runtime {
 
@@ -13,6 +21,7 @@ public:
     }
 
     void Cleanup() override {
+        m_samplers.store(std::make_shared<const Samplers>());
         DescriptorHeapManager::GetInstance().Cleanup();
     }
 
@@ -64,6 +73,11 @@ public:
 		return DescriptorHeapManager::GetInstance().AllocateDescriptorRange(type, shaderVisible, count);
 	}
 
+	bool WakeWhenSlotFreed(std::function<void()> wake) override {
+		const auto heap = DescriptorHeapManager::GetInstance().GetCBVSRVUAVHeap();
+		return heap && heap->WakeWhenFreed(std::move(wake));
+	}
+
 	void RetireDescriptorSlot(rhi::DescriptorSlot slot) override {
 		DescriptorHeapManager::GetInstance().RetireDescriptorSlot(slot);
 	}
@@ -88,9 +102,27 @@ public:
         return OwnedDescriptorBinding::CreateSampler(DeviceManager::GetInstance().GetDevice(), std::move(deviceOwner),
             manager.DeviceGeneration(), manager.GetSamplerHeap(), manager.GetResourceCleanupQueue(), description);
     }
+    OwnedDescriptorBinding SharedSampler(std::shared_ptr<const void> deviceOwner,
+        const rhi::SamplerDesc& description) override {
+        auto current = m_samplers.load(std::memory_order_acquire);
+        OwnedDescriptorBinding made;
+        for (;;) {
+            if (const auto found = current->find(description); found != current->end()) return found->second;
+            if (!made && !(made = CreateOwnedSampler(deviceOwner, description))) return {};
+            auto next = std::make_shared<Samplers>(*current);
+            next->emplace(description, made);
+            if (m_samplers.compare_exchange_weak(current, std::move(next), std::memory_order_acq_rel, std::memory_order_acquire))
+                return made;
+        }
+    }
     std::shared_ptr<ResourceCleanupQueue> GetResourceCleanupQueue() const override {
         return DescriptorHeapManager::GetInstance().GetResourceCleanupQueue();
     }
+
+private:
+    using Samplers = std::unordered_map<rhi::SamplerDesc, OwnedDescriptorBinding, rhi::SamplerDescHash, rhi::SamplerDescEq>;
+    // Replaced whole when a sampler is added.
+    std::atomic<std::shared_ptr<const Samplers>> m_samplers{ std::make_shared<const Samplers>() };
 };
 } // namespace
 

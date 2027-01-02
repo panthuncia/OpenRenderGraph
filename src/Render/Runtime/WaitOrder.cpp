@@ -11,27 +11,20 @@
 namespace org::runtime {
 
 namespace {
-std::atomic<bool (*)() noexcept> g_inEarlyJob{nullptr};
-std::atomic<void (*)(std::string_view)> g_violation{nullptr};
+std::atomic<WaitOrderViolation> g_violation{nullptr};
 thread_local int t_sequencer = 0;
 }
 
-void SetWaitOrderHooks(const WaitOrderHooks& hooks) noexcept {
-    g_inEarlyJob.store(hooks.inEarlyJob, std::memory_order_release);
-    g_violation.store(hooks.violation, std::memory_order_release);
-}
+void SetWaitOrderViolation(WaitOrderViolation violation) noexcept { g_violation.store(violation, std::memory_order_release); }
 
 void detail::NoteSequencer(int change) noexcept { t_sequencer += change; }
 
 void NoteLateWait(const char* what) noexcept {
-    const auto inEarlyJob = g_inEarlyJob.load(std::memory_order_acquire);
-    const bool early = inEarlyJob && inEarlyJob();
-    if (t_sequencer <= 0 && !early) return;
+    if (t_sequencer <= 0) return;
     basic_telemetry::AddCounter("ORG.WaitOrder.Violations");
     try {
         std::string message = "a thread waits for ";
-        message.append(what);
-        message.append(t_sequencer > 0 ? " while it holds the sequencer" : " in a job that the frame's submission waits for");
+        message.append(what).append(" while it holds the sequencer");
         if (const auto violation = g_violation.load(std::memory_order_acquire)) violation(message);
         else spdlog::error("ORG wait order: {}", message);
     } catch (...) {

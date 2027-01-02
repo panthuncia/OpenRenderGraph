@@ -1544,6 +1544,7 @@ int RunBusyTakeover(rhi::Device device, const std::shared_ptr<org::Runtime>& run
     const uint32_t read = Read(*scene.readback);
     opener.join();
     CHECK(!beforeThread && !beforeGpu);
+    CHECK(result.slots.kept == 2 && result.slots.fresh == 0);
     CHECK(result.blocked && result.submissionMs > 50 && result.gpuMs > 50);
     CHECK(read == scene.written);
     scene.written = value;

@@ -184,7 +184,7 @@ void Runtime::Initialize() {
 
 	// Freed pinned regions wait for the GPU like deferred deletions do.
 	m_arena = std::make_shared<FrameArena>();
-	m_arena->SetFrontier([this] { return Frontier(); }, [this](const runtime::SubmittedPoint& point) { return Reached(point); }, Gate());
+	m_arena->SetFrontier([this] { return Frontier(); }, [this](const runtime::SubmittedPoint& point) { return Reached(point); }, Gate(), m_deleter);
 
 	m_descriptors = runtime::CreateDefaultDescriptorService();
 	m_settings = runtime::CreateDefaultRenderGraphSettingsService();
@@ -225,7 +225,6 @@ Runtime::~Runtime() {
 		std::scoped_lock lock(m_queuesMutex);
 		m_queues.clear();
 		m_assignedTimelines.clear();
-		m_externalPoints.clear();
 	}
 	if (runtime::GetDefaultTaskService() == m_desc.tasks) runtime::SetDefaultTaskService({});
 	g_current.store(nullptr, std::memory_order_release);
@@ -262,29 +261,10 @@ void Runtime::UnregisterAssignedTimeline(const std::shared_ptr<rhi::TimelinePtr>
 	std::erase_if(m_assignedTimelines, [&](const auto& known) { return known.first == fence; });
 }
 
-void Runtime::NoteExternalPoint(const rhi::Timeline& timeline, uint64_t value) {
-	if (!timeline.IsValid() || !value || value == UINT64_MAX) return;
-	const auto handle = timeline.GetHandle();
-	std::scoped_lock lock(m_queuesMutex);
-	for (auto& point : m_externalPoints) {
-		const auto known = point.timeline.GetHandle();
-		if (point.timeline.impl != timeline.impl || known.index != handle.index || known.generation != handle.generation) continue;
-		point.value = (std::max)(point.value, value);
-		return;
-	}
-	m_externalPoints.push_back({timeline, value});
-}
-
 void Runtime::NoteTimelineDestroyed(const rhi::Timeline& timeline) {
 	if (!timeline.IsValid()) return;
 	std::scoped_lock lock(m_queuesMutex);
 	m_retiredTimelines.emplace_back(timeline.impl, timeline.GetHandle());
-	// Its external points go too: a destroyed timeline would read as never reached.
-	const auto handle = timeline.GetHandle();
-	std::erase_if(m_externalPoints, [&](const runtime::SubmittedPoint& point) {
-		const auto known = point.timeline.GetHandle();
-		return point.timeline.impl == timeline.impl && known.index == handle.index && known.generation == handle.generation;
-	});
 }
 
 uint64_t Runtime::TimelineIdentity(const rhi::Timeline& timeline) {
@@ -438,13 +418,6 @@ runtime::SubmissionFrontier Runtime::Frontier() const {
 		const auto& [fence, nextValue] = m_assignedTimelines[index];
 		const auto next = nextValue->load(std::memory_order_acquire);
 		if (next > 1 && *fence) frontier.push_back({ fence->Get(), next - 1, "host timeline", index });
-	}
-	// Values external streams signal after their own uses of ORG objects (NoteExternalPoint).
-	for (uint32_t index = 0; index < m_externalPoints.size(); ++index) {
-		auto point = m_externalPoints[index];
-		point.source = "external";
-		point.sourceIndex = index;
-		frontier.push_back(point);
 	}
 	return frontier;
 }

@@ -13,6 +13,7 @@
 #include "Utilities/ORGUtilities.h"
 #include "Resources/GPUBacking/GpuBufferBacking.h"
 #include "Resources/GPUBacking/GPUTextureBacking.h"
+#include "OpenRenderGraph/DeviceMemory.h"
 #include "OpenRenderGraph/GpuLedger.h"
 #include "Render/Runtime/OpenRenderGraphSettings.h"
 
@@ -39,6 +40,11 @@ void AttachRecord(TrackedHandle& handle, relocation::Class cls, uint64_t resourc
     handle.AttachRelocationRecord(std::make_unique<relocation::RelocationRecord>(cls, resourceID, allocation->GetSize(), buffer));
 }
 
+// A move that finds no hole is not a refusal: it takes no new memory.
+bool MayRelieve(const rhi::ma::AllocationDesc& allocDesc) noexcept {
+    return (allocDesc.flags & (rhi::ma::AllocationFlagCompaction | rhi::ma::AllocationFlagNeverAllocate)) == 0;
+}
+
 } // namespace
 
 rhi::Result DeviceManager::CreateResourceTracked(
@@ -49,15 +55,17 @@ rhi::Result DeviceManager::CreateResourceTracked(
     TrackedHandle& outAllocation,
     std::optional<AllocationTrackDesc> trackDesc) const noexcept
 {
-    std::scoped_lock lock(m_resourceCreationMutex);
-
     rhi::ma::AllocationPtr alloc;
-    const auto result = m_allocator->CreateResource(
-        &allocDesc,
-        &resourceDesc,
-        numCastableFormats,
-        pCastableFormats,
-        alloc);
+    const auto create = [&] {
+        std::scoped_lock lock(m_resourceCreationMutex);
+        return m_allocator->CreateResource(
+            &allocDesc,
+            &resourceDesc,
+            numCastableFormats,
+            pCastableFormats,
+            alloc);
+    };
+    const auto result = MayRelieve(allocDesc) ? memory::WithRelief(create) : create();
 
     // Nothing to track. A move that finds no hole ends here often, off the owner thread.
     if (!rhi::IsOk(result)) {
@@ -65,6 +73,7 @@ rhi::Result DeviceManager::CreateResourceTracked(
         return result;
     }
 
+    std::scoped_lock lock(m_resourceCreationMutex);
     // Create or reuse entity
     AllocationTrackDesc track(-1);
     if (trackDesc.has_value()) {
@@ -324,11 +333,11 @@ rhi::Result DeviceManager::CreateResourceUntracked(
     const rhi::ResourceDesc& resourceDesc,
     rhi::ma::AllocationPtr& outAllocation) const noexcept
 {
-    std::scoped_lock lock(m_resourceCreationMutex);
-    if (!m_allocator) {
-        return rhi::Result::InvalidCall;
-    }
-    return m_allocator->CreateResource(&allocDesc, &resourceDesc, 0, nullptr, outAllocation);
+    const auto create = [&] {
+        std::scoped_lock lock(m_resourceCreationMutex);
+        return m_allocator ? m_allocator->CreateResource(&allocDesc, &resourceDesc, 0, nullptr, outAllocation) : rhi::Result::InvalidCall;
+    };
+    return MayRelieve(allocDesc) ? memory::WithRelief(create) : create();
 }
 
 rhi::Result DeviceManager::AllocateMemoryTracked(
@@ -337,11 +346,18 @@ rhi::Result DeviceManager::AllocateMemoryTracked(
     TrackedHandle& outAllocation,
     std::optional<AllocationTrackDesc> trackDesc) const noexcept
 {
-    std::scoped_lock lock(m_resourceCreationMutex);
-
     rhi::ma::AllocationPtr alloc;
-    const auto result = m_allocator->AllocateMemory(allocDesc, allocationInfo, alloc);
+    const auto create = [&] {
+        std::scoped_lock lock(m_resourceCreationMutex);
+        return m_allocator->AllocateMemory(allocDesc, allocationInfo, alloc);
+    };
+    const auto result = MayRelieve(allocDesc) ? memory::WithRelief(create) : create();
+    if (!rhi::IsOk(result)) {
+        outAllocation = {};
+        return result;
+    }
 
+    std::scoped_lock lock(m_resourceCreationMutex);
     AllocationTrackDesc track(-1);
     if (trackDesc.has_value()) {
         track = trackDesc.value();

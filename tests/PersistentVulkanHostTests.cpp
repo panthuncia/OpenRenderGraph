@@ -426,10 +426,10 @@ struct LateGate {
 LateGate* g_lateGate = nullptr;
 // A wait in the wrong order fails the test, also one that would not have blocked.
 void FailOnWaitOrder() {
-	org::runtime::SetWaitOrderHooks({nullptr, [](std::string_view what) {
+	org::runtime::SetWaitOrderViolation([](std::string_view what) {
 		std::fprintf(stderr, "wait order: %.*s\n", static_cast<int>(what.size()), what.data());
 		std::_Exit(1);
-	}});
+	});
 }
 
 struct CopyBindings { org::ResourceBindingToken source, destination; };
@@ -783,6 +783,43 @@ private:
 	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
 };
 
+// "low-score": a little versioned buffer, written and copied to a host buffer, and then a large scratch buffer, written and copied to the
+// other. Nothing but the memory they share orders the two pairs. A chain of other passes makes the graph long. Without it the
+// versioned buffer's passes are the longest path, and its score is too low for a place.
+class LowScoreExtension final : public org::RenderGraph::IRenderGraphExtension {
+public:
+	struct Resources {
+		std::shared_ptr<org::Buffer> input, little, large, link;
+		std::shared_ptr<const org::VersionedBuffer> versions;  // of `little`
+		std::array<std::shared_ptr<org::ExternalBufferResource>, 2> outputs;
+	};
+	LowScoreExtension(Resources resources, bool chain, std::shared_ptr<const ComputeProgram> program, std::shared_ptr<std::atomic<uint64_t>> outputRevision)
+		: m_resources(std::move(resources)), m_chain(chain), m_program(std::move(program)), m_outputRevision(std::move(outputRevision)) {}
+	void PrepareForBuild(org::RenderGraph& graph) override {
+		graph.RegisterResource(org::ResourceIdentifier("test.low-score.input"), m_resources.input);
+		graph.RegisterResource(org::ResourceIdentifier("test.low-score.large"), m_resources.large);
+		graph.RegisterResource(org::ResourceIdentifier("test.low-score.link"), m_resources.link);
+		for (size_t i = 0; i < 2; ++i)
+			graph.RegisterResource(org::ResourceIdentifier("test.low-score.output." + std::to_string(i)), m_resources.outputs[i]);
+	}
+	void GatherStructuralPasses(org::RenderGraph&, std::vector<org::RenderGraph::ExternalPassDesc>& out) override {
+		const auto& r = m_resources;
+		using Desc = org::RenderGraph::ExternalPassDesc;
+		const auto pass = [](std::shared_ptr<org::RenderPass> made) { return made; };
+		out.push_back(Desc::Compute("test.low-score.little.write", pass(std::make_shared<WritePass>(r.input, r.little, m_program, r.versions))));
+		out.push_back(Desc::Copy("test.low-score.little.copy", pass(std::make_shared<CopyToHostPass>(r.little, r.outputs[0], m_outputRevision, r.versions))));
+		out.push_back(Desc::Compute("test.low-score.large.write", pass(std::make_shared<WritePass>(r.input, r.large, m_program))));
+		out.push_back(Desc::Copy("test.low-score.large.copy", pass(std::make_shared<CopyToHostPass>(r.large, r.outputs[1], m_outputRevision))));
+		for (int i = 0; m_chain && i < 8; ++i)
+			out.push_back(Desc::Compute("test.low-score.chain." + std::to_string(i), pass(std::make_shared<WritePass>(r.input, r.link, m_program))));
+	}
+private:
+	Resources m_resources;
+	bool m_chain;
+	std::shared_ptr<const ComputeProgram> m_program;
+	std::shared_ptr<std::atomic<uint64_t>> m_outputRevision;
+};
+
 // Runs frames until the host proposes a layout, then builds every epoch it changes for it and attaches them together. `versions`
 // makes and adopts the versions the layout places, just before. placeAtBuild: the graphs place their transients at their build
 // (GraphHost::PlaceEpochGraphs).
@@ -1089,6 +1126,9 @@ static int Run(int argc, char** argv) {
 	// "declined": a resource one frame placement places and the next does not (DeclinedExtension). It leaves the bytes it had,
 	// which the next placement gives to another resource. "versioned" after it: the resource is a versioned buffer.
 	const bool declined = argc > 1 && std::strcmp(argv[1], "declined") == 0;
+	// "low-score": a rebuild after which a versioned buffer the layout placed scores too low for a place (LowScoreExtension). It keeps its
+	// place until the next layout, ordered with the other buffer in its bytes.
+	const bool lowScore = argc > 1 && std::strcmp(argv[1], "low-score") == 0;
 	// "staged": a new frame placement moves both epochs' transients while their graphs run. Both are built for it beside the running
 	// ones, and one attach switches them and the layout (FramePlacementSettings::staged).
 	const bool stagedPlacement = argc > 1 && std::strcmp(argv[1], "staged") == 0;
@@ -1181,6 +1221,15 @@ static int Run(int argc, char** argv) {
 		if (rebinding) {
 			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan,
 				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				const auto owner = std::make_shared<const int>(0);
+				rhi::SamplerDesc description{};
+				const auto clamp = runtime->Descriptors()->SharedSampler(owner, description);
+				REQUIRE(clamp && runtime->Descriptors()->SharedSampler(owner, description).Index() == clamp.Index(), "one sampler per description");
+				description.addressU = rhi::AddressMode::Wrap;
+				const auto wrap = runtime->Descriptors()->SharedSampler(owner, description);
+				REQUIRE(wrap && wrap.Index() != clamp.Index(), "another description has its own sampler");
+			}
 			const int line = TestRebindingGpu(device.Get(), runtime);
 			runtime.reset();
 			if (line) std::printf("FAIL: rebinding (line %d)\n", line);
@@ -2037,6 +2086,95 @@ static int Run(int argc, char** argv) {
 				REQUIRE(!counters.unbalanced && counters.locks.load() == counters.unlocks.load(), "balanced host queue locks");
 				host.DestroyGraph();
 				std::printf("declined (%s): a resource the next placement does not place leaves the bytes it had\n", form);
+			}
+			runtime.reset();
+		} else if (lowScore) {
+			auto aliasing = org::runtime::GetOpenRenderGraphSettings();
+			aliasing.autoAliasMode = 2;  // Balanced: a megabyte has a place only off the graph's longest path
+			org::runtime::SetOpenRenderGraphSettings(aliasing);
+			auto runtime = org::Runtime::Create({.device = device.Get(), .backend = rhi::Backend::Vulkan, .slots = 4,
+				.tasks = std::make_shared<org::test::TestTaskService>(2)});
+			{
+				org::GraphHost host({.runtime = runtime, .queueBoundary = {.entry = true, .exit = true}, .framesInFlight = 2, .epochOrder = {0},
+					.sharedAliasArena = true});
+				host.SetFramePositions({{0, 0, false}});
+				org::GraphHost::FramePlacementSettings settings;
+				settings.enabled = true;
+				settings.settleMilliseconds = 20;
+				settings.restMilliseconds = 20;
+				settings.missingEpochMilliseconds = 50;
+				settings.compactMilliseconds = 0;
+				host.SetFramePlacement(settings);
+				auto program = CreateProgram(device.Get());
+				REQUIRE(program, "compute program");
+				const auto buffer = [](const std::string& name, uint64_t bytes, bool written, bool alias) {
+					auto made = org::Buffer::CreateSharedUnmaterialized(rhi::ContentLifetime::Transient, rhi::HeapType::DeviceLocal, bytes, written);
+					org::BufferBase::DescriptorRequirements views{};
+					views.createSRV = true;
+					views.srvDesc = {.dimension = rhi::SrvDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = 4}};
+					views.createUAV = written;
+					if (written) views.uavDesc = {.dimension = rhi::UavDim::Buffer, .formatOverride = rhi::Format::R32_Typeless,
+						.buffer = {.kind = rhi::BufferViewKind::Raw, .firstElement = 0, .numElements = kCount}};
+					made->SetDescriptorRequirements(views);
+					made->SetName(name);
+					if (alias) made->SetAllowAlias(true);
+					return made;
+				};
+				const auto little = [&] { return buffer("test.low-score.little", 1024 * 1024, true, true); };
+				LowScoreExtension::Resources resources;
+				resources.input = buffer("test.low-score.input", 16, false, false);
+				resources.little = little();
+				resources.large = buffer("test.low-score.large", 4 * 1024 * 1024, true, true);
+				resources.link = buffer("test.low-score.link", 1024 * 1024, true, false);
+				resources.little->Materialize();
+				const auto versions = org::VersionedBuffer::Create(resources.little);
+				resources.versions = versions;
+				resources.outputs = {ImportHostBuffer(device.Get(), first, "test.low-score.output.0"),
+					ImportHostBuffer(device.Get(), second, "test.low-score.output.1")};
+				REQUIRE(resources.outputs[0] && resources.outputs[1], "import host buffers");
+				auto outputRevision = std::make_shared<std::atomic<uint64_t>>(1);
+				bool chain = true;
+				host.AddExtension("test.low-score", [&] { return std::make_unique<LowScoreExtension>(resources, chain, program, outputRevision); });
+				uint32_t value = 0;
+				const auto run = [&]() -> bool {
+					value += 10;
+					host.ExecuteFrame(nullptr, [&](org::RenderGraph&) {
+						BUFFER_UPLOAD(&value, sizeof(uint32_t), org::runtime::UploadTarget::FromShared(resources.input), 0);
+					}, 0);
+					return device->WaitIdle() == rhi::Result::Ok && Matches(first, value) && Matches(second, value);
+				};
+				const auto makeVersions = [&](const org::FramePlacementVersion& placement) {
+					const auto adopted = host.AdoptedFramePlacement();
+					for (const auto& changed : placement.ChangedVersions(adopted.get())) {
+						auto made = little();
+						if (!org::MaterializeAtPlacement(placement, changed.slotID, *made)) made->Materialize();
+						versions->Adopt(versions->Make(std::move(made)));
+					}
+				};
+				const auto layout = AdoptProposal(host, run, makeVersions);
+				REQUIRE(layout, "low-score: a layout");
+				const auto entry = [&](const char* name) {
+					const auto found = std::ranges::find(layout->Entries(), name, &org::FramePlacementVersion::Entry::name);
+					return found != layout->Entries().end() && found->placed ? &*found : nullptr;
+				};
+				const auto* littleEntry = entry("test.low-score.little");
+				const auto* largeEntry = entry("test.low-score.large");
+				REQUIRE(littleEntry && largeEntry && littleEntry->block == largeEntry->block && littleEntry->offset < largeEntry->offset + largeEntry->size
+						&& largeEntry->offset < littleEntry->offset + littleEntry->size, "low-score: the layout gives both the same bytes");
+				REQUIRE(run() && host.FramePlacementInUse(0).placed == 2, "low-score: both are placed");
+				chain = false;
+				auto rebuilt = host.BuildEpochGraph(0, "test: without the chain");
+				REQUIRE(rebuilt && rebuilt->Built() && host.StageEpochGraph(rebuilt).staged, "low-score: a build without the chain");
+				const std::array<uint32_t, 1> epochs{0};
+				REQUIRE(host.AttachStagedEpochGraphs(epochs).attached, "low-score: attached");
+				REQUIRE(run() && host.AdoptedFramePlacement() == layout, "low-score: a frame on the same layout");
+				REQUIRE(host.FramePlacementInUse(0).placed == 2, "low-score: the version still counts as an occupant of its bytes");
+				for (int i = 0; i < 4; ++i) REQUIRE(run(), "low-score: each copy reads what its own pass wrote");
+				REQUIRE(AdoptProposal(host, run, makeVersions), "low-score: the next layout");
+				for (int i = 0; i < 4; ++i) REQUIRE(run(), "low-score: each copy on the next layout");
+				host.DestroyGraph();
+				std::puts("low-score: a placed version whose score fell keeps its place until the next layout, in order with the others there");
 			}
 			runtime.reset();
 		} else if (stagedPlacement) {
@@ -4801,6 +4939,8 @@ static int Run(int argc, char** argv) {
 							"sync-submit: the queued external copy has not run before the thread passes the execution");
 						OpenGate(heldGate);
 						REQUIRE(reached(queued) && Matches(probe, value), "sync-submit: the queued external copy reads what the queued execution wrote");
+						// The GPU can finish before the submission thread has counted the submission.
+						for (const org::test::Deadline deadline; client.PendingQueuedSubmissions() && !deadline.Passed();) std::this_thread::yield();
 						REQUIRE(client.PendingQueuedSubmissions() == 0, "sync-submit: the queued external submission passed");
 						// Two in a row behind a queued execution: their values rise, and both run after it.
 						heldGate = HoldSubmissionThread(host);

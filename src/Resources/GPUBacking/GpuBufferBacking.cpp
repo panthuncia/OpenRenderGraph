@@ -85,7 +85,7 @@ GpuBufferBacking::GpuBufferBacking(
             m_bufferAllocation,
             trackDesc);
         if (!rhi::IsOk(result)) {
-            throw std::runtime_error("Failed to create aliased buffer resource backing");
+            ThrowNotMade(result, "Failed to create aliased buffer resource backing", allocInfo.sizeInBytes);
         }
         m_bufferAllocation.RetainLifetimeOwner(aliasPlacement->heap);
     }
@@ -139,11 +139,9 @@ GpuBufferBacking::GpuBufferBacking(
             m_memoryGroup = group;
         }
         if (!rhi::IsOk(result)) {
-            const auto what = std::string("Failed to create committed buffer resource backing '") + (name ? name : "") + "' (" +
+            ThrowNotMade(result, std::string("Failed to create committed buffer resource backing '") + (name ? name : "") + "' (" +
                 std::to_string(bufferSize) + " bytes, heap " + std::to_string(static_cast<int>(accessType)) +
-                (unorderedAccess ? ", unordered access" : "") + "): " + rhi::ResultName(result);
-            if (result == rhi::Result::OutOfMemory) throw OutOfMemory(what);
-            throw std::runtime_error(what);
+                (unorderedAccess ? ", unordered access" : "") + ")", bufferSize);
         }
     }
 

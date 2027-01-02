@@ -152,12 +152,14 @@ add_library(OpenRenderGraph STATIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/JobGraph.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/GraphInstance.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/DeviceMemory.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/MemoryGate.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/ThreadIdentity.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Host/Switches.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/Telemetry/NvPerfCapture.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/EpochRecordings.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/GraphHost.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/DeviceMemory.h"
+	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/MemoryGate.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Runtime.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/ThreadIdentity.h"
 	"${CMAKE_CURRENT_SOURCE_DIR}/include/OpenRenderGraph/Switches.h"
@@ -444,6 +446,13 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
     target_link_libraries(OpenRenderGraphResourceUseTests PRIVATE OpenRenderGraph)
     _org_provide_backend_runtime(OpenRenderGraphResourceUseTests)
     add_test(NAME OpenRenderGraphResourceUseTests COMMAND OpenRenderGraphResourceUseTests)
+    # The wait for device memory: when it tries again and when it gives up (no device).
+    add_executable(OpenRenderGraphMemoryGateTests tests/MemoryGateTests.cpp)
+    target_compile_features(OpenRenderGraphMemoryGateTests PRIVATE cxx_std_23)
+    target_compile_definitions(OpenRenderGraphMemoryGateTests PRIVATE NOMINMAX)
+    target_link_libraries(OpenRenderGraphMemoryGateTests PRIVATE OpenRenderGraph)
+    _org_provide_backend_runtime(OpenRenderGraphMemoryGateTests)
+    add_test(NAME OpenRenderGraphMemoryGateTests COMMAND OpenRenderGraphMemoryGateTests)
     add_executable(OpenRenderGraphTrackingWorldTests tests/TrackingWorldTests.cpp)
     target_compile_features(OpenRenderGraphTrackingWorldTests PRIVATE cxx_std_23)
     target_compile_definitions(OpenRenderGraphTrackingWorldTests PRIVATE NOMINMAX)
@@ -999,6 +1008,7 @@ if(OPENRENDERGRAPH_BUILD_TESTS)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.StagedVersions COMMAND OpenRenderGraphPersistentVulkanHostTests staged versions)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Declined COMMAND OpenRenderGraphPersistentVulkanHostTests declined)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.DeclinedVersioned COMMAND OpenRenderGraphPersistentVulkanHostTests declined versioned)
+            add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LowScore COMMAND OpenRenderGraphPersistentVulkanHostTests low-score)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.Leases COMMAND OpenRenderGraphPersistentVulkanHostTests leases)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesOpen COMMAND OpenRenderGraphPersistentVulkanHostTests leases open)
             add_test(NAME OpenRenderGraphPersistentVulkanHostTests.LeasesWide COMMAND OpenRenderGraphPersistentVulkanHostTests leases-wide)

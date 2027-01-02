@@ -79,27 +79,16 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
 
         auto& retirement = org::DescriptorHeapManager::GetInstance();
         retirement.Initialize();
-        rhi::TimelinePtr descriptorDone;
-        CHECK(device.CreateTimeline(descriptorDone, 0, "Owned descriptor retirement") == rhi::Result::Ok);
         const auto ownedSlot = retirement.AllocateDescriptorSlot(rhi::DescriptorHeapType::CbvSrvUav, true);
         auto cpuLease = retirement.GetCBVSRVUAVHeap()->CaptureDescriptorLease(ownedSlot.index);
         auto ownedView = std::make_shared<int>(17);
         std::weak_ptr<int> ownedViewWeak = ownedView;
-        retirement.PublishQueueFenceSnapshot({{descriptorDone.Get(), 1}});
         retirement.RetireDescriptorSlotWithOwner(ownedSlot, std::move(ownedView));
-        retirement.ProcessDeferredReleases(0);
-        CHECK(!ownedViewWeak.expired());
-        auto descriptorQueue = device.GetQueue(rhi::QueueKind::Graphics);
-        CHECK(descriptorQueue.Signal({descriptorDone.Get().GetHandle(), 1}) == rhi::Result::Ok);
-        CHECK(descriptorDone.Get().HostWait(1, 60000) == rhi::Result::Ok);
+        CHECK(device.WaitIdle() == rhi::Result::Ok);
         retirement.ProcessDeferredReleases(0);
         CHECK(!ownedViewWeak.expired()); // GPU completion alone cannot release a CPU-retained owner.
         cpuLease.reset();
         CHECK(ownedViewWeak.expired());
-        // The next publication forgets the reached point (a destroyed timeline's counts as reached).
-        retirement.PublishQueueFenceSnapshot({});
-        for (const auto& point : retirement.GetQueueFenceSnapshot())
-            CHECK(point.timeline.GetHandle().index != descriptorDone.Get().GetHandle().index);
         // The service's range: consecutive slots of the shader-visible heap, each retired on its own.
         const auto range = retirement.AllocateDescriptorRange(rhi::DescriptorHeapType::CbvSrvUav, true, 3);
         CHECK(range.size() == 3);
@@ -175,6 +164,41 @@ int TestFrameRetirement(rhi::Device device, rhi::Backend backend) {
         retirement.ProcessDeferredReleases(0);
         CHECK(heap->AllocateDescriptor() == slot);
         heap->ReleaseDescriptor(slot);
+    }
+
+    {
+        // Each freed slot wakes one waiter, the oldest first, and nobody waits while a slot is free. Slot 0 is reserved.
+        auto heap = std::make_shared<org::DescriptorHeap>(device,
+            rhi::DescriptorHeapType::CbvSrvUav, 3, true, "Freed slot wakes");
+        std::vector<int> woken;
+        const auto wait = [&](int id) { return heap->WakeWhenFreed([&woken, id] { woken.push_back(id); }); };
+        const auto first = heap->AllocateDescriptor();
+        CHECK(!wait(0));
+        const auto second = heap->AllocateDescriptor();
+        bool full = false;
+        try { (void)heap->AllocateDescriptor(); } catch (const org::DescriptorHeapFull&) { full = true; }
+        CHECK(full);
+        CHECK(wait(1) && wait(2) && wait(3));
+        CHECK(woken.empty());
+        heap->ReleaseDescriptor(first);
+        CHECK(woken == std::vector<int>{ 1 });
+        CHECK(!wait(4));
+        // A slot that a lease still holds is freed with the lease.
+        auto lease = heap->CaptureDescriptorLease(second);
+        heap->ReleaseDescriptor(second);
+        CHECK(woken.size() == 1);
+        lease.reset();
+        CHECK((woken == std::vector<int>{ 1, 2 }));
+        // The waiter may take the slot at once.
+        const auto third = heap->AllocateDescriptor();
+        const auto fourth = heap->AllocateDescriptor();
+        uint32_t taken = 0;
+        CHECK(heap->WakeWhenFreed([&] { taken = heap->AllocateDescriptor(); }));
+        heap->ReleaseDescriptor(third);
+        CHECK(woken.back() == 3 && !taken);
+        CHECK(heap->AllocateDescriptor() == third);
+        heap->ReleaseDescriptor(fourth);
+        CHECK(taken == fourth);
     }
 
     {
