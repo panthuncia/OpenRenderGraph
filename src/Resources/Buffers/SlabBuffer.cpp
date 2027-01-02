@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "Resources/OutOfMemory.h"
+
 namespace org {
 
 namespace {
@@ -166,11 +168,17 @@ std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs, SlabPlace place) {
 	struct Asked {
 		Clock::time_point at, start;
 		SlabMemory::Given given;
+		uint64_t refusedBytes = 0;
 	};
 	auto asked = std::make_shared<Asked>(Asked{ .at = Clock::now() });
 	m_worker->Post(m_state, [asked, memory = m_memory, run] {
 		asked->start = Clock::now();
-		asked->given = memory->Give(run);
+		// The owner hears of it from TakeFailed, on its own thread.
+		try {
+			asked->given = memory->Give(run);
+		} catch (const OutOfMemory& refusal) {
+			asked->refusedBytes = refusal.bytes;
+		}
 	}, [asked, state = m_state.get(), memory = m_memory, run] {
 		auto& given = asked->given;
 		const auto made = Clock::now();
@@ -185,6 +193,7 @@ std::optional<SlabRun> SlabBuffer::Acquire(uint32_t slabs, SlabPlace place) {
 		state->Set(run, given.ok ? Slab::Mapped : Slab::Failed);
 		(given.ok ? state->ready : state->failed).push_back(run);
 		(given.ok ? figures.mappedSlabs : figures.failedSlabs) += run.count;
+		figures.refusedBytes += asked->refusedBytes;
 		figures.heapMs += given.heapMs;
 		figures.mapMs += Ms(end - made);
 		figures.longestMs = std::max(figures.longestMs, Ms(end - asked->start));

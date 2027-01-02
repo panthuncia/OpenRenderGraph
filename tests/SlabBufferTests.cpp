@@ -1,6 +1,7 @@
 // The slab buffer's bookkeeping against a device made up here (no GPU): random requests against a model, memory taken away only after every
 // queue has passed, heaps that can't be made, and heaps that never serve two buffers.
 #include "Resources/Buffers/SlabBuffer.h"
+#include "Resources/OutOfMemory.h"
 #include "TestSupport.h"
 
 #include <algorithm>
@@ -40,6 +41,10 @@ public:
 		ENSURE(!m_heaps.atWork.exchange(true));  // one run at a time, whichever buffer it is for
 		if (hold) std::this_thread::sleep_for(std::chrono::milliseconds(20));
 		std::scoped_lock lock(m_mutex, m_heaps.mutex);
+		if (refuseNext.exchange(false)) {
+			m_heaps.atWork = false;
+			throw OutOfMemory("no heap", run.count * kSlabBytes);
+		}
 		const bool ok = failNext == 0 || --failNext != 0;
 		for (uint32_t slab = run.first; ok && slab < run.first + run.count; ++slab) {
 			ENSURE(m_mapped[slab] == 0);  // a slab gets one heap
@@ -91,6 +96,7 @@ public:
 	}
 
 	std::atomic<uint32_t> failNext{ 0 };  // n: the n-th run from now gets no heap
+	std::atomic<bool> refuseNext{ false };    // the next run is refused its memory
 	std::atomic<bool> hold{ false };      // the worker is slow
 	std::atomic<uint32_t> settles{ 0 };   // waits for mappings
 
@@ -271,6 +277,24 @@ int FailedHeap() {
 	return 0;
 }
 
+// The device refuses a heap: the owner is told as of any failure, the figures say how much was refused, and the worker goes on.
+int RefusedHeap() {
+	Heaps heaps;
+	auto memory = std::make_shared<FakeMemory>(heaps, SlabUse::Buffer, 4);
+	SlabBuffer buffer(Desc(4), memory);
+	memory->refuseNext = true;
+	CHECK(buffer.Acquire(2).has_value() && Settled(buffer));
+	CHECK(buffer.TakeReady().empty());
+	const auto failed = buffer.TakeFailed();
+	CHECK(failed.size() == 1 && failed[0] == SlabRun{ 0, 2 });
+	CHECK(buffer.Figures().failedSlabs == 2 && buffer.Figures().refusedBytes == 2 * uint64_t{ kSlabBytes });
+	memory->failNext = 1;  // another failure is no refusal
+	CHECK(buffer.Acquire().has_value() && Settled(buffer) && buffer.TakeFailed().size() == 1);
+	CHECK(buffer.Figures().failedSlabs == 3 && buffer.Figures().refusedBytes == 2 * uint64_t{ kSlabBytes });
+	CHECK(buffer.Acquire(4).has_value() && Settled(buffer) && buffer.TakeReady().size() == 1);
+	return 0;
+}
+
 // Runs asked for while the worker is busy wait for the mapping queue together.
 int RunsShareTheWait() {
 	Heaps heaps;
@@ -324,6 +348,7 @@ int main() {
 	if (const int line = MemoryWaitsForTheQueues()) return line;
 	if (const int line = BothEnds()) return line;
 	if (const int line = FailedHeap()) return line;
+	if (const int line = RefusedHeap()) return line;
 	if (const int line = GoneWithWorkLeft()) return line;
 	if (const int line = BadSizes()) return line;
 	return 0;

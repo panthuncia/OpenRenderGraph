@@ -10,8 +10,10 @@
 
 #include "Managers/Singletons/DeletionManager.h"
 #include "Managers/Singletons/DeviceManager.h"
+#include "OpenRenderGraph/DeviceMemory.h"
 #include "Resources/Buffers/Buffer.h"
 #include "Resources/Buffers/SlabBuffer.h"
+#include "Resources/OutOfMemory.h"
 
 namespace org {
 
@@ -60,9 +62,10 @@ public:
 		const rhi::HeapDesc desc{ .sizeBytes = bytes, .memory = rhi::HeapType::DeviceLocal,
 			.flags = rhi::HeapFlags::AllowOnlyBuffers | rhi::HeapFlags::CreateNotZeroed, .debugName = m_name.c_str() };
 		auto heap = std::make_shared<rhi::HeapPtr>();
-		const auto result = m_device.CreateHeap(desc, *heap);
+		const auto result = memory::WithRelief([&] { return m_device.CreateHeap(desc, *heap); });
 		if (rhi::Failed(result) || !*heap) {
 			spdlog::warn("Slab buffer '{}': no heap of {} MiB for slab {} ({})", m_name, bytes >> 20, run.first, rhi::ResultName(result));
+			if (result == rhi::Result::OutOfMemory) ThrowNotMade(result, "Slab buffer '" + m_name + "': no heap", bytes);
 			return given;
 		}
 		if (m_priority) {

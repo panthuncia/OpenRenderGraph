@@ -50,6 +50,7 @@ struct SlabFigures {
 	uint64_t mappedSlabs = 0;    // since the start
 	uint64_t releasedSlabs = 0;  // since the start
 	uint64_t failedSlabs = 0;    // since the start
+	uint64_t refusedBytes = 0;   // since the start, what failed because the device was out of memory
 	// The worker's time for the slabs mapped since the start.
 	double heapMs = 0.0;
 	double mapMs = 0.0;          // waiting for the mappings, which runs asked for together share
@@ -69,7 +70,7 @@ public:
 	};
 	virtual ~SlabMemory() = default;
 	// Worker thread. Gives the run a heap and asks for the mapping. Nobody may use the memory before Settle. On failure no slab of the
-	// run has any.
+	// run has any. Throws OutOfMemory when that is because the device refused the memory.
 	virtual Given Give(SlabRun run) = 0;
 	// Worker thread, once no queue uses the slabs. Asks for the memory to be taken away.
 	virtual void Take(SlabRun run) = 0;
